@@ -596,7 +596,7 @@ impl EngineRuntime {
             .values()
             .filter(|index| identifiers_equal(&index.table_name, &table.name))
             .collect::<Vec<_>>();
-        if table_indexes.iter().any(|index| {
+        !table_indexes.iter().any(|index| {
             !index.fresh
                 || index.kind != IndexKind::Btree
                 || index.predicate_sql.is_some()
@@ -604,10 +604,7 @@ impl EngineRuntime {
                     .columns
                     .iter()
                     .any(|column| column.expression_sql.is_some())
-        }) {
-            return false;
-        }
-        true
+        })
     }
 
     fn can_execute_delete_in_state_without_clone(&self, statement: &DeleteStatement) -> bool {

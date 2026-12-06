@@ -3,9 +3,25 @@
 
 [advisories]
 db-urls = ["https://github.com/rustsec/advisory-db"]
-# Known vulnerabilities are denied by default in cargo-deny 0.20+; list any
-# deliberate, reasoned exceptions here.
-ignore = []
+# Known vulnerabilities are denied by default in cargo-deny 0.20+. Every entry
+# below must carry a reason and be deleted once the upstream fix is adopted.
+ignore = [
+    # chrono is flagged as unmaintained with no fixed release available. It is a
+    # direct engine dependency (timestamp handling) and a transitive one through
+    # arrow and duckdb. Replacing it with jiff or time is a separate migration.
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained and has no safe upgrade; direct dependency plus arrow/duckdb transitive. Migration to jiff/time is tracked separately." },
+    # `zip` is only a build-dependency of libduckdb-sys, pulled by the `duckdb`
+    # dev-dependency with the `bundled` feature. It unpacks the DuckDB source
+    # shipped inside the trusted libduckdb-sys crate, never attacker-supplied
+    # archives. The patched zip 9.x requires a duckdb release that pins it.
+    { id = "RUSTSEC-2026-0367", reason = "zip is build-time only: libduckdb-sys unpacks the trusted vendored DuckDB source, not untrusted archives." },
+    { id = "RUSTSEC-2026-0368", reason = "zip is build-time only: libduckdb-sys unpacks the trusted vendored DuckDB source, not untrusted archives." },
+    { id = "RUSTSEC-2026-0369", reason = "zip is build-time only: libduckdb-sys unpacks the trusted vendored DuckDB source, not untrusted archives." },
+    { id = "RUSTSEC-2026-0429", reason = "zip is build-time only: libduckdb-sys unpacks the trusted vendored DuckDB source, not untrusted archives." },
+    { id = "RUSTSEC-2026-0545", reason = "zip is build-time only: libduckdb-sys unpacks the trusted vendored DuckDB source, not untrusted archives." },
+    { id = "RUSTSEC-2026-0547", reason = "zip is build-time only: libduckdb-sys unpacks the trusted vendored DuckDB source, not untrusted archives." },
+    { id = "RUSTSEC-2026-0548", reason = "zip is build-time only: libduckdb-sys unpacks the trusted vendored DuckDB source, not untrusted archives." },
+]
 
 [licenses]
 confidence-threshold = 0.8
