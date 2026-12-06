@@ -110,7 +110,11 @@ jobs:
 
   validate:
     name: Full Validation Suite
-    runs-on: ubuntu-latest
+    # Pin the LTS image: this job runs `playwright install --with-deps`, which
+    # only resolves dependencies for the Ubuntu releases its version knows
+    # about. Tracking `ubuntu-latest` breaks whenever the image rolls over
+    # (26.04 did). Bump this pin together with @playwright/test.
+    runs-on: ubuntu-24.04
     timeout-minutes: 180
     if: github.event_name != 'workflow_dispatch' || inputs.run_validation
     env:

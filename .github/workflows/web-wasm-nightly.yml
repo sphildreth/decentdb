@@ -8,7 +8,11 @@ on:
 
 jobs:
   browser-opfs:
-    runs-on: ubuntu-latest
+    # Pin the LTS image: `playwright install --with-deps` only resolves
+    # dependencies for the Ubuntu releases its version knows about, so tracking
+    # `ubuntu-latest` breaks whenever the image rolls over (26.04 did). Bump
+    # this pin together with @playwright/test, not ahead of it.
+    runs-on: ubuntu-24.04
     env:
       CI: "true"
     steps:
