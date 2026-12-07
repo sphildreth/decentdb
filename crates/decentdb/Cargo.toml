@@ -16,42 +16,42 @@ lua-extensions = ["dep:mlua"]
 thiserror.workspace = true
 miniz_oxide.workspace = true
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 chrono = "0.4.45"
-regex = "1.13.1"
+regex = "1.13.2"
 md5 = "0.8.1"
-sha2 = "0.11.1"
-smallvec = { version = "1.16.3", features = ["union"] }
-toml = "1.1.8"
+sha2 = "0.11.3"
+smallvec = { version = "1.16.6", features = ["union"] }
+toml = "1.2.3"
 base64 = "0.23.1"
 chacha20 = "0.10.2"
 ed25519-dalek = { version = "3.0.0", default-features = false }
-zeroize = "1.9.1"
+zeroize = "1.9.2"
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 getrandom = "0.4.3"
-libc = "0.2.190"
+libc = "0.2.191"
 libpg_query_sys = { path = "../libpg_query_sys" }
-mlua = { version = "0.12.2", optional = true, features = ["lua54", "vendored", "send"] }
+mlua = { version = "0.12.3", optional = true, features = ["lua54", "vendored", "send"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-js-sys = "0.3.106"
-wasm-bindgen = "0.2.129"
+js-sys = "0.3.107"
+wasm-bindgen = "0.2.130"
 
 [dev-dependencies]
 criterion = "0.8.2"
-gungraun = "0.20.0"
+gungraun = "0.20.1"
 proptest = "1.12.0"
 insta = { version = "1.49.0", features = ["json"] }
-rusqlite = "0.41"
-duckdb = { version = "1.10506.0", features = ["bundled"] }
+rusqlite = "0.43"
+duckdb = { version = "1.20001.0", features = ["bundled"] }
 hdrhistogram = "7.6.0"
 serde = { version = "1.0.229", features = ["derive"] }
 tempfile = "3.27.0"
-rand = "0.10.3"
+rand = "0.10.4"
 
 [lib]
 crate-type = ["rlib", "cdylib", "staticlib"]

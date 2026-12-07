@@ -21,7 +21,7 @@ jobs:
         uses: subosito/flutter-action@v2.23.0
         with:
           channel: stable
-          flutter-version: "3.47.7"
+          flutter-version: "3.50.2"
 
       - name: Analyze Dart package
         run: |
@@ -63,7 +63,7 @@ jobs:
         uses: subosito/flutter-action@v2.23.0
         with:
           channel: stable
-          flutter-version: "3.47.7"
+          flutter-version: "3.50.2"
 
       - name: Prepare Android targets
         run: |
@@ -151,7 +151,7 @@ jobs:
         uses: subosito/flutter-action@v2.23.0
         with:
           channel: stable
-          flutter-version: "3.47.7"
+          flutter-version: "3.50.2"
 
       - name: Prepare iOS targets
         run: |

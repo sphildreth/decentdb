@@ -306,10 +306,17 @@ fn normalize_insert(statement: &protobuf::InsertStmt) -> Result<InsertStatement>
         .map(normalize_on_conflict)
         .transpose()?;
     let mut returning = statement
-        .returning_list
-        .iter()
-        .map(normalize_select_item)
-        .collect::<Result<Vec<_>>>()?;
+        .returning_clause
+        .as_ref()
+        .map(|clause| {
+            clause
+                .exprs
+                .iter()
+                .map(normalize_select_item)
+                .collect::<Result<Vec<_>>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
     if let Some(alias) = statement
         .relation
         .as_ref()
@@ -459,10 +466,17 @@ fn normalize_update(statement: &protobuf::UpdateStmt) -> Result<UpdateStatement>
             .map(normalize_expr_node)
             .transpose()?,
         returning: statement
-            .returning_list
-            .iter()
-            .map(normalize_select_item)
-            .collect::<Result<Vec<_>>>()?,
+            .returning_clause
+            .as_ref()
+            .map(|clause| {
+                clause
+                    .exprs
+                    .iter()
+                    .map(normalize_select_item)
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?
+            .unwrap_or_default(),
     };
     if let Some(alias) = statement
         .relation
@@ -503,10 +517,17 @@ fn normalize_delete(statement: &protobuf::DeleteStmt) -> Result<DeleteStatement>
             .map(normalize_expr_node)
             .transpose()?,
         returning: statement
-            .returning_list
-            .iter()
-            .map(normalize_select_item)
-            .collect::<Result<Vec<_>>>()?,
+            .returning_clause
+            .as_ref()
+            .map(|clause| {
+                clause
+                    .exprs
+                    .iter()
+                    .map(normalize_select_item)
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?
+            .unwrap_or_default(),
     };
     if let Some(alias) = statement
         .relation

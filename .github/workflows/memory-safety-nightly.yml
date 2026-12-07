@@ -498,7 +498,7 @@ jobs:
         if: matrix.binding == 'go'
         uses: actions/setup-go@v7.0.0
         with:
-          go-version: "1.27.2"
+          go-version: "1.27.4"
 
       - name: Set up Java
         if: matrix.binding == 'java'
@@ -511,7 +511,7 @@ jobs:
         if: matrix.binding == 'node'
         uses: actions/setup-node@v7.1.0
         with:
-          node-version: "24.22.0"
+          node-version: "24.23.0"
 
       - name: Set up Dart
         if: matrix.binding == 'dart'

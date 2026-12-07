@@ -505,7 +505,7 @@ def build_checks() -> list[Check]:
             key="rust-core",
             title="Rust core tests",
             cwd=REPO_ROOT,
-            command="cargo test --locked -p decentdb",
+            command="cargo test --locked -p decentdb -- --test-threads=1",
             env={},
             stage=4,
             cargo_bound=True,

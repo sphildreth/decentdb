@@ -142,12 +142,12 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v7.0.0
         with:
-          go-version: "1.27.2"
+          go-version: "1.27.4"
 
       - name: Set up Node
         uses: actions/setup-node@v7.1.0
         with:
-          node-version: "24.22.0"
+          node-version: "24.23.0"
 
       - name: Set up Java 25
         uses: actions/setup-java@v6.1.0
@@ -230,7 +230,7 @@ jobs:
 
       - name: Web Binding Smoke (WASM + browser OPFS)
         run: |
-          bash scripts/install_wasm_bindgen.sh 0.2.129
+          bash scripts/install_wasm_bindgen.sh 0.2.130
           cd bindings/web
           npm ci
           npm run build
