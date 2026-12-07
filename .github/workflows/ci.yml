@@ -56,8 +56,12 @@ jobs:
         uses: actions/checkout@v7.0.1
 
       - name: Install Rust (MSRV)
-        # Keep in sync with rust-version in the workspace Cargo.toml.
-        uses: dtolnay/rust-toolchain@1.100.1
+        # Keep in sync with rust-version in the workspace Cargo.toml. The
+        # action's version tags can lag a Rust release, so select the
+        # toolchain through the input rather than the action ref.
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2.9.2
