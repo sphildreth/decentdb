@@ -42,7 +42,7 @@ def main() -> None:
         # Match the MSVC-built Rust static library; MinGW gcc cannot link it
         # because the CRT and Win32 import-library symbols differ.
         run(
-            "cl", "/nologo", "/W3", "/WX",
+            "cl", "/nologo", "/W3", "/WX", "/MD",
             f"/I{ROOT / 'include'}", "tests/bindings/c/smoke.c",
             "/link", f"/LIBPATH:{release}", "decentdb.lib",
             f"/OUT:{smoke}",
