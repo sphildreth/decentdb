@@ -98,6 +98,7 @@ jobs:
           bash bindings/dart/scripts/install_mobile_artifacts.sh --android-root "$MOBILE_ARTIFACT_ROOT"
           cd bindings/dart/flutter/example
           flutter create --platforms=android --project-name decentdb_flutter_example --no-pub .
+          sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 26/' android/app/build.gradle.kts
           flutter build apk --debug --target-platform android-arm64,android-x64
 
       - name: Record Android guardrails
