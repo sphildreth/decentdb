@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 from pathlib import Path
 import platform
 import subprocess
@@ -81,7 +82,7 @@ def main() -> None:
     run(npm, "ci", cwd="bindings/web")
     run(npm, "run", "typecheck", cwd="bindings/web")
     run(npm, "run", "build", cwd="bindings/web")
-    dart = "dart.bat" if system == "Windows" else "dart"
+    dart = shutil.which("dart") or shutil.which("dart.bat") or "dart"
     for package in (
         "bindings/dart/dart",
         "bindings/dart/examples/console",
