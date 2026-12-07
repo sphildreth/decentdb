@@ -18,9 +18,11 @@ psutil = pytest.importorskip("psutil")
 
 
 def count_open_fds():
-    """Count open file descriptors for current process."""
+    """Count open file descriptors (or handles on Windows)."""
     proc = psutil.Process(os.getpid())
-    return proc.num_fds()
+    if hasattr(proc, "num_fds"):
+        return proc.num_fds()
+    return proc.num_handles()
 
 
 def get_rss_bytes():

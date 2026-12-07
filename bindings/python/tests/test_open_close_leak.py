@@ -8,7 +8,9 @@ This test verifies that repeated open/close cycles release native resources
 by checking RSS stays bounded.
 """
 import os
-import resource
+import pytest
+
+resource = pytest.importorskip("resource")
 import pytest
 import decentdb
 
