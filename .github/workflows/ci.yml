@@ -112,7 +112,9 @@ jobs:
         uses: Swatinem/rust-cache@v2.9.2
 
       - name: Engine & CLI Tests
-        run: cargo test --workspace
+        # WAL failpoint tests share process-global failpoint state; serial
+        # execution avoids cross-test poisoning flakes.
+        run: cargo test --workspace -- --test-threads=1
 
   web-wasm-smoke:
     if: github.event_name != 'push' || !endsWith(github.actor, '[bot]')
