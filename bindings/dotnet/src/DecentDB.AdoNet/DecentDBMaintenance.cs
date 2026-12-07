@@ -307,7 +307,9 @@ namespace DecentDB.AdoNet
 
         private static string ResolveCliExecutablePath(string cliExecutablePath)
         {
-            if (Path.IsPathRooted(cliExecutablePath) && File.Exists(cliExecutablePath))
+            // An explicit rooted path is authoritative. Falling back to a
+            // discovered CLI would silently run a different executable.
+            if (Path.IsPathRooted(cliExecutablePath))
             {
                 return cliExecutablePath;
             }
