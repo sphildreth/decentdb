@@ -38,12 +38,21 @@ def main() -> None:
     smoke.parent.mkdir(parents=True, exist_ok=True)
     if system == "Windows":
         smoke = smoke.with_suffix(".exe")
-    linker_args = [] if system == "Windows" else [f"-Wl,-rpath,{release}"]
-    run(
-        "gcc" if system == "Windows" else "cc", "-Wall", "-Wextra", "-Werror",
-        f"-I{ROOT / 'include'}", "tests/bindings/c/smoke.c", f"-L{release}",
-        "-ldecentdb", *linker_args, "-o", str(smoke),
-    )
+    if system == "Windows":
+        # Match the MSVC-built Rust static library; MinGW gcc cannot link it
+        # because the CRT and Win32 import-library symbols differ.
+        run(
+            "cl", "/nologo", "/W3", "/WX",
+            f"/I{ROOT / 'include'}", "tests/bindings/c/smoke.c",
+            "/link", f"/LIBPATH:{release}", "decentdb.lib",
+            f"/OUT:{smoke}",
+        )
+    else:
+        run(
+            "cc", "-Wall", "-Wextra", "-Werror",
+            f"-I{ROOT / 'include'}", "tests/bindings/c/smoke.c", f"-L{release}",
+            "-ldecentdb", f"-Wl,-rpath,{release}", "-o", str(smoke),
+        )
     run(str(smoke))
     run(sys.executable, "-m", "pip", "install", "-e", "bindings/python[test]")
     run(sys.executable, "scripts/build_python_fastdecode.py")
