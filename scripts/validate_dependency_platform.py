@@ -45,6 +45,8 @@ def main() -> None:
             "cl", "/nologo", "/W3", "/WX", "/MD",
             f"/I{ROOT / 'include'}", "tests/bindings/c/smoke.c",
             "/link", f"/LIBPATH:{release}", "decentdb.lib",
+            "ws2_32.lib", "synchronization.lib", "ntdll.lib", "advapi32.lib",
+            "userenv.lib", "bcrypt.lib", "ole32.lib", "shell32.lib",
             f"/OUT:{smoke}",
         )
     else:
