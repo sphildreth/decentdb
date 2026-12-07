@@ -74,7 +74,7 @@ jobs:
 
       - name: Install Android NDK r30 LTS and platform SDK
         run: |
-          sdkmanager "ndk;30.0.16248370" "platforms;android-37"
+          sdkmanager "ndk;30.0.16248370" "platforms;android-36"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/30.0.16248370" >> "$GITHUB_ENV"
 
       - name: Build Android artifacts

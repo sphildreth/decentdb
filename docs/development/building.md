@@ -29,7 +29,7 @@ is Cargo-based.
 The stable dependency refresh uses Rust 1.100.1+, Node 24.23.0 LTS with npm
 12.2.3, .NET 10 LTS (SDK selected by `global.json`), Java 25 LTS with Gradle
 9.9.3, Go 1.27.4, Python 3.15, and Flutter 3.50.2 / Dart 3.14.2. Android
-builds use API 37 and NDK r30 LTS (30.0.16248370). Python
+builds use API 36 and NDK r30 LTS (30.0.16248370). Python
 consumers require 3.12+; JDBC and DBeaver bytecode still target Java 17 and 21.
 The web build requires wasm-bindgen CLI 0.2.130, matching the Rust crate exactly.
 Browser CI installs the official prebuilt CLI and verifies its published SHA256.
