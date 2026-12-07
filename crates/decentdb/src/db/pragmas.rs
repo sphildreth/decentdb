@@ -241,7 +241,7 @@ impl Db {
                 other => {
                     return Err(DbError::sql(format!(
                         "PRAGMA wal_checkpoint mode {other} is not supported; expected PASSIVE, FULL, RESTART, or TRUNCATE"
-                    )))
+                    )));
                 }
             }
         }

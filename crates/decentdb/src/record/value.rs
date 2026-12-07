@@ -576,7 +576,7 @@ pub(crate) fn parse_interval(input: &str) -> Result<(i32, i32, i64)> {
                 return Err(DbError::sql(format!(
                     "INTERVAL unit {} is not supported",
                     pair[1]
-                )))
+                )));
             }
         }
     }
@@ -1037,12 +1037,11 @@ mod tests {
     use std::cmp::Ordering;
 
     use super::{
-        compare_decimal, compare_interval, compare_ip_addr, decode_cidr_payload,
-        decode_ip_addr_payload, encode_cidr_payload, encode_ip_addr_payload, format_cidr,
-        format_date_days, format_interval, format_ip_addr, format_time_micros,
+        IP_FAMILY_V4, IP_FAMILY_V6, compare_decimal, compare_interval, compare_ip_addr,
+        decode_cidr_payload, decode_ip_addr_payload, encode_cidr_payload, encode_ip_addr_payload,
+        format_cidr, format_date_days, format_interval, format_ip_addr, format_time_micros,
         format_timestamp_tz_micros, parse_cidr, parse_date_days, parse_decimal_text,
-        parse_interval, parse_ip_addr, parse_time_micros, parse_timestamp_tz_micros, IP_FAMILY_V4,
-        IP_FAMILY_V6,
+        parse_interval, parse_ip_addr, parse_time_micros, parse_timestamp_tz_micros,
     };
 
     #[test]

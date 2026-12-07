@@ -710,7 +710,10 @@ fn normalize_insert_on_conflict_do_update() {
         "CREATE TABLE upsert_tbl (id INT PRIMARY KEY, val TEXT, count INT DEFAULT 1)",
     );
     exec(&db, "INSERT INTO upsert_tbl VALUES (1, 'first', 1)");
-    exec(&db, "INSERT INTO upsert_tbl VALUES (1, 'second', 1) ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val, count = upsert_tbl.count + 1");
+    exec(
+        &db,
+        "INSERT INTO upsert_tbl VALUES (1, 'second', 1) ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val, count = upsert_tbl.count + 1",
+    );
     let r = exec(&db, "SELECT val, count FROM upsert_tbl WHERE id = 1");
     assert_eq!(r.rows()[0].values()[0], Value::Text("second".to_string()));
     assert_eq!(r.rows()[0].values()[1], Value::Int64(2));
@@ -1288,7 +1291,10 @@ fn upsert_with_filter_accepts() {
     let db = mem_db();
     exec(&db, "CREATE TABLE uf (id INT PRIMARY KEY, val INT)");
     exec(&db, "INSERT INTO uf VALUES (1, 100)");
-    exec(&db, "INSERT INTO uf VALUES (1, 200) ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val WHERE uf.val < 200");
+    exec(
+        &db,
+        "INSERT INTO uf VALUES (1, 200) ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val WHERE uf.val < 200",
+    );
     let r = exec(&db, "SELECT val FROM uf WHERE id = 1");
     assert_eq!(r.rows()[0].values()[0], Value::Int64(200));
 }
@@ -1299,7 +1305,10 @@ fn upsert_with_filter_rejects() {
     exec(&db, "CREATE TABLE ufr (id INT PRIMARY KEY, val INT)");
     exec(&db, "INSERT INTO ufr VALUES (1, 100)");
     // Filter rejects because val is NOT > 999
-    exec(&db, "INSERT INTO ufr VALUES (1, 200) ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val WHERE ufr.val > 999");
+    exec(
+        &db,
+        "INSERT INTO ufr VALUES (1, 200) ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val WHERE ufr.val > 999",
+    );
     let r = exec(&db, "SELECT val FROM ufr WHERE id = 1");
     assert_eq!(r.rows()[0].values()[0], Value::Int64(100)); // unchanged
 }

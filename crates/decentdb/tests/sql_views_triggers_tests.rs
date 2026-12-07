@@ -1285,26 +1285,34 @@ fn temp_tables_and_views_are_session_scoped_shadow_persistent_objects_and_do_not
             .values(),
         &[Value::Int64(2), Value::Text("temporary".to_string())]
     );
-    assert!(db
-        .table_ddl("base")
-        .unwrap()
-        .starts_with("CREATE TEMP TABLE"));
-    assert!(db
-        .view_ddl("recent_base")
-        .unwrap()
-        .starts_with("CREATE TEMP VIEW"));
+    assert!(
+        db.table_ddl("base")
+            .unwrap()
+            .starts_with("CREATE TEMP TABLE")
+    );
+    assert!(
+        db.view_ddl("recent_base")
+            .unwrap()
+            .starts_with("CREATE TEMP VIEW")
+    );
 
     let tables = db.list_tables().unwrap();
-    assert!(tables
-        .iter()
-        .any(|table| table.name == "base" && table.temporary));
-    assert!(tables
-        .iter()
-        .any(|table| table.name == "base" && !table.temporary));
+    assert!(
+        tables
+            .iter()
+            .any(|table| table.name == "base" && table.temporary)
+    );
+    assert!(
+        tables
+            .iter()
+            .any(|table| table.name == "base" && !table.temporary)
+    );
     let views = db.list_views().unwrap();
-    assert!(views
-        .iter()
-        .any(|view| view.name == "recent_base" && view.temporary));
+    assert!(
+        views
+            .iter()
+            .any(|view| view.name == "recent_base" && view.temporary)
+    );
 
     let other = Db::open_or_create(&path, DbConfig::default()).unwrap();
     assert_eq!(

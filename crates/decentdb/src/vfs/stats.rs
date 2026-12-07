@@ -318,9 +318,9 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
-    use crate::vfs::{write_all_at, FileKind, OpenMode, Vfs};
+    use crate::vfs::{FileKind, OpenMode, Vfs, write_all_at};
 
-    use super::{reset, set_enabled, snapshot, StatsVfs};
+    use super::{StatsVfs, reset, set_enabled, snapshot};
 
     #[test]
     fn stats_wrapper_collects_db_and_wal_writes() {

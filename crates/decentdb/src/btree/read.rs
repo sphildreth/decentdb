@@ -1,6 +1,6 @@
 //! B+Tree search helpers.
 
-use crate::btree::page::{decode_page, BtreePage, LeafPage};
+use crate::btree::page::{BtreePage, LeafPage, decode_page};
 use crate::error::{DbError, Result};
 use crate::record::overflow::read_chain;
 use crate::storage::page::{PageId, PageStore};

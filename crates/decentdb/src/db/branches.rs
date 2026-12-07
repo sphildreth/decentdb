@@ -782,16 +782,16 @@ pub(super) fn render_insert(table: &TableSchema, values: &[Value]) -> String {
 }
 
 pub(super) fn render_column_type(column: &crate::catalog::ColumnSchema) -> String {
-    if column.column_type == crate::catalog::ColumnType::Enum {
-        if let Some(enum_type) = &column.enum_type {
-            let labels = enum_type
-                .labels
-                .iter()
-                .map(|label| sql_string_literal(&label.label))
-                .collect::<Vec<_>>()
-                .join(", ");
-            return format!("ENUM({labels})");
-        }
+    if column.column_type == crate::catalog::ColumnType::Enum
+        && let Some(enum_type) = &column.enum_type
+    {
+        let labels = enum_type
+            .labels
+            .iter()
+            .map(|label| sql_string_literal(&label.label))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return format!("ENUM({labels})");
     }
     column.column_type.as_str().to_string()
 }
@@ -808,12 +808,10 @@ pub(super) fn render_column_value_sql(
             label_id,
         },
     ) = (column.column_type, &column.enum_type, value)
+        && *enum_type_id == enum_type.type_id
+        && let Some(label) = enum_type.label_for_id(*label_id)
     {
-        if *enum_type_id == enum_type.type_id {
-            if let Some(label) = enum_type.label_for_id(*label_id) {
-                return sql_string_literal(label);
-            }
-        }
+        return sql_string_literal(label);
     }
     render_value_sql(value)
 }

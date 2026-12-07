@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use crate::btree::cursor::BtreeCursor;
-use crate::btree::page::decode_page;
 use crate::btree::page::BtreePage;
+use crate::btree::page::decode_page;
 use crate::btree::read::find_exact;
 use crate::btree::write::Btree;
 use crate::error::Result;
@@ -254,7 +254,7 @@ fn encode_row_payload<S: PageStore>(values: Vec<Value>) -> Result<Vec<u8>> {
 mod tests {
     use crate::record::value::Value;
 
-    use super::{free_table_btree, TableBtree, TableBtreeView, TableRow};
+    use super::{TableBtree, TableBtreeView, TableRow, free_table_btree};
 
     fn shuffle_in_place(values: &mut [i64], seed: &mut u64) {
         if values.is_empty() {

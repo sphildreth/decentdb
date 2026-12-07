@@ -9,12 +9,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::catalog::{identifiers_equal, ColumnSchema, ColumnType, TableSchema};
+use crate::catalog::{ColumnSchema, ColumnType, TableSchema, identifiers_equal};
 use crate::error::{DbError, Result};
 use crate::exec::EngineRuntime;
 use crate::record::value::{
-    format_cidr, format_date_days, format_interval, format_ip_addr, format_mac_addr,
-    format_time_micros, format_timestamp_tz_micros, Value,
+    Value, format_cidr, format_date_days, format_interval, format_ip_addr, format_mac_addr,
+    format_time_micros, format_timestamp_tz_micros,
 };
 use crate::sql::ast::{BinaryOp, Expr};
 use crate::sql::parser::parse_expression_sql;
@@ -22,8 +22,7 @@ use crate::vfs::{self, FileKind, OpenMode, VfsFile, VfsHandle};
 
 pub(crate) const METADATA_TABLE: &str = "__decentdb_sync_metadata";
 
-pub(crate) const METADATA_TABLE_DDL: &str =
-    "CREATE TABLE IF NOT EXISTS __decentdb_sync_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)";
+pub(crate) const METADATA_TABLE_DDL: &str = "CREATE TABLE IF NOT EXISTS __decentdb_sync_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)";
 
 pub(crate) const CONFLICTS_TABLE: &str = "__decentdb_sync_conflicts";
 
@@ -1811,13 +1810,13 @@ pub(crate) fn build_after_json(schema: &TableSchema, values: &[Value]) -> serde_
 pub(crate) fn build_primary_key_json(schema: &TableSchema, values: &[Value]) -> serde_json::Value {
     let mut map = serde_json::Map::new();
     for pk_col in &schema.primary_key_columns {
-        if let Some(pos) = schema.columns.iter().position(|c| &c.name == pk_col) {
-            if let Some(val) = values.get(pos) {
-                map.insert(
-                    pk_col.clone(),
-                    column_value_to_json(&schema.columns[pos], val),
-                );
-            }
+        if let Some(pos) = schema.columns.iter().position(|c| &c.name == pk_col)
+            && let Some(val) = values.get(pos)
+        {
+            map.insert(
+                pk_col.clone(),
+                column_value_to_json(&schema.columns[pos], val),
+            );
         }
     }
     serde_json::Value::Object(map)
@@ -1832,12 +1831,10 @@ fn column_value_to_json(column: &ColumnSchema, val: &Value) -> serde_json::Value
             label_id,
         },
     ) = (column.column_type, &column.enum_type, val)
+        && *enum_type_id == enum_type.type_id
+        && let Some(label) = enum_type.label_for_id(*label_id)
     {
-        if *enum_type_id == enum_type.type_id {
-            if let Some(label) = enum_type.label_for_id(*label_id) {
-                return serde_json::Value::String(label.to_string());
-            }
-        }
+        return serde_json::Value::String(label.to_string());
     }
     value_to_json(val)
 }
@@ -1861,8 +1858,22 @@ fn value_to_json(val: &Value) -> serde_json::Value {
         Value::Uuid(u) => {
             let s = format!(
                 "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-                u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7],
-                u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]
+                u[0],
+                u[1],
+                u[2],
+                u[3],
+                u[4],
+                u[5],
+                u[6],
+                u[7],
+                u[8],
+                u[9],
+                u[10],
+                u[11],
+                u[12],
+                u[13],
+                u[14],
+                u[15]
             );
             serde_json::Value::String(s)
         }
@@ -2089,20 +2100,20 @@ pub(crate) fn inspect_journal_integrity(
             });
         }
 
-        if let Some(local_replica_id) = local_replica_id {
-            if record.replica_id != local_replica_id {
-                highest = highest.max(SyncDoctorSeverity::Error);
-                issues.push(SyncJournalIssue {
-                    line_number,
-                    sequence: Some(sequence),
-                    severity: SyncDoctorSeverity::Error,
-                    code: "replica_id_mismatch".to_string(),
-                    message: format!(
-                        "record replica '{}' does not match local replica '{}'",
-                        record.replica_id, local_replica_id
-                    ),
-                });
-            }
+        if let Some(local_replica_id) = local_replica_id
+            && record.replica_id != local_replica_id
+        {
+            highest = highest.max(SyncDoctorSeverity::Error);
+            issues.push(SyncJournalIssue {
+                line_number,
+                sequence: Some(sequence),
+                severity: SyncDoctorSeverity::Error,
+                code: "replica_id_mismatch".to_string(),
+                message: format!(
+                    "record replica '{}' does not match local replica '{}'",
+                    record.replica_id, local_replica_id
+                ),
+            });
         }
 
         if record.schema_version != 1 {
@@ -2140,10 +2151,10 @@ mod tests {
         SyncChangeBatch, SyncConflictPolicy, SyncImportSummary, SyncJournalRecord,
         SyncRunDirection, SyncRunSummary,
     };
-    use crate::vfs::faulty::test_failpoint_lock;
     use crate::Db;
     use crate::SyncDoctorSeverity;
     use crate::Value;
+    use crate::vfs::faulty::test_failpoint_lock;
 
     struct FailpointReset;
 
@@ -2772,9 +2783,11 @@ mod tests {
         assert_eq!(conflict.resolution, None);
 
         let pending_before = db_dst.sync_pending_changes(0, 100).unwrap().len();
-        assert!(db_dst
-            .sync_resolve_conflict_keep_local(1, Some("tester"), Some("keep local"))
-            .unwrap());
+        assert!(
+            db_dst
+                .sync_resolve_conflict_keep_local(1, Some("tester"), Some("keep local"))
+                .unwrap()
+        );
         let kept = db_dst.sync_conflict(1).unwrap().expect("conflict");
         assert!(kept.resolved);
         assert_eq!(kept.resolution.as_deref(), Some("keep_local"));
@@ -2784,9 +2797,11 @@ mod tests {
         assert!(db_dst.sync_reopen_conflict(1).unwrap());
         assert_eq!(db_dst.sync_conflicts().unwrap().len(), 1);
 
-        assert!(db_dst
-            .sync_resolve_conflict_apply_remote(1, Some("tester"), Some("apply remote"))
-            .unwrap());
+        assert!(
+            db_dst
+                .sync_resolve_conflict_apply_remote(1, Some("tester"), Some("apply remote"))
+                .unwrap()
+        );
         let applied = db_dst.sync_conflict(1).unwrap().expect("conflict");
         assert!(applied.resolved);
         assert_eq!(applied.resolution.as_deref(), Some("apply_remote"));
@@ -3043,9 +3058,11 @@ mod tests {
 
         let conflicts = db.sync_conflicts().unwrap();
         assert_eq!(conflicts.len(), 2);
-        assert!(conflicts
-            .iter()
-            .all(|conflict| conflict.conflict_type == "missing_target"));
+        assert!(
+            conflicts
+                .iter()
+                .all(|conflict| conflict.conflict_type == "missing_target")
+        );
     }
 
     #[test]
@@ -3167,10 +3184,12 @@ mod tests {
         );
 
         let report = db.sync_operational_doctor_report().unwrap();
-        assert!(report
-            .guidance
-            .iter()
-            .any(|line| line.contains("safe prune is available")));
+        assert!(
+            report
+                .guidance
+                .iter()
+                .any(|line| line.contains("safe prune is available"))
+        );
         assert_eq!(report.recent_sessions.len(), 1);
         assert_eq!(report.highest_severity, SyncDoctorSeverity::Info);
         assert!(report.issues.is_empty());
@@ -3265,9 +3284,10 @@ mod tests {
         let err = db_b
             .sync_import_records(&records)
             .expect_err("same-replica records must be rejected");
-        assert!(err
-            .to_string()
-            .contains("cannot import batch from same replica"));
+        assert!(
+            err.to_string()
+                .contains("cannot import batch from same replica")
+        );
     }
 
     #[test]
@@ -3322,9 +3342,11 @@ mod tests {
             .unwrap();
 
         let tables = db.list_tables().unwrap();
-        assert!(tables
-            .iter()
-            .all(|table| !table.name.starts_with("__decentdb_sync_")));
+        assert!(
+            tables
+                .iter()
+                .all(|table| !table.name.starts_with("__decentdb_sync_"))
+        );
 
         let peers = db.sync_peers().unwrap();
         assert_eq!(

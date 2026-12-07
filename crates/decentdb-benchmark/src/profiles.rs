@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -358,7 +358,7 @@ fn require_non_zero_u32(name: &str, value: u32) -> Result<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_profile, ProfileOverrides};
+    use super::{ProfileOverrides, resolve_profile};
     use crate::types::ProfileKind;
 
     #[test]

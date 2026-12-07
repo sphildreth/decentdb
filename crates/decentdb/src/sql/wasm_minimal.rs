@@ -1070,7 +1070,7 @@ fn find_keyword(sql: &str, keyword: &str) -> Option<usize> {
                 && sql[index..index + needle.len()].eq_ignore_ascii_case(keyword)
                 && is_keyword_boundary(sql, index, keyword.len()) =>
             {
-                return Some(index)
+                return Some(index);
             }
             _ => index += 1,
         }
@@ -1221,9 +1221,11 @@ mod tests {
         let error = parse_sql_batch("CREATE SCHEMA notes")
             .expect_err("unsupported SQL must be rejected explicitly");
 
-        assert!(error
-            .to_string()
-            .contains("ERR_BROWSER_SQL_PROFILE_MISMATCH|browser-app-v2|statement|"));
+        assert!(
+            error
+                .to_string()
+                .contains("ERR_BROWSER_SQL_PROFILE_MISMATCH|browser-app-v2|statement|")
+        );
     }
 
     #[test]
@@ -1282,17 +1284,21 @@ mod tests {
         let error = parse_sql_batch("CREATE TABLE notes(id UNKNOWN_TYPE)")
             .expect_err("unknown types should emit browser error code");
 
-        assert!(error
-            .to_string()
-            .contains("ERR_BROWSER_SQL_UNSUPPORTED|browser-app-v2|column-type|"));
+        assert!(
+            error
+                .to_string()
+                .contains("ERR_BROWSER_SQL_UNSUPPORTED|browser-app-v2|column-type|")
+        );
     }
 
     #[test]
     fn parse_error_shape() {
         let error = parse_sql_batch("CREATE TABLE").expect_err("invalid create should parse fail");
 
-        assert!(error
-            .to_string()
-            .contains("ERR_BROWSER_SQL_PARSE|browser-app-v2|syntax|"));
+        assert!(
+            error
+                .to_string()
+                .contains("ERR_BROWSER_SQL_PARSE|browser-app-v2|syntax|")
+        );
     }
 }

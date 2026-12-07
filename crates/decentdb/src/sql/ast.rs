@@ -3,8 +3,8 @@
 
 use crate::catalog::{ColumnType, EnumTypeInfo, SpatialTypeInfo};
 use crate::record::value::{
-    format_cidr, format_date_days, format_interval, format_ip_addr, format_mac_addr,
-    format_time_micros, format_timestamp_tz_micros, Value,
+    Value, format_cidr, format_date_days, format_interval, format_ip_addr, format_mac_addr,
+    format_time_micros, format_timestamp_tz_micros,
 };
 use std::collections::BTreeSet;
 
@@ -1406,15 +1406,15 @@ fn is_safe_query(
     {
         return false;
     }
-    if let Some(limit) = &query.limit {
-        if !is_safe_expr(limit, tables, &available_ctes, &local_ctes) {
-            return false;
-        }
+    if let Some(limit) = &query.limit
+        && !is_safe_expr(limit, tables, &available_ctes, &local_ctes)
+    {
+        return false;
     }
-    if let Some(offset) = &query.offset {
-        if !is_safe_expr(offset, tables, &available_ctes, &local_ctes) {
-            return false;
-        }
+    if let Some(offset) = &query.offset
+        && !is_safe_expr(offset, tables, &available_ctes, &local_ctes)
+    {
+        return false;
     }
     true
 }
@@ -1454,10 +1454,10 @@ fn is_safe_select(
             return false;
         }
     }
-    if let Some(filter) = &select.filter {
-        if !is_safe_expr(filter, tables, available_ctes, local_ctes) {
-            return false;
-        }
+    if let Some(filter) = &select.filter
+        && !is_safe_expr(filter, tables, available_ctes, local_ctes)
+    {
+        return false;
     }
     if !select
         .group_by
@@ -1473,10 +1473,10 @@ fn is_safe_select(
     {
         return false;
     }
-    if let Some(having) = &select.having {
-        if !is_safe_expr(having, tables, available_ctes, local_ctes) {
-            return false;
-        }
+    if let Some(having) = &select.having
+        && !is_safe_expr(having, tables, available_ctes, local_ctes)
+    {
+        return false;
     }
     true
 }
@@ -1601,10 +1601,10 @@ fn is_safe_expr(
             branches,
             else_expr,
         } => {
-            if let Some(op) = operand {
-                if !is_safe_expr(op, tables, available_ctes, local_ctes) {
-                    return false;
-                }
+            if let Some(op) = operand
+                && !is_safe_expr(op, tables, available_ctes, local_ctes)
+            {
+                return false;
             }
             for (when, then) in branches {
                 if !is_safe_expr(when, tables, available_ctes, local_ctes)
@@ -1613,10 +1613,10 @@ fn is_safe_expr(
                     return false;
                 }
             }
-            if let Some(e) = else_expr {
-                if !is_safe_expr(e, tables, available_ctes, local_ctes) {
-                    return false;
-                }
+            if let Some(e) = else_expr
+                && !is_safe_expr(e, tables, available_ctes, local_ctes)
+            {
+                return false;
             }
             true
         }

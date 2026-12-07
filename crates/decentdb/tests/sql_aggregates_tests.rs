@@ -1406,7 +1406,7 @@ fn trigram_index_like_search() {
         .unwrap();
     let v = rows(&r);
     assert!(v.len() >= 2 || v.is_empty()); // The index may or may not filter here
-                                           // At minimum verify the index was created and queries don't error
+    // At minimum verify the index was created and queries don't error
     let r2 = db.execute("SELECT COUNT(*) FROM docs").unwrap();
     assert_eq!(rows(&r2)[0][0], Value::Int64(3));
 }

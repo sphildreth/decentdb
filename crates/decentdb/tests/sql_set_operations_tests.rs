@@ -437,7 +437,7 @@ fn order_by_expression_and_positional() {
         .unwrap();
     let v = rows(&r);
     assert_eq!(v[0][0], Value::Int64(3)); // 3+15=18
-                                          // Order by column position (second column)
+    // Order by column position (second column)
     let r2 = db.execute("SELECT x, y FROM t ORDER BY y ASC").unwrap();
     let v2 = rows(&r2);
     assert_eq!(v2[0][1], Value::Int64(5)); // y=5 first

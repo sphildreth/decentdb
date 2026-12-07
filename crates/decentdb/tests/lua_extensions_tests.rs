@@ -252,9 +252,11 @@ fn enabled_extension_without_connection_trust_is_not_executable() {
     let error = db
         .execute("SELECT slugify('Hello')")
         .expect_err("extension should not run without trust");
-    assert!(error
-        .to_string()
-        .contains("unsupported scalar function slugify"));
+    assert!(
+        error
+            .to_string()
+            .contains("unsupported scalar function slugify")
+    );
 }
 
 #[test]

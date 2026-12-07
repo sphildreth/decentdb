@@ -45,7 +45,13 @@ fn run_result(args: &[&str]) -> (i32, String, String) {
 fn setup_empty_db(dir: &Path) -> String {
     let path = dir.join("test.ddb");
     let path_str = path.display().to_string();
-    run(&["exec", "--db", &path_str, "--sql", "CREATE TABLE t(id INT64 PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a'); CREATE INDEX t_v ON t(v)"]);
+    run(&[
+        "exec",
+        "--db",
+        &path_str,
+        "--sql",
+        "CREATE TABLE t(id INT64 PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a'); CREATE INDEX t_v ON t(v)",
+    ]);
     path_str
 }
 
@@ -136,10 +142,12 @@ fn doctor_path_mode_basename_hides_parent_directories() {
     let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("valid JSON");
     assert_eq!(parsed["database"]["path"], db_name.as_ref());
     assert_eq!(parsed["database"]["wal_path"], format!("{db_name}.wal"));
-    assert!(!parsed["database"]["path"]
-        .as_str()
-        .expect("path string")
-        .contains('/'));
+    assert!(
+        !parsed["database"]["path"]
+            .as_str()
+            .expect("path string")
+            .contains('/')
+    );
 }
 
 #[test]
@@ -154,11 +162,13 @@ fn doctor_include_recommendations_false_suppresses_recommendations() {
     ]);
     assert_eq!(code, 2);
     let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("valid JSON");
-    assert!(parsed["findings"]
-        .as_array()
-        .expect("findings array")
-        .iter()
-        .all(|finding| finding["recommendation"].is_null()));
+    assert!(
+        parsed["findings"]
+            .as_array()
+            .expect("findings array")
+            .iter()
+            .all(|finding| finding["recommendation"].is_null())
+    );
 }
 
 #[test]
@@ -176,10 +186,12 @@ fn doctor_verify_index_named() {
     ]);
     assert_eq!(code, 0);
     let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("valid JSON");
-    assert!(!parsed["collected"]["indexes_verified"]
-        .as_array()
-        .unwrap()
-        .is_empty());
+    assert!(
+        !parsed["collected"]["indexes_verified"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -220,9 +232,11 @@ fn doctor_missing_file_exits_2_even_with_filtered_checks() {
     ]);
     assert_eq!(code, 2);
     let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("valid JSON");
-    assert!(parsed["findings"]
-        .as_array()
-        .expect("findings array")
-        .iter()
-        .any(|finding| finding["id"] == "header.unreadable"));
+    assert!(
+        parsed["findings"]
+            .as_array()
+            .expect("findings array")
+            .iter()
+            .any(|finding| finding["id"] == "header.unreadable")
+    );
 }

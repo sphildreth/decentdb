@@ -76,14 +76,16 @@ fn matrix_ddl_examples_execute() {
         row_values(&db.execute("SELECT msg FROM audit_log").unwrap()),
         vec![vec![Value::Text("user added".to_string())]]
     );
-    assert!(db
-        .table_ddl("scratch")
-        .unwrap()
-        .starts_with("CREATE TEMP TABLE"));
-    assert!(db
-        .view_ddl("recent_orders")
-        .unwrap()
-        .starts_with("CREATE TEMP VIEW"));
+    assert!(
+        db.table_ddl("scratch")
+            .unwrap()
+            .starts_with("CREATE TEMP TABLE")
+    );
+    assert!(
+        db.view_ddl("recent_orders")
+            .unwrap()
+            .starts_with("CREATE TEMP VIEW")
+    );
 
     db.execute("ALTER TABLE users ADD COLUMN email TEXT")
         .unwrap();

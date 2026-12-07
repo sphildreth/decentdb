@@ -7,14 +7,14 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use hdrhistogram::Histogram;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use decentdb::benchmark::{
-    reset_read_path_counters, snapshot_vfs_stats, take_read_path_counters, ReadPathCounters,
-    VfsStats, VfsStatsScope,
+    ReadPathCounters, VfsStats, VfsStatsScope, reset_read_path_counters, snapshot_vfs_stats,
+    take_read_path_counters,
 };
 use decentdb::{Db, DbConfig, QueryResult, Value, WalSyncMode, WriteQueueMetricsSnapshot};
 
@@ -3620,9 +3620,9 @@ fn to_i64(value: u64) -> Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::{
-        deterministic_id, deterministic_scan_start, load_id_table_chunked,
-        real_fs_full_durability_config, run_cold_point_lookup_probe, run_scenario,
-        throughput_degradation_ratio, ColdPointLookupProbeArgs,
+        ColdPointLookupProbeArgs, deterministic_id, deterministic_scan_start,
+        load_id_table_chunked, real_fs_full_durability_config, run_cold_point_lookup_probe,
+        run_scenario, throughput_degradation_ratio,
     };
     use crate::profiles::ResolvedProfile;
     use crate::types::{ProfileKind, ScenarioId, ScenarioStatus};
@@ -3695,9 +3695,11 @@ mod tests {
             .expect("run read-under-write scenario");
         assert!(matches!(result.status, ScenarioStatus::Passed));
         assert!(result.metrics.contains_key("reader_p95_degradation_ratio"));
-        assert!(result
-            .metrics
-            .contains_key("writer_throughput_degradation_ratio"));
+        assert!(
+            result
+                .metrics
+                .contains_key("writer_throughput_degradation_ratio")
+        );
     }
 
     #[test]

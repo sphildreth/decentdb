@@ -1736,8 +1736,8 @@ fn default_max_collation_steps() -> u64 {
     not(all(target_arch = "wasm32", target_os = "unknown"))
 ))]
 mod lua_support {
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use mlua::{
         Error as LuaError, Function, HookTriggers, Lua, LuaOptions, MultiValue, StdLib, Table,

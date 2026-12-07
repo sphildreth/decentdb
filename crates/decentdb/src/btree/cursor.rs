@@ -1,8 +1,8 @@
 //! Forward and backward B+Tree cursor traversal.
 
 use crate::btree::read::{
-    first_position, greatest_less_than, last_position, materialize_current, seek_backward,
-    seek_forward, CursorPosition,
+    CursorPosition, first_position, greatest_less_than, last_position, materialize_current,
+    seek_backward, seek_forward,
 };
 use crate::error::Result;
 use crate::storage::page::{PageId, PageStore};

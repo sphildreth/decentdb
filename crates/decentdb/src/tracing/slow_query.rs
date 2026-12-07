@@ -5,7 +5,7 @@ use std::time::Duration;
 use crate::tracing::buffer::{BoundedRingBuffer, BoundedSnapshot};
 use crate::tracing::config::{SlowQueryTraceConfig, SqlTextMode};
 use crate::tracing::redact::{redact_sql, sql_fingerprint};
-use crate::tracing::{next_event_id, RuntimeTracingConfig};
+use crate::tracing::{RuntimeTracingConfig, next_event_id};
 
 #[allow(dead_code)]
 /// Mutable slow-query event captured at statement end.

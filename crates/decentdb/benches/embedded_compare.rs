@@ -1290,12 +1290,11 @@ fn main() {
         .insert("os".to_string(), std::env::consts::OS.to_string());
 
     let mut cpu_model = std::env::consts::ARCH.to_string();
-    if let Ok(cpu_info) = std::fs::read_to_string("/proc/cpuinfo") {
-        if let Some(line) = cpu_info.lines().find(|l| l.starts_with("model name")) {
-            if let Some(model) = line.split(':').nth(1) {
-                cpu_model = model.trim().to_string();
-            }
-        }
+    if let Ok(cpu_info) = std::fs::read_to_string("/proc/cpuinfo")
+        && let Some(line) = cpu_info.lines().find(|l| l.starts_with("model name"))
+        && let Some(model) = line.split(':').nth(1)
+    {
+        cpu_model = model.trim().to_string();
     }
     summary.metadata.insert("machine".to_string(), cpu_model);
     summary.metadata.insert(

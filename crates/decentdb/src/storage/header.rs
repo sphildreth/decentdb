@@ -2,7 +2,7 @@
 
 use crate::error::{DbError, Result};
 use crate::vfs::encrypted::TDE_MAGIC;
-use crate::vfs::{read_exact_at, write_all_at, VfsFile};
+use crate::vfs::{VfsFile, read_exact_at, write_all_at};
 
 use super::checksum;
 use super::freelist::FreelistState;
@@ -274,7 +274,7 @@ fn write_u64(bytes: &mut [u8; DB_HEADER_SIZE], offset: usize, value: u64) {
 #[cfg(test)]
 mod tests {
     use super::{
-        DatabaseHeader, DATABASE_ID_LEN, DB_FORMAT_VERSION, DB_HEADER_SIZE, RESERVED_OFFSET,
+        DATABASE_ID_LEN, DB_FORMAT_VERSION, DB_HEADER_SIZE, DatabaseHeader, RESERVED_OFFSET,
     };
     use crate::error::DbError;
     use crate::storage::page;

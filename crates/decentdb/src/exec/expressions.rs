@@ -84,19 +84,20 @@ impl NumericAggregateState {
             other => {
                 return Err(DbError::sql(format!(
                     "numeric aggregate does not support {other:?}"
-                )))
+                )));
             }
         };
         self.count = self
             .count
             .checked_add(1)
             .ok_or_else(|| DbError::sql("numeric aggregate count overflow"))?;
-        if let Some((scaled, scale)) = exact_value {
-            if !self.exact_overflow && self.exact.add(scaled, scale).is_err() {
-                // A later FLOAT64 operand promotes the result to FLOAT64.
-                // Preserve that contract without rejecting its exact prefix.
-                self.exact_overflow = true;
-            }
+        if let Some((scaled, scale)) = exact_value
+            && !self.exact_overflow
+            && self.exact.add(scaled, scale).is_err()
+        {
+            // A later FLOAT64 operand promotes the result to FLOAT64.
+            // Preserve that contract without rejecting its exact prefix.
+            self.exact_overflow = true;
         }
         Ok(())
     }
@@ -274,7 +275,7 @@ pub(super) fn aggregate_bool(
             other => {
                 return Err(DbError::sql(format!(
                     "boolean aggregate does not support {other:?}"
-                )))
+                )));
             }
         };
         saw_non_null = true;
@@ -2381,7 +2382,7 @@ pub(super) fn eval_regexp_replace(
                 _ => {
                     return Err(DbError::sql(format!(
                         "REGEXP_REPLACE flag {flag} is not supported"
-                    )))
+                    )));
                 }
             }
         }
@@ -2728,7 +2729,7 @@ pub(super) fn eval_interval(values: Vec<Value>) -> Result<Value> {
         other => {
             return Err(DbError::sql(format!(
                 "INTERVAL expects text literal input, got {other:?}"
-            )))
+            )));
         }
     };
     let (months, days, micros) = parse_interval(raw)?;
@@ -2831,7 +2832,7 @@ pub(super) fn truncate_datetime(datetime: DateTime<Utc>, precision: &str) -> Res
         other => {
             return Err(DbError::sql(format!(
                 "DATE_TRUNC precision {other} is not supported"
-            )))
+            )));
         }
     };
     Ok(DateTime::from_naive_utc_and_offset(truncated, Utc))
@@ -2871,7 +2872,7 @@ pub(super) fn date_diff_part(part: &str, start: DateTime<Utc>, end: DateTime<Utc
         other => {
             return Err(DbError::sql(format!(
                 "DATE_DIFF part {other} is not supported"
-            )))
+            )));
         }
     };
     Ok(result)
@@ -2900,7 +2901,7 @@ pub(super) fn parse_to_timestamp_with_format(text: &str, format: &str) -> Result
         _ => {
             return Err(DbError::sql(
                 "TO_TIMESTAMP format is not supported by DecentDB yet",
-            ))
+            ));
         }
     };
     if mapped.contains("%H") {
@@ -3247,7 +3248,7 @@ pub(super) fn json_operator_target(left: &Value, right: &Value) -> Result<Option
         other => {
             return Err(DbError::sql(format!(
                 "JSON operators expect text JSON input, got {other:?}"
-            )))
+            )));
         }
     };
     match right {
@@ -3329,9 +3330,7 @@ pub(super) fn generate_series_rows(values: &[Value]) -> Result<Vec<Value>> {
         return Ok(Vec::new());
     }
     match values {
-        [Value::Int64(start), Value::Int64(stop)] => {
-            generate_int_series_rows(*start, *stop, 1)
-        }
+        [Value::Int64(start), Value::Int64(stop)] => generate_int_series_rows(*start, *stop, 1),
         [Value::Int64(start), Value::Int64(stop), Value::Int64(step)] => {
             generate_int_series_rows(*start, *stop, *step)
         }
@@ -3356,12 +3355,20 @@ pub(super) fn generate_series_rows(values: &[Value]) -> Result<Vec<Value>> {
         [
             Value::TimestampMicros(start),
             Value::TimestampTzMicros(stop),
-            Value::Interval { months, days, micros },
+            Value::Interval {
+                months,
+                days,
+                micros,
+            },
         ]
         | [
             Value::TimestampTzMicros(start),
             Value::TimestampMicros(stop),
-            Value::Interval { months, days, micros },
+            Value::Interval {
+                months,
+                days,
+                micros,
+            },
         ] => generate_timestamp_series_rows(*start, *stop, *months, *days, *micros, true),
         [
             Value::DateDays(start),
@@ -3921,7 +3928,7 @@ pub(super) fn eval_json_object(values: Vec<Value>) -> Result<Value> {
             other => {
                 return Err(DbError::sql(format!(
                     "json_object keys must be text, got {other:?}"
-                )))
+                )));
             }
         };
         object.insert(key, json_value_from_value(&pair[1])?);
@@ -4403,7 +4410,7 @@ pub(super) fn aggregate_group_concat(
                 other => {
                     return Err(DbError::sql(format!(
                         "{function_name} separator must be text, got {other:?}"
-                    )))
+                    )));
                 }
             };
         }
@@ -4445,7 +4452,7 @@ pub(super) fn json_target_value(values: &[Value]) -> Result<Option<JsonValue>> {
         Some(other) => {
             return Err(DbError::sql(format!(
                 "JSON functions expect text input, got {other:?}"
-            )))
+            )));
         }
     };
     if let Some(path_value) = values.get(1) {
@@ -4455,7 +4462,7 @@ pub(super) fn json_target_value(values: &[Value]) -> Result<Option<JsonValue>> {
             other => {
                 return Err(DbError::sql(format!(
                     "JSON path must be text, got {other:?}"
-                )))
+                )));
             }
         };
         Ok(json.lookup(&path).cloned())
@@ -4520,8 +4527,22 @@ pub(super) fn value_to_text(value: &Value) -> Result<String> {
         }
         Value::Uuid(value) => Ok(format!(
             "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-            value[0], value[1], value[2], value[3], value[4], value[5], value[6], value[7],
-            value[8], value[9], value[10], value[11], value[12], value[13], value[14], value[15]
+            value[0],
+            value[1],
+            value[2],
+            value[3],
+            value[4],
+            value[5],
+            value[6],
+            value[7],
+            value[8],
+            value[9],
+            value[10],
+            value[11],
+            value[12],
+            value[13],
+            value[14],
+            value[15]
         )),
         Value::TimestampMicros(micros) => {
             let dt = datetime_from_epoch_micros("CAST", *micros)?;
@@ -4856,7 +4877,7 @@ pub(super) fn eval_binary(op: &BinaryOp, left: Value, right: Value) -> Result<Va
                 _ => {
                     return Err(DbError::internal(
                         "internal: invalid comparison operator state",
-                    ))
+                    ));
                 }
             }))
         }
@@ -5041,15 +5062,15 @@ pub(super) fn coerce_binary_literals(
         }
         _ => None,
     };
-    if matches!(left_expr, Expr::Literal(Value::Text(_))) {
-        if let Some(target) = inferred(&right) {
-            left = cast_value(left, target)?;
-        }
+    if matches!(left_expr, Expr::Literal(Value::Text(_)))
+        && let Some(target) = inferred(&right)
+    {
+        left = cast_value(left, target)?;
     }
-    if matches!(right_expr, Expr::Literal(Value::Text(_))) {
-        if let Some(target) = inferred(&left) {
-            right = cast_value(right, target)?;
-        }
+    if matches!(right_expr, Expr::Literal(Value::Text(_)))
+        && let Some(target) = inferred(&left)
+    {
+        right = cast_value(right, target)?;
     }
     Ok((left, right))
 }
@@ -5729,7 +5750,9 @@ pub(super) fn compare_values(left: &Value, right: &Value) -> Result<std::cmp::Or
                 enum_type_id: right_type,
                 label_id: right_label,
             },
-        ) => Ok(left_type.cmp(right_type).then_with(|| left_label.cmp(right_label))),
+        ) => Ok(left_type
+            .cmp(right_type)
+            .then_with(|| left_label.cmp(right_label))),
         (
             Value::IpAddr {
                 family: left_family,
@@ -6060,11 +6083,11 @@ pub(super) fn consume_row_identity_count(
     counts: &mut HashMap<Vec<u8>, usize>,
     identity: &[u8],
 ) -> bool {
-    if let Some(remaining) = counts.get_mut(identity) {
-        if *remaining > 0 {
-            *remaining -= 1;
-            return true;
-        }
+    if let Some(remaining) = counts.get_mut(identity)
+        && *remaining > 0
+    {
+        *remaining -= 1;
+        return true;
     }
     false
 }

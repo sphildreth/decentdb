@@ -90,24 +90,24 @@ pub(super) fn compute_index_key_with_predicate(
             value,
         )?)));
     }
-    if let Some(positions) = plain_index_column_positions(index, table) {
-        if positions.len() > 1 {
-            let values = positions
-                .iter()
-                .map(|position| {
-                    row_values
-                        .get(*position)
-                        .cloned()
-                        .ok_or_else(|| DbError::internal("row is shorter than table schema"))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            if index.unique && values.iter().any(|value| matches!(value, Value::Null)) {
-                return Ok(None);
-            }
-            return Ok(Some(RuntimeBtreeKey::Encoded(RuntimeEncodedKey::from_vec(
-                Row::new(values).encode()?,
-            ))));
+    if let Some(positions) = plain_index_column_positions(index, table)
+        && positions.len() > 1
+    {
+        let values = positions
+            .iter()
+            .map(|position| {
+                row_values
+                    .get(*position)
+                    .cloned()
+                    .ok_or_else(|| DbError::internal("row is shorter than table schema"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if index.unique && values.iter().any(|value| matches!(value, Value::Null)) {
+            return Ok(None);
         }
+        return Ok(Some(RuntimeBtreeKey::Encoded(RuntimeEncodedKey::from_vec(
+            Row::new(values).encode()?,
+        ))));
     }
     let values = compute_index_values(runtime, index, table, row_values)?;
     if index.unique && values.iter().any(|value| matches!(value, Value::Null)) {
@@ -252,11 +252,7 @@ impl EngineRuntime {
             crate::sql::ast::SetOperation::Union => {
                 let mut rows = left_rows;
                 rows.extend(right_rows);
-                if !all {
-                    deduplicate_rows(rows)?
-                } else {
-                    rows
-                }
+                if !all { deduplicate_rows(rows)? } else { rows }
             }
             crate::sql::ast::SetOperation::Intersect => {
                 let right_counts = count_row_identities(&right_rows)?;
@@ -313,10 +309,10 @@ impl EngineRuntime {
         ctes: &BTreeMap<String, Dataset>,
         excluded: Option<&Dataset>,
     ) -> Result<Dataset> {
-        if !self.security_masks_active()? {
-            if let Some(projected) = try_project_simple_select_items(dataset, items)? {
-                return Ok(projected);
-            }
+        if !self.security_masks_active()?
+            && let Some(projected) = try_project_simple_select_items(dataset, items)?
+        {
+            return Ok(projected);
         }
         let window_values = self.compute_projection_window_values(dataset, items, params, ctes)?;
         let mut columns = Vec::new();
@@ -506,41 +502,38 @@ impl EngineRuntime {
                         }
                         continue;
                     }
-                    if name.eq_ignore_ascii_case("lag") {
-                        if let Some(peer_index) = Self::find_lag_row_number_peer(items, item_index)
-                        {
-                            let (row_number_values, lag_values) = self
-                                .compute_row_number_lag_values(
-                                    WindowEvalContext {
-                                        dataset,
-                                        params,
-                                        ctes,
-                                    },
-                                    partition_by,
-                                    order_by,
-                                    item_index,
-                                    items,
-                                )?;
-                            window_values[item_index] = Some(lag_values);
-                            window_values[peer_index] = Some(row_number_values);
-                            continue;
-                        }
+                    if name.eq_ignore_ascii_case("lag")
+                        && let Some(peer_index) = Self::find_lag_row_number_peer(items, item_index)
+                    {
+                        let (row_number_values, lag_values) = self.compute_row_number_lag_values(
+                            WindowEvalContext {
+                                dataset,
+                                params,
+                                ctes,
+                            },
+                            partition_by,
+                            order_by,
+                            item_index,
+                            items,
+                        )?;
+                        window_values[item_index] = Some(lag_values);
+                        window_values[peer_index] = Some(row_number_values);
+                        continue;
                     }
-                    if name.eq_ignore_ascii_case("rank") {
-                        if let Some(peer_index) = Self::find_rank_row_number_peer(items, item_index)
-                        {
-                            let (row_number_values, rank_values) = self
-                                .compute_row_number_rank_values(
-                                    dataset,
-                                    partition_by,
-                                    order_by,
-                                    params,
-                                    ctes,
-                                )?;
-                            window_values[item_index] = Some(rank_values);
-                            window_values[peer_index] = Some(row_number_values);
-                            continue;
-                        }
+                    if name.eq_ignore_ascii_case("rank")
+                        && let Some(peer_index) = Self::find_rank_row_number_peer(items, item_index)
+                    {
+                        let (row_number_values, rank_values) = self
+                            .compute_row_number_rank_values(
+                                dataset,
+                                partition_by,
+                                order_by,
+                                params,
+                                ctes,
+                            )?;
+                        window_values[item_index] = Some(rank_values);
+                        window_values[peer_index] = Some(row_number_values);
+                        continue;
                     }
                     window_values[item_index] = Some(self.compute_window_function_values(
                         dataset,
@@ -1041,21 +1034,24 @@ impl EngineRuntime {
                 .iter()
                 .map(|row| row.order_keys.clone())
                 .collect::<Vec<_>>();
-            if name == "avg" && !_distinct && !_star && args.len() == 1 {
-                if let Some(preceding) = rows_preceding_current_frame(frame) {
-                    self.compute_sliding_rows_avg_values(
-                        WindowEvalContext {
-                            dataset,
-                            params,
-                            ctes,
-                        },
-                        &sorted,
-                        &args[0],
-                        preceding,
-                        &mut results,
-                    )?;
-                    continue;
-                }
+            if name == "avg"
+                && !_distinct
+                && !_star
+                && args.len() == 1
+                && let Some(preceding) = rows_preceding_current_frame(frame)
+            {
+                self.compute_sliding_rows_avg_values(
+                    WindowEvalContext {
+                        dataset,
+                        params,
+                        ctes,
+                    },
+                    &sorted,
+                    &args[0],
+                    preceding,
+                    &mut results,
+                )?;
+                continue;
             }
             let (peer_starts, peer_ends) = compute_window_peer_bounds(&order_keys)?;
 
@@ -1147,15 +1143,15 @@ impl EngineRuntime {
                         Value::Int64(value) if value > 0 => usize::try_from(value)
                             .map_err(|_| DbError::sql("NTILE bucket count is out of range"))?,
                         Value::Int64(_) => {
-                            return Err(DbError::sql("NTILE bucket count must be greater than 0"))
+                            return Err(DbError::sql("NTILE bucket count must be greater than 0"));
                         }
                         Value::Null => {
-                            return Err(DbError::sql("NTILE bucket count cannot be NULL"))
+                            return Err(DbError::sql("NTILE bucket count cannot be NULL"));
                         }
                         other => {
                             return Err(DbError::sql(format!(
                                 "NTILE bucket count must be INT64, got {other:?}"
-                            )))
+                            )));
                         }
                     };
                     let partition_len = sorted.len();
@@ -1191,13 +1187,13 @@ impl EngineRuntime {
                                     return Err(DbError::sql(format!(
                                         "{} offset must be non-negative",
                                         name.to_ascii_uppercase()
-                                    )))
+                                    )));
                                 }
                                 other => {
                                     return Err(DbError::sql(format!(
                                         "{} offset must be INT64, got {other:?}",
                                         name.to_ascii_uppercase()
-                                    )))
+                                    )));
                                 }
                             }
                         }
@@ -1302,12 +1298,12 @@ impl EngineRuntime {
                         match self.eval_expr(&args[1], dataset, &[], params, ctes, None)? {
                             Value::Int64(value) if value >= 1 => value as usize,
                             Value::Int64(_) => {
-                                return Err(DbError::sql("NTH_VALUE position must be >= 1"))
+                                return Err(DbError::sql("NTH_VALUE position must be >= 1"));
                             }
                             other => {
                                 return Err(DbError::sql(format!(
                                     "NTH_VALUE position must be INT64, got {other:?}"
-                                )))
+                                )));
                             }
                         };
                     let ordered_values = sorted
@@ -1379,7 +1375,7 @@ impl EngineRuntime {
                     return Err(DbError::sql(format!(
                         "unsupported window function {}",
                         other.to_ascii_uppercase()
-                    )))
+                    )));
                 }
             }
         }
@@ -1795,13 +1791,13 @@ impl EngineRuntime {
             .collect::<Vec<_>>();
         let mut rows = Vec::new();
         for group_row_indexes in groups.into_values() {
-            if let Some(having) = &select.having {
-                if !matches!(
+            if let Some(having) = &select.having
+                && !matches!(
                     self.eval_group_expr(having, &dataset, &group_row_indexes, params, ctes)?,
                     Value::Bool(true)
-                ) {
-                    continue;
-                }
+                )
+            {
+                continue;
             }
             let mut output = Vec::new();
             for item in &select.projection {
@@ -1816,7 +1812,7 @@ impl EngineRuntime {
                     SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
                         return Err(DbError::sql(
                             "wildcards are not supported in grouped SELECT output",
-                        ))
+                        ));
                     }
                 }
             }
@@ -2711,7 +2707,7 @@ impl EngineRuntime {
                         other => {
                             return Err(DbError::internal(format!(
                                 "subquery comparison did not evaluate to boolean: {other:?}"
-                            )))
+                            )));
                         }
                     }
                 }
@@ -2827,19 +2823,18 @@ impl EngineRuntime {
         column: &str,
         excluded: Option<&Dataset>,
     ) -> Result<Value> {
-        if let Some(table_name) = table {
-            if identifiers_equal(table_name, "excluded") {
-                let excluded = excluded.ok_or_else(|| {
-                    DbError::sql("EXCLUDED is only valid in ON CONFLICT DO UPDATE")
-                })?;
-                return self.resolve_column(
-                    excluded,
-                    excluded.rows.first().map(Vec::as_slice).unwrap_or(&[]),
-                    None,
-                    column,
-                    None,
-                );
-            }
+        if let Some(table_name) = table
+            && identifiers_equal(table_name, "excluded")
+        {
+            let excluded = excluded
+                .ok_or_else(|| DbError::sql("EXCLUDED is only valid in ON CONFLICT DO UPDATE"))?;
+            return self.resolve_column(
+                excluded,
+                excluded.rows.first().map(Vec::as_slice).unwrap_or(&[]),
+                None,
+                column,
+                None,
+            );
         }
         let mut matched_index = None;
         for (index, binding) in dataset.columns.iter().enumerate() {

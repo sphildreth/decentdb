@@ -84,7 +84,10 @@ fn first_value_last_value() {
     let db = mem_db();
     exec(&db, "CREATE TABLE flv (id INT PRIMARY KEY, val INT)");
     exec(&db, "INSERT INTO flv VALUES (1, 10), (2, 20), (3, 30)");
-    let r = exec(&db, "SELECT id, FIRST_VALUE(val) OVER (ORDER BY id), LAST_VALUE(val) OVER (ORDER BY id) FROM flv ORDER BY id");
+    let r = exec(
+        &db,
+        "SELECT id, FIRST_VALUE(val) OVER (ORDER BY id), LAST_VALUE(val) OVER (ORDER BY id) FROM flv ORDER BY id",
+    );
     assert_eq!(r.rows().len(), 3);
     assert_eq!(r.rows()[0].values()[1], Value::Int64(10));
 }
@@ -108,7 +111,10 @@ fn lag_lead_functions() {
     let db = mem_db();
     exec(&db, "CREATE TABLE llf (id INT PRIMARY KEY, val INT)");
     exec(&db, "INSERT INTO llf VALUES (1, 10), (2, 20), (3, 30)");
-    let r = exec(&db, "SELECT id, LAG(val, 1) OVER (ORDER BY id), LEAD(val, 1) OVER (ORDER BY id) FROM llf ORDER BY id");
+    let r = exec(
+        &db,
+        "SELECT id, LAG(val, 1) OVER (ORDER BY id), LEAD(val, 1) OVER (ORDER BY id) FROM llf ORDER BY id",
+    );
     assert_eq!(r.rows().len(), 3);
     assert_eq!(r.rows()[0].values()[1], Value::Null); // no previous
     assert_eq!(r.rows()[0].values()[2], Value::Int64(20)); // next

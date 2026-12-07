@@ -30,7 +30,7 @@ use std::sync::Arc;
 
 use crate::error::{DbError, Result};
 use crate::storage::page::PageId;
-use crate::vfs::{read_exact_at, write_all_at, FileKind, OpenMode, VfsFile, VfsHandle};
+use crate::vfs::{FileKind, OpenMode, VfsFile, VfsHandle, read_exact_at, write_all_at};
 
 use super::format::FrameEncoding;
 use super::index::{WalVersion, WalVersionPayload};
@@ -176,10 +176,10 @@ impl WalIndexSidecar {
         let slot_count =
             ((file_size - WAL_INDEX_SIDECAR_HEADER_LEN) / WAL_INDEX_SIDECAR_RECORD_LEN) as u32;
         for page_id in 1..=slot_count {
-            if let Some(version) = self.read_latest(page_id)? {
-                if version.lsn <= safe_lsn {
-                    out.push((page_id, version));
-                }
+            if let Some(version) = self.read_latest(page_id)?
+                && version.lsn <= safe_lsn
+            {
+                out.push((page_id, version));
             }
         }
         Ok(())
@@ -187,11 +187,7 @@ impl WalIndexSidecar {
 
     #[must_use]
     pub(crate) fn version_count(&self) -> usize {
-        if self.readable {
-            self.entry_count
-        } else {
-            0
-        }
+        if self.readable { self.entry_count } else { 0 }
     }
 
     #[must_use]

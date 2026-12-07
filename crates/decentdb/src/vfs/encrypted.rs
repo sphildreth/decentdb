@@ -6,8 +6,8 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
 use chacha20::ChaCha20;
+use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
@@ -15,7 +15,7 @@ use crate::config::DbEncryptionConfig;
 use crate::error::{DbError, Result};
 
 use super::{
-    write_all_at, BootstrapSyncReservation, FileKind, OpenMode, Vfs, VfsFile, VfsFileLock,
+    BootstrapSyncReservation, FileKind, OpenMode, Vfs, VfsFile, VfsFileLock, write_all_at,
 };
 
 pub(crate) const TDE_MAGIC: &[u8; 8] = b"DDBTDE1\0";

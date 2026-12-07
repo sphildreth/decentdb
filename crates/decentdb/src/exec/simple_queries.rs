@@ -752,10 +752,11 @@ pub(crate) fn collect_simple_range_projection_terms<'a>(
                 simple_residual_projection_bound(left, *op, right).or_else(|| {
                     simple_residual_projection_bound(right, reverse_binary_op(*op)?, left)
                 })?;
-            if let Some(existing_table) = state.table {
-                if Some(existing_table) != res_table && res_table.is_some() {
-                    return None;
-                }
+            if let Some(existing_table) = state.table
+                && Some(existing_table) != res_table
+                && res_table.is_some()
+            {
+                return None;
             }
             if state
                 .column
@@ -1258,11 +1259,11 @@ pub(crate) fn simple_expression_projection_column_index(
     qualifier: Option<&str>,
     column_name: &str,
 ) -> Option<usize> {
-    if let Some(qualifier) = qualifier {
-        if !identifiers_equal(qualifier, table_name) && !identifiers_equal(qualifier, binding_name)
-        {
-            return None;
-        }
+    if let Some(qualifier) = qualifier
+        && !identifiers_equal(qualifier, table_name)
+        && !identifiers_equal(qualifier, binding_name)
+    {
+        return None;
     }
     table_schema
         .columns
@@ -1344,11 +1345,11 @@ pub(crate) fn analyze_simple_grouped_numeric_aggregate_binding(
             return None;
         }
         if let Expr::Column { table, column } = &args[0] {
-            if let Some(table) = table.as_deref() {
-                if !identifiers_equal(table, table_name) && !identifiers_equal(table, binding_name)
-                {
-                    return None;
-                }
+            if let Some(table) = table.as_deref()
+                && !identifiers_equal(table, table_name)
+                && !identifiers_equal(table, binding_name)
+            {
+                return None;
             }
             let column_index = table_schema
                 .columns
@@ -1467,10 +1468,11 @@ pub(crate) fn analyze_simple_grouped_numeric_aggregate_binding(
     }
 
     if let Expr::Column { table, column } = &args[0] {
-        if let Some(table) = table.as_deref() {
-            if !identifiers_equal(table, table_name) && !identifiers_equal(table, binding_name) {
-                return None;
-            }
+        if let Some(table) = table.as_deref()
+            && !identifiers_equal(table, table_name)
+            && !identifiers_equal(table, binding_name)
+        {
+            return None;
         }
         let column_index = table_schema
             .columns
@@ -2755,12 +2757,11 @@ impl EngineRuntime {
         else {
             return Ok(None);
         };
-        if let Some(aggregate_table) = aggregate_table.as_deref() {
-            if !identifiers_equal(aggregate_table, name)
-                && !identifiers_equal(aggregate_table, binding_name)
-            {
-                return Ok(None);
-            }
+        if let Some(aggregate_table) = aggregate_table.as_deref()
+            && !identifiers_equal(aggregate_table, name)
+            && !identifiers_equal(aggregate_table, binding_name)
+        {
+            return Ok(None);
         }
         let Some(column_index) = table
             .columns
@@ -3216,8 +3217,8 @@ impl EngineRuntime {
         let group_dataset = Dataset::with_rows(plan.group_eval_bindings.clone(), Vec::new());
         for stored_row in row_source.rows() {
             let stored_row = stored_row?;
-            if let Some(filter_expr) = plan.filter_expr.as_ref() {
-                if !matches!(
+            if let Some(filter_expr) = plan.filter_expr.as_ref()
+                && !matches!(
                     self.eval_expr(
                         filter_expr,
                         &group_dataset,
@@ -3227,9 +3228,9 @@ impl EngineRuntime {
                         None,
                     )?,
                     Value::Bool(true)
-                ) {
-                    continue;
-                }
+                )
+            {
+                continue;
             }
 
             let group_values = evaluate_simple_grouped_values(
@@ -3589,8 +3590,8 @@ impl EngineRuntime {
         let mut group_positions = BTreeMap::<Vec<u8>, usize>::new();
         let group_dataset = Dataset::with_rows(plan.group_eval_bindings.clone(), Vec::new());
         visit_persisted_table_rows(store, state, |_, values| {
-            if let Some(filter_expr) = plan.filter_expr.as_ref() {
-                if !matches!(
+            if let Some(filter_expr) = plan.filter_expr.as_ref()
+                && !matches!(
                     self.eval_expr(
                         filter_expr,
                         &group_dataset,
@@ -3600,9 +3601,9 @@ impl EngineRuntime {
                         None,
                     )?,
                     Value::Bool(true)
-                ) {
-                    return Ok(());
-                }
+                )
+            {
+                return Ok(());
             }
 
             let group_values = evaluate_simple_grouped_values(
@@ -3958,8 +3959,8 @@ impl EngineRuntime {
         }
         for stored_row in row_source.rows() {
             let stored_row = stored_row?;
-            if let Some(filter_expr) = plan.filter_expr.as_ref() {
-                if !matches!(
+            if let Some(filter_expr) = plan.filter_expr.as_ref()
+                && !matches!(
                     self.eval_expr(
                         filter_expr,
                         &group_dataset,
@@ -3969,9 +3970,9 @@ impl EngineRuntime {
                         None,
                     )?,
                     Value::Bool(true)
-                ) {
-                    continue;
-                }
+                )
+            {
+                continue;
             }
 
             let group_values = evaluate_simple_grouped_values(
@@ -4452,8 +4453,8 @@ impl EngineRuntime {
             group_positions.insert(row_identity(&[])?, 0);
         }
         visit_persisted_table_rows(store, state, |_, values| {
-            if let Some(filter_expr) = plan.filter_expr.as_ref() {
-                if !matches!(
+            if let Some(filter_expr) = plan.filter_expr.as_ref()
+                && !matches!(
                     self.eval_expr(
                         filter_expr,
                         &group_dataset,
@@ -4463,9 +4464,9 @@ impl EngineRuntime {
                         None,
                     )?,
                     Value::Bool(true)
-                ) {
-                    return Ok(());
-                }
+                )
+            {
+                return Ok(());
             }
 
             let group_values = evaluate_simple_grouped_values(
@@ -5527,38 +5528,40 @@ impl EngineRuntime {
                 }
             }
         }
-        if matches!(kind, JoinKind::Full) && source_is_left && !stop {
-            if let Some(matched_probe_row_ids) = matched_probe_row_ids.as_ref() {
-                for probe_row in probe_source.rows() {
-                    let probe_row = probe_row?;
-                    if matched_probe_row_ids.contains_key(&probe_row.row_id()) {
-                        continue;
-                    }
-                    if !simple_join_filter_matches(
-                        self,
-                        post_join_filter.as_ref(),
-                        &join_eval_dataset,
-                        None,
-                        left_width,
-                        Some(probe_row.values()),
-                        right_width,
-                        params,
-                    )? {
-                        continue;
-                    }
-                    rows.push(project_simple_join_row(
-                        self,
-                        &projection_plan,
-                        &join_eval_dataset,
-                        None,
-                        left_width,
-                        Some(probe_row.values()),
-                        right_width,
-                        params,
-                    )?);
-                    if early_stop_limit.is_some_and(|limit| rows.len() >= limit) {
-                        break;
-                    }
+        if matches!(kind, JoinKind::Full)
+            && source_is_left
+            && !stop
+            && let Some(matched_probe_row_ids) = matched_probe_row_ids.as_ref()
+        {
+            for probe_row in probe_source.rows() {
+                let probe_row = probe_row?;
+                if matched_probe_row_ids.contains_key(&probe_row.row_id()) {
+                    continue;
+                }
+                if !simple_join_filter_matches(
+                    self,
+                    post_join_filter.as_ref(),
+                    &join_eval_dataset,
+                    None,
+                    left_width,
+                    Some(probe_row.values()),
+                    right_width,
+                    params,
+                )? {
+                    continue;
+                }
+                rows.push(project_simple_join_row(
+                    self,
+                    &projection_plan,
+                    &join_eval_dataset,
+                    None,
+                    left_width,
+                    Some(probe_row.values()),
+                    right_width,
+                    params,
+                )?);
+                if early_stop_limit.is_some_and(|limit| rows.len() >= limit) {
+                    break;
                 }
             }
         }
@@ -6046,36 +6049,14 @@ impl EngineRuntime {
         let Some(row_source) = _row_source else {
             return Ok(None);
         };
-        if let Some((filter_column, descending)) = row_id_order {
-            if limit != Some(0) {
-                if let Some(row_ids) = self.ordered_runtime_btree_row_ids(
-                    name,
-                    filter_column,
-                    limit,
-                    offset,
-                    descending,
-                )? {
-                    let mut rows = Vec::with_capacity(row_ids.len().min(64));
-                    for row_id in row_ids {
-                        if let Some(row) =
-                            row_source.projected_query_row_by_id(row_id, &projection_indexes)?
-                        {
-                            rows.push(row);
-                        }
-                    }
-                    return Ok(Some(QueryResult::with_rows(column_names, rows)));
-                }
-                let mut ordered_row_ids = Vec::with_capacity(row_source.row_count());
-                for stored_row in row_source.rows() {
-                    ordered_row_ids.push(stored_row?.row_id());
-                }
-                ordered_row_ids.sort_unstable();
-                if descending {
-                    ordered_row_ids.reverse();
-                }
-                let take = limit.unwrap_or(usize::MAX);
-                let mut rows = Vec::with_capacity(take.min(ordered_row_ids.len()));
-                for row_id in ordered_row_ids.into_iter().skip(offset).take(take) {
+        if let Some((filter_column, descending)) = row_id_order
+            && limit != Some(0)
+        {
+            if let Some(row_ids) =
+                self.ordered_runtime_btree_row_ids(name, filter_column, limit, offset, descending)?
+            {
+                let mut rows = Vec::with_capacity(row_ids.len().min(64));
+                for row_id in row_ids {
                     if let Some(row) =
                         row_source.projected_query_row_by_id(row_id, &projection_indexes)?
                     {
@@ -6084,6 +6065,24 @@ impl EngineRuntime {
                 }
                 return Ok(Some(QueryResult::with_rows(column_names, rows)));
             }
+            let mut ordered_row_ids = Vec::with_capacity(row_source.row_count());
+            for stored_row in row_source.rows() {
+                ordered_row_ids.push(stored_row?.row_id());
+            }
+            ordered_row_ids.sort_unstable();
+            if descending {
+                ordered_row_ids.reverse();
+            }
+            let take = limit.unwrap_or(usize::MAX);
+            let mut rows = Vec::with_capacity(take.min(ordered_row_ids.len()));
+            for row_id in ordered_row_ids.into_iter().skip(offset).take(take) {
+                if let Some(row) =
+                    row_source.projected_query_row_by_id(row_id, &projection_indexes)?
+                {
+                    rows.push(row);
+                }
+            }
+            return Ok(Some(QueryResult::with_rows(column_names, rows)));
         }
 
         Ok(Some(self.simple_projection_result_from_source(
@@ -6169,25 +6168,23 @@ impl EngineRuntime {
             .map(|value| usize::try_from(value.max(0)).unwrap_or(usize::MAX))
             .unwrap_or(0);
         let _row_source = self.visible_table_row_source(name);
-        if !select.distinct {
-            if let Some(row_source) = _row_source {
-                if !order_by_requires_rowid_range {
-                    if let Some(result) = self.try_simple_filtered_projection_exact_index_result(
-                        row_source,
-                        name,
-                        table_schema,
-                        filter,
-                        &projection_indexes,
-                        column_names.clone(),
-                        order_by.as_deref(),
-                        params,
-                        limit,
-                        offset,
-                    )? {
-                        return Ok(Some(result));
-                    }
-                }
-            }
+        if !select.distinct
+            && let Some(row_source) = _row_source
+            && !order_by_requires_rowid_range
+            && let Some(result) = self.try_simple_filtered_projection_exact_index_result(
+                row_source,
+                name,
+                table_schema,
+                filter,
+                &projection_indexes,
+                column_names.clone(),
+                order_by.as_deref(),
+                params,
+                limit,
+                offset,
+            )?
+        {
+            return Ok(Some(result));
         }
         let Some(row_source) = _row_source else {
             return Ok(None);
@@ -6198,34 +6195,30 @@ impl EngineRuntime {
             && limit.is_none()
             && offset == 0
             && residual_like_filter_can_use_direct_scan(filter)
-        {
-            if let Some((filter_table, filter_column, literal)) =
+            && let Some((filter_table, filter_column, literal)) =
                 simple_contains_like_projection_filter(filter)
-            {
-                if filter_table.is_none_or(|table_name| {
-                    identifiers_equal(table_name, name)
-                        || identifiers_equal(table_name, binding_name)
-                }) {
-                    let filter_column_index = table_schema
-                        .columns
-                        .iter()
-                        .position(|candidate| identifiers_equal(&candidate.name, filter_column))
-                        .ok_or_else(|| {
-                            DbError::internal(format!(
-                                "simple LIKE projection column {filter_column} missing from {name}"
-                            ))
-                        })?;
-                    return Ok(Some(
-                        self.simple_contains_like_projection_result_from_source(
-                            row_source,
-                            filter_column_index,
-                            literal,
-                            &projection_indexes,
-                            column_names,
-                        )?,
-                    ));
-                }
-            }
+            && filter_table.is_none_or(|table_name| {
+                identifiers_equal(table_name, name) || identifiers_equal(table_name, binding_name)
+            })
+        {
+            let filter_column_index = table_schema
+                .columns
+                .iter()
+                .position(|candidate| identifiers_equal(&candidate.name, filter_column))
+                .ok_or_else(|| {
+                    DbError::internal(format!(
+                        "simple LIKE projection column {filter_column} missing from {name}"
+                    ))
+                })?;
+            return Ok(Some(
+                self.simple_contains_like_projection_result_from_source(
+                    row_source,
+                    filter_column_index,
+                    literal,
+                    &projection_indexes,
+                    column_names,
+                )?,
+            ));
         }
 
         let Some(range_filter) = simple_range_projection_filter(filter) else {
@@ -6235,11 +6228,11 @@ impl EngineRuntime {
         let filter_column = range_filter.column;
         let lower_bound = range_filter.lower;
         let upper_bound = range_filter.upper;
-        if let Some(table_name) = filter_table {
-            if !identifiers_equal(table_name, name) && !identifiers_equal(table_name, binding_name)
-            {
-                return Ok(None);
-            }
+        if let Some(table_name) = filter_table
+            && !identifiers_equal(table_name, name)
+            && !identifiers_equal(table_name, binding_name)
+        {
+            return Ok(None);
         }
         let filter_column_index = table_schema
             .columns
@@ -6294,8 +6287,9 @@ impl EngineRuntime {
         if residual_plans.len() != range_filter.residual.len() {
             return Ok(None);
         }
-        if !select.distinct && residual_plans.is_empty() {
-            if let Some(result) = self.try_simple_rowid_range_projection_result(
+        if !select.distinct
+            && residual_plans.is_empty()
+            && let Some(result) = self.try_simple_rowid_range_projection_result(
                 row_source,
                 table_schema,
                 TableBindingRef { name, alias },
@@ -6307,15 +6301,15 @@ impl EngineRuntime {
                 &query.order_by,
                 limit,
                 offset,
-            )? {
-                return Ok(Some(result));
-            }
+            )?
+        {
+            return Ok(Some(result));
         }
         if order_by_requires_rowid_range {
             return Ok(None);
         }
-        if order_by.is_none() {
-            if let Some(result) = self.try_simple_filtered_projection_range_index_result(
+        if order_by.is_none()
+            && let Some(result) = self.try_simple_filtered_projection_range_index_result(
                 row_source,
                 name,
                 table_schema,
@@ -6328,9 +6322,9 @@ impl EngineRuntime {
                 column_names.clone(),
                 limit,
                 offset,
-            )? {
-                return Ok(Some(result));
-            }
+            )?
+        {
+            return Ok(Some(result));
         }
         if let Some(result) = self.try_simple_filtered_projection_ordered_index_result(
             row_source,
@@ -6712,11 +6706,11 @@ impl EngineRuntime {
         let filter_column = range_filter.column;
         let lower_bound = range_filter.lower;
         let upper_bound = range_filter.upper;
-        if let Some(table_name) = filter_table {
-            if !identifiers_equal(table_name, name) && !identifiers_equal(table_name, binding_name)
-            {
-                return Ok(None);
-            }
+        if let Some(table_name) = filter_table
+            && !identifiers_equal(table_name, name)
+            && !identifiers_equal(table_name, binding_name)
+        {
+            return Ok(None);
         }
         let filter_column_index = table_schema
             .columns
@@ -6870,12 +6864,11 @@ impl EngineRuntime {
                 return Ok(None);
             }
             let binding_name = alias.as_deref().unwrap_or(name);
-            if let Some(filter_table) = range_filter.table {
-                if !identifiers_equal(filter_table, name)
-                    && !identifiers_equal(filter_table, binding_name)
-                {
-                    return Ok(None);
-                }
+            if let Some(filter_table) = range_filter.table
+                && !identifiers_equal(filter_table, name)
+                && !identifiers_equal(filter_table, binding_name)
+            {
+                return Ok(None);
             }
             let Some(filter_column_index) = table_schema
                 .columns
@@ -6961,15 +6954,14 @@ impl EngineRuntime {
         else {
             return Ok(None);
         };
-        if let Some(order_table) = order_table.as_deref() {
-            if !identifiers_equal(order_table, &left_side.table_name)
-                && !left_side
-                    .alias
-                    .as_deref()
-                    .is_some_and(|alias| identifiers_equal(order_table, alias))
-            {
-                return Ok(None);
-            }
+        if let Some(order_table) = order_table.as_deref()
+            && !identifiers_equal(order_table, &left_side.table_name)
+            && !left_side
+                .alias
+                .as_deref()
+                .is_some_and(|alias| identifiers_equal(order_table, alias))
+        {
+            return Ok(None);
         }
         if !identifiers_equal(order_column, &left_side.column_names[0]) {
             return Ok(None);
@@ -7390,8 +7382,8 @@ impl EngineRuntime {
         visit_persisted_table_rows(store, state, |row_id, values| {
             let mut eval_values = values.to_vec();
             eval_values.push(Value::Int64(row_id));
-            if let Some(filter) = filter {
-                if !matches!(
+            if let Some(filter) = filter
+                && !matches!(
                     self.eval_expr(
                         filter,
                         &dataset,
@@ -7401,9 +7393,9 @@ impl EngineRuntime {
                         None,
                     )?,
                     Value::Bool(true)
-                ) {
-                    return Ok(());
-                }
+                )
+            {
+                return Ok(());
             }
             let output = self.project_simple_expression_row(
                 projection_plan,
@@ -7509,8 +7501,8 @@ impl EngineRuntime {
             };
             let mut eval_values = stored_row.values;
             eval_values.push(Value::Int64(stored_row.row_id));
-            if let Some(filter) = filter {
-                if !matches!(
+            if let Some(filter) = filter
+                && !matches!(
                     self.eval_expr(
                         filter,
                         &dataset,
@@ -7520,9 +7512,9 @@ impl EngineRuntime {
                         None,
                     )?,
                     Value::Bool(true)
-                ) {
-                    continue;
-                }
+                )
+            {
+                continue;
             }
             let output = self.project_simple_expression_row(
                 projection_plan,
@@ -7615,13 +7607,13 @@ impl EngineRuntime {
             let stored_row = stored_row?;
             let mut values = stored_row.values().to_vec();
             values.push(Value::Int64(stored_row.row_id()));
-            if let Some(filter) = filter {
-                if !matches!(
+            if let Some(filter) = filter
+                && !matches!(
                     self.eval_expr(filter, &dataset, &values, params, &BTreeMap::new(), None)?,
                     Value::Bool(true)
-                ) {
-                    continue;
-                }
+                )
+            {
+                continue;
             }
 
             let output =
@@ -7714,13 +7706,13 @@ impl EngineRuntime {
             };
             let mut values = stored_row.values().to_vec();
             values.push(Value::Int64(stored_row.row_id()));
-            if let Some(filter) = filter {
-                if !matches!(
+            if let Some(filter) = filter
+                && !matches!(
                     self.eval_expr(filter, &dataset, &values, params, &BTreeMap::new(), None)?,
                     Value::Bool(true)
-                ) {
-                    continue;
-                }
+                )
+            {
+                continue;
             }
 
             let output =
@@ -7833,10 +7825,10 @@ impl EngineRuntime {
         let Some((filter_table, filter_column, value_expr)) = simple_btree_lookup(filter) else {
             return Ok(None);
         };
-        if let Some(filter_table) = filter_table {
-            if !identifiers_equal(filter_table, table_name) {
-                return Ok(None);
-            }
+        if let Some(filter_table) = filter_table
+            && !identifiers_equal(filter_table, table_name)
+        {
+            return Ok(None);
         }
 
         let value = self.eval_expr(
@@ -7859,13 +7851,13 @@ impl EngineRuntime {
         if row_id_alias_column_name(table_schema)
             .is_some_and(|column_name| identifiers_equal(column_name, filter_column))
         {
-            if let Value::Int64(row_id) = value {
-                if let Some(stored_row) = row_source.row_by_id(row_id)? {
-                    rows.push(project_simple_projection_values(
-                        stored_row.values(),
-                        projection_indexes,
-                    ));
-                }
+            if let Value::Int64(row_id) = value
+                && let Some(stored_row) = row_source.row_by_id(row_id)?
+            {
+                rows.push(project_simple_projection_values(
+                    stored_row.values(),
+                    projection_indexes,
+                ));
             }
             return Ok(Some(apply_simple_projection_postprocessing_with_order(
                 Some(self),
@@ -8229,7 +8221,7 @@ impl EngineRuntime {
                 }
             }
             RuntimeBtreeKeys::UniqueInt64(..) | RuntimeBtreeKeys::NonUniqueInt64(..) => {
-                return Ok(None)
+                return Ok(None);
             }
         }
 
@@ -8461,12 +8453,11 @@ impl EngineRuntime {
     ) -> Result<Vec<SimpleResidualPlan>> {
         let mut plans = Vec::with_capacity(residual.len());
         for term in residual {
-            if let Some(term_table) = term.table {
-                if !identifiers_equal(term_table, table_name)
-                    && !identifiers_equal(term_table, binding_name)
-                {
-                    return Ok(plans);
-                }
+            if let Some(term_table) = term.table
+                && !identifiers_equal(term_table, table_name)
+                && !identifiers_equal(term_table, binding_name)
+            {
+                return Ok(plans);
             }
             let column_index = table_schema
                 .columns
@@ -8548,17 +8539,16 @@ impl EngineRuntime {
                 .is_some_and(|column_name| identifiers_equal(column_name, plan.filter_column))
         {
             let mut rows = Vec::new();
-            if let Some(row_id) = value_as_int64(&plan.lookup_value) {
-                if let Some(stored_row) = row_source
+            if let Some(row_id) = value_as_int64(&plan.lookup_value)
+                && let Some(stored_row) = row_source
                     .map(|source| source.row_by_id(row_id))
                     .transpose()?
                     .flatten()
-                {
-                    rows.push(project_simple_projection_values(
-                        stored_row.values(),
-                        &plan.projection_indexes,
-                    ));
-                }
+            {
+                rows.push(project_simple_projection_values(
+                    stored_row.values(),
+                    &plan.projection_indexes,
+                ));
             }
             return Ok(Some(apply_simple_projection_postprocessing_with_order(
                 Some(self),
@@ -8604,11 +8594,10 @@ impl EngineRuntime {
                 }
                 if let (Some(covering), Some(offsets)) =
                     (covering.as_ref(), covering_offsets.as_ref())
+                    && let Some(row) = covering.project_row(row_id, offsets)
                 {
-                    if let Some(row) = covering.project_row(row_id, offsets) {
-                        rows.push(row);
-                        continue;
-                    }
+                    rows.push(row);
+                    continue;
                 }
                 let stored_row = match row_source
                     .map(|source| source.row_by_id(row_id))
@@ -8637,11 +8626,10 @@ impl EngineRuntime {
                 }
                 if let (Some(covering), Some(offsets)) =
                     (covering.as_ref(), covering_offsets.as_ref())
+                    && let Some(row) = covering.project_row(row_id, offsets)
                 {
-                    if let Some(row) = covering.project_row(row_id, offsets) {
-                        rows.push(row);
-                        return;
-                    }
+                    rows.push(row);
+                    return;
                 }
                 let stored_row = match row_source
                     .map(|source| source.row_by_id(row_id))
@@ -8693,13 +8681,13 @@ impl EngineRuntime {
                     .is_some_and(|column_name| identifiers_equal(column_name, plan.filter_column))
             {
                 let mut rows = Vec::new();
-                if let Some(row_id) = value_as_int64(&plan.lookup_value) {
-                    if let Some(stored_row) = row_source.row_by_id(row_id)? {
-                        rows.push(project_simple_projection_values(
-                            stored_row.values(),
-                            &plan.projection_indexes,
-                        ));
-                    }
+                if let Some(row_id) = value_as_int64(&plan.lookup_value)
+                    && let Some(stored_row) = row_source.row_by_id(row_id)?
+                {
+                    rows.push(project_simple_projection_values(
+                        stored_row.values(),
+                        &plan.projection_indexes,
+                    ));
                 }
                 return Ok(Some(apply_simple_projection_postprocessing_with_order(
                     Some(self),
@@ -8749,11 +8737,10 @@ impl EngineRuntime {
                     }
                     if let (Some(covering), Some(offsets)) =
                         (covering.as_ref(), covering_offsets.as_ref())
+                        && let Some(row) = covering.project_row(row_id, offsets)
                     {
-                        if let Some(row) = covering.project_row(row_id, offsets) {
-                            rows.push(row);
-                            continue;
-                        }
+                        rows.push(row);
+                        continue;
                     }
                     match row_source.row_by_id(row_id) {
                         Ok(Some(stored_row)) => rows.push(project_simple_projection_values(
@@ -8775,11 +8762,10 @@ impl EngineRuntime {
                 }
                 if let (Some(covering), Some(offsets)) =
                     (covering.as_ref(), covering_offsets.as_ref())
+                    && let Some(row) = covering.project_row(row_id, offsets)
                 {
-                    if let Some(row) = covering.project_row(row_id, offsets) {
-                        rows.push(row);
-                        return;
-                    }
+                    rows.push(row);
+                    return;
                 }
                 match row_source.row_by_id(row_id) {
                     Ok(Some(stored_row)) => rows.push(project_simple_projection_values(
@@ -8834,20 +8820,20 @@ impl EngineRuntime {
             && row_id_alias_column_name(plan.table_schema)
                 .is_some_and(|column_name| identifiers_equal(column_name, plan.filter_column))
         {
-            if let Some(row_id) = value_as_int64(&plan.lookup_value) {
-                if let Some(stored_row) = read_deferred_stored_row_by_id(
+            if let Some(row_id) = value_as_int64(&plan.lookup_value)
+                && let Some(stored_row) = read_deferred_stored_row_by_id(
                     &store,
                     state,
                     plan.table_schema,
                     row_id,
                     use_persistent_pk_index,
                     paged_locator_cache,
-                )? {
-                    rows.push(project_simple_projection_row(
-                        &stored_row,
-                        &plan.projection_indexes,
-                    ));
-                }
+                )?
+            {
+                rows.push(project_simple_projection_row(
+                    &stored_row,
+                    &plan.projection_indexes,
+                ));
             }
             return Ok(Some(apply_simple_projection_postprocessing_with_order(
                 Some(self),
@@ -8888,11 +8874,10 @@ impl EngineRuntime {
                 }
                 if let (Some(covering), Some(offsets)) =
                     (covering.as_ref(), covering_offsets.as_ref())
+                    && let Some(row) = covering.project_row(row_id, offsets)
                 {
-                    if let Some(row) = covering.project_row(row_id, offsets) {
-                        rows.push(row);
-                        continue;
-                    }
+                    rows.push(row);
+                    continue;
                 }
                 match read_deferred_stored_row_by_id(
                     &store,
@@ -8924,11 +8909,10 @@ impl EngineRuntime {
                 }
                 if let (Some(covering), Some(offsets)) =
                     (covering.as_ref(), covering_offsets.as_ref())
+                    && let Some(row) = covering.project_row(row_id, offsets)
                 {
-                    if let Some(row) = covering.project_row(row_id, offsets) {
-                        rows.push(row);
-                        return;
-                    }
+                    rows.push(row);
+                    return;
                 }
                 match read_deferred_stored_row_by_id(
                     &store,
@@ -9764,39 +9748,30 @@ impl EngineRuntime {
             let cache = self
                 .deferred_paged_row_locator_caches
                 .get(canonical_table_name);
-            if let (Some(state), Some(cache)) = (state, cache) {
-                if cache.matches_state(state) {
-                    if let Some(cached) = cache.locators.get(lookup_row_id) {
-                        if let Some(payload) =
-                            cache.verified_payload(cached.pointer, cached.checksum)
-                        {
-                            let projects_complete_row = projection_indexes.len()
-                                == table_schema.columns.len()
-                                && projection_indexes
-                                    .iter()
-                                    .enumerate()
-                                    .all(|(position, index)| position == *index);
-                            let row = if projects_complete_row {
-                                decode_row_by_locator_from_payload(
-                                    payload,
-                                    lookup_row_id,
-                                    cached.locator,
-                                )
-                                .map(|row| QueryRow::new(row.values))?
-                            } else {
-                                QueryRow::new(decode_projected_values_by_locator_from_payload::<
-                                    page::InMemoryPageStore,
-                                >(
-                                    None, payload, cached.locator, projection_indexes
-                                )?)
-                            };
-                            return Ok(Some(QueryResult::with_shared_columns(
-                                column_names,
-                                vec![row],
-                            )));
-                        }
-                    }
-                }
+            if let (Some(state), Some(cache)) = (state, cache)
+                && cache.matches_state(state)
+                && let Some(cached) = cache.locators.get(lookup_row_id)
+                && let Some(payload) = cache.verified_payload(cached.pointer, cached.checksum)
+            {
+                let projects_complete_row = projection_indexes.len() == table_schema.columns.len()
+                    && projection_indexes
+                        .iter()
+                        .enumerate()
+                        .all(|(position, index)| position == *index);
+                let row = if projects_complete_row {
+                    decode_row_by_locator_from_payload(payload, lookup_row_id, cached.locator)
+                        .map(|row| QueryRow::new(row.values))?
+                } else {
+                    QueryRow::new(decode_projected_values_by_locator_from_payload::<
+                        page::InMemoryPageStore,
+                    >(
+                        None, payload, cached.locator, projection_indexes
+                    )?)
+                };
+                return Ok(Some(QueryResult::with_shared_columns(
+                    column_names,
+                    vec![row],
+                )));
             }
         }
         Ok(None)
@@ -11045,36 +11020,34 @@ impl EngineRuntime {
             table_schema,
             use_persistent_pk_index,
             paged_locator_cache,
-        ) {
-            if let Some(row_ids) = select
-                .filter
-                .as_ref()
-                .map(|filter| {
-                    self.trigram_candidate_row_ids_for_filter(name, alias, filter, params, &ctes)
-                })
-                .transpose()?
-                .flatten()
-            {
-                return Ok(Some(
-                    self.simple_expression_projection_result_from_deferred_row_ids(
-                        &store,
-                        state,
-                        table_schema,
-                        binding_name,
-                        &select.projection,
-                        &projection_plan,
-                        select.filter.as_ref(),
-                        select.distinct,
-                        &query.order_by,
-                        params,
-                        limit,
-                        offset,
-                        &row_ids,
-                        use_persistent_pk_index,
-                        paged_locator_cache,
-                    )?,
-                ));
-            }
+        ) && let Some(row_ids) = select
+            .filter
+            .as_ref()
+            .map(|filter| {
+                self.trigram_candidate_row_ids_for_filter(name, alias, filter, params, &ctes)
+            })
+            .transpose()?
+            .flatten()
+        {
+            return Ok(Some(
+                self.simple_expression_projection_result_from_deferred_row_ids(
+                    &store,
+                    state,
+                    table_schema,
+                    binding_name,
+                    &select.projection,
+                    &projection_plan,
+                    select.filter.as_ref(),
+                    select.distinct,
+                    &query.order_by,
+                    params,
+                    limit,
+                    offset,
+                    &row_ids,
+                    use_persistent_pk_index,
+                    paged_locator_cache,
+                )?,
+            ));
         }
         Ok(Some(
             self.simple_expression_projection_result_from_persisted_state(
@@ -11299,8 +11272,9 @@ impl EngineRuntime {
             .and_then(|table| self.deferred_paged_row_locator_caches.get(&table.name))
             .map(|cache| cache.as_ref());
         if let Some((filter_column, descending)) = row_id_order {
-            if limit != Some(0) && use_persistent_pk_index {
-                if let Some(result) = try_persistent_pk_ordered_projection_result(
+            if limit != Some(0)
+                && use_persistent_pk_index
+                && let Some(result) = try_persistent_pk_ordered_projection_result(
                     &store,
                     state,
                     table_schema,
@@ -11309,74 +11283,75 @@ impl EngineRuntime {
                     limit,
                     offset,
                     descending,
-                )? {
-                    return Ok(Some(result));
-                }
+                )?
+            {
+                return Ok(Some(result));
             }
-            if limit != Some(0) {
-                if let Some(row_ids) = self.ordered_runtime_btree_row_ids(
+            if limit != Some(0)
+                && let Some(row_ids) = self.ordered_runtime_btree_row_ids(
                     name,
                     filter_column,
                     limit,
                     offset,
                     descending,
-                )? {
-                    let mut rows = Vec::with_capacity(row_ids.len().min(64));
-                    for row_id in row_ids {
-                        if let Some(values) = read_deferred_projected_values_by_id(
-                            &store,
-                            state,
-                            table_schema,
-                            row_id,
-                            use_persistent_pk_index,
-                            paged_locator_cache,
-                            &projection_indexes,
-                        )? {
-                            rows.push(QueryRow::new(values));
-                        }
+                )?
+            {
+                let mut rows = Vec::with_capacity(row_ids.len().min(64));
+                for row_id in row_ids {
+                    if let Some(values) = read_deferred_projected_values_by_id(
+                        &store,
+                        state,
+                        table_schema,
+                        row_id,
+                        use_persistent_pk_index,
+                        paged_locator_cache,
+                        &projection_indexes,
+                    )? {
+                        rows.push(QueryRow::new(values));
                     }
-                    return Ok(Some(QueryResult::with_rows(column_names, rows)));
                 }
+                return Ok(Some(QueryResult::with_rows(column_names, rows)));
             }
         }
         let mut unbounded_lower_bound = None;
-        if let Some(cache) = paged_locator_cache.filter(|cache| cache.matches_state(state)) {
-            if let Some(min_row_id) = cache.min_row_id() {
-                unbounded_lower_bound = Some(SimpleRangeBoundValue {
-                    inclusive: true,
-                    value: Value::Int64(min_row_id),
-                });
-            }
+        if let Some(cache) = paged_locator_cache.filter(|cache| cache.matches_state(state))
+            && let Some(min_row_id) = cache.min_row_id()
+        {
+            unbounded_lower_bound = Some(SimpleRangeBoundValue {
+                inclusive: true,
+                value: Value::Int64(min_row_id),
+            });
         }
-        if unbounded_lower_bound.is_none() && use_persistent_pk_index {
-            if let Some(min_row_id) = first_persistent_pk_row_id(&store, table_schema)? {
-                unbounded_lower_bound = Some(SimpleRangeBoundValue {
-                    inclusive: true,
-                    value: Value::Int64(min_row_id),
-                });
-            }
+        if unbounded_lower_bound.is_none()
+            && use_persistent_pk_index
+            && let Some(min_row_id) = first_persistent_pk_row_id(&store, table_schema)?
+        {
+            unbounded_lower_bound = Some(SimpleRangeBoundValue {
+                inclusive: true,
+                value: Value::Int64(min_row_id),
+            });
         }
-        if limit.is_some() && limit != Some(0) {
-            if let Some((filter_column, _descending)) = row_id_order {
-                if let Some(result) = self.try_simple_deferred_rowid_range_projection_result(
-                    &store,
-                    state,
-                    table_schema,
-                    TableBindingRef { name, alias },
-                    filter_column,
-                    unbounded_lower_bound.as_ref(),
-                    None,
-                    &projection_indexes,
-                    column_names.clone(),
-                    &query.order_by,
-                    limit,
-                    offset,
-                    use_persistent_pk_index,
-                    paged_locator_cache,
-                )? {
-                    return Ok(Some(result));
-                }
-            }
+        if limit.is_some()
+            && limit != Some(0)
+            && let Some((filter_column, _descending)) = row_id_order
+            && let Some(result) = self.try_simple_deferred_rowid_range_projection_result(
+                &store,
+                state,
+                table_schema,
+                TableBindingRef { name, alias },
+                filter_column,
+                unbounded_lower_bound.as_ref(),
+                None,
+                &projection_indexes,
+                column_names.clone(),
+                &query.order_by,
+                limit,
+                offset,
+                use_persistent_pk_index,
+                paged_locator_cache,
+            )?
+        {
+            return Ok(Some(result));
         }
         if !query.order_by.is_empty() && order_by.is_none() {
             return Ok(None);
@@ -11448,11 +11423,11 @@ impl EngineRuntime {
         let filter_column = range_filter.column;
         let lower_bound = range_filter.lower;
         let upper_bound = range_filter.upper;
-        if let Some(table_name) = filter_table {
-            if !identifiers_equal(table_name, name) && !identifiers_equal(table_name, binding_name)
-            {
-                return Ok(None);
-            }
+        if let Some(table_name) = filter_table
+            && !identifiers_equal(table_name, name)
+            && !identifiers_equal(table_name, binding_name)
+        {
+            return Ok(None);
         }
         let filter_column_index = table_schema
             .columns
@@ -11604,11 +11579,11 @@ impl EngineRuntime {
         let filter_column = range_filter.column;
         let lower_bound = range_filter.lower;
         let upper_bound = range_filter.upper;
-        if let Some(table_name) = filter_table {
-            if !identifiers_equal(table_name, name) && !identifiers_equal(table_name, binding_name)
-            {
-                return Ok(None);
-            }
+        if let Some(table_name) = filter_table
+            && !identifiers_equal(table_name, name)
+            && !identifiers_equal(table_name, binding_name)
+        {
+            return Ok(None);
         }
         let filter_column_index = table_schema
             .columns
@@ -11677,8 +11652,8 @@ impl EngineRuntime {
             .table(name)
             .and_then(|table| self.deferred_paged_row_locator_caches.get(&table.name))
             .map(|cache| cache.as_ref());
-        if range_filter.residual.is_empty() {
-            if let Some(result) = self.try_simple_deferred_rowid_range_projection_result(
+        if range_filter.residual.is_empty()
+            && let Some(result) = self.try_simple_deferred_rowid_range_projection_result(
                 &store,
                 state,
                 table_schema,
@@ -11693,9 +11668,9 @@ impl EngineRuntime {
                 offset,
                 use_persistent_pk_index,
                 paged_locator_cache,
-            )? {
-                return Ok(Some(result));
-            }
+            )?
+        {
+            return Ok(Some(result));
         }
 
         let order_by = self.simple_projection_order_by_plan(
@@ -12195,12 +12170,11 @@ impl EngineRuntime {
                     else {
                         return None;
                     };
-                    if let Some(projection_table) = table_name_expr.as_deref() {
-                        if !identifiers_equal(projection_table, table_name)
-                            && !identifiers_equal(projection_table, binding_name)
-                        {
-                            return None;
-                        }
+                    if let Some(projection_table) = table_name_expr.as_deref()
+                        && !identifiers_equal(projection_table, table_name)
+                        && !identifiers_equal(projection_table, binding_name)
+                    {
+                        return None;
                     }
                     let column_index = table_schema
                         .columns
@@ -12253,12 +12227,11 @@ impl EngineRuntime {
                 else {
                     return None;
                 };
-                if let Some(order_table) = order_table.as_deref() {
-                    if !identifiers_equal(order_table, table_name)
-                        && !identifiers_equal(order_table, binding_name)
-                    {
-                        return None;
-                    }
+                if let Some(order_table) = order_table.as_deref()
+                    && !identifiers_equal(order_table, table_name)
+                    && !identifiers_equal(order_table, binding_name)
+                {
+                    return None;
                 }
                 let order_projection_index =
                     projection_indexes.iter().position(|projection_index| {
@@ -12625,7 +12598,7 @@ impl EngineRuntime {
             Expr::Function { name, .. }
                 if matches!(name.as_str(), "pg_typeof" | "pg_catalog.pg_typeof") =>
             {
-                return Ok(None)
+                return Ok(None);
             }
             Expr::Function { name, args } => Expr::Function {
                 name: name.clone(),

@@ -9,7 +9,7 @@ mod tests {
     use crate::vfs::{FileKind, VfsFile};
     use crate::wal::delta::DELTA_FRAME_PAYLOAD_SIZE;
     use crate::wal::format::{
-        FrameType, WalFrame, WalHeader, FRAME_HEADER_SIZE, FRAME_TRAILER_SIZE, WAL_HEADER_SIZE,
+        FRAME_HEADER_SIZE, FRAME_TRAILER_SIZE, FrameType, WAL_HEADER_SIZE, WalFrame, WalHeader,
     };
 
     #[derive(Debug)]
@@ -308,9 +308,11 @@ mod tests {
             page::DEFAULT_PAGE_SIZE,
         )
         .expect_err("wrong frame type must fail");
-        assert!(type_error
-            .to_string()
-            .contains("expected a full Page frame"));
+        assert!(
+            type_error
+                .to_string()
+                .contains("expected a full Page frame")
+        );
 
         let short = &encoded[..encoded.len() - 1];
         let length_error = WalFrame::page_payload_from_encoded_with_len(

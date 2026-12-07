@@ -25,9 +25,9 @@ use std::time::Duration;
 use crate::error::{DbError, Result};
 use crate::storage::PagerHandle;
 
-use super::format::WAL_HEADER_SIZE;
 use super::SharedWalInner;
 use super::WalHandle;
+use super::format::WAL_HEADER_SIZE;
 
 #[derive(Debug, Default)]
 struct BgCtrlState {

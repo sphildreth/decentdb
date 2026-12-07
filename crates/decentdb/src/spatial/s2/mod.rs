@@ -87,7 +87,7 @@ fn morton_deinterleave(code: u64) -> (u64, u64) {
 
 #[cfg(test)]
 mod tests {
-    use crate::spatial::s2::{covering_for_envelope, min_distance_to_cell, point_cell_id, LonLat};
+    use crate::spatial::s2::{LonLat, covering_for_envelope, min_distance_to_cell, point_cell_id};
 
     #[test]
     fn point_cell_is_stable() {

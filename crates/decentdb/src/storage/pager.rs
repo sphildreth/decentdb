@@ -8,11 +8,11 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::error::{DbError, Result};
-use crate::vfs::{read_exact_at, write_all_at, VfsFile};
+use crate::vfs::{VfsFile, read_exact_at, write_all_at};
 
 use super::cache::PageCache;
 use super::freelist::{decode_freelist_next, encode_freelist_page};
-use super::header::{DatabaseHeader, DB_HEADER_SIZE};
+use super::header::{DB_HEADER_SIZE, DatabaseHeader};
 use super::page::{self, PageId};
 
 #[derive(Clone, Debug)]
@@ -599,13 +599,13 @@ impl Pager {
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use crate::storage::{write_database_bootstrap_vfs, DatabaseHeader};
+    use crate::storage::{DatabaseHeader, write_database_bootstrap_vfs};
     use crate::vfs::mem::MemVfs;
-    use crate::vfs::{write_all_at, FileKind, OpenMode, Vfs, VfsFile};
+    use crate::vfs::{FileKind, OpenMode, Vfs, VfsFile, write_all_at};
 
     use super::PagerHandle;
     use crate::storage::page;
@@ -1035,11 +1035,15 @@ mod tests {
             buffers.push(pager.inner.take_page_buffer().expect("reuse buffer"));
         }
         assert_eq!(pager.inner.page_pool_reuse_count(), 10);
-        assert!(buffers
-            .iter()
-            .all(|buffer| buffer.len() == page::DEFAULT_PAGE_SIZE as usize));
-        assert!(buffers
-            .iter()
-            .all(|buffer| buffer.iter().all(|byte| *byte == 0)));
+        assert!(
+            buffers
+                .iter()
+                .all(|buffer| buffer.len() == page::DEFAULT_PAGE_SIZE as usize)
+        );
+        assert!(
+            buffers
+                .iter()
+                .all(|buffer| buffer.iter().all(|byte| *byte == 0))
+        );
     }
 }

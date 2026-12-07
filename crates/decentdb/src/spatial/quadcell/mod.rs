@@ -67,7 +67,7 @@ pub(crate) fn min_distance_to_cell(x: f64, y: f64, cell_bounds: Bounds) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use crate::spatial::quadcell::{covering, min_distance_to_cell, Bounds};
+    use crate::spatial::quadcell::{Bounds, covering, min_distance_to_cell};
 
     #[test]
     fn normalized_bounds_sorts_axes() {

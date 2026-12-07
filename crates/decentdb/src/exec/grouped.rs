@@ -231,10 +231,10 @@ impl EngineRuntime {
             return None;
         }
         for item in &select.projection {
-            if let SelectItem::Expr { expr, .. } = item {
-                if expr_contains_window(expr) {
-                    return None;
-                }
+            if let SelectItem::Expr { expr, .. } = item
+                && expr_contains_window(expr)
+            {
+                return None;
             }
         }
         if select.having.as_ref().is_some_and(expr_contains_window) {

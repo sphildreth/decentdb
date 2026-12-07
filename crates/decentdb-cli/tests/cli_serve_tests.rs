@@ -200,10 +200,10 @@ fn http_request(
         if trimmed.is_empty() {
             break;
         }
-        if let Some((name, value)) = trimmed.split_once(':') {
-            if name.eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse().unwrap_or(0);
-            }
+        if let Some((name, value)) = trimmed.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            content_length = value.trim().parse().unwrap_or(0);
         }
     }
 
@@ -331,8 +331,7 @@ fn serve_read_only_blocks_mutations_and_truncates_rows() {
         .len();
     assert_eq!(rows, 1);
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&select_resp.1).expect("json")["results"][0]
-            ["truncated"],
+        serde_json::from_str::<serde_json::Value>(&select_resp.1).expect("json")["results"][0]["truncated"],
         true
     );
 }
@@ -378,10 +377,12 @@ fn serve_no_auth_localhost_table_detail_and_explain_work() {
     assert_eq!(detail.0, 200);
     let detail_json: serde_json::Value = serde_json::from_str(&detail.1).expect("json");
     assert_eq!(detail_json["table"]["name"], "users");
-    assert!(detail_json["ddl"]
-        .as_str()
-        .expect("ddl")
-        .contains("CREATE TABLE"));
+    assert!(
+        detail_json["ddl"]
+            .as_str()
+            .expect("ddl")
+            .contains("CREATE TABLE")
+    );
 
     let explain = serde_json::json!({"sql": "SELECT name FROM users WHERE id = $1", "params": [1]});
     let explain_resp = http_request(
@@ -394,10 +395,12 @@ fn serve_no_auth_localhost_table_detail_and_explain_work() {
     assert_eq!(explain_resp.0, 200);
     let explain_json: serde_json::Value = serde_json::from_str(&explain_resp.1).expect("json");
     assert_eq!(explain_json["ok"], true);
-    assert!(!explain_json["results"][0]["rows"]
-        .as_array()
-        .expect("rows")
-        .is_empty());
+    assert!(
+        !explain_json["results"][0]["rows"]
+            .as_array()
+            .expect("rows")
+            .is_empty()
+    );
 }
 
 #[test]

@@ -151,27 +151,26 @@ impl Db {
 
         if !self.inner.config.extension_unsigned_development_mode
             && self.inner.config.extension_trust_anchors.is_empty()
-        {
-            if let Some(runtime) = self.try_resident_read_for_prepared_table_statement(
+            && let Some(runtime) = self.try_resident_read_for_prepared_table_statement(
                 prepared,
                 plan.table_name.as_str(),
-            )? {
-                let result = runtime.execute_resolved_simple_row_id_projection_at_snapshot(
-                    ResolvedSimpleRowIdProjectionRequest {
-                        table_name: plan.table_name.as_str(),
-                        projection_indexes: &plan.projection_indexes,
-                        column_names: Arc::clone(&plan.column_names),
-                        lookup_row_id: *lookup_row_id,
-                        pager: &self.inner.pager,
-                        wal: &self.inner.wal,
-                        snapshot_lsn: 0,
-                        use_persistent_pk_index: self.inner.config.persistent_pk_index,
-                    },
-                )?;
-                drop(runtime);
-                if let Some(result) = result {
-                    return Ok(Some(result));
-                }
+            )?
+        {
+            let result = runtime.execute_resolved_simple_row_id_projection_at_snapshot(
+                ResolvedSimpleRowIdProjectionRequest {
+                    table_name: plan.table_name.as_str(),
+                    projection_indexes: &plan.projection_indexes,
+                    column_names: Arc::clone(&plan.column_names),
+                    lookup_row_id: *lookup_row_id,
+                    pager: &self.inner.pager,
+                    wal: &self.inner.wal,
+                    snapshot_lsn: 0,
+                    use_persistent_pk_index: self.inner.config.persistent_pk_index,
+                },
+            )?;
+            drop(runtime);
+            if let Some(result) = result {
+                return Ok(Some(result));
             }
         }
 
@@ -249,23 +248,21 @@ impl Db {
 
         if !self.inner.config.extension_unsigned_development_mode
             && self.inner.config.extension_trust_anchors.is_empty()
-        {
-            if let Some(runtime) = self.try_resident_read_for_single_process_statement(
+            && let Some(runtime) = self.try_resident_read_for_single_process_statement(
                 prepared.statement.as_ref(),
                 Some(prepared),
-            )? {
-                let result = self.execute_prepared_simple_indexed_projection_in_runtime(
-                    &runtime, plan, params,
-                )?;
-                drop(runtime);
-                if let Some(result) = result {
-                    return self
-                        .finalize_row_source_autocommit_statement(
-                            prepared.statement.as_ref(),
-                            Ok(result),
-                        )
-                        .map(Some);
-                }
+            )?
+        {
+            let result =
+                self.execute_prepared_simple_indexed_projection_in_runtime(&runtime, plan, params)?;
+            drop(runtime);
+            if let Some(result) = result {
+                return self
+                    .finalize_row_source_autocommit_statement(
+                        prepared.statement.as_ref(),
+                        Ok(result),
+                    )
+                    .map(Some);
             }
         }
 
@@ -1392,12 +1389,11 @@ impl Db {
             },
             _ => return None,
         };
-        if let Some(filter_table) = filter_table {
-            if !identifiers_equal(filter_table, name)
-                && !identifiers_equal(filter_table, binding_name)
-            {
-                return None;
-            }
+        if let Some(filter_table) = filter_table
+            && !identifiers_equal(filter_table, name)
+            && !identifiers_equal(filter_table, binding_name)
+        {
+            return None;
         }
         let value_source = crate::exec::dml::compile_prepared_lookup_value_source(
             table,
@@ -1421,12 +1417,11 @@ impl Db {
                     else {
                         return None;
                     };
-                    if let Some(projection_table) = projection_table.as_deref() {
-                        if !identifiers_equal(projection_table, name)
-                            && !identifiers_equal(projection_table, binding_name)
-                        {
-                            return None;
-                        }
+                    if let Some(projection_table) = projection_table.as_deref()
+                        && !identifiers_equal(projection_table, name)
+                        && !identifiers_equal(projection_table, binding_name)
+                    {
+                        return None;
                     }
                     let index = table
                         .columns
@@ -1855,15 +1850,14 @@ impl Db {
                 saw_count = true;
                 continue;
             }
-            if let Some(sum_column) = prepared_scalar_sum_column(expr, name, alias) {
-                if table
+            if let Some(sum_column) = prepared_scalar_sum_column(expr, name, alias)
+                && table
                     .columns
                     .iter()
                     .any(|column| identifiers_equal(&column.name, sum_column))
-                {
-                    saw_sum = true;
-                    continue;
-                }
+            {
+                saw_sum = true;
+                continue;
             }
             return None;
         }

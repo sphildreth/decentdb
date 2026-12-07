@@ -91,10 +91,12 @@ fn range_watch_filters_row_changes_and_conservatively_invalidates_table_events()
 
     db.execute("INSERT INTO users (id, name) VALUES (5, 'outside')")
         .unwrap();
-    assert!(watch
-        .recv_timeout(Duration::from_millis(20))
-        .unwrap()
-        .is_none());
+    assert!(
+        watch
+            .recv_timeout(Duration::from_millis(20))
+            .unwrap()
+            .is_none()
+    );
 
     db.execute("INSERT INTO users (id, name) VALUES (12, 'inside')")
         .unwrap();

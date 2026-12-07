@@ -13,31 +13,32 @@ use crate::config::DbConfig;
 use crate::db::SqlTxnSlot;
 use crate::error::{DbError, Result};
 use crate::exec::{
-    decode_paged_table_manifest_payload, EngineRuntime, PersistedTableState, RuntimeBtreeKeys,
-    RuntimeIndex, TableData, TableRowSource, PAGED_TABLE_RESIDENT_APPEND_ROW_THRESHOLD,
+    EngineRuntime, PAGED_TABLE_RESIDENT_APPEND_ROW_THRESHOLD, PersistedTableState,
+    RuntimeBtreeKeys, RuntimeIndex, TableData, TableRowSource, decode_paged_table_manifest_payload,
 };
-use crate::record::overflow::{read_overflow, OverflowPointer, OverflowTailInfo};
+use crate::record::overflow::{OverflowPointer, OverflowTailInfo, read_overflow};
+use crate::storage::DatabaseHeader;
 use crate::storage::header::DB_HEADER_SIZE;
 use crate::storage::page::{PageId, PageStore};
-use crate::storage::DatabaseHeader;
 
 use crate::exec::dml::{
+    PreparedInsertColumn, PreparedInsertValueSource, PreparedSimpleInsert,
     prepared_unconditional_index_fast_path_count,
-    reset_prepared_unconditional_index_fast_path_count, PreparedInsertColumn,
-    PreparedInsertValueSource, PreparedSimpleInsert,
+    reset_prepared_unconditional_index_fast_path_count,
 };
 use crate::sql::parser::parse_sql_statement;
 use crate::{BulkLoadOptions, Db, QueuedWriteOptions, Value, WalSyncMode};
 
 use super::{
+    PAGED_ROW_SOURCE_HEAP_RELEASE_THRESHOLD, PreparedInsertCache,
+    RESIDENT_COMMIT_HEAP_RELEASE_THRESHOLD, StatementCache, TempSchemaState,
     explicit_schema_batch_fast_path_count, force_next_bootstrap_sync_spawn_failure,
     paged_row_source_heap_release_count, parse_simple_count_star_sql,
     parse_simple_grouped_count_sql, parse_simple_row_id_projection_sql,
     parse_simple_row_id_range_projection_sql, reset_paged_row_source_heap_release_count,
     reset_schema_batch_fixed_cost_counters, schema_batch_fixed_cost_counters,
     should_release_freed_paged_row_source_heap, simple_single_statement_fast_path_sql,
-    split_sql_batch, PreparedInsertCache, StatementCache, TempSchemaState,
-    PAGED_ROW_SOURCE_HEAP_RELEASE_THRESHOLD, RESIDENT_COMMIT_HEAP_RELEASE_THRESHOLD,
+    split_sql_batch,
 };
 
 #[derive(Debug)]
@@ -334,11 +335,12 @@ fn non_pk_unique_int64_runtime_index_falls_back_and_rebuilds_after_checkpoint() 
 
         db.execute("UPDATE items SET code = 20 WHERE id = 2")
             .expect("update secondary key");
-        assert!(db
-            .execute("SELECT id FROM items WHERE code = 2")
-            .expect("lookup removed key")
-            .rows()
-            .is_empty());
+        assert!(
+            db.execute("SELECT id FROM items WHERE code = 2")
+                .expect("lookup removed key")
+                .rows()
+                .is_empty()
+        );
         assert_eq!(
             scalar_i64(
                 &db.execute("SELECT id FROM items WHERE code = 20")
@@ -378,11 +380,12 @@ fn non_pk_unique_int64_runtime_index_falls_back_and_rebuilds_after_checkpoint() 
             expected_id
         );
     }
-    assert!(db
-        .execute("SELECT id FROM items WHERE code = 2")
-        .expect("lookup old updated key after reopen")
-        .rows()
-        .is_empty());
+    assert!(
+        db.execute("SELECT id FROM items WHERE code = 2")
+            .expect("lookup old updated key after reopen")
+            .rows()
+            .is_empty()
+    );
     db.execute("INSERT INTO items VALUES (8, 30, 'duplicate-reopen')")
         .expect_err("rebuilt secondary index should enforce uniqueness");
     assert_eq!(
@@ -991,9 +994,10 @@ fn runtime_table_row_count_uses_known_metadata_without_reading_the_manifest() {
     Arc::make_mut(&mut runtime.catalog)
         .table_stats
         .remove(&table_name);
-    assert!(db
-        .runtime_table_row_count(&runtime, &table_name, None)
-        .is_err());
+    assert!(
+        db.runtime_table_row_count(&runtime, &table_name, None)
+            .is_err()
+    );
 
     {
         let state = Arc::make_mut(&mut runtime.persisted_tables)
@@ -1001,9 +1005,10 @@ fn runtime_table_row_count_uses_known_metadata_without_reading_the_manifest() {
             .expect("persisted state");
         state.pointer = state.pointer.with_table_paged_manifest(false);
     }
-    assert!(db
-        .runtime_table_row_count(&runtime, &table_name, None)
-        .is_err());
+    assert!(
+        db.runtime_table_row_count(&runtime, &table_name, None)
+            .is_err()
+    );
 
     Arc::make_mut(&mut runtime.persisted_tables)
         .get_mut(&table_name)
@@ -1213,22 +1218,30 @@ fn simple_grouped_count_sql_fast_path_parser_accepts_plain_grouped_count() {
     assert_eq!(plan.table_name, "issues");
     assert_eq!(plan.group_column, "status");
 
-    assert!(parse_simple_grouped_count_sql(
-        "SELECT status, COUNT(id) FROM issues GROUP BY status ORDER BY status"
-    )
-    .is_none());
-    assert!(parse_simple_grouped_count_sql(
-        "SELECT status, COUNT(*) FROM issues GROUP BY priority ORDER BY status"
-    )
-    .is_none());
-    assert!(parse_simple_grouped_count_sql(
-        "SELECT status, COUNT(*) FROM issues GROUP BY status ORDER BY status DESC"
-    )
-    .is_none());
-    assert!(parse_simple_grouped_count_sql(
-        "SELECT status, COUNT(*) FROM issues WHERE priority = 1 GROUP BY status ORDER BY status"
-    )
-    .is_none());
+    assert!(
+        parse_simple_grouped_count_sql(
+            "SELECT status, COUNT(id) FROM issues GROUP BY status ORDER BY status"
+        )
+        .is_none()
+    );
+    assert!(
+        parse_simple_grouped_count_sql(
+            "SELECT status, COUNT(*) FROM issues GROUP BY priority ORDER BY status"
+        )
+        .is_none()
+    );
+    assert!(
+        parse_simple_grouped_count_sql(
+            "SELECT status, COUNT(*) FROM issues GROUP BY status ORDER BY status DESC"
+        )
+        .is_none()
+    );
+    assert!(
+        parse_simple_grouped_count_sql(
+            "SELECT status, COUNT(*) FROM issues WHERE priority = 1 GROUP BY status ORDER BY status"
+        )
+        .is_none()
+    );
 }
 
 #[test]
@@ -1272,10 +1285,10 @@ fn simple_row_id_projection_sql_fast_path_parser_extracts_projection() {
     assert_eq!(plan.projection_columns, vec!["id", "name", "country"]);
     assert_eq!(plan.filter_column, "id");
     assert_eq!(plan.param_index, 0);
-    assert!(parse_simple_row_id_projection_sql(
-        "SELECT id, upper(name) FROM artists WHERE id = $1"
-    )
-    .is_none());
+    assert!(
+        parse_simple_row_id_projection_sql("SELECT id, upper(name) FROM artists WHERE id = $1")
+            .is_none()
+    );
 }
 
 #[test]
@@ -1309,18 +1322,24 @@ fn simple_row_id_range_projection_sql_parser_extracts_bounds_and_limit() {
     .expect("reversed range predicates");
     assert_eq!(reversed.lower_bound, plan.lower_bound);
     assert_eq!(reversed.upper_bound, plan.upper_bound);
-    assert!(parse_simple_row_id_range_projection_sql(
-        "SELECT name FROM users WHERE id >= $1 AND id < $2 ORDER BY id DESC LIMIT $3"
-    )
-    .is_none());
-    assert!(parse_simple_row_id_range_projection_sql(
-        "SELECT name FROM users WHERE id >= $1 AND id < $2 ORDER BY name LIMIT $3"
-    )
-    .is_none());
-    assert!(parse_simple_row_id_range_projection_sql(
-        "SELECT upper(name) FROM users WHERE id >= $1 AND id < $2 ORDER BY id LIMIT $3"
-    )
-    .is_none());
+    assert!(
+        parse_simple_row_id_range_projection_sql(
+            "SELECT name FROM users WHERE id >= $1 AND id < $2 ORDER BY id DESC LIMIT $3"
+        )
+        .is_none()
+    );
+    assert!(
+        parse_simple_row_id_range_projection_sql(
+            "SELECT name FROM users WHERE id >= $1 AND id < $2 ORDER BY name LIMIT $3"
+        )
+        .is_none()
+    );
+    assert!(
+        parse_simple_row_id_range_projection_sql(
+            "SELECT upper(name) FROM users WHERE id >= $1 AND id < $2 ORDER BY id LIMIT $3"
+        )
+        .is_none()
+    );
 }
 
 #[test]
@@ -1563,9 +1582,10 @@ fn enum_columns_store_label_ids_and_dump_labels() -> Result<()> {
             label_id: 1
         }
     );
-    assert!(db
-        .execute("INSERT INTO tickets VALUES (3, 'missing')")
-        .is_err());
+    assert!(
+        db.execute("INSERT INTO tickets VALUES (3, 'missing')")
+            .is_err()
+    );
 
     let ddl = db.table_ddl("tickets")?;
     assert!(ddl.contains("ENUM('open', 'closed', 'blocked')"));
@@ -1577,9 +1597,11 @@ fn enum_columns_store_label_ids_and_dump_labels() -> Result<()> {
     let reopened = Db::open(&path, DbConfig::default())?;
     reopened.execute("INSERT INTO tickets VALUES (3, 'blocked')")?;
     reopened.execute("UPDATE tickets SET state = 'closed' WHERE id = 3")?;
-    assert!(reopened
-        .execute("INSERT INTO tickets VALUES (4, 'missing')")
-        .is_err());
+    assert!(
+        reopened
+            .execute("INSERT INTO tickets VALUES (4, 'missing')")
+            .is_err()
+    );
     let reopened_result = reopened.execute("SELECT state FROM tickets ORDER BY id")?;
     assert_eq!(
         reopened_result.rows()[0].values()[0],
@@ -1682,10 +1704,12 @@ fn spatial_geography_points_and_indexed_radius_query() {
                  WHERE ST_DWithin(geog, ST_GeogPoint(-97.7431, 30.2672), 5000)",
         )
         .expect("explain spatial filter");
-    assert!(explain
-        .explain_lines()
-        .iter()
-        .any(|line| line.contains("SpatialFilter")));
+    assert!(
+        explain
+            .explain_lines()
+            .iter()
+            .any(|line| line.contains("SpatialFilter"))
+    );
 
     let knn = db
         .execute(
@@ -1694,10 +1718,11 @@ fn spatial_geography_points_and_indexed_radius_query() {
                  LIMIT 1",
         )
         .expect("explain spatial knn");
-    assert!(knn
-        .explain_lines()
-        .iter()
-        .any(|line| line.contains("SpatialKnn")));
+    assert!(
+        knn.explain_lines()
+            .iter()
+            .any(|line| line.contains("SpatialKnn"))
+    );
 }
 
 #[test]
@@ -1795,10 +1820,12 @@ fn spatial_geometry_point_in_polygon_join_uses_spatial_index() {
                    ON ST_Contains(z.boundary, h.location)",
         )
         .expect("explain spatial join");
-    assert!(explain
-        .explain_lines()
-        .iter()
-        .any(|line| line.contains("SpatialJoin")));
+    assert!(
+        explain
+            .explain_lines()
+            .iter()
+            .any(|line| line.contains("SpatialJoin"))
+    );
 }
 
 #[test]
@@ -1833,9 +1860,11 @@ fn spatial_schema_values_and_indexes_persist_after_reopen() {
     assert_eq!(result.rows()[0].values()[1], Value::Bool(true));
 
     let indexes = db.list_indexes().expect("list indexes");
-    assert!(indexes
-        .iter()
-        .any(|index| index.name == "idx_places_geog" && index.kind == "spatial"));
+    assert!(
+        indexes
+            .iter()
+            .any(|index| index.name == "idx_places_geog" && index.kind == "spatial")
+    );
 }
 
 #[test]
@@ -1905,16 +1934,20 @@ fn pragma_assignments_are_limited() {
     let cache_size_error = db
         .execute("PRAGMA cache_size = 8")
         .expect_err("cache_size assignment should fail");
-    assert!(cache_size_error
-        .to_string()
-        .contains("cannot be changed on an open connection"));
+    assert!(
+        cache_size_error
+            .to_string()
+            .contains("cannot be changed on an open connection")
+    );
 
     let integrity_assignment_error = db
         .execute("PRAGMA integrity_check = 1")
         .expect_err("integrity_check assignment should fail");
-    assert!(integrity_assignment_error
-        .to_string()
-        .contains("does not support assignment"));
+    assert!(
+        integrity_assignment_error
+            .to_string()
+            .contains("does not support assignment")
+    );
 }
 
 #[test]
@@ -2022,9 +2055,11 @@ fn pragma_pragma_assignment_compatibility_is_narrow() {
     let foreign_keys_off = normal_db
         .execute("PRAGMA foreign_keys = OFF")
         .expect_err("disabling foreign_keys should fail");
-    assert!(foreign_keys_off
-        .to_string()
-        .contains("cannot disable foreign key enforcement"));
+    assert!(
+        foreign_keys_off
+            .to_string()
+            .contains("cannot disable foreign key enforcement")
+    );
 
     assert_eq!(
         normal_db
@@ -2037,9 +2072,11 @@ fn pragma_pragma_assignment_compatibility_is_narrow() {
     let journal_mode_reject = normal_db
         .execute("PRAGMA journal_mode = OFF")
         .expect_err("unsupported journal mode should fail");
-    assert!(journal_mode_reject
-        .to_string()
-        .contains("supports only WAL"));
+    assert!(
+        journal_mode_reject
+            .to_string()
+            .contains("supports only WAL")
+    );
 
     assert!(
         normal_db
@@ -2051,9 +2088,11 @@ fn pragma_pragma_assignment_compatibility_is_narrow() {
     let encoding_reject = normal_db
         .execute("PRAGMA encoding = latin1")
         .expect_err("non-UTF8 encoding should fail");
-    assert!(encoding_reject
-        .to_string()
-        .contains("can only be set to UTF-8"));
+    assert!(
+        encoding_reject
+            .to_string()
+            .contains("can only be set to UTF-8")
+    );
 
     assert!(
         normal_db
@@ -2065,9 +2104,11 @@ fn pragma_pragma_assignment_compatibility_is_narrow() {
     let locking_mode_reject = normal_db
         .execute("PRAGMA locking_mode = exclusive")
         .expect_err("unsupported locking mode should fail");
-    assert!(locking_mode_reject
-        .to_string()
-        .contains("supports only NORMAL"));
+    assert!(
+        locking_mode_reject
+            .to_string()
+            .contains("supports only NORMAL")
+    );
 
     assert!(
         normal_db
@@ -2115,9 +2156,11 @@ fn pragma_main_and_temp_qualifiers_are_supported() {
     let unsupported_schema = db
         .execute("PRAGMA foo.table_info(main_table)")
         .expect_err("unsupported pragma schema qualifier");
-    assert!(unsupported_schema
-        .to_string()
-        .contains("unsupported PRAGMA schema qualifier"));
+    assert!(
+        unsupported_schema
+            .to_string()
+            .contains("unsupported PRAGMA schema qualifier")
+    );
 }
 
 #[test]
@@ -2160,10 +2203,12 @@ fn pragma_extended_compatibility_surface_is_implemented() -> Result<()> {
     }));
 
     let index_list = db.execute("PRAGMA index_list(child)")?;
-    assert!(index_list
-        .rows()
-        .iter()
-        .any(|row| row.values()[1] == Value::Text("child_name_idx".to_string())));
+    assert!(
+        index_list
+            .rows()
+            .iter()
+            .any(|row| row.values()[1] == Value::Text("child_name_idx".to_string()))
+    );
 
     let index_xinfo = db.execute("PRAGMA index_xinfo(child_name_idx)")?;
     assert!(index_xinfo.rows().iter().any(|row| {
@@ -2191,10 +2236,12 @@ fn pragma_extended_compatibility_surface_is_implemented() -> Result<()> {
             "checkpointed".to_string()
         ]
     );
-    assert!(checkpoint.rows()[0]
-        .values()
-        .iter()
-        .all(|value| matches!(value, Value::Int64(v) if *v >= 0)));
+    assert!(
+        checkpoint.rows()[0]
+            .values()
+            .iter()
+            .all(|value| matches!(value, Value::Int64(v) if *v >= 0))
+    );
 
     assert_eq!(
         db.execute("PRAGMA busy_timeout")?.rows()[0].values(),
@@ -2318,10 +2365,12 @@ fn compatibility_catalog_views_and_pragma_table_functions_work() -> Result<()> {
     );
     let table_list =
         db.execute("SELECT name FROM pragma_table_list() WHERE schema = 'main' ORDER BY name")?;
-    assert!(table_list
-        .rows()
-        .iter()
-        .any(|row| row.values()[0] == Value::Text("users".to_string())));
+    assert!(
+        table_list
+            .rows()
+            .iter()
+            .any(|row| row.values()[0] == Value::Text("users".to_string()))
+    );
     let index_info = db.execute("SELECT name FROM pragma_index_info('users_name_idx')")?;
     assert_eq!(
         index_info.rows()[0].values(),
@@ -2427,16 +2476,18 @@ fn generate_series_supports_required_integer_and_temporal_forms() -> Result<()> 
             .len(),
         0
     );
-    assert!(db
-        .execute("SELECT value FROM generate_series(1, 5, 0)")
-        .expect_err("zero step should fail")
-        .to_string()
-        .contains("step cannot be zero"));
-    assert!(db
-        .execute("SELECT value FROM generate_series(1, 1000002)")
-        .expect_err("large series should fail")
-        .to_string()
-        .contains("1000000"));
+    assert!(
+        db.execute("SELECT value FROM generate_series(1, 5, 0)")
+            .expect_err("zero step should fail")
+            .to_string()
+            .contains("step cannot be zero")
+    );
+    assert!(
+        db.execute("SELECT value FROM generate_series(1, 1000002)")
+            .expect_err("large series should fail")
+            .to_string()
+            .contains("1000000")
+    );
 
     let timestamps = db.execute(
         "SELECT value FROM generate_series(
@@ -2541,9 +2592,11 @@ fn main_and_temp_schema_qualified_names_are_narrowly_supported() -> Result<()> {
         .execute("SELECT * FROM app.shadow")
         .expect_err("registered schema object lookup should fail");
     assert!(schema_error.to_string().contains("schema 'app'"));
-    assert!(schema_error
-        .to_string()
-        .contains("advanced compatibility work"));
+    assert!(
+        schema_error
+            .to_string()
+            .contains("advanced compatibility work")
+    );
     Ok(())
 }
 
@@ -2577,26 +2630,30 @@ fn query_time_collations_and_scalar_compatibility_helpers_work() -> Result<()> {
         db.execute("SELECT 'a ' COLLATE RTRIM = 'a'")?.rows()[0].values(),
         &[Value::Bool(true)]
     );
-    assert!(db
-        .execute("SELECT 'a' COLLATE unicode = 'A'")
-        .expect_err("unsupported collation should fail")
-        .to_string()
-        .contains("unsupported collation"));
-    assert!(db
-        .execute("CREATE INDEX names_nocase_idx ON names(name COLLATE NOCASE)")
-        .expect_err("persistent non-binary index collation should fail")
-        .to_string()
-        .contains("persistent index collations"));
-    assert!(db
-        .execute("SELECT DISTINCT name COLLATE NOCASE FROM names")
-        .expect_err("collated distinct should fail clearly")
-        .to_string()
-        .contains("COLLATE in DISTINCT"));
-    assert!(db
-        .execute("SELECT name COLLATE NOCASE FROM names GROUP BY name COLLATE NOCASE")
-        .expect_err("collated group by should fail clearly")
-        .to_string()
-        .contains("COLLATE in GROUP BY"));
+    assert!(
+        db.execute("SELECT 'a' COLLATE unicode = 'A'")
+            .expect_err("unsupported collation should fail")
+            .to_string()
+            .contains("unsupported collation")
+    );
+    assert!(
+        db.execute("CREATE INDEX names_nocase_idx ON names(name COLLATE NOCASE)")
+            .expect_err("persistent non-binary index collation should fail")
+            .to_string()
+            .contains("persistent index collations")
+    );
+    assert!(
+        db.execute("SELECT DISTINCT name COLLATE NOCASE FROM names")
+            .expect_err("collated distinct should fail clearly")
+            .to_string()
+            .contains("COLLATE in DISTINCT")
+    );
+    assert!(
+        db.execute("SELECT name COLLATE NOCASE FROM names GROUP BY name COLLATE NOCASE")
+            .expect_err("collated group by should fail clearly")
+            .to_string()
+            .contains("COLLATE in GROUP BY")
+    );
 
     let helpers =
         db.execute("SELECT current_database(), current_schema(), database(), schema(), version()")?;
@@ -2619,16 +2676,18 @@ fn query_time_collations_and_scalar_compatibility_helpers_work() -> Result<()> {
     assert!(
         matches!(&helpers.rows()[0].values()[4], Value::Text(version) if version.starts_with("DecentDB "))
     );
-    assert!(db
-        .execute("SELECT sqlite_version()")
-        .expect_err("sqlite_version should not lie")
-        .to_string()
-        .contains("not SQLite"));
-    assert!(db
-        .execute("SELECT pg_backend_pid()")
-        .expect_err("pg_backend_pid should not be faked")
-        .to_string()
-        .contains("embedded"));
+    assert!(
+        db.execute("SELECT sqlite_version()")
+            .expect_err("sqlite_version should not lie")
+            .to_string()
+            .contains("not SQLite")
+    );
+    assert!(
+        db.execute("SELECT pg_backend_pid()")
+            .expect_err("pg_backend_pid should not be faked")
+            .to_string()
+            .contains("embedded")
+    );
     Ok(())
 }
 
@@ -2716,9 +2775,9 @@ fn shared_transaction_prepared_insert_refreshes_generic_cached_plan_once() {
             .get(&Db::prepared_statement_cache_key(&prepared))
             .expect("refreshed runtime insert plan");
         assert!(
-                !cached_runtime_plan.use_generic_index_updates,
-                "transaction runtime should cache a specialized insert plan once row sources are loaded"
-            );
+            !cached_runtime_plan.use_generic_index_updates,
+            "transaction runtime should cache a specialized insert plan once row sources are loaded"
+        );
     }
 
     prepared
@@ -2768,9 +2827,9 @@ fn shared_transaction_prepared_insert_caches_loaded_runtime_plan() {
             .as_ref()
             .expect("prepared insert plan");
         assert!(
-                Arc::ptr_eq(cached_runtime_plan, prepared_plan),
-                "shared transaction should retain the reusable prepared insert plan in the runtime cache"
-            );
+            Arc::ptr_eq(cached_runtime_plan, prepared_plan),
+            "shared transaction should retain the reusable prepared insert plan in the runtime cache"
+        );
     }
 
     prepared
@@ -5015,9 +5074,9 @@ fn single_index_admin_paths_keep_deferred_paged_tables_unloaded() {
         "expected rebuild_index to avoid live materialization, got: {json_after_rebuild}"
     );
     assert!(
-            json_after_rebuild.contains("\"deferred_table_count\":2"),
-            "expected rebuild_index to keep both paged-backed tables deferred, got: {json_after_rebuild}"
-        );
+        json_after_rebuild.contains("\"deferred_table_count\":2"),
+        "expected rebuild_index to keep both paged-backed tables deferred, got: {json_after_rebuild}"
+    );
 
     db.rebuild_indexes().expect("rebuild all indexes");
 
@@ -5029,9 +5088,9 @@ fn single_index_admin_paths_keep_deferred_paged_tables_unloaded() {
         "expected rebuild_indexes to avoid live materialization, got: {json_after_rebuild_all}"
     );
     assert!(
-            json_after_rebuild_all.contains("\"deferred_table_count\":2"),
-            "expected rebuild_indexes to keep both paged-backed tables deferred, got: {json_after_rebuild_all}"
-        );
+        json_after_rebuild_all.contains("\"deferred_table_count\":2"),
+        "expected rebuild_indexes to keep both paged-backed tables deferred, got: {json_after_rebuild_all}"
+    );
 }
 
 #[test]
@@ -5100,9 +5159,9 @@ fn paged_row_storage_wildcard_ordered_projection_keeps_deferred_table_unloaded()
         "expected paged ordered wildcard projection to avoid materialization, got: {json_after}"
     );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected paged-backed table to remain deferred after ordered wildcard projection, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected paged-backed table to remain deferred after ordered wildcard projection, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"rows_in_memory_count\":0"),
         "expected zero resident rows after paged ordered wildcard projection, got: {json_after}"
@@ -5157,17 +5216,17 @@ fn paged_row_storage_filtered_projection_with_offset_keeps_deferred_table_unload
         .inspect_storage_state_json()
         .expect("json after paged ordered filtered projection with offset");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected paged ordered filtered projection with offset to avoid materialization, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected paged ordered filtered projection with offset to avoid materialization, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected paged-backed table to remain deferred after ordered filtered projection with offset, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected paged-backed table to remain deferred after ordered filtered projection with offset, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"rows_in_memory_count\":0"),
-            "expected zero resident rows after paged ordered filtered projection with offset, got: {json_after}"
-        );
+        json_after.contains("\"rows_in_memory_count\":0"),
+        "expected zero resident rows after paged ordered filtered projection with offset, got: {json_after}"
+    );
 }
 
 #[test]
@@ -5681,8 +5740,8 @@ fn paged_row_storage_prepared_insert_after_reopen_preserves_untouched_chunks() {
 }
 
 #[test]
-fn paged_row_storage_prepared_insert_after_reopen_preserves_untouched_chunks_without_persistent_pk_index(
-) {
+fn paged_row_storage_prepared_insert_after_reopen_preserves_untouched_chunks_without_persistent_pk_index()
+ {
     let tempdir = TempDir::new().expect("tempdir");
     let path = tempdir
         .path()
@@ -5948,9 +6007,9 @@ fn paged_row_storage_expression_insert_after_reopen_preserves_untouched_chunks()
             .collect::<Vec<_>>()
     };
     assert_eq!(
-            preserved_untouched, untouched_chunk_pointers,
-            "untouched paged chunks should retain their original pointers after reopen-time expression insert"
-        );
+        preserved_untouched, untouched_chunk_pointers,
+        "untouched paged chunks should retain their original pointers after reopen-time expression insert"
+    );
 
     let inserted = db
         .execute("SELECT n FROM docs WHERE id = 97")
@@ -6060,9 +6119,9 @@ fn paged_row_storage_insert_returning_after_reopen_preserves_untouched_chunks() 
             "expected generic INSERT RETURNING to avoid resident table loads, got: {json_after}"
         );
         assert!(
-                json_after.contains("\"deferred_table_count\":1"),
-                "expected inserted paged table to remain deferred after INSERT RETURNING, got: {json_after}"
-            );
+            json_after.contains("\"deferred_table_count\":1"),
+            "expected inserted paged table to remain deferred after INSERT RETURNING, got: {json_after}"
+        );
 
         untouched_chunk_pointers
     };
@@ -6107,9 +6166,9 @@ fn paged_row_storage_insert_returning_after_reopen_preserves_untouched_chunks() 
             .collect::<Vec<_>>()
     };
     assert_eq!(
-            preserved_untouched, untouched_chunk_pointers,
-            "untouched paged chunks should retain their original pointers after reopen-time INSERT RETURNING"
-        );
+        preserved_untouched, untouched_chunk_pointers,
+        "untouched paged chunks should retain their original pointers after reopen-time INSERT RETURNING"
+    );
 }
 
 #[test]
@@ -6192,13 +6251,13 @@ fn paged_row_storage_insert_on_conflict_do_nothing_after_reopen_preserves_untouc
             .inspect_storage_state_json()
             .expect("json after on conflict insert");
         assert!(
-                json_after.contains("\"loaded_table_count\":0"),
-                "expected INSERT .. ON CONFLICT DO NOTHING to avoid resident table loads, got: {json_after}"
-            );
+            json_after.contains("\"loaded_table_count\":0"),
+            "expected INSERT .. ON CONFLICT DO NOTHING to avoid resident table loads, got: {json_after}"
+        );
         assert!(
-                json_after.contains("\"deferred_table_count\":1"),
-                "expected inserted paged table to remain deferred after ON CONFLICT insert, got: {json_after}"
-            );
+            json_after.contains("\"deferred_table_count\":1"),
+            "expected inserted paged table to remain deferred after ON CONFLICT insert, got: {json_after}"
+        );
 
         untouched_chunk_pointers
     };
@@ -6239,9 +6298,9 @@ fn paged_row_storage_insert_on_conflict_do_nothing_after_reopen_preserves_untouc
             .collect::<Vec<_>>()
     };
     assert_eq!(
-            preserved_untouched, untouched_chunk_pointers,
-            "untouched paged chunks should retain their original pointers after reopen-time INSERT .. ON CONFLICT DO NOTHING"
-        );
+        preserved_untouched, untouched_chunk_pointers,
+        "untouched paged chunks should retain their original pointers after reopen-time INSERT .. ON CONFLICT DO NOTHING"
+    );
 }
 
 #[test]
@@ -6309,9 +6368,9 @@ fn paged_row_storage_insert_on_conflict_do_update_after_reopen_keeps_table_defer
         "expected INSERT .. ON CONFLICT DO UPDATE to avoid resident table loads, got: {json_after}"
     );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected INSERT .. ON CONFLICT DO UPDATE to keep the paged table deferred, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected INSERT .. ON CONFLICT DO UPDATE to keep the paged table deferred, got: {json_after}"
+    );
     assert_eq!(
         scalar_i64(
             &db.execute("SELECT n FROM docs WHERE id = 1")
@@ -6326,8 +6385,8 @@ fn paged_row_storage_insert_on_conflict_do_update_after_reopen_keeps_table_defer
 }
 
 #[test]
-fn paged_row_storage_insert_on_conflict_parent_key_update_with_setnull_fk_after_reopen_keeps_tables_deferred(
-) {
+fn paged_row_storage_insert_on_conflict_parent_key_update_with_setnull_fk_after_reopen_keeps_tables_deferred()
+ {
     let tempdir = TempDir::new().expect("tempdir");
     let path = tempdir
         .path()
@@ -6632,9 +6691,9 @@ fn paged_row_storage_insert_select_returning_after_reopen_keeps_tables_deferred(
             "expected INSERT .. SELECT RETURNING to avoid resident table loads, got: {json_after}"
         );
         assert!(
-                json_after.contains("\"deferred_table_count\":2"),
-                "expected INSERT .. SELECT RETURNING to keep both paged tables deferred, got: {json_after}"
-            );
+            json_after.contains("\"deferred_table_count\":2"),
+            "expected INSERT .. SELECT RETURNING to keep both paged tables deferred, got: {json_after}"
+        );
 
         untouched_chunk_pointers
     };
@@ -6675,9 +6734,9 @@ fn paged_row_storage_insert_select_returning_after_reopen_keeps_tables_deferred(
             .collect::<Vec<_>>()
     };
     assert_eq!(
-            preserved_untouched, untouched_chunk_pointers,
-            "untouched paged docs chunks should retain their original pointers after reopen-time INSERT .. SELECT RETURNING"
-        );
+        preserved_untouched, untouched_chunk_pointers,
+        "untouched paged docs chunks should retain their original pointers after reopen-time INSERT .. SELECT RETURNING"
+    );
 
     let inserted = db
         .execute("SELECT n FROM docs WHERE id = 97")
@@ -7116,10 +7175,10 @@ fn paged_row_storage_shared_sql_transaction_insert_on_conflict_do_update_keeps_p
             panic!("expected shared sql transaction state");
         };
         assert_eq!(
-                state.runtime.tables.len(),
-                1,
-                "expected transaction runtime to load only the target table for INSERT .. ON CONFLICT DO UPDATE"
-            );
+            state.runtime.tables.len(),
+            1,
+            "expected transaction runtime to load only the target table for INSERT .. ON CONFLICT DO UPDATE"
+        );
         assert!(matches!(
             state.runtime.tables.get("docs"),
             Some(TableRowSource::Paged(_))
@@ -7146,8 +7205,8 @@ fn paged_row_storage_shared_sql_transaction_insert_on_conflict_do_update_keeps_p
 }
 
 #[test]
-fn paged_row_storage_shared_sql_transaction_insert_on_conflict_parent_key_update_keeps_paged_runtime_state(
-) {
+fn paged_row_storage_shared_sql_transaction_insert_on_conflict_parent_key_update_keeps_paged_runtime_state()
+ {
     let tempdir = TempDir::new().expect("tempdir");
     let path = tempdir
         .path()
@@ -7238,10 +7297,10 @@ fn paged_row_storage_shared_sql_transaction_insert_on_conflict_parent_key_update
             panic!("expected shared sql transaction state");
         };
         assert_eq!(
-                state.runtime.tables.len(),
-                2,
-                "expected transaction runtime to load target and child tables for parent-key INSERT .. ON CONFLICT DO UPDATE"
-            );
+            state.runtime.tables.len(),
+            2,
+            "expected transaction runtime to load target and child tables for parent-key INSERT .. ON CONFLICT DO UPDATE"
+        );
         assert!(matches!(
             state.runtime.tables.get("parent"),
             Some(TableRowSource::Paged(_))
@@ -7279,8 +7338,8 @@ fn paged_row_storage_shared_sql_transaction_insert_on_conflict_parent_key_update
 }
 
 #[test]
-fn paged_row_storage_shared_sql_transaction_insert_on_conflict_foreign_key_update_keeps_targeted_runtime_state(
-) {
+fn paged_row_storage_shared_sql_transaction_insert_on_conflict_foreign_key_update_keeps_targeted_runtime_state()
+ {
     let tempdir = TempDir::new().expect("tempdir");
     let path = tempdir
         .path()
@@ -7365,10 +7424,10 @@ fn paged_row_storage_shared_sql_transaction_insert_on_conflict_foreign_key_updat
             panic!("expected shared sql transaction state");
         };
         assert_eq!(
-                state.runtime.tables.len(),
-                2,
-                "expected transaction runtime to load target and parent tables for foreign-key INSERT .. ON CONFLICT DO UPDATE"
-            );
+            state.runtime.tables.len(),
+            2,
+            "expected transaction runtime to load target and parent tables for foreign-key INSERT .. ON CONFLICT DO UPDATE"
+        );
         assert!(
             state.runtime.tables.contains_key("child"),
             "expected child table to be loaded for foreign-key upsert"
@@ -7485,10 +7544,10 @@ fn paged_row_storage_shared_sql_transaction_insert_select_returning_keeps_paged_
             panic!("expected shared sql transaction state");
         };
         assert_eq!(
-                state.runtime.tables.len(),
-                2,
-                "expected transaction runtime to load only target and source tables for INSERT .. SELECT RETURNING"
-            );
+            state.runtime.tables.len(),
+            2,
+            "expected transaction runtime to load only target and source tables for INSERT .. SELECT RETURNING"
+        );
         assert!(matches!(
             state.runtime.tables.get("docs"),
             Some(TableRowSource::Paged(_))
@@ -8046,10 +8105,10 @@ fn paged_row_storage_shared_sql_transaction_from_subquery_keeps_runtime_deferred
             "expected FROM-subquery fast path to avoid loading transaction tables"
         );
         assert_eq!(
-                state.runtime.deferred_tables.len(),
-                2,
-                "expected FROM-subquery fast path to keep both tables deferred in the transaction runtime"
-            );
+            state.runtime.deferred_tables.len(),
+            2,
+            "expected FROM-subquery fast path to keep both tables deferred in the transaction runtime"
+        );
     }
     db.commit_transaction().expect("commit shared txn");
 }
@@ -8722,10 +8781,10 @@ fn paged_row_storage_shared_sql_transaction_indexed_join_keeps_runtime_deferred(
             "expected indexed join fast path to avoid loading transaction tables"
         );
         assert_eq!(
-                state.runtime.deferred_tables.len(),
-                2,
-                "expected indexed join fast path to keep both tables deferred in the transaction runtime"
-            );
+            state.runtime.deferred_tables.len(),
+            2,
+            "expected indexed join fast path to keep both tables deferred in the transaction runtime"
+        );
     }
 
     db.commit_transaction()
@@ -8832,10 +8891,10 @@ fn paged_row_storage_shared_sql_transaction_indexed_left_join_keeps_runtime_defe
             "expected indexed left join fast path to avoid loading transaction tables"
         );
         assert_eq!(
-                state.runtime.deferred_tables.len(),
-                2,
-                "expected indexed left join fast path to keep both tables deferred in the transaction runtime"
-            );
+            state.runtime.deferred_tables.len(),
+            2,
+            "expected indexed left join fast path to keep both tables deferred in the transaction runtime"
+        );
     }
 
     db.commit_transaction()
@@ -9197,9 +9256,9 @@ fn paged_row_storage_indexed_join_projection_keeps_deferred_tables_unloaded() {
 
     let json_after = db.inspect_storage_state_json().expect("json after join");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected indexed join projection to avoid resident table materialization, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected indexed join projection to avoid resident table materialization, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"deferred_table_count\":2"),
         "expected indexed join projection to leave both paged tables deferred, got: {json_after}"
@@ -9307,9 +9366,9 @@ fn paged_row_storage_view_filter_indexed_join_chain_keeps_deferred_tables_unload
         .inspect_storage_state_json()
         .expect("json after view query");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected deferred view filtered join to avoid resident table materialization, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected deferred view filtered join to avoid resident table materialization, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"deferred_table_count\":3"),
         "expected deferred view filtered join to leave base tables deferred, got: {json_after}"
@@ -9507,13 +9566,13 @@ fn paged_row_storage_indexed_join_order_limit_offset_keeps_deferred_tables_unloa
 
     let json_after = db.inspect_storage_state_json().expect("json after join");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected indexed join ordering path to avoid resident table materialization, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected indexed join ordering path to avoid resident table materialization, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"deferred_table_count\":2"),
-            "expected indexed join ordering path to leave both paged tables deferred, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":2"),
+        "expected indexed join ordering path to leave both paged tables deferred, got: {json_after}"
+    );
 }
 
 #[test]
@@ -9584,13 +9643,13 @@ fn paged_row_storage_indexed_join_multi_order_by_keeps_deferred_tables_unloaded(
 
     let json_after = db.inspect_storage_state_json().expect("json after join");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected indexed join multi-order path to avoid resident table materialization, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected indexed join multi-order path to avoid resident table materialization, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"deferred_table_count\":2"),
-            "expected indexed join multi-order path to leave both paged tables deferred, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":2"),
+        "expected indexed join multi-order path to leave both paged tables deferred, got: {json_after}"
+    );
 }
 
 #[test]
@@ -9645,13 +9704,13 @@ fn paged_row_storage_indexed_join_distinct_keeps_deferred_tables_unloaded() {
 
     let json_after = db.inspect_storage_state_json().expect("json after join");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected indexed join distinct path to avoid resident table materialization, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected indexed join distinct path to avoid resident table materialization, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"deferred_table_count\":2"),
-            "expected indexed join distinct path to leave both paged tables deferred, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":2"),
+        "expected indexed join distinct path to leave both paged tables deferred, got: {json_after}"
+    );
 }
 
 #[test]
@@ -9698,9 +9757,9 @@ fn paged_row_storage_indexed_join_using_keeps_deferred_tables_unloaded() {
 
     let json_after = db.inspect_storage_state_json().expect("json after join");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected indexed join using path to avoid resident table materialization, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected indexed join using path to avoid resident table materialization, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"deferred_table_count\":2"),
         "expected indexed join using path to leave both paged tables deferred, got: {json_after}"
@@ -9755,13 +9814,13 @@ fn paged_row_storage_indexed_join_using_wildcard_keeps_deferred_tables_unloaded(
 
     let json_after = db.inspect_storage_state_json().expect("json after join");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected indexed join using wildcard to avoid resident table materialization, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected indexed join using wildcard to avoid resident table materialization, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"deferred_table_count\":2"),
-            "expected indexed join using wildcard to leave both paged tables deferred, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":2"),
+        "expected indexed join using wildcard to leave both paged tables deferred, got: {json_after}"
+    );
 }
 
 #[test]
@@ -9818,13 +9877,13 @@ fn paged_row_storage_indexed_join_multi_column_using_wildcard_keeps_deferred_tab
 
     let json_after = db.inspect_storage_state_json().expect("json after join");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected indexed join multi-column using wildcard to avoid resident table materialization, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected indexed join multi-column using wildcard to avoid resident table materialization, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"deferred_table_count\":2"),
-            "expected indexed join multi-column using wildcard to leave both paged tables deferred, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":2"),
+        "expected indexed join multi-column using wildcard to leave both paged tables deferred, got: {json_after}"
+    );
 }
 
 #[test]
@@ -9969,13 +10028,13 @@ fn paged_row_storage_indexed_join_without_filter_keeps_deferred_tables_unloaded(
 
     let json_after = db.inspect_storage_state_json().expect("json after join");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected indexed join without filter path to avoid resident table materialization, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected indexed join without filter path to avoid resident table materialization, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"deferred_table_count\":2"),
-            "expected indexed join without filter path to leave both paged tables deferred, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":2"),
+        "expected indexed join without filter path to leave both paged tables deferred, got: {json_after}"
+    );
 }
 
 #[test]
@@ -10069,13 +10128,13 @@ fn paged_row_storage_composite_indexed_join_without_filter_keeps_deferred_tables
 
     let json_after = db.inspect_storage_state_json().expect("json after join");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected composite indexed join without filter path to avoid resident table materialization, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected composite indexed join without filter path to avoid resident table materialization, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"deferred_table_count\":2"),
-            "expected composite indexed join without filter path to leave both paged tables deferred, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":2"),
+        "expected composite indexed join without filter path to leave both paged tables deferred, got: {json_after}"
+    );
 }
 
 #[test]
@@ -10152,13 +10211,13 @@ fn paged_row_storage_composite_indexed_join_with_filter_keeps_deferred_tables_un
 
     let json_after = db.inspect_storage_state_json().expect("json after join");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected composite indexed join with filter path to avoid resident table materialization, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected composite indexed join with filter path to avoid resident table materialization, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"deferred_table_count\":2"),
-            "expected composite indexed join with filter path to leave both paged tables deferred, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":2"),
+        "expected composite indexed join with filter path to leave both paged tables deferred, got: {json_after}"
+    );
 }
 
 #[test]
@@ -10233,13 +10292,13 @@ fn paged_row_storage_composite_hashed_join_with_filter_keeps_deferred_tables_unl
 
     let json_after = db.inspect_storage_state_json().expect("json after join");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected composite hashed join with filter path to avoid resident table materialization, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected composite hashed join with filter path to avoid resident table materialization, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"deferred_table_count\":2"),
-            "expected composite hashed join with filter path to leave both paged tables deferred, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":2"),
+        "expected composite hashed join with filter path to leave both paged tables deferred, got: {json_after}"
+    );
 }
 
 #[test]
@@ -10307,13 +10366,13 @@ fn paged_row_storage_indexed_left_join_without_filter_keeps_deferred_tables_unlo
 
     let json_after = db.inspect_storage_state_json().expect("json after join");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected indexed left join without filter path to avoid resident table materialization, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected indexed left join without filter path to avoid resident table materialization, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"deferred_table_count\":2"),
-            "expected indexed left join without filter path to leave both paged tables deferred, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":2"),
+        "expected indexed left join without filter path to leave both paged tables deferred, got: {json_after}"
+    );
 }
 
 #[test]
@@ -10398,13 +10457,13 @@ fn paged_row_storage_indexed_join_expression_projection_keeps_deferred_tables_un
 
     let json_after = db.inspect_storage_state_json().expect("json after join");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected indexed join expression projection to avoid resident table materialization, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected indexed join expression projection to avoid resident table materialization, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"deferred_table_count\":2"),
-            "expected indexed join expression projection to leave both paged tables deferred, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":2"),
+        "expected indexed join expression projection to leave both paged tables deferred, got: {json_after}"
+    );
 }
 
 #[test]
@@ -10569,13 +10628,13 @@ fn paged_row_storage_indexed_join_qualified_wildcard_keeps_deferred_tables_unloa
 
     let json_after = db.inspect_storage_state_json().expect("json after join");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected indexed join qualified wildcard to avoid resident table materialization, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected indexed join qualified wildcard to avoid resident table materialization, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"deferred_table_count\":2"),
-            "expected indexed join qualified wildcard to leave both paged tables deferred, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":2"),
+        "expected indexed join qualified wildcard to leave both paged tables deferred, got: {json_after}"
+    );
 }
 
 #[test]
@@ -10658,13 +10717,13 @@ fn paged_row_storage_indexed_left_join_projection_keeps_deferred_tables_unloaded
 
     let json_after = db.inspect_storage_state_json().expect("json after join");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected indexed left join projection to avoid resident table materialization, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected indexed left join projection to avoid resident table materialization, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"deferred_table_count\":2"),
-            "expected indexed left join projection to leave both paged tables deferred, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":2"),
+        "expected indexed left join projection to leave both paged tables deferred, got: {json_after}"
+    );
 }
 
 #[test]
@@ -10739,13 +10798,13 @@ fn paged_row_storage_indexed_left_join_expression_projection_keeps_deferred_tabl
 
     let json_after = db.inspect_storage_state_json().expect("json after join");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected indexed left join expression projection to avoid resident table materialization, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected indexed left join expression projection to avoid resident table materialization, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"deferred_table_count\":2"),
-            "expected indexed left join expression projection to leave both paged tables deferred, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":2"),
+        "expected indexed left join expression projection to leave both paged tables deferred, got: {json_after}"
+    );
 }
 
 #[test]
@@ -10839,13 +10898,13 @@ fn paged_row_storage_indexed_right_join_projection_keeps_deferred_tables_unloade
 
     let json_after = db.inspect_storage_state_json().expect("json after join");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected indexed right join projection to avoid resident table materialization, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected indexed right join projection to avoid resident table materialization, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"deferred_table_count\":2"),
-            "expected indexed right join projection to leave both paged tables deferred, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":2"),
+        "expected indexed right join projection to leave both paged tables deferred, got: {json_after}"
+    );
 }
 
 #[test]
@@ -10936,9 +10995,9 @@ fn paged_row_storage_generic_join_keeps_deferred_tables_unloaded() {
 
     let json_after = db.inspect_storage_state_json().expect("json after join");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected generic join execution to avoid resident table materialization, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected generic join execution to avoid resident table materialization, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"deferred_table_count\":2"),
         "expected generic join execution to leave both paged tables deferred, got: {json_after}"
@@ -11041,13 +11100,13 @@ fn paged_row_storage_indexed_join_expression_filter_keeps_deferred_tables_unload
 
     let json_after = db.inspect_storage_state_json().expect("json after join");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected indexed join expression filter to avoid resident table materialization, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected indexed join expression filter to avoid resident table materialization, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"deferred_table_count\":2"),
-            "expected indexed join expression filter to leave both paged tables deferred, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":2"),
+        "expected indexed join expression filter to leave both paged tables deferred, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"rows_in_memory_count\":0"),
         "expected zero resident rows after indexed join expression filter, got: {json_after}"
@@ -11247,13 +11306,13 @@ fn paged_row_storage_generic_right_join_keeps_deferred_tables_unloaded() {
 
     let json_after = db.inspect_storage_state_json().expect("json after join");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected generic right join execution to avoid resident table materialization, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected generic right join execution to avoid resident table materialization, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"deferred_table_count\":2"),
-            "expected generic right join execution to leave both paged tables deferred, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":2"),
+        "expected generic right join execution to leave both paged tables deferred, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"rows_in_memory_count\":0"),
         "expected zero resident rows after generic right join execution, got: {json_after}"
@@ -11367,13 +11426,13 @@ fn paged_row_storage_indexed_full_join_keeps_deferred_tables_unloaded() {
 
     let json_after = db.inspect_storage_state_json().expect("json after join");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected indexed full join projection to avoid resident table materialization, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected indexed full join projection to avoid resident table materialization, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"deferred_table_count\":2"),
-            "expected indexed full join projection to leave both paged tables deferred, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":2"),
+        "expected indexed full join projection to leave both paged tables deferred, got: {json_after}"
+    );
 }
 
 #[test]
@@ -12005,8 +12064,8 @@ fn paged_row_storage_generic_foreign_key_update_after_reopen_keeps_tables_deferr
 }
 
 #[test]
-fn paged_row_storage_shared_sql_transaction_generic_foreign_key_update_keeps_targeted_runtime_state(
-) {
+fn paged_row_storage_shared_sql_transaction_generic_foreign_key_update_keeps_targeted_runtime_state()
+ {
     let tempdir = TempDir::new().expect("tempdir");
     let path = tempdir
         .path()
@@ -12084,10 +12143,10 @@ fn paged_row_storage_shared_sql_transaction_generic_foreign_key_update_keeps_tar
             panic!("expected shared sql transaction state");
         };
         assert_eq!(
-                state.runtime.tables.len(),
-                2,
-                "expected transaction runtime to load child and parent tables for generic foreign-key update validation"
-            );
+            state.runtime.tables.len(),
+            2,
+            "expected transaction runtime to load child and parent tables for generic foreign-key update validation"
+        );
         assert!(
             state.runtime.tables.contains_key("child"),
             "expected child table to be loaded for generic foreign-key update"
@@ -12237,9 +12296,9 @@ fn paged_row_storage_generic_parent_key_update_with_setnull_fk_keeps_tables_defe
 
     let json_after = db.inspect_storage_state_json().expect("json after update");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected generic parent-key update with setnull fk to re-defer loaded tables, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected generic parent-key update with setnull fk to re-defer loaded tables, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"deferred_table_count\":2"),
         "expected both parent and child tables to remain deferred, got: {json_after}"
@@ -12478,9 +12537,9 @@ fn paged_row_storage_composite_foreign_key_insert_keeps_tables_deferred() {
 
     let json_after = db.inspect_storage_state_json().expect("json after insert");
     assert!(
-            !json_after.contains("\"loaded_table_count\":2"),
-            "expected composite foreign-key insert to avoid loading both parent and child resident at once, got: {json_after}"
-        );
+        !json_after.contains("\"loaded_table_count\":2"),
+        "expected composite foreign-key insert to avoid loading both parent and child resident at once, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"deferred_table_count\":1")
             || json_after.contains("\"deferred_table_count\":2"),
@@ -12774,13 +12833,13 @@ fn paged_row_storage_generic_delete_with_restrict_fk_violation_redefers_tables()
         .inspect_storage_state_json()
         .expect("json after failed delete");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected failed generic delete with restrict fk to re-defer loaded tables, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected failed generic delete with restrict fk to re-defer loaded tables, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"deferred_table_count\":2"),
-            "expected both parent and child tables to remain deferred after failed delete, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":2"),
+        "expected both parent and child tables to remain deferred after failed delete, got: {json_after}"
+    );
     assert_eq!(
         scalar_i64(
             &db.execute("SELECT COUNT(*) FROM parent")
@@ -12864,9 +12923,9 @@ fn generic_direct_update_after_reopen_only_loads_referenced_deferred_table() {
         "expected generic expression update to avoid resident table loads, got: {json_after}"
     );
     assert!(
-            json_after.contains("\"deferred_table_count\":2"),
-            "expected both paged tables to remain deferred after generic expression update, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":2"),
+        "expected both paged tables to remain deferred after generic expression update, got: {json_after}"
+    );
     assert_eq!(
         scalar_i64(
             &db.execute("SELECT n FROM docs WHERE id = 6")
@@ -12943,13 +13002,13 @@ fn generic_prepared_update_after_reopen_only_loads_referenced_deferred_table() {
 
     let json_after = db.inspect_storage_state_json().expect("json after update");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected prepared generic expression update to avoid resident table loads, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected prepared generic expression update to avoid resident table loads, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"deferred_table_count\":2"),
-            "expected both paged tables to remain deferred after prepared expression update, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":2"),
+        "expected both paged tables to remain deferred after prepared expression update, got: {json_after}"
+    );
     assert_eq!(
         scalar_i64(
             &db.execute("SELECT n FROM docs WHERE id = 6")
@@ -13360,8 +13419,8 @@ fn resident_scalar_filtered_aggregate_cache_invalidates_after_write() {
 }
 
 #[test]
-fn paged_row_storage_grouped_numeric_aggregate_with_order_limit_offset_keeps_deferred_table_unloaded(
-) {
+fn paged_row_storage_grouped_numeric_aggregate_with_order_limit_offset_keeps_deferred_table_unloaded()
+ {
     let tempdir = TempDir::new().expect("tempdir");
     let path = tempdir
         .path()
@@ -13419,9 +13478,9 @@ fn paged_row_storage_grouped_numeric_aggregate_with_order_limit_offset_keeps_def
         "expected ordered paged grouped aggregate to avoid materialization, got: {json_after}"
     );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected paged-backed table to remain deferred after ordered grouped aggregate, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected paged-backed table to remain deferred after ordered grouped aggregate, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"rows_in_memory_count\":0"),
         "expected zero resident rows after ordered paged grouped aggregate, got: {json_after}"
@@ -13487,9 +13546,9 @@ fn paged_row_storage_grouped_numeric_aggregate_having_keeps_deferred_table_unloa
         "expected paged grouped aggregate with having to avoid materialization, got: {json_after}"
     );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected paged-backed table to remain deferred after grouped aggregate with having, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected paged-backed table to remain deferred after grouped aggregate with having, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"rows_in_memory_count\":0"),
         "expected zero resident rows after paged grouped aggregate with having, got: {json_after}"
@@ -13555,9 +13614,9 @@ fn paged_row_storage_grouped_avg_keeps_deferred_table_unloaded() {
         "expected paged grouped avg aggregate to avoid materialization, got: {json_after}"
     );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected paged-backed table to remain deferred after grouped avg aggregate, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected paged-backed table to remain deferred after grouped avg aggregate, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"rows_in_memory_count\":0"),
         "expected zero resident rows after paged grouped avg aggregate, got: {json_after}"
@@ -13628,9 +13687,9 @@ fn paged_row_storage_grouped_expression_bucket_keeps_deferred_table_unloaded() {
         "expected paged grouped expression aggregate to avoid materialization, got: {json_after}"
     );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected paged-backed table to remain deferred after grouped expression aggregate, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected paged-backed table to remain deferred after grouped expression aggregate, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"rows_in_memory_count\":0"),
         "expected zero resident rows after paged grouped expression aggregate, got: {json_after}"
@@ -13697,9 +13756,9 @@ fn paged_row_storage_grouped_wrapped_sum_keeps_deferred_table_unloaded() {
         "expected paged grouped wrapped sum to avoid materialization, got: {json_after}"
     );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected paged-backed table to remain deferred after grouped wrapped sum, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected paged-backed table to remain deferred after grouped wrapped sum, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"rows_in_memory_count\":0"),
         "expected zero resident rows after paged grouped wrapped sum, got: {json_after}"
@@ -13771,9 +13830,9 @@ fn paged_row_storage_grouped_wrapped_max_expr_keeps_deferred_table_unloaded() {
         "expected paged grouped wrapped max expr to avoid materialization, got: {json_after}"
     );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected paged-backed table to remain deferred after grouped wrapped max expr, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected paged-backed table to remain deferred after grouped wrapped max expr, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"rows_in_memory_count\":0"),
         "expected zero resident rows after paged grouped wrapped max expr, got: {json_after}"
@@ -13853,13 +13912,13 @@ fn paged_row_storage_multi_column_grouped_count_keeps_deferred_table_unloaded() 
         .inspect_storage_state_json()
         .expect("json after multi-column grouped count");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected multi-column paged grouped count to avoid resident materialization, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected multi-column paged grouped count to avoid resident materialization, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected paged-backed table to remain deferred after multi-column grouped count, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected paged-backed table to remain deferred after multi-column grouped count, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"rows_in_memory_count\":0"),
         "expected zero resident rows after multi-column grouped count, got: {json_after}"
@@ -13974,9 +14033,9 @@ fn paged_row_storage_multi_column_grouped_numeric_aggregate_keeps_deferred_table
         "expected multi-column paged grouped aggregate to avoid materialization, got: {json_after}"
     );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected paged-backed table to remain deferred after multi-column grouped aggregate, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected paged-backed table to remain deferred after multi-column grouped aggregate, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"rows_in_memory_count\":0"),
         "expected zero resident rows after multi-column paged grouped aggregate, got: {json_after}"
@@ -14031,13 +14090,13 @@ fn paged_row_storage_expression_projection_keeps_deferred_table_unloaded() {
         .inspect_storage_state_json()
         .expect("json after arithmetic projection");
     assert!(
-            json_after_arithmetic.contains("\"loaded_table_count\":0"),
-            "expected paged arithmetic projection to avoid materialization, got: {json_after_arithmetic}"
-        );
+        json_after_arithmetic.contains("\"loaded_table_count\":0"),
+        "expected paged arithmetic projection to avoid materialization, got: {json_after_arithmetic}"
+    );
     assert!(
-            json_after_arithmetic.contains("\"deferred_table_count\":1"),
-            "expected paged-backed table to remain deferred after arithmetic projection, got: {json_after_arithmetic}"
-        );
+        json_after_arithmetic.contains("\"deferred_table_count\":1"),
+        "expected paged-backed table to remain deferred after arithmetic projection, got: {json_after_arithmetic}"
+    );
     assert!(
         json_after_arithmetic.contains("\"rows_in_memory_count\":0"),
         "expected zero resident rows after arithmetic projection, got: {json_after_arithmetic}"
@@ -14063,9 +14122,9 @@ fn paged_row_storage_expression_projection_keeps_deferred_table_unloaded() {
         "expected paged function projection to avoid materialization, got: {json_after_function}"
     );
     assert!(
-            json_after_function.contains("\"deferred_table_count\":1"),
-            "expected paged-backed table to remain deferred after function projection, got: {json_after_function}"
-        );
+        json_after_function.contains("\"deferred_table_count\":1"),
+        "expected paged-backed table to remain deferred after function projection, got: {json_after_function}"
+    );
     assert!(
         json_after_function.contains("\"rows_in_memory_count\":0"),
         "expected zero resident rows after function projection, got: {json_after_function}"
@@ -14137,9 +14196,9 @@ fn paged_row_storage_projection_multi_order_keeps_deferred_table_unloaded() {
         "expected paged projection multi-order to avoid materialization, got: {json_after}"
     );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected paged-backed table to remain deferred after projection multi-order, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected paged-backed table to remain deferred after projection multi-order, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"rows_in_memory_count\":0"),
         "expected zero resident rows after projection multi-order, got: {json_after}"
@@ -14213,9 +14272,9 @@ fn paged_row_storage_virtual_generated_projection_keeps_deferred_table_unloaded(
         "expected virtual generated projection to avoid materialization, got: {json_after}"
     );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected paged-backed table to remain deferred after generated projection, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected paged-backed table to remain deferred after generated projection, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"rows_in_memory_count\":0"),
         "expected zero resident rows after generated projection, got: {json_after}"
@@ -14273,9 +14332,9 @@ fn paged_row_storage_filtered_expression_projection_keeps_deferred_table_unloade
         "expected paged filtered expression projection to avoid materialization, got: {json_after}"
     );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected paged-backed table to remain deferred after filtered expression projection, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected paged-backed table to remain deferred after filtered expression projection, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"rows_in_memory_count\":0"),
         "expected zero resident rows after filtered expression projection, got: {json_after}"
@@ -14333,9 +14392,9 @@ fn paged_row_storage_distinct_expression_projection_keeps_deferred_table_unloade
         "expected paged distinct expression projection to avoid materialization, got: {json_after}"
     );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected paged-backed table to remain deferred after distinct expression projection, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected paged-backed table to remain deferred after distinct expression projection, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"rows_in_memory_count\":0"),
         "expected zero resident rows after paged distinct expression projection, got: {json_after}"
@@ -14392,9 +14451,9 @@ fn paged_row_storage_distinct_projection_keeps_deferred_table_unloaded() {
         "expected paged distinct projection to avoid materialization, got: {json_after}"
     );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected paged-backed table to remain deferred after distinct projection, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected paged-backed table to remain deferred after distinct projection, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"rows_in_memory_count\":0"),
         "expected zero resident rows after paged distinct projection, got: {json_after}"
@@ -14453,9 +14512,9 @@ fn paged_row_storage_ordered_distinct_projection_keeps_deferred_table_unloaded()
         "expected ordered paged distinct projection to avoid materialization, got: {json_after}"
     );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected paged-backed table to remain deferred after ordered distinct projection, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected paged-backed table to remain deferred after ordered distinct projection, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"rows_in_memory_count\":0"),
         "expected zero resident rows after ordered paged distinct projection, got: {json_after}"
@@ -14799,15 +14858,19 @@ fn schema_snapshot_projects_rich_schema_metadata() {
     assert!(!child.temporary);
     assert_eq!(child.row_count, 1);
     assert!(child.ddl.contains("CREATE TABLE \"child\""));
-    assert!(child
-        .checks
-        .iter()
-        .any(|check| check.name.as_deref() == Some("child_parent_positive")));
+    assert!(
+        child
+            .checks
+            .iter()
+            .any(|check| check.name.as_deref() == Some("child_parent_positive"))
+    );
     assert!(child.checks.iter().any(|check| check.name.is_none()));
-    assert!(child
-        .foreign_keys
-        .iter()
-        .any(|fk| fk.on_delete == "CASCADE" && fk.on_update == "SET NULL"));
+    assert!(
+        child
+            .foreign_keys
+            .iter()
+            .any(|fk| fk.on_delete == "CASCADE" && fk.on_update == "SET NULL")
+    );
 
     let qty_column = child
         .columns
@@ -15629,9 +15692,9 @@ fn temp_only_writes_do_not_load_deferred_persisted_tables() {
         "expected temp-only DDL and writes to avoid loading persisted tables, got: {json_after}"
     );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected deferred persisted table to remain deferred after temp-only DDL and writes, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected deferred persisted table to remain deferred after temp-only DDL and writes, got: {json_after}"
+    );
 }
 
 #[test]
@@ -15677,17 +15740,17 @@ fn filtered_expression_projection_keeps_deferred_table_unloaded() {
         .inspect_storage_state_json()
         .expect("json after filtered deferred expression projection");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected filtered deferred expression projection to avoid materialization, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected filtered deferred expression projection to avoid materialization, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected deferred table to remain deferred after filtered expression projection, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected deferred table to remain deferred after filtered expression projection, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"rows_in_memory_count\":0"),
-            "expected zero resident rows after filtered deferred expression projection, got: {json_after}"
-        );
+        json_after.contains("\"rows_in_memory_count\":0"),
+        "expected zero resident rows after filtered deferred expression projection, got: {json_after}"
+    );
 }
 
 #[test]
@@ -15733,17 +15796,17 @@ fn distinct_expression_projection_keeps_deferred_table_unloaded() {
         .inspect_storage_state_json()
         .expect("json after distinct deferred expression projection");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected distinct deferred expression projection to avoid materialization, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected distinct deferred expression projection to avoid materialization, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected deferred table to remain deferred after distinct deferred expression projection, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected deferred table to remain deferred after distinct deferred expression projection, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"rows_in_memory_count\":0"),
-            "expected zero resident rows after distinct deferred expression projection, got: {json_after}"
-        );
+        json_after.contains("\"rows_in_memory_count\":0"),
+        "expected zero resident rows after distinct deferred expression projection, got: {json_after}"
+    );
 }
 
 #[test]
@@ -16206,9 +16269,9 @@ fn deferred_ordered_projection_paged_limit_offset_keeps_deferred_state() {
             })
             .expect("primary-key btree index");
         assert!(
-                runtime.index(&pk_index.name).is_none(),
-                "projected primary-key ordering should use the persistent locator without hydrating a runtime btree"
-            );
+            runtime.index(&pk_index.name).is_none(),
+            "projected primary-key ordering should use the persistent locator without hydrating a runtime btree"
+        );
     }
 
     let result = db
@@ -16425,9 +16488,10 @@ fn repeated_autocommit_read_reuses_resident_paged_row_source() {
     }
     let statement =
         parse_sql_statement("SELECT n FROM seeded WHERE id = 1").expect("parse point lookup");
-    assert!(db
-        .load_statement_row_sources_at_latest_snapshot(&statement)
-        .expect("load table before read"));
+    assert!(
+        db.load_statement_row_sources_at_latest_snapshot(&statement)
+            .expect("load table before read")
+    );
 
     {
         let runtime = db.inner.engine.read().expect("runtime read lock");
@@ -16456,10 +16520,12 @@ fn repeated_autocommit_read_reuses_resident_paged_row_source() {
             .read_only_paged_row_source_residency
             .lock()
             .expect("residency lock");
-        assert!(residency
-            .table_touch_generation
-            .keys()
-            .any(|name| name.eq_ignore_ascii_case("seeded")));
+        assert!(
+            residency
+                .table_touch_generation
+                .keys()
+                .any(|name| name.eq_ignore_ascii_case("seeded"))
+        );
     }
 
     let result = db
@@ -16480,10 +16546,12 @@ fn repeated_autocommit_read_reuses_resident_paged_row_source() {
             .lock()
             .expect("residency lock");
         assert_eq!(residency.table_touch_generation.len(), 1);
-        assert!(residency
-            .table_touch_generation
-            .keys()
-            .any(|name| name.eq_ignore_ascii_case("seeded")));
+        assert!(
+            residency
+                .table_touch_generation
+                .keys()
+                .any(|name| name.eq_ignore_ascii_case("seeded"))
+        );
     }
 }
 
@@ -16839,17 +16907,17 @@ fn expression_filtered_column_projection_keeps_deferred_table_unloaded() {
         .inspect_storage_state_json()
         .expect("json after expression filtered column projection");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected expression filtered column projection to avoid resident materialization, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected expression filtered column projection to avoid resident materialization, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected deferred table to remain deferred after expression filtered column projection, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected deferred table to remain deferred after expression filtered column projection, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"rows_in_memory_count\":0"),
-            "expected zero resident rows after expression filtered column projection, got: {json_after}"
-        );
+        json_after.contains("\"rows_in_memory_count\":0"),
+        "expected zero resident rows after expression filtered column projection, got: {json_after}"
+    );
 }
 
 #[test]
@@ -16882,17 +16950,17 @@ fn ordered_filtered_projection_with_offset_keeps_deferred_table_unloaded() {
         .inspect_storage_state_json()
         .expect("json after ordered filtered projection with offset");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected ordered filtered projection with offset to avoid resident materialization, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected ordered filtered projection with offset to avoid resident materialization, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected deferred table to remain deferred after ordered filtered projection with offset, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected deferred table to remain deferred after ordered filtered projection with offset, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"rows_in_memory_count\":0"),
-            "expected zero resident rows after ordered filtered projection with offset, got: {json_after}"
-        );
+        json_after.contains("\"rows_in_memory_count\":0"),
+        "expected zero resident rows after ordered filtered projection with offset, got: {json_after}"
+    );
 }
 
 #[test]
@@ -16974,9 +17042,9 @@ fn ordered_distinct_projection_keeps_deferred_table_unloaded() {
         "expected ordered distinct projection to avoid resident materialization, got: {json_after}"
     );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected deferred table to remain deferred after ordered distinct projection, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected deferred table to remain deferred after ordered distinct projection, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"rows_in_memory_count\":0"),
         "expected zero resident rows after ordered distinct projection, got: {json_after}"
@@ -17014,13 +17082,13 @@ fn distinct_filtered_projection_keeps_deferred_table_unloaded() {
         .inspect_storage_state_json()
         .expect("json after distinct filtered projection");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected distinct filtered projection to avoid resident materialization, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected distinct filtered projection to avoid resident materialization, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected deferred table to remain deferred after distinct filtered projection, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected deferred table to remain deferred after distinct filtered projection, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"rows_in_memory_count\":0"),
         "expected zero resident rows after distinct filtered projection, got: {json_after}"
@@ -17061,17 +17129,17 @@ fn distinct_expression_filtered_column_projection_keeps_deferred_table_unloaded(
         .inspect_storage_state_json()
         .expect("json after distinct expression filtered column projection");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected distinct expression filtered column projection to avoid resident materialization, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected distinct expression filtered column projection to avoid resident materialization, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected deferred table to remain deferred after distinct expression filtered column projection, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected deferred table to remain deferred after distinct expression filtered column projection, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"rows_in_memory_count\":0"),
-            "expected zero resident rows after distinct expression filtered column projection, got: {json_after}"
-        );
+        json_after.contains("\"rows_in_memory_count\":0"),
+        "expected zero resident rows after distinct expression filtered column projection, got: {json_after}"
+    );
 }
 
 #[test]
@@ -17109,13 +17177,13 @@ fn ordered_distinct_filtered_projection_keeps_deferred_table_unloaded() {
         .inspect_storage_state_json()
         .expect("json after ordered distinct filtered projection");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected ordered distinct filtered projection to avoid resident materialization, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected ordered distinct filtered projection to avoid resident materialization, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected deferred table to remain deferred after ordered distinct filtered projection, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected deferred table to remain deferred after ordered distinct filtered projection, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"rows_in_memory_count\":0"),
         "expected zero resident rows after ordered distinct filtered projection, got: {json_after}"
@@ -17179,17 +17247,17 @@ fn ordered_distinct_filtered_projection_multi_order_keeps_deferred_table_unloade
         .inspect_storage_state_json()
         .expect("json after ordered distinct filtered projection multi-order");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected ordered distinct filtered projection multi-order to avoid resident materialization, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected ordered distinct filtered projection multi-order to avoid resident materialization, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected deferred table to remain deferred after ordered distinct filtered projection multi-order, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected deferred table to remain deferred after ordered distinct filtered projection multi-order, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"rows_in_memory_count\":0"),
-            "expected zero resident rows after ordered distinct filtered projection multi-order, got: {json_after}"
-        );
+        json_after.contains("\"rows_in_memory_count\":0"),
+        "expected zero resident rows after ordered distinct filtered projection multi-order, got: {json_after}"
+    );
 }
 
 #[test]
@@ -17232,17 +17300,17 @@ fn qualified_wildcard_filtered_projection_keeps_deferred_table_unloaded() {
         .inspect_storage_state_json()
         .expect("json after qualified wildcard filtered projection");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected qualified wildcard filtered projection to avoid resident materialization, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected qualified wildcard filtered projection to avoid resident materialization, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected deferred table to remain deferred after qualified wildcard filtered projection, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected deferred table to remain deferred after qualified wildcard filtered projection, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"rows_in_memory_count\":0"),
-            "expected zero resident rows after qualified wildcard filtered projection, got: {json_after}"
-        );
+        json_after.contains("\"rows_in_memory_count\":0"),
+        "expected zero resident rows after qualified wildcard filtered projection, got: {json_after}"
+    );
 }
 
 #[test]
@@ -17285,9 +17353,9 @@ fn wildcard_ordered_projection_keeps_deferred_table_unloaded() {
         "expected ordered wildcard projection to avoid resident materialization, got: {json_after}"
     );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected deferred table to remain deferred after ordered wildcard projection, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected deferred table to remain deferred after ordered wildcard projection, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"rows_in_memory_count\":0"),
         "expected zero resident rows after ordered wildcard projection, got: {json_after}"
@@ -17441,9 +17509,9 @@ fn simple_grouped_multi_column_numeric_aggregates_keep_deferred_table_unloaded()
         "expected grouped multi-column aggregate to avoid materialization, got: {json_after}"
     );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected deferred table to remain deferred after grouped multi-column aggregate, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected deferred table to remain deferred after grouped multi-column aggregate, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"rows_in_memory_count\":0"),
         "expected zero resident rows after grouped multi-column aggregate, got: {json_after}"
@@ -17498,9 +17566,9 @@ fn simple_grouped_numeric_expression_aggregates_keep_deferred_table_unloaded() {
         "expected grouped expression aggregate to avoid materialization, got: {json_after}"
     );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected deferred table to remain deferred after grouped expression aggregate, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected deferred table to remain deferred after grouped expression aggregate, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"rows_in_memory_count\":0"),
         "expected zero resident rows after grouped expression aggregate, got: {json_after}"
@@ -17550,9 +17618,9 @@ fn simple_grouped_expression_bucket_keeps_deferred_table_unloaded() {
         "expected grouped expression count to avoid materialization, got: {json_after}"
     );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected deferred table to remain deferred after grouped expression count, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected deferred table to remain deferred after grouped expression count, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"rows_in_memory_count\":0"),
         "expected zero resident rows after grouped expression count, got: {json_after}"
@@ -17604,9 +17672,9 @@ fn simple_grouped_wrapped_group_projection_keeps_deferred_table_unloaded() {
         "expected grouped wrapped group projection to avoid materialization, got: {json_after}"
     );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected deferred table to remain deferred after grouped wrapped group projection, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected deferred table to remain deferred after grouped wrapped group projection, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"rows_in_memory_count\":0"),
         "expected zero resident rows after grouped wrapped group projection, got: {json_after}"
@@ -17762,9 +17830,9 @@ fn simple_grouped_wrapped_min_having_keeps_deferred_table_unloaded() {
         "expected grouped wrapped min with having to avoid materialization, got: {json_after}"
     );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected deferred table to remain deferred after grouped wrapped min with having, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected deferred table to remain deferred after grouped wrapped min with having, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"rows_in_memory_count\":0"),
         "expected zero resident rows after grouped wrapped min with having, got: {json_after}"
@@ -17915,9 +17983,9 @@ fn simple_grouped_numeric_multi_order_by_keeps_deferred_table_unloaded() {
         "expected grouped numeric multi-order to avoid resident materialization, got: {json_after}"
     );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected deferred table to remain deferred after grouped numeric multi-order, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected deferred table to remain deferred after grouped numeric multi-order, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"rows_in_memory_count\":0"),
         "expected zero resident rows after grouped numeric multi-order, got: {json_after}"
@@ -17966,13 +18034,13 @@ fn simple_grouped_wrapped_count_multi_order_by_keeps_deferred_table_unloaded() {
         .inspect_storage_state_json()
         .expect("json after grouped wrapped count multi-order");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected grouped wrapped count multi-order to avoid resident materialization, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected grouped wrapped count multi-order to avoid resident materialization, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected deferred table to remain deferred after grouped wrapped count multi-order, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected deferred table to remain deferred after grouped wrapped count multi-order, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"rows_in_memory_count\":0"),
         "expected zero resident rows after grouped wrapped count multi-order, got: {json_after}"
@@ -18022,9 +18090,9 @@ fn simple_grouped_wrapped_group_count_keeps_deferred_table_unloaded() {
         "expected grouped wrapped group count to avoid resident materialization, got: {json_after}"
     );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected deferred table to remain deferred after grouped wrapped group count, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected deferred table to remain deferred after grouped wrapped group count, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"rows_in_memory_count\":0"),
         "expected zero resident rows after grouped wrapped group count, got: {json_after}"
@@ -18076,9 +18144,9 @@ fn simple_grouped_multiple_count_rows_keep_deferred_table_unloaded() {
         "expected grouped repeated count to avoid resident materialization, got: {json_after}"
     );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected deferred table to remain deferred after grouped repeated count, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected deferred table to remain deferred after grouped repeated count, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"rows_in_memory_count\":0"),
         "expected zero resident rows after grouped repeated count, got: {json_after}"
@@ -18124,9 +18192,9 @@ fn simple_grouped_count_having_keeps_deferred_table_unloaded() {
         "expected grouped count with having to avoid resident materialization, got: {json_after}"
     );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected deferred table to remain deferred after grouped count with having, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected deferred table to remain deferred after grouped count with having, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"rows_in_memory_count\":0"),
         "expected zero resident rows after grouped count with having, got: {json_after}"
@@ -18237,9 +18305,9 @@ fn simple_grouped_count_distinct_keeps_deferred_table_unloaded() {
         "expected grouped count distinct to avoid resident materialization, got: {json_after}"
     );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected deferred table to remain deferred after grouped count distinct, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected deferred table to remain deferred after grouped count distinct, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"rows_in_memory_count\":0"),
         "expected zero resident rows after grouped count distinct, got: {json_after}"
@@ -18297,9 +18365,9 @@ fn simple_grouped_numeric_distinct_keeps_deferred_table_unloaded() {
         "expected grouped numeric distinct to avoid resident materialization, got: {json_after}"
     );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected deferred table to remain deferred after grouped numeric distinct, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected deferred table to remain deferred after grouped numeric distinct, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"rows_in_memory_count\":0"),
         "expected zero resident rows after grouped numeric distinct, got: {json_after}"
@@ -18343,13 +18411,13 @@ fn simple_grouped_having_only_aggregate_keeps_deferred_table_unloaded() {
         .inspect_storage_state_json()
         .expect("json after grouped having-only aggregate");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected grouped having-only aggregate to avoid resident materialization, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected grouped having-only aggregate to avoid resident materialization, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected deferred table to remain deferred after grouped having-only aggregate, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected deferred table to remain deferred after grouped having-only aggregate, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"rows_in_memory_count\":0"),
         "expected zero resident rows after grouped having-only aggregate, got: {json_after}"
@@ -18395,13 +18463,13 @@ fn simple_grouped_count_with_expression_filter_keeps_deferred_table_unloaded() {
         .inspect_storage_state_json()
         .expect("json after grouped count with expression filter");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected grouped count with expression filter to avoid resident materialization, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected grouped count with expression filter to avoid resident materialization, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected deferred table to remain deferred after grouped count with expression filter, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected deferred table to remain deferred after grouped count with expression filter, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"rows_in_memory_count\":0"),
         "expected zero resident rows after grouped count with expression filter, got: {json_after}"
@@ -18451,17 +18519,17 @@ fn simple_grouped_numeric_with_expression_filter_keeps_deferred_table_unloaded()
         .inspect_storage_state_json()
         .expect("json after grouped numeric with expression filter");
     assert!(
-            json_after.contains("\"loaded_table_count\":0"),
-            "expected grouped numeric with expression filter to avoid resident materialization, got: {json_after}"
-        );
+        json_after.contains("\"loaded_table_count\":0"),
+        "expected grouped numeric with expression filter to avoid resident materialization, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected deferred table to remain deferred after grouped numeric with expression filter, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected deferred table to remain deferred after grouped numeric with expression filter, got: {json_after}"
+    );
     assert!(
-            json_after.contains("\"rows_in_memory_count\":0"),
-            "expected zero resident rows after grouped numeric with expression filter, got: {json_after}"
-        );
+        json_after.contains("\"rows_in_memory_count\":0"),
+        "expected zero resident rows after grouped numeric with expression filter, got: {json_after}"
+    );
 }
 
 #[test]
@@ -18528,9 +18596,9 @@ fn simple_grouped_total_variance_bool_keeps_deferred_table_unloaded() {
         "expected grouped total variance bool to avoid resident materialization, got: {json_after}"
     );
     assert!(
-            json_after.contains("\"deferred_table_count\":1"),
-            "expected deferred table to remain deferred after grouped total variance bool, got: {json_after}"
-        );
+        json_after.contains("\"deferred_table_count\":1"),
+        "expected deferred table to remain deferred after grouped total variance bool, got: {json_after}"
+    );
     assert!(
         json_after.contains("\"rows_in_memory_count\":0"),
         "expected zero resident rows after grouped total variance bool, got: {json_after}"

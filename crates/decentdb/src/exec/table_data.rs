@@ -158,18 +158,16 @@ impl TableData {
         if let Some(index) = row_id
             .checked_sub(1)
             .and_then(|value| usize::try_from(value).ok())
+            && let Some(row) = self.rows.get(index)
+            && row.row_id == row_id
         {
-            if let Some(row) = self.rows.get(index) {
-                if row.row_id == row_id {
-                    return Some(index);
-                }
-            }
+            return Some(index);
         }
 
-        if self.rows_sorted_by_id {
-            if let Ok(index) = self.rows.binary_search_by_key(&row_id, |row| row.row_id) {
-                return Some(index);
-            }
+        if self.rows_sorted_by_id
+            && let Ok(index) = self.rows.binary_search_by_key(&row_id, |row| row.row_id)
+        {
+            return Some(index);
         }
 
         self.rows.iter().position(|row| row.row_id == row_id)
@@ -330,22 +328,21 @@ impl TableData {
             self.push_fresh_row(row);
             return;
         }
-        if self.tombstoned_row_ids.remove(&row.row_id) {
-            if let Some(index) = self
+        if self.tombstoned_row_ids.remove(&row.row_id)
+            && let Some(index) = self
                 .rows
                 .iter()
                 .position(|candidate| candidate.row_id == row.row_id)
-            {
-                let rows = Arc::make_mut(&mut self.rows);
-                let old_heap_bytes = Self::row_heap_bytes(&rows[index]);
-                rows[index] = row;
-                let new_heap_bytes = Self::row_heap_bytes(&rows[index]);
-                self.cached_heap_bytes = self
-                    .cached_heap_bytes
-                    .saturating_sub(old_heap_bytes)
-                    .saturating_add(new_heap_bytes);
-                return;
-            }
+        {
+            let rows = Arc::make_mut(&mut self.rows);
+            let old_heap_bytes = Self::row_heap_bytes(&rows[index]);
+            rows[index] = row;
+            let new_heap_bytes = Self::row_heap_bytes(&rows[index]);
+            self.cached_heap_bytes = self
+                .cached_heap_bytes
+                .saturating_sub(old_heap_bytes)
+                .saturating_add(new_heap_bytes);
+            return;
         }
         self.push_fresh_row(row);
     }

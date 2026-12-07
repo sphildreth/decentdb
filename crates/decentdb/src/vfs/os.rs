@@ -466,7 +466,7 @@ fn try_lock_range(
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
     use windows_sys::Win32::Storage::FileSystem::{
-        LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+        LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
     };
     use windows_sys::Win32::System::IO::OVERLAPPED;
 
@@ -515,12 +515,12 @@ fn try_lock_range(
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::thread;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use crate::vfs::{read_exact_at, write_all_at, FileKind, OpenMode, Vfs};
+    use crate::vfs::{FileKind, OpenMode, Vfs, read_exact_at, write_all_at};
 
     use super::OsVfs;
 
@@ -634,9 +634,10 @@ mod tests {
         let path = unique_path("open-modes");
 
         // OpenExisting should fail on missing
-        assert!(vfs
-            .open(&path, OpenMode::OpenExisting, FileKind::Database)
-            .is_err());
+        assert!(
+            vfs.open(&path, OpenMode::OpenExisting, FileKind::Database)
+                .is_err()
+        );
 
         // OpenOrCreate should succeed
         let f = vfs
@@ -645,9 +646,10 @@ mod tests {
         drop(f);
 
         // CreateNew should now fail because file exists
-        assert!(vfs
-            .open(&path, OpenMode::CreateNew, FileKind::Database)
-            .is_err());
+        assert!(
+            vfs.open(&path, OpenMode::CreateNew, FileKind::Database)
+                .is_err()
+        );
 
         // Cleanup
         vfs.remove_file(&path).expect("remove file");

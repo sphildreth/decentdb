@@ -13,8 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::Result;
 use crate::search::rebuild::{Freshness, RebuildState};
 use crate::search::trigram::{
-    decide_guardrails_for_len, like_required_char_len, like_required_tokens, unique_tokens,
-    GuardrailDecision,
+    GuardrailDecision, decide_guardrails_for_len, like_required_char_len, like_required_tokens,
+    unique_tokens,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

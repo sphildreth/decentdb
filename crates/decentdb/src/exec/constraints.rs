@@ -1,7 +1,7 @@
 //! Constraint enforcement helpers.
 
 use crate::catalog::{
-    identifiers_equal, ColumnSchema, ColumnType, IndexKind, IndexSchema, TableSchema,
+    ColumnSchema, ColumnType, IndexKind, IndexSchema, TableSchema, identifiers_equal,
 };
 use crate::error::{DbError, Result};
 use crate::record::key::RuntimeEncodedKey;
@@ -12,8 +12,8 @@ use crate::sql::ast::ConflictTarget;
 use crate::sql::parser::parse_expression_sql;
 
 use super::{
-    compare_values, generated_columns_are_stored, row_satisfies_index_predicate, table_row_dataset,
-    EngineRuntime, RuntimeBtreeKey, RuntimeIndex, StoredRow, TableRowRef,
+    EngineRuntime, RuntimeBtreeKey, RuntimeIndex, StoredRow, TableRowRef, compare_values,
+    generated_columns_are_stored, row_satisfies_index_predicate, table_row_dataset,
 };
 
 impl EngineRuntime {
@@ -399,7 +399,7 @@ fn validate_spatial_column_value(
                 table_name,
                 column.name,
                 column.column_type.as_str()
-            )))
+            )));
         }
     };
     let spatial = crate::spatial::ewkb::from_ewkb(bytes)
@@ -415,23 +415,23 @@ fn validate_spatial_column_value(
             table_name, column.name, spatial_type.srid
         )));
     }
-    if let Some(expected_kind) = spatial_subtype_kind(spatial_type.subtype) {
-        if spatial.kind() != expected_kind {
-            return Err(DbError::constraint(format!(
-                "column {}.{} requires {} values",
-                table_name,
-                column.name,
-                column.column_type.as_str()
-            )));
-        }
+    if let Some(expected_kind) = spatial_subtype_kind(spatial_type.subtype)
+        && spatial.kind() != expected_kind
+    {
+        return Err(DbError::constraint(format!(
+            "column {}.{} requires {} values",
+            table_name,
+            column.name,
+            column.column_type.as_str()
+        )));
     }
-    if let Some(expected_dimensions) = spatial_dimensions(spatial_type.dimensions) {
-        if spatial.dimensions != expected_dimensions {
-            return Err(DbError::constraint(format!(
-                "column {}.{} requires {:?} coordinates",
-                table_name, column.name, spatial_type.dimensions
-            )));
-        }
+    if let Some(expected_dimensions) = spatial_dimensions(spatial_type.dimensions)
+        && spatial.dimensions != expected_dimensions
+    {
+        return Err(DbError::constraint(format!(
+            "column {}.{} requires {:?} coordinates",
+            table_name, column.name, spatial_type.dimensions
+        )));
     }
     validate_spatial_coordinates(is_geography, &spatial).map_err(DbError::constraint)
 }

@@ -130,11 +130,7 @@ impl Scenario {
             json_escape(&self.path),
             results.join(",")
         );
-        if failed {
-            Err(output)
-        } else {
-            Ok(output)
-        }
+        if failed { Err(output) } else { Ok(output) }
     }
 }
 

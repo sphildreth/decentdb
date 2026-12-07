@@ -137,10 +137,12 @@ mod tests {
 
         let result = db.execute("DROP VIEW base_view");
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("because views depend on it"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("because views depend on it")
+        );
 
         Ok(())
     }

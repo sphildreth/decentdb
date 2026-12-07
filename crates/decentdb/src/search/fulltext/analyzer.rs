@@ -387,9 +387,9 @@ pub(crate) fn analyze_text(config: &AnalyzerConfig, text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        analyze_text, AnalyzerConfig, AnalyzerConfigError, AnalyzerDiacritics, AnalyzerLanguage,
-        AnalyzerStemmer, AnalyzerStopwords, AnalyzerTokenization, PrefixParseError, PrefixPolicy,
-        FTS_DDL_ERROR_PREFIX,
+        AnalyzerConfig, AnalyzerConfigError, AnalyzerDiacritics, AnalyzerLanguage, AnalyzerStemmer,
+        AnalyzerStopwords, AnalyzerTokenization, FTS_DDL_ERROR_PREFIX, PrefixParseError,
+        PrefixPolicy, analyze_text,
     };
 
     #[test]

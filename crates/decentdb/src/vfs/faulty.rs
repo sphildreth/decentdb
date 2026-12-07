@@ -10,7 +10,7 @@ use std::thread::ThreadId;
 use crate::error::{DbError, Result};
 use crate::storage::page::SUPPORTED_PAGE_SIZES;
 use crate::wal::delta::DELTA_FRAME_PAYLOAD_SIZE;
-use crate::wal::format::{FrameType, FRAME_HEADER_SIZE, FRAME_TRAILER_SIZE, WAL_HEADER_SIZE};
+use crate::wal::format::{FRAME_HEADER_SIZE, FRAME_TRAILER_SIZE, FrameType, WAL_HEADER_SIZE};
 
 use super::{BootstrapSyncReservation, FileKind, OpenMode, Vfs, VfsFile, VfsFileLock};
 
@@ -581,12 +581,12 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
-    use crate::vfs::{write_all_at, FileKind, OpenMode, Vfs};
+    use crate::vfs::{FileKind, OpenMode, Vfs, write_all_at};
     use crate::wal::delta::DELTA_FRAME_PAYLOAD_SIZE;
-    use crate::wal::format::{FrameType, FRAME_HEADER_SIZE, FRAME_TRAILER_SIZE, WAL_HEADER_SIZE};
+    use crate::wal::format::{FRAME_HEADER_SIZE, FRAME_TRAILER_SIZE, FrameType, WAL_HEADER_SIZE};
 
     use super::{
-        clear_failpoints, failpoint_logs, install_failpoint, FailAction, Failpoint, FaultyVfs,
+        FailAction, Failpoint, FaultyVfs, clear_failpoints, failpoint_logs, install_failpoint,
     };
 
     #[test]

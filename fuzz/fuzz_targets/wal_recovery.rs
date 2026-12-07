@@ -11,8 +11,8 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use decentdb::{Db, DbConfig, WalSyncMode};
 use libfuzzer_sys::fuzz_target;

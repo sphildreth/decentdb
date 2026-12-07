@@ -135,10 +135,9 @@ pub(crate) fn crm_revenue_from_covering_sparse(
         }
         if let Some((company_id, total)) =
             crm_covering_company_total(values, company_id_offset, total_offset)?
+            && company_names.contains_key(&company_id)
         {
-            if company_names.contains_key(&company_id) {
-                *revenues.entry(company_id).or_insert(0.0) += total;
-            }
+            *revenues.entry(company_id).or_insert(0.0) += total;
         }
     }
     Ok(revenues)
@@ -152,10 +151,10 @@ pub(crate) fn crm_revenue_from_invoice_rows(
 ) -> Result<BTreeMap<i64, f64>> {
     let mut invoice_company_ids = BTreeMap::new();
     invoices_source.visit_int64_column_values(company_id_index, |row_id, company_id| {
-        if let Some(company_id) = company_id {
-            if company_names.contains_key(&company_id) {
-                invoice_company_ids.insert(row_id, company_id);
-            }
+        if let Some(company_id) = company_id
+            && company_names.contains_key(&company_id)
+        {
+            invoice_company_ids.insert(row_id, company_id);
         }
         Ok(())
     })?;
@@ -185,7 +184,7 @@ pub(crate) fn crm_covering_company_total(
         other => {
             return Err(DbError::sql(format!(
                 "idx_invoices_company_revenue company_id expected INT64 but found {other:?}"
-            )))
+            )));
         }
     };
     let Some(total) = values.get(total_offset) else {
@@ -2996,7 +2995,7 @@ impl EngineRuntime {
                     other => {
                         return Err(DbError::sql(format!(
                             "numeric aggregate does not support {other:?}"
-                        )))
+                        )));
                     }
                 }
             }
@@ -5151,10 +5150,10 @@ impl EngineRuntime {
             return None;
         }
         for item in &select.projection {
-            if let SelectItem::Expr { expr, .. } = item {
-                if expr_contains_window(expr) {
-                    return None;
-                }
+            if let SelectItem::Expr { expr, .. } = item
+                && expr_contains_window(expr)
+            {
+                return None;
             }
         }
         for order in &query.order_by {
@@ -6139,16 +6138,20 @@ impl EngineRuntime {
             return false;
         }
 
-        let [SelectItem::Expr {
-            expr: name_expr,
-            alias: name_alias,
-        }, SelectItem::Expr {
-            expr: user_count_expr,
-            alias: user_count_alias,
-        }, SelectItem::Expr {
-            expr: revenue_expr,
-            alias: revenue_alias,
-        }] = &select.projection[..]
+        let [
+            SelectItem::Expr {
+                expr: name_expr,
+                alias: name_alias,
+            },
+            SelectItem::Expr {
+                expr: user_count_expr,
+                alias: user_count_alias,
+            },
+            SelectItem::Expr {
+                expr: revenue_expr,
+                alias: revenue_alias,
+            },
+        ] = &select.projection[..]
         else {
             return false;
         };

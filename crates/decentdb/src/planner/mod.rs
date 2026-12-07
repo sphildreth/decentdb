@@ -3,7 +3,7 @@
 pub(crate) mod logical;
 pub(crate) mod physical;
 
-use crate::catalog::{identifiers_equal, CatalogState, IndexKind, TableSchema};
+use crate::catalog::{CatalogState, IndexKind, TableSchema, identifiers_equal};
 use crate::error::Result;
 use crate::record::value::Value;
 use crate::sql::ast::{
@@ -300,7 +300,7 @@ fn rewrite_join_order_by_stats(
             _ => {
                 return Ok(PhysicalPlan::Empty {
                     estimate: PlanEstimate::ZERO,
-                })
+                });
             }
         };
         let columns = catalog.table(table).map_or_else(Vec::new, |table| {
@@ -855,21 +855,17 @@ fn index_name_for_relation_join_predicates(
     for predicate in predicates {
         if predicate.left_table == relation_index
             && used_mask_has_any_relation(used_mask, predicate.right_table)
-        {
-            if let Some(index_name) =
+            && let Some(index_name) =
                 index_name_for_table_column(catalog, relation_name, &predicate.left_column)
-            {
-                return Some(index_name);
-            }
+        {
+            return Some(index_name);
         }
         if predicate.right_table == relation_index
             && used_mask_has_any_relation(used_mask, predicate.left_table)
-        {
-            if let Some(index_name) =
+            && let Some(index_name) =
                 index_name_for_table_column(catalog, relation_name, &predicate.right_column)
-            {
-                return Some(index_name);
-            }
+        {
+            return Some(index_name);
         }
     }
     None
@@ -1083,17 +1079,16 @@ fn maybe_index_plan(
         });
     }
     let (column_name, uses_like) = simple_indexable_filter(filter)?;
-    if !uses_like {
-        if let Some(row_id_alias) = planner_row_id_alias_column_name(table)
+    if !uses_like
+        && let Some(row_id_alias) = planner_row_id_alias_column_name(table)
             .filter(|row_id_alias| identifiers_equal(row_id_alias, column_name))
-        {
-            return Some(PhysicalPlan::RowIdLookup {
-                table: table.name.clone(),
-                column: row_id_alias.to_string(),
-                predicate: filter.clone(),
-                estimate: PlanEstimate::ZERO,
-            });
-        }
+    {
+        return Some(PhysicalPlan::RowIdLookup {
+            table: table.name.clone(),
+            column: row_id_alias.to_string(),
+            predicate: filter.clone(),
+            estimate: PlanEstimate::ZERO,
+        });
     }
     let index = catalog.indexes.values().find(|index| {
         identifiers_equal(&index.table_name, &table.name)
@@ -1403,14 +1398,13 @@ fn maybe_ordered_row_id_scan_plan(query: &Query, catalog: &CatalogState) -> Opti
     else {
         return None;
     };
-    if let Some(qualifier) = order_table.as_deref() {
-        if !identifiers_equal(qualifier, name)
-            && !alias
-                .as_deref()
-                .is_some_and(|binding| identifiers_equal(qualifier, binding))
-        {
-            return None;
-        }
+    if let Some(qualifier) = order_table.as_deref()
+        && !identifiers_equal(qualifier, name)
+        && !alias
+            .as_deref()
+            .is_some_and(|binding| identifiers_equal(qualifier, binding))
+    {
+        return None;
     }
     let column = table
         .columns

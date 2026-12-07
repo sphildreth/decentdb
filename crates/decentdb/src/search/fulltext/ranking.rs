@@ -66,7 +66,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{bm25_score, bm25_score_iter, Bm25Context, Bm25DocumentStats, Bm25TermStats};
+    use super::{Bm25Context, Bm25DocumentStats, Bm25TermStats, bm25_score, bm25_score_iter};
 
     #[test]
     fn bm25_score_zero_when_context_or_doc_missing() {

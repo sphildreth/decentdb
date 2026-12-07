@@ -1150,10 +1150,10 @@ impl RuntimeBtreeKeys {
             Self::UniqueEncoded(keys, deleted) => {
                 for value in values {
                     let key = encode_runtime_index_key(value)?;
-                    if let Some(row_id) = keys.get(&key) {
-                        if !deleted.contains(row_id) {
-                            row_ids.push(*row_id);
-                        }
+                    if let Some(row_id) = keys.get(&key)
+                        && !deleted.contains(row_id)
+                    {
+                        row_ids.push(*row_id);
                     }
                 }
             }
@@ -1172,50 +1172,48 @@ impl RuntimeBtreeKeys {
             }
             Self::UniqueInt64(keys, deleted) => {
                 for value in values {
-                    if let Value::Int64(value) = value {
-                        if let Some(row_id) = keys.get(value) {
-                            if !deleted.contains(&row_id) {
-                                row_ids.push(row_id);
-                            }
-                        }
+                    if let Value::Int64(value) = value
+                        && let Some(row_id) = keys.get(value)
+                        && !deleted.contains(&row_id)
+                    {
+                        row_ids.push(row_id);
                     }
                 }
             }
             Self::NonUniqueInt64(keys, deleted) => {
                 for value in values {
-                    if let Value::Int64(value) = value {
-                        if let Some(entry_row_ids) = keys.get(value) {
-                            row_ids.extend(
-                                entry_row_ids
-                                    .iter()
-                                    .filter(|row_id| !deleted.contains(row_id)),
-                            );
-                        }
+                    if let Value::Int64(value) = value
+                        && let Some(entry_row_ids) = keys.get(value)
+                    {
+                        row_ids.extend(
+                            entry_row_ids
+                                .iter()
+                                .filter(|row_id| !deleted.contains(row_id)),
+                        );
                     }
                 }
             }
             Self::UniqueUuid(keys, deleted) => {
                 for value in values {
-                    if let Value::Uuid(value) = value {
-                        if let Some(row_id) = keys.get(value) {
-                            if !deleted.contains(row_id) {
-                                row_ids.push(*row_id);
-                            }
-                        }
+                    if let Value::Uuid(value) = value
+                        && let Some(row_id) = keys.get(value)
+                        && !deleted.contains(row_id)
+                    {
+                        row_ids.push(*row_id);
                     }
                 }
             }
             Self::NonUniqueUuid(keys, deleted) => {
                 for value in values {
-                    if let Value::Uuid(value) = value {
-                        if let Some(entry_row_ids) = keys.get(value) {
-                            row_ids.extend(
-                                entry_row_ids
-                                    .iter()
-                                    .copied()
-                                    .filter(|row_id| !deleted.contains(row_id)),
-                            );
-                        }
+                    if let Value::Uuid(value) = value
+                        && let Some(entry_row_ids) = keys.get(value)
+                    {
+                        row_ids.extend(
+                            entry_row_ids
+                                .iter()
+                                .copied()
+                                .filter(|row_id| !deleted.contains(row_id)),
+                        );
                     }
                 }
             }

@@ -653,10 +653,10 @@ fn evaluate_rules(data: &CollectedData) -> Vec<DoctorFinding> {
     let mut findings = Vec::new();
 
     // compatibility.format_version_unknown
-    if let Some(hdr) = &data.header {
-        if hdr.format_version != DB_FORMAT_VERSION {
-            findings.push(format_version_unknown(hdr.format_version));
-        }
+    if let Some(hdr) = &data.header
+        && hdr.format_version != DB_FORMAT_VERSION
+    {
+        findings.push(format_version_unknown(hdr.format_version));
     }
 
     // 10.2 WAL findings
@@ -717,24 +717,25 @@ fn evaluate_rules(data: &CollectedData) -> Vec<DoctorFinding> {
     }
 
     // 10.3 Fragmentation findings
-    if let Some(hdr) = &data.header {
-        if data.database.page_count >= FRAGMENTATION_MIN_PAGE_COUNT && hdr.freelist_page_count > 0 {
-            let ratio = hdr.freelist_page_count as f64 / data.database.page_count as f64;
-            let pct = (ratio * 100.0 * 10.0).round() / 10.0;
+    if let Some(hdr) = &data.header
+        && data.database.page_count >= FRAGMENTATION_MIN_PAGE_COUNT
+        && hdr.freelist_page_count > 0
+    {
+        let ratio = hdr.freelist_page_count as f64 / data.database.page_count as f64;
+        let pct = (ratio * 100.0 * 10.0).round() / 10.0;
 
-            if ratio >= FRAGMENTATION_HIGH_RATIO {
-                findings.push(fragmentation_high(
-                    data.database.page_count,
-                    hdr.freelist_page_count,
-                    pct,
-                ));
-            } else if ratio >= FRAGMENTATION_MODERATE_RATIO {
-                findings.push(fragmentation_moderate(
-                    data.database.page_count,
-                    hdr.freelist_page_count,
-                    pct,
-                ));
-            }
+        if ratio >= FRAGMENTATION_HIGH_RATIO {
+            findings.push(fragmentation_high(
+                data.database.page_count,
+                hdr.freelist_page_count,
+                pct,
+            ));
+        } else if ratio >= FRAGMENTATION_MODERATE_RATIO {
+            findings.push(fragmentation_moderate(
+                data.database.page_count,
+                hdr.freelist_page_count,
+                pct,
+            ));
         }
     }
 
@@ -1354,7 +1355,7 @@ pub fn render_markdown(report: &DoctorReport) -> String {
                 out.push('\n');
             }
 
-            if let Some(ref rec) = &finding.recommendation {
+            if let Some(rec) = &finding.recommendation {
                 out.push_str("Recommendation:\n\n");
                 out.push_str(&format!("{}\n", rec.summary));
                 for cmd in &rec.commands {
@@ -2405,9 +2406,11 @@ mod tests {
     fn format_version_match_no_finding() {
         let data = fresh_collected();
         let findings = evaluate_rules(&data);
-        assert!(!findings
-            .iter()
-            .any(|f| f.id == "compatibility.format_version_unknown"));
+        assert!(
+            !findings
+                .iter()
+                .any(|f| f.id == "compatibility.format_version_unknown")
+        );
     }
 
     #[test]
@@ -2417,9 +2420,11 @@ mod tests {
             hdr.format_version = 99; // different from DB_FORMAT_VERSION = 10
         }
         let findings = evaluate_rules(&data);
-        assert!(findings
-            .iter()
-            .any(|f| f.id == "compatibility.format_version_unknown"));
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.id == "compatibility.format_version_unknown")
+        );
     }
 
     // -- wal.large_file --------------------------------------------------
@@ -2463,7 +2468,7 @@ mod tests {
             st.wal_file_size = 70 * 1024 * 1024; // 70 MiB > 64 MiB
         }
         data.physical_bytes = 200 * 1024 * 1024; // 200 MiB, /4 = 50 MiB
-                                                 // threshold = max(64MiB, 50MiB) = 64MiB, wal_file_size=70MiB >= 64MiB
+        // threshold = max(64MiB, 50MiB) = 64MiB, wal_file_size=70MiB >= 64MiB
         let findings = evaluate_rules(&data);
         assert!(
             findings.iter().any(|f| f.id == "wal.large_file"),
@@ -2537,9 +2542,11 @@ mod tests {
     fn no_warnings_no_finding() {
         let data = fresh_collected();
         let findings = evaluate_rules(&data);
-        assert!(!findings
-            .iter()
-            .any(|f| f.id == "wal.reader_warnings_recorded"));
+        assert!(
+            !findings
+                .iter()
+                .any(|f| f.id == "wal.reader_warnings_recorded")
+        );
     }
 
     #[test]
@@ -2549,9 +2556,11 @@ mod tests {
             st.warning_count = 3;
         }
         let findings = evaluate_rules(&data);
-        assert!(findings
-            .iter()
-            .any(|f| f.id == "wal.reader_warnings_recorded"));
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.id == "wal.reader_warnings_recorded")
+        );
     }
 
     // -- wal.shared_enabled ----------------------------------------------
@@ -2599,9 +2608,11 @@ mod tests {
             hdr.freelist_page_count = 30; // ratio = 0.30
         }
         let findings = evaluate_rules(&data);
-        assert!(!findings
-            .iter()
-            .any(|f| f.id == "fragmentation.high" || f.id == "fragmentation.moderate"));
+        assert!(
+            !findings
+                .iter()
+                .any(|f| f.id == "fragmentation.high" || f.id == "fragmentation.moderate")
+        );
     }
 
     #[test]
@@ -2645,9 +2656,11 @@ mod tests {
             hdr.freelist_page_count = 15; // 7.5%
         }
         let findings = evaluate_rules(&data);
-        assert!(!findings
-            .iter()
-            .any(|f| f.id == "fragmentation.moderate" || f.id == "fragmentation.high"));
+        assert!(
+            !findings
+                .iter()
+                .any(|f| f.id == "fragmentation.moderate" || f.id == "fragmentation.high")
+        );
     }
 
     // -- schema.no_user_tables -------------------------------------------
@@ -2696,9 +2709,11 @@ mod tests {
             })
             .collect();
         let findings = evaluate_rules(&data);
-        assert!(!findings
-            .iter()
-            .any(|f| f.id == "schema.many_indexes_on_table"));
+        assert!(
+            !findings
+                .iter()
+                .any(|f| f.id == "schema.many_indexes_on_table")
+        );
     }
 
     #[test]
@@ -2732,9 +2747,11 @@ mod tests {
             })
             .collect();
         let findings = evaluate_rules(&data);
-        assert!(findings
-            .iter()
-            .any(|f| f.id == "schema.many_indexes_on_table"));
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.id == "schema.many_indexes_on_table")
+        );
     }
 
     // -- schema.index_not_fresh ------------------------------------------
@@ -2780,14 +2797,18 @@ mod tests {
             },
         )
         .expect("doctor run");
-        assert!(report
-            .findings
-            .iter()
-            .all(|f| f.category == DoctorCategory::Header));
-        assert!(report
-            .summary
-            .checked_categories
-            .contains(&DoctorCategory::Header));
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|f| f.category == DoctorCategory::Header)
+        );
+        assert!(
+            report
+                .summary
+                .checked_categories
+                .contains(&DoctorCategory::Header)
+        );
     }
 
     #[test]
@@ -2854,10 +2875,12 @@ mod tests {
         .expect("doctor run");
 
         assert!(!report.findings.is_empty());
-        assert!(report
-            .findings
-            .iter()
-            .all(|finding| finding.recommendation.is_none()));
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|finding| finding.recommendation.is_none())
+        );
     }
 
     // ---- integration test ----------------------------------------------
@@ -2886,16 +2909,20 @@ mod tests {
         assert_eq!(report.mode, DoctorMode::Check);
 
         // Should NOT have no_user_tables (we have 't')
-        assert!(!report
-            .findings
-            .iter()
-            .any(|f| f.id == "schema.no_user_tables"));
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.id == "schema.no_user_tables")
+        );
 
         // Should have compatible format version
-        assert!(!report
-            .findings
-            .iter()
-            .any(|f| f.id == "compatibility.format_version_unknown"));
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.id == "compatibility.format_version_unknown")
+        );
     }
 
     // ---- DR-04: index verification tests --------------------------------
@@ -2919,10 +2946,12 @@ mod tests {
 
         let report = run_doctor(&path, DoctorOptions::default()).expect("doctor run");
         // Default run has no index verification.
-        assert!(!report
-            .findings
-            .iter()
-            .any(|f| f.id.starts_with("index.verify")));
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.id.starts_with("index.verify"))
+        );
         assert!(report.collected.indexes_verified.is_empty());
     }
 

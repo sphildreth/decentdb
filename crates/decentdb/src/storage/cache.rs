@@ -298,10 +298,10 @@ impl PageCache {
                 Self::remove_from_lru_index(state, victim, bucket_ts);
                 if state.pages.contains_key(&victim) {
                     state.lru_index.entry(last_access).or_default().push(victim);
-                    if let Some(page) = state.pages.get(&victim) {
-                        if let Ok(mut inner) = page.inner.lock() {
-                            inner.indexed_access = last_access;
-                        }
+                    if let Some(page) = state.pages.get(&victim)
+                        && let Ok(mut inner) = page.inner.lock()
+                    {
+                        inner.indexed_access = last_access;
                     }
                 }
                 continue;
@@ -340,8 +340,8 @@ mod tests {
     fn dirty_flag(cache: &PageCache, page_id: u32) -> bool {
         let state = cache.state.read().expect("cache state");
         let page = state.pages.get(&page_id).expect("page exists");
-        let dirty = page.inner.lock().expect("page inner").dirty;
-        dirty
+
+        page.inner.lock().expect("page inner").dirty
     }
 
     #[test]

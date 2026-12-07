@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::btree::page::{decode_page, BtreePage, LeafCell, LeafPage};
+use crate::Value;
+use crate::btree::page::{BtreePage, LeafCell, LeafPage, decode_page};
 use crate::btree::write::Btree;
 use crate::config::{DbConfig, WalSyncMode};
 use crate::error::{DbError, Result};
@@ -11,12 +12,11 @@ use crate::record::key::encode_index_key as encode_index_key_internal;
 use crate::record::row::Row;
 use crate::search::trigram::unique_tokens as unique_trigram_tokens;
 use crate::storage::checksum;
-use crate::storage::page::{InMemoryPageStore, CATALOG_ROOT_PAGE_ID, DEFAULT_PAGE_SIZE};
-use crate::storage::{write_database_bootstrap_vfs, DatabaseHeader, PagerHandle};
-use crate::vfs::{stats, FileKind, OpenMode, VfsHandle};
-use crate::wal::format::{FrameType, WalFrame, FRAME_HEADER_SIZE, FRAME_TRAILER_SIZE};
+use crate::storage::page::{CATALOG_ROOT_PAGE_ID, DEFAULT_PAGE_SIZE, InMemoryPageStore};
+use crate::storage::{DatabaseHeader, PagerHandle, write_database_bootstrap_vfs};
+use crate::vfs::{FileKind, OpenMode, VfsHandle, stats};
 use crate::wal::WalHandle;
-use crate::Value;
+use crate::wal::format::{FRAME_HEADER_SIZE, FRAME_TRAILER_SIZE, FrameType, WalFrame};
 
 /// Number of write_txn lock acquisitions on the read path.
 pub static READ_PATH_WRITE_TXN_LOCK_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -551,10 +551,10 @@ fn benchmark_value_bytes(seed: u64, len: usize) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::{
-        append_wal_page_frame, benchmark_leaf_cells, copy_page_bytes, crc32c_parts,
-        decode_leaf_page_cell_count, decode_row, decode_wal_frame_payload_len, default_page_size,
-        encode_index_key, encode_leaf_page, encode_row, encode_wal_frame_page,
-        intersect_sorted_postings, trigram_tokens, BtreeFixture, WalDeltaMaterializeFixture,
+        BtreeFixture, WalDeltaMaterializeFixture, append_wal_page_frame, benchmark_leaf_cells,
+        copy_page_bytes, crc32c_parts, decode_leaf_page_cell_count, decode_row,
+        decode_wal_frame_payload_len, default_page_size, encode_index_key, encode_leaf_page,
+        encode_row, encode_wal_frame_page, intersect_sorted_postings, trigram_tokens,
     };
     use crate::Value;
 

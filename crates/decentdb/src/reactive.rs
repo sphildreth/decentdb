@@ -7,14 +7,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde_json::{json, Value as JsonValue};
+use serde_json::{Value as JsonValue, json};
 
 use crate::config::DbConfig;
 use crate::error::{DbError, Result};
 use crate::exec::QueryResult;
 use crate::record::value::{
-    format_cidr, format_date_days, format_interval, format_ip_addr, format_mac_addr,
-    format_time_micros, format_timestamp_tz_micros, Value,
+    Value, format_cidr, format_date_days, format_interval, format_ip_addr, format_mac_addr,
+    format_time_micros, format_timestamp_tz_micros,
 };
 
 const SCHEMA_VERSION: u32 = 1;
@@ -612,10 +612,13 @@ impl ReactiveHub {
             let mut live = Vec::new();
             let mut dead = Vec::new();
             for (id, weak) in &state.watches {
-                if let Some(watch) = weak.upgrade() {
-                    live.push(watch);
-                } else {
-                    dead.push(*id);
+                match weak.upgrade() {
+                    Some(watch) => {
+                        live.push(watch);
+                    }
+                    _ => {
+                        dead.push(*id);
+                    }
                 }
             }
             for id in dead {
@@ -782,16 +785,16 @@ impl ReactiveHub {
                 .remove(&watch_id)
                 .and_then(|weak| weak.upgrade())
         };
-        if let Some(watch) = watch {
-            if !watch.closed.swap(true, Ordering::AcqRel) {
-                self.metrics
-                    .active_watch_count
-                    .fetch_sub(1, Ordering::Release);
-                if let Ok(mut queue) = watch.queue.lock() {
-                    queue.events.push_back(WatchEvent::Closed);
-                }
-                watch.cvar.notify_all();
+        if let Some(watch) = watch
+            && !watch.closed.swap(true, Ordering::AcqRel)
+        {
+            self.metrics
+                .active_watch_count
+                .fetch_sub(1, Ordering::Release);
+            if let Ok(mut queue) = watch.queue.lock() {
+                queue.events.push_back(WatchEvent::Closed);
             }
+            watch.cvar.notify_all();
         }
     }
 
@@ -803,12 +806,15 @@ impl ReactiveHub {
         let mut live = Vec::new();
         let mut dead = Vec::new();
         for (id, weak) in &state.watches {
-            if let Some(watch) = weak.upgrade() {
-                if !watch.closed.load(Ordering::Acquire) {
-                    live.push(watch);
+            match weak.upgrade() {
+                Some(watch) => {
+                    if !watch.closed.load(Ordering::Acquire) {
+                        live.push(watch);
+                    }
                 }
-            } else {
-                dead.push(*id);
+                _ => {
+                    dead.push(*id);
+                }
             }
         }
         for id in dead {

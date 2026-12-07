@@ -99,9 +99,10 @@ fn exercise_engine_broad_paths() {
         .expect("insert c1");
 
     // Expect constraint violation when inserting null into NOT NULL
-    assert!(db
-        .execute("INSERT INTO c1 (id, v) VALUES (3, NULL)")
-        .is_err());
+    assert!(
+        db.execute("INSERT INTO c1 (id, v) VALUES (3, NULL)")
+            .is_err()
+    );
 
     // Update and delete
     db.execute("UPDATE c1 SET v = v + 1 WHERE id = 1")

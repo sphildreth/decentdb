@@ -8,18 +8,18 @@
 
 use std::cell::RefCell;
 use std::collections::{HashSet, TryReserveError};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use crate::config::WalSyncMode;
 use crate::error::{DbError, Result};
-use crate::storage::page::PageId;
 use crate::storage::PagerHandle;
+use crate::storage::page::PageId;
 use crate::vfs::write_all_at_many;
 
-use super::delta::{encode_page_delta_into, DELTA_FRAME_PAYLOAD_SIZE};
+use super::delta::{DELTA_FRAME_PAYLOAD_SIZE, encode_page_delta_into};
 use super::format::{
-    FrameEncoding, FrameType, FRAME_HEADER_SIZE, FRAME_TRAILER_SIZE, WAL_HEADER_SIZE,
+    FRAME_HEADER_SIZE, FRAME_TRAILER_SIZE, FrameEncoding, FrameType, WAL_HEADER_SIZE,
 };
 use super::index::WalVersion;
 use super::recovery;
@@ -790,14 +790,13 @@ fn append_best_page_frame_with_base(
         return append_page_frame(output, page_id, payload, wal.inner.page_size)
             .map(|len| (len, FrameEncoding::Page));
     }
-    if let Some((base, source)) = base_page {
-        if (source == WalBaseSource::MainDatabase
+    if let Some((base, source)) = base_page
+        && (source == WalBaseSource::MainDatabase
             || (source == WalBaseSource::ResidentWal && can_encode_against_resident_wal_base(wal)))
-            && encode_page_delta_into(delta_scratch, base, payload)
-        {
-            return append_page_delta_frame(output, page_id, delta_scratch)
-                .map(|len| (len, FrameEncoding::PageDelta));
-        }
+        && encode_page_delta_into(delta_scratch, base, payload)
+    {
+        return append_page_delta_frame(output, page_id, delta_scratch)
+            .map(|len| (len, FrameEncoding::PageDelta));
     }
     append_page_frame(output, page_id, payload, wal.inner.page_size)
         .map(|len| (len, FrameEncoding::Page))
@@ -881,13 +880,13 @@ fn demote_cold_versions(wal: &WalHandle) -> Result<()> {
         .lock()
         .map_err(|_| DbError::internal("wal index lock poisoned"))?;
     index.demote_cold(min_reader_snapshot, retain_recent);
-    if min_reader_snapshot.is_none() {
-        if let Some(sidecar) = &wal.inner.index_sidecar {
-            let mut sidecar = sidecar
-                .lock()
-                .map_err(|_| DbError::internal("wal index sidecar lock poisoned"))?;
-            wal.spill_excess_hot_pages_locked(&mut index, &mut sidecar)?;
-        }
+    if min_reader_snapshot.is_none()
+        && let Some(sidecar) = &wal.inner.index_sidecar
+    {
+        let mut sidecar = sidecar
+            .lock()
+            .map_err(|_| DbError::internal("wal index sidecar lock poisoned"))?;
+        wal.spill_excess_hot_pages_locked(&mut index, &mut sidecar)?;
     }
     Ok(())
 }
@@ -1033,11 +1032,11 @@ mod tests {
     // --- ADR 0137: size-based auto-checkpoint trigger ---
 
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
     use crate::config::{DbConfig, WalSyncMode};
-    use crate::storage::{write_database_bootstrap_vfs, DatabaseHeader, PagerHandle};
+    use crate::storage::{DatabaseHeader, PagerHandle, write_database_bootstrap_vfs};
     use crate::vfs::faulty::{self, FailAction, Failpoint, FaultyVfs};
     use crate::vfs::mem::MemVfs;
     use crate::vfs::{FileKind, OpenMode, Vfs, VfsFile, VfsHandle};

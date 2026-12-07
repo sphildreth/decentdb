@@ -92,9 +92,10 @@ mod tests {
         let mut r2 = RuntimeBtreeKeys::UniqueEncoded(Arc::new(BTreeMap::new()), BTreeSet::new());
         r2.insert_row_id(RuntimeBtreeKey::Encoded(vec![9].into()), 1)
             .unwrap();
-        assert!(r2
-            .insert_row_id(RuntimeBtreeKey::Encoded(vec![9].into()), 2)
-            .is_err());
+        assert!(
+            r2.insert_row_id(RuntimeBtreeKey::Encoded(vec![9].into()), 2)
+                .is_err()
+        );
 
         // type mismatch -> error
         let mut r3 = RuntimeBtreeKeys::UniqueEncoded(Arc::new(BTreeMap::new()), BTreeSet::new());
@@ -107,9 +108,10 @@ mod tests {
         keys_map.insert(vec![1].into(), 99);
         let mut rt = RuntimeBtreeKeys::UniqueEncoded(Arc::new(keys_map), BTreeSet::new());
         // mismatch
-        assert!(rt
-            .remove_row_id(&RuntimeBtreeKey::Encoded(vec![1].into()), 1)
-            .is_err());
+        assert!(
+            rt.remove_row_id(&RuntimeBtreeKey::Encoded(vec![1].into()), 1)
+                .is_err()
+        );
         // correct remove
         rt.remove_row_id(&RuntimeBtreeKey::Encoded(vec![1].into()), 99)
             .unwrap();
@@ -164,9 +166,11 @@ mod tests {
         assert_eq!(snapshot.row_ids_for_key(&first_key), vec![10]);
         assert_eq!(runtime.row_ids_for_key(&first_key), vec![10, 11]);
 
-        assert!(runtime
-            .move_row_id(&first_key, second_key.clone(), 10)
-            .unwrap());
+        assert!(
+            runtime
+                .move_row_id(&first_key, second_key.clone(), 10)
+                .unwrap()
+        );
         assert_eq!(runtime.row_ids_for_key(&first_key), vec![11]);
         assert_eq!(runtime.row_ids_for_key(&second_key), vec![10]);
 
@@ -470,9 +474,11 @@ mod tests {
         runtime
             .remove_row_id(&RuntimeBtreeKey::Int64(10), 10)
             .unwrap();
-        assert!(runtime
-            .row_ids_for_key(&RuntimeBtreeKey::Int64(10))
-            .is_empty());
+        assert!(
+            runtime
+                .row_ids_for_key(&RuntimeBtreeKey::Int64(10))
+                .is_empty()
+        );
         runtime
             .insert_row_id(RuntimeBtreeKey::Int64(10), 10)
             .unwrap();
@@ -487,9 +493,11 @@ mod tests {
         runtime
             .insert_row_id(RuntimeBtreeKey::Int64(20), 10)
             .unwrap();
-        assert!(runtime
-            .row_ids_for_key(&RuntimeBtreeKey::Int64(10))
-            .is_empty());
+        assert!(
+            runtime
+                .row_ids_for_key(&RuntimeBtreeKey::Int64(10))
+                .is_empty()
+        );
         assert_eq!(
             runtime.row_ids_for_key(&RuntimeBtreeKey::Int64(20)),
             vec![10]
@@ -580,9 +588,11 @@ mod tests {
         runtime.insert_row_id(first_key.clone(), 11).unwrap();
         assert_eq!(runtime.row_ids_for_key(&first_key), vec![10, 11]);
 
-        assert!(runtime
-            .move_row_id(&first_key, second_key.clone(), 11)
-            .unwrap());
+        assert!(
+            runtime
+                .move_row_id(&first_key, second_key.clone(), 11)
+                .unwrap()
+        );
         assert_eq!(runtime.row_ids_for_key(&first_key), vec![10]);
         assert_eq!(runtime.row_ids_for_key(&second_key), vec![12, 11]);
 

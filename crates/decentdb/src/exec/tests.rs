@@ -12,9 +12,13 @@ use crate::{Db, DbConfig, QueryResult, Value};
 use tempfile::TempDir;
 
 use super::{
-    append_paged_table_chunks, apply_paged_row_changes_to_manifest,
-    apply_paged_row_deletions_to_manifest, apply_simple_projection_postprocessing_with_order,
-    decode_manifest_payload, decode_paged_table_manifest_payload, decode_runtime_payload,
+    ColumnBinding, DEFERRED_VIEW_LIMIT_MIN_PERSISTED_ROWS, Dataset, DbTxnPageStore, EngineRuntime,
+    OverflowPointer, PersistedTableState, QueryRow, RuntimeBtreeKeys, RuntimeIndex,
+    SimpleOrderByPlan, StoredRow, TABLE_PAYLOAD_MAGIC, TABLE_PAYLOAD_ROW_TOMBSTONE_FLAG, TableData,
+    TablePageManifest, TablePageManifestChunk, TableRowSource, append_paged_table_chunks,
+    apply_paged_row_changes_to_manifest, apply_paged_row_deletions_to_manifest,
+    apply_simple_projection_postprocessing_with_order, decode_manifest_payload,
+    decode_paged_table_manifest_payload, decode_runtime_payload,
     drop_index_include_columns_section, encode_legacy_table_payload_from_manifest,
     encode_manifest_payload, encode_paged_table_chunks, encode_paged_table_chunks_from_rows,
     encode_runtime_payload, encode_table_payload, like_match, persist_paged_table,
@@ -22,10 +26,6 @@ use super::{
     rewrite_paged_table_from_manifest, rewrite_paged_table_from_resident, simple_trigram_lookup,
     try_append_only_paged_table_from_manifest, visit_persisted_table_int64_column,
     visit_table_payload_int64_column_from_bytes, visit_table_payload_int64_column_from_pointer,
-    ColumnBinding, Dataset, DbTxnPageStore, EngineRuntime, OverflowPointer, PersistedTableState,
-    QueryRow, RuntimeBtreeKeys, RuntimeIndex, SimpleOrderByPlan, StoredRow, TableData,
-    TablePageManifest, TablePageManifestChunk, TableRowSource,
-    DEFERRED_VIEW_LIMIT_MIN_PERSISTED_ROWS, TABLE_PAYLOAD_MAGIC, TABLE_PAYLOAD_ROW_TOMBSTONE_FLAG,
 };
 
 const PAGE_SIZE: u32 = 4096;
@@ -435,10 +435,10 @@ fn simple_trigram_lookup_rejects_non_candidate_safe_filters() {
     assert!(
         lookup_has_additional_filter("SELECT * FROM docs WHERE body NOT LIKE '%Motley%'").is_none()
     );
-    assert!(lookup_has_additional_filter(
-        "SELECT * FROM docs WHERE body LIKE '%Motley%' OR id = 1"
-    )
-    .is_none());
+    assert!(
+        lookup_has_additional_filter("SELECT * FROM docs WHERE body LIKE '%Motley%' OR id = 1")
+            .is_none()
+    );
     assert_eq!(
         lookup_has_additional_filter("SELECT * FROM docs WHERE body LIKE '%Motley%' AND id > 0"),
         Some(true)
@@ -522,10 +522,11 @@ fn non_nullable_int64_btree_indexes_use_typed_runtime_keys() {
             .expect("INT64 lookup should succeed"),
         vec![7]
     );
-    assert!(keys
-        .row_ids_for_value(&Value::Text("7".into()))
-        .expect("mismatched lookup should not fail")
-        .is_empty());
+    assert!(
+        keys.row_ids_for_value(&Value::Text("7".into()))
+            .expect("mismatched lookup should not fail")
+            .is_empty()
+    );
 }
 
 #[test]
@@ -1771,11 +1772,11 @@ fn simple_indexed_projection_order_by_limit_offset_uses_fast_path() {
         (40, "other", "mbid-040"),
     ] {
         execute_sql(
-                &mut runtime,
-                &format!(
-                    "INSERT INTO artists (id, name_normalized, raw_id) VALUES ({id}, '{normalized}', '{raw_id}')"
-                ),
-            );
+            &mut runtime,
+            &format!(
+                "INSERT INTO artists (id, name_normalized, raw_id) VALUES ({id}, '{normalized}', '{raw_id}')"
+            ),
+        );
     }
 
     let statement = parse_sql_statement(
@@ -2853,10 +2854,12 @@ fn indexed_table_lookup_filters_rowid_alias_without_secondary_index() {
         lookup.rows[0],
         vec![Value::Int64(2), Value::Text("u2".to_string())]
     );
-    assert!(lookup
-        .columns
-        .iter()
-        .all(|column| column.table.as_deref().is_some_and(|table| table == "u")));
+    assert!(
+        lookup
+            .columns
+            .iter()
+            .all(|column| column.table.as_deref().is_some_and(|table| table == "u"))
+    );
 
     let missing = runtime
         .indexed_table_lookup(
@@ -3720,11 +3723,11 @@ fn composite_indexed_join_without_filter_uses_indexed_join_path() {
         (1002, 20, 9, "note-z"),
     ] {
         execute_sql(
-                &mut runtime,
-                &format!(
-                    "INSERT INTO archive (id, org_id, doc_id, note) VALUES ({id}, {org_id}, {doc_id}, '{note}')"
-                ),
-            );
+            &mut runtime,
+            &format!(
+                "INSERT INTO archive (id, org_id, doc_id, note) VALUES ({id}, {org_id}, {doc_id}, '{note}')"
+            ),
+        );
     }
 
     let statement = parse_sql_statement(
@@ -3739,12 +3742,14 @@ fn composite_indexed_join_without_filter_uses_indexed_join_path() {
     let crate::sql::ast::QueryBody::Select(select) = &query.body else {
         panic!("expected select query");
     };
-    let [FromItem::Join {
-        left,
-        right,
-        kind,
-        constraint,
-    }] = select.from.as_slice()
+    let [
+        FromItem::Join {
+            left,
+            right,
+            kind,
+            constraint,
+        },
+    ] = select.from.as_slice()
     else {
         panic!("expected join from item");
     };
@@ -3807,11 +3812,11 @@ fn composite_hashed_join_without_filter_uses_join_path() {
         (1002, 20, 9, "note-z"),
     ] {
         execute_sql(
-                &mut runtime,
-                &format!(
-                    "INSERT INTO archive (id, org_id, doc_id, note) VALUES ({id}, {org_id}, {doc_id}, '{note}')"
-                ),
-            );
+            &mut runtime,
+            &format!(
+                "INSERT INTO archive (id, org_id, doc_id, note) VALUES ({id}, {org_id}, {doc_id}, '{note}')"
+            ),
+        );
     }
 
     let statement = parse_sql_statement(
@@ -3826,12 +3831,14 @@ fn composite_hashed_join_without_filter_uses_join_path() {
     let crate::sql::ast::QueryBody::Select(select) = &query.body else {
         panic!("expected select query");
     };
-    let [FromItem::Join {
-        left,
-        right,
-        kind,
-        constraint,
-    }] = select.from.as_slice()
+    let [
+        FromItem::Join {
+            left,
+            right,
+            kind,
+            constraint,
+        },
+    ] = select.from.as_slice()
     else {
         panic!("expected join from item");
     };
@@ -3895,11 +3902,11 @@ fn composite_indexed_join_with_filter_uses_indexed_join_path() {
         (1002, 20, 3, "note-c"),
     ] {
         execute_sql(
-                &mut runtime,
-                &format!(
-                    "INSERT INTO archive (id, org_id, doc_id, note) VALUES ({id}, {org_id}, {doc_id}, '{note}')"
-                ),
-            );
+            &mut runtime,
+            &format!(
+                "INSERT INTO archive (id, org_id, doc_id, note) VALUES ({id}, {org_id}, {doc_id}, '{note}')"
+            ),
+        );
     }
 
     let statement = parse_sql_statement(
@@ -3961,11 +3968,11 @@ fn composite_hashed_join_with_filter_uses_join_path() {
         (1002, 20, 3, "note-c"),
     ] {
         execute_sql(
-                &mut runtime,
-                &format!(
-                    "INSERT INTO archive (id, org_id, doc_id, note) VALUES ({id}, {org_id}, {doc_id}, '{note}')"
-                ),
-            );
+            &mut runtime,
+            &format!(
+                "INSERT INTO archive (id, org_id, doc_id, note) VALUES ({id}, {org_id}, {doc_id}, '{note}')"
+            ),
+        );
     }
 
     let statement = parse_sql_statement(
@@ -4529,10 +4536,12 @@ fn streaming_persisted_int64_scan_merges_base_tombstones_and_overlay() {
         apply_paged_row_changes_to_manifest(&manifest, &changes).expect("apply sparse changes");
     assert!(updated.tombstoned_row_ids.contains(&1));
     assert!(updated.tombstoned_row_ids.contains(&2));
-    assert!(updated
-        .chunks
-        .iter()
-        .any(|chunk| chunk.overlay_payload.is_some()));
+    assert!(
+        updated
+            .chunks
+            .iter()
+            .any(|chunk| chunk.overlay_payload.is_some())
+    );
     let (updated_state, _) = rewrite_paged_table_from_manifest(&mut store, initial_state, &updated)
         .expect("persist sparse changes");
 
@@ -5039,10 +5048,12 @@ fn contiguous_paged_rows_use_compact_dense_directory_and_deferred_cache() {
     assert_eq!(full_row.values(), rows[48].values.as_slice());
     assert!(manifest.row_by_id(9).expect("lookup miss").is_none());
     assert!(manifest.row_by_id(106).expect("lookup miss").is_none());
-    assert!(manifest
-        .full_query_row_by_id(106)
-        .expect("full query row miss")
-        .is_none());
+    assert!(
+        manifest
+            .full_query_row_by_id(106)
+            .expect("full query row miss")
+            .is_none()
+    );
 
     let state = PersistedTableState {
         pointer: OverflowPointer {
@@ -5093,9 +5104,11 @@ fn dense_paged_row_directory_grows_locators_amortized() {
     let mut previous_capacity = directory.locators.capacity();
 
     for offset in 0..row_count {
-        assert!(directory
-            .try_append(offset as i64 + 1, 0, false, locator)
-            .expect("append dense locator"));
+        assert!(
+            directory
+                .try_append(offset as i64 + 1, 0, false, locator)
+                .expect("append dense locator")
+        );
         if directory.locators.capacity() != previous_capacity {
             capacity_growths += 1;
             previous_capacity = directory.locators.capacity();
@@ -5229,10 +5242,12 @@ fn gapped_and_out_of_order_paged_rows_use_sparse_directories() {
         let manifest = TablePageManifest::from_rows(&rows, PAGE_SIZE).expect("build manifest");
         assert!(!manifest.rows.is_dense());
         for row_id in row_ids {
-            assert!(manifest
-                .row_by_id(row_id)
-                .expect("lookup sparse row")
-                .is_some());
+            assert!(
+                manifest
+                    .row_by_id(row_id)
+                    .expect("lookup sparse row")
+                    .is_some()
+            );
         }
         let cache = super::build_deferred_paged_row_locator_cache(
             PersistedTableState::default(),
@@ -5350,9 +5365,11 @@ fn sparse_paged_row_update_does_not_decode_changed_base_chunk() {
         .expect("lookup updated row")
         .expect("updated row");
     assert_eq!(row.values()[1], Value::Text("updated".to_string()));
-    assert!(updated.chunks[changed_chunk]
-        .tombstoned_row_ids
-        .contains(&1));
+    assert!(
+        updated.chunks[changed_chunk]
+            .tombstoned_row_ids
+            .contains(&1)
+    );
     assert!(updated.chunks[changed_chunk].overlay_payload.is_some());
 }
 
@@ -5428,10 +5445,12 @@ fn sparse_paged_row_multi_deletions_do_not_decode_untouched_chunks() {
     let updated = apply_paged_row_deletions_to_manifest(&corrupted_manifest, &deleted_row_ids)
         .expect("delete");
     for row_id in &deleted_row_ids {
-        assert!(updated
-            .row_by_id(*row_id)
-            .expect("lookup deleted row")
-            .is_none());
+        assert!(
+            updated
+                .row_by_id(*row_id)
+                .expect("lookup deleted row")
+                .is_none()
+        );
     }
     assert_eq!(
         updated.row_count(),
@@ -5542,12 +5561,16 @@ fn rewrite_paged_manifest_update_reuses_changed_base_chunk_pointer() {
         updated_persisted.chunks[changed_chunk_index].pointer, changed_chunk_pointer,
         "overlay update should preserve the changed chunk base payload pointer"
     );
-    assert!(updated_persisted.chunks[changed_chunk_index]
-        .tombstoned_row_ids
-        .contains(&6));
-    assert!(updated_persisted.chunks[changed_chunk_index]
-        .overlay_pointer
-        .is_some());
+    assert!(
+        updated_persisted.chunks[changed_chunk_index]
+            .tombstoned_row_ids
+            .contains(&6)
+    );
+    assert!(
+        updated_persisted.chunks[changed_chunk_index]
+            .overlay_pointer
+            .is_some()
+    );
     assert_eq!(
         row.values(),
         &[Value::Int64(6), Value::Text("updated".to_string())]
@@ -5605,17 +5628,23 @@ fn rewrite_paged_manifest_delete_reuses_changed_base_chunk_pointer() {
         updated_persisted.chunks[changed_chunk_index].pointer, changed_chunk_pointer,
         "delete should preserve the changed chunk base payload pointer"
     );
-    assert!(updated_persisted.chunks[changed_chunk_index]
-        .tombstoned_row_ids
-        .contains(&6));
-    assert!(updated_persisted.chunks[changed_chunk_index]
-        .overlay_pointer
-        .is_none());
+    assert!(
+        updated_persisted.chunks[changed_chunk_index]
+            .tombstoned_row_ids
+            .contains(&6)
+    );
+    assert!(
+        updated_persisted.chunks[changed_chunk_index]
+            .overlay_pointer
+            .is_none()
+    );
     assert_eq!(updated_page_manifest.row_count(), 95);
-    assert!(updated_page_manifest
-        .row_by_id(6)
-        .expect("read deleted row")
-        .is_none());
+    assert!(
+        updated_page_manifest
+            .row_by_id(6)
+            .expect("read deleted row")
+            .is_none()
+    );
 }
 
 #[test]
@@ -5817,10 +5846,12 @@ fn persist_to_db_paged_row_delete_succeeds_after_materialized_snapshot() {
         "materialized snapshot delete should preserve untouched chunk pointers"
     );
     assert_eq!(rewritten_page_manifest.row_count(), 95);
-    assert!(rewritten_page_manifest
-        .row_by_id(6)
-        .expect("read deleted row")
-        .is_none());
+    assert!(
+        rewritten_page_manifest
+            .row_by_id(6)
+            .expect("read deleted row")
+            .is_none()
+    );
 }
 
 #[test]
@@ -6108,9 +6139,11 @@ fn manifest_decode_without_index_include_section_defaults_to_empty_include_colum
         drop_index_include_columns_section(&manifest).expect("drop include section");
     let decoded =
         decode_manifest_payload(&store, &legacy_manifest).expect("decode legacy manifest");
-    assert!(decoded.catalog.indexes["cover_legacy_idx"]
-        .include_columns
-        .is_empty());
+    assert!(
+        decoded.catalog.indexes["cover_legacy_idx"]
+            .include_columns
+            .is_empty()
+    );
 }
 
 #[test]
@@ -6321,11 +6354,13 @@ fn engine_runtime_cow_isolates_mutations() {
     assert!(!Arc::ptr_eq(&runtime.indexes, &cloned.indexes));
     assert!(!runtime.catalog.indexes.contains_key("docs_name_idx"));
     assert!(cloned.catalog.indexes.contains_key("docs_name_idx"));
-    assert!(runtime
-        .table_data("docs")
-        .expect("original table data")
-        .rows
-        .is_empty());
+    assert!(
+        runtime
+            .table_data("docs")
+            .expect("original table data")
+            .rows
+            .is_empty()
+    );
     assert_eq!(
         cloned
             .table_data("docs")
@@ -6334,11 +6369,13 @@ fn engine_runtime_cow_isolates_mutations() {
             .len(),
         1
     );
-    assert!(runtime
-        .temp_table_data("temp_docs")
-        .expect("original temp table data")
-        .rows
-        .is_empty());
+    assert!(
+        runtime
+            .temp_table_data("temp_docs")
+            .expect("original temp table data")
+            .rows
+            .is_empty()
+    );
     assert_eq!(
         cloned
             .temp_table_data("temp_docs")
@@ -8316,10 +8353,12 @@ fn view_filter_pushdown_can_prefilter_rowid_alias_join_chain() {
         .expect("rowid-filtered view join chain should stay on the prefiltered fast path");
 
     assert_eq!(dataset.rows.len(), 2);
-    assert!(dataset
-        .rows
-        .iter()
-        .all(|row| row.first() == Some(&Value::Int64(1))));
+    assert!(
+        dataset
+            .rows
+            .iter()
+            .all(|row| row.first() == Some(&Value::Int64(1)))
+    );
 
     let result = runtime
         .try_execute_resident_simple_row_id_projection(
@@ -8349,19 +8388,23 @@ fn view_filter_pushdown_can_prefilter_rowid_alias_join_chain() {
     redefer_runtime_table_with_verified_payload_for_test(&mut runtime, "songs", 500, 600);
 
     runtime.dirty_tables_mut().insert("artists".to_string());
-    assert!(runtime
-        .try_execute_resident_simple_row_id_projection("artists", &["id", "name"], "id", 1)
-        .expect("reject stale table cache")
-        .is_none());
-    assert!(runtime
-        .try_execute_resident_simple_row_id_projection(
-            "artist_songs",
-            &["album_title", "song_title"],
-            "artist_id",
-            1,
-        )
-        .expect("reject view cache with dirty base table")
-        .is_none());
+    assert!(
+        runtime
+            .try_execute_resident_simple_row_id_projection("artists", &["id", "name"], "id", 1)
+            .expect("reject stale table cache")
+            .is_none()
+    );
+    assert!(
+        runtime
+            .try_execute_resident_simple_row_id_projection(
+                "artist_songs",
+                &["album_title", "song_title"],
+                "artist_id",
+                1,
+            )
+            .expect("reject view cache with dirty base table")
+            .is_none()
+    );
     runtime.dirty_tables_mut().remove("artists");
 
     let artist = runtime
@@ -8387,15 +8430,17 @@ fn view_filter_pushdown_can_prefilter_rowid_alias_join_chain() {
     runtime
         .deferred_paged_row_locator_caches_mut()
         .remove("songs");
-    assert!(runtime
-        .try_execute_resident_simple_row_id_projection(
-            "artist_songs",
-            &["album_title", "song_title"],
-            "artist_id",
-            1,
-        )
-        .expect("fall back when a view source has no verified cache")
-        .is_none());
+    assert!(
+        runtime
+            .try_execute_resident_simple_row_id_projection(
+                "artist_songs",
+                &["album_title", "song_title"],
+                "artist_id",
+                1,
+            )
+            .expect("fall back when a view source has no verified cache")
+            .is_none()
+    );
 }
 
 #[test]

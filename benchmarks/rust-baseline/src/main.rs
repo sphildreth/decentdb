@@ -23,15 +23,15 @@ use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-#[cfg(any(feature = "extended-suites", feature = "sqlite", feature = "duckdb"))]
-use anyhow::bail;
 #[cfg(feature = "extended-suites")]
 use anyhow::Context;
+#[cfg(any(feature = "extended-suites", feature = "sqlite", feature = "duckdb"))]
+use anyhow::bail;
 #[cfg(feature = "extended-suites")]
 use clap::{Parser, ValueEnum};
 use decentdb::{DbConfig, PreparedStatement, Value};
 #[cfg(feature = "sqlite")]
-use rusqlite::{params, Connection as SqliteConnection};
+use rusqlite::{Connection as SqliteConnection, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -1420,16 +1420,12 @@ fn read_memory_sample() -> MemorySample {
 // Tiny inline syscall to avoid pulling libc crate.
 #[allow(non_snake_case)]
 unsafe fn libc_sysconf_pagesize() -> u64 {
-    extern "C" {
+    unsafe extern "C" {
         fn sysconf(name: i32) -> i64;
     }
     const _SC_PAGESIZE: i32 = 30;
     let v = unsafe { sysconf(_SC_PAGESIZE) };
-    if v <= 0 {
-        4096
-    } else {
-        v as u64
-    }
+    if v <= 0 { 4096 } else { v as u64 }
 }
 
 struct Recorder<'a> {
@@ -1544,11 +1540,11 @@ fn delete_db_files(path: &Path) {
         let _ = fs::remove_file(decentdb_companion_path(path, suffix));
     }
     // Belt-and-suspenders: the .NET tests use both -wal and .wal historically.
-    if let Some(stem) = path.file_name().and_then(|s| s.to_str()) {
-        if let Some(parent) = path.parent() {
-            let _ = fs::remove_file(parent.join(format!("{stem}-wal")));
-            let _ = fs::remove_file(parent.join(format!("{stem}-shm")));
-        }
+    if let Some(stem) = path.file_name().and_then(|s| s.to_str())
+        && let Some(parent) = path.parent()
+    {
+        let _ = fs::remove_file(parent.join(format!("{stem}-wal")));
+        let _ = fs::remove_file(parent.join(format!("{stem}-shm")));
     }
 }
 
@@ -1651,7 +1647,9 @@ fn run(cli: Cli) -> anyhow::Result<()> {
     #[cfg(feature = "extended-suites")]
     if cli.plan_cache_benchmark {
         if cli.latency_suite || cli.concurrency_suite || cli.write_suite || cli.cold_suite {
-            bail!("--plan-cache-benchmark cannot be combined with --latency-suite, --concurrency-suite, --write-suite, or --cold-suite");
+            bail!(
+                "--plan-cache-benchmark cannot be combined with --latency-suite, --concurrency-suite, --write-suite, or --cold-suite"
+            );
         }
         return run_plan_cache_benchmark(&cli);
     }
@@ -4396,7 +4394,9 @@ fn run_latency_suite_decentdb(
 
     // song_pk_range_50
     {
-        let stmt = prepare("SELECT id, title, duration_ms FROM songs WHERE id >= $1 AND id < $2 ORDER BY id LIMIT 50");
+        let stmt = prepare(
+            "SELECT id, title, duration_ms FROM songs WHERE id >= $1 AND id < $2 ORDER BY id LIMIT 50",
+        );
         let mut all_samples = Vec::with_capacity((iters + warmup) as usize);
         let total_start = std::time::Instant::now();
         for i in 0..(iters + warmup) {
@@ -4464,7 +4464,9 @@ fn run_latency_suite_decentdb(
 
     // song_album_join_by_song_id
     {
-        let stmt = prepare("SELECT s.id, s.title, al.title FROM songs s JOIN albums al ON al.id = s.album_id WHERE s.id = $1");
+        let stmt = prepare(
+            "SELECT s.id, s.title, al.title FROM songs s JOIN albums al ON al.id = s.album_id WHERE s.id = $1",
+        );
         let mut all_samples = Vec::with_capacity((iters + warmup) as usize);
         let total_start = std::time::Instant::now();
         for i in 0..(iters + warmup) {
@@ -4869,7 +4871,11 @@ fn run_latency_suite_sqlite(
         for i in 0..(heavy_iters + heavy_warmup) {
             let artist_id = artist_id_for_iter(i, scale);
             let t0 = std::time::Instant::now();
-            let row_count = sqlite_query_row_count(conn, "SELECT album_title, song_title, duration_ms FROM v_artist_songs WHERE artist_id = ?1", params![artist_id])?;
+            let row_count = sqlite_query_row_count(
+                conn,
+                "SELECT album_title, song_title, duration_ms FROM v_artist_songs WHERE artist_id = ?1",
+                params![artist_id],
+            )?;
             black_box(row_count);
             all_samples.push(elapsed_ns(t0));
         }
@@ -6189,10 +6195,10 @@ fn run_cold_helper(cli: Cli) -> anyhow::Result<()> {
                     let r = db.execute("SELECT COUNT(*) FROM songs")?;
                     let count = u64::try_from(scalar_int(&r)).unwrap_or(0);
                     result_count = Some(count);
-                    if let Some(expected_count) = expected_count {
-                        if count != expected_count {
-                            bail!("cold helper count mismatch: expected {expected_count}, got {count}");
-                        }
+                    if let Some(expected_count) = expected_count
+                        && count != expected_count
+                    {
+                        bail!("cold helper count mismatch: expected {expected_count}, got {count}");
                     }
                     black_box(count);
                 }
@@ -6219,10 +6225,10 @@ fn run_cold_helper(cli: Cli) -> anyhow::Result<()> {
                         conn.query_row("SELECT COUNT(*) FROM songs", [], |row| row.get(0))?;
                     let count = u64::try_from(count).unwrap_or(0);
                     result_count = Some(count);
-                    if let Some(expected_count) = expected_count {
-                        if count != expected_count {
-                            bail!("cold helper count mismatch: expected {expected_count}, got {count}");
-                        }
+                    if let Some(expected_count) = expected_count
+                        && count != expected_count
+                    {
+                        bail!("cold helper count mismatch: expected {expected_count}, got {count}");
                     }
                     black_box(count);
                 }
@@ -6582,7 +6588,9 @@ fn run_duckdb_benchmark(cli: &Cli, scale: Scale) -> anyhow::Result<()> {
                 extra,
                 ..Default::default()
             });
-            println!("--- Concurrency Suite (DuckDB) --- note: single-thread fallback, DuckDB Connection is not Send");
+            println!(
+                "--- Concurrency Suite (DuckDB) --- note: single-thread fallback, DuckDB Connection is not Send"
+            );
         }
     }
 
@@ -6969,16 +6977,16 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        compiled_optional_features, decentdb_companion_path, delete_db_files,
+        BENCHMARK_SCALES, BenchmarkEngine, BenchmarkProfile, Cli,
+        DECENTDB_CHECKPOINT_DURABILITY_CONTRACT, HUGE, RunReport, SMOKE, SeedWalkEmit,
+        SemanticValue, compiled_optional_features, decentdb_companion_path, delete_db_files,
         finalize_runner_provenance, format_unix_filename_stamp, parse_scale,
         parse_statm_resident_pages, parse_status_kb, populate_run_report_metadata,
         semantic_checksum, summarize_seed_plan, validate_query_semantics, walk_seed_plan_select,
-        BenchmarkEngine, BenchmarkProfile, Cli, RunReport, SeedWalkEmit, SemanticValue,
-        BENCHMARK_SCALES, DECENTDB_CHECKPOINT_DURABILITY_CONTRACT, HUGE, SMOKE,
     };
     #[cfg(feature = "extended-suites")]
     use super::{
-        format_unix_label, load_report_data, ordered_step_names, HistoricalRun, StepMetric,
+        HistoricalRun, StepMetric, format_unix_label, load_report_data, ordered_step_names,
     };
     #[cfg(feature = "extended-suites")]
     use clap::{CommandFactory as _, Parser as _};
@@ -7014,10 +7022,12 @@ mod tests {
         assert_eq!(report.seed, 42);
         assert!(!report.invocation_argv.is_empty());
         assert_eq!(report.executable_sha256.len(), 64);
-        assert!(report
-            .executable_sha256
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()));
+        assert!(
+            report
+                .executable_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        );
     }
 
     #[test]

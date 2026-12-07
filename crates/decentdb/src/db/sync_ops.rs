@@ -57,15 +57,15 @@ impl Db {
             "INSERT INTO {table} (name, include_tables_json, row_filter, filter_columns_json, created_at_micros, updated_at_micros) VALUES ({name}, {include_tables_json}, {row_filter}, {filter_columns_json}, {created_at_micros}, {updated_at_micros}) ON CONFLICT (name) DO UPDATE SET include_tables_json = {include_tables_json}, row_filter = {row_filter}, filter_columns_json = {filter_columns_json}, updated_at_micros = {updated_at_micros}",
             table = crate::sync::SCOPES_TABLE,
             name = sql_text_literal(&validation.name),
-            include_tables_json = sql_text_literal(
-                &serde_json::to_string(&validation.include_tables)
-                    .map_err(|error| DbError::internal(format!("failed to encode scope tables: {error}")))?,
-            ),
+            include_tables_json =
+                sql_text_literal(&serde_json::to_string(&validation.include_tables).map_err(
+                    |error| DbError::internal(format!("failed to encode scope tables: {error}"))
+                )?,),
             row_filter = sql_nullable_text_literal(validation.row_filter.as_deref()),
-            filter_columns_json = sql_text_literal(
-                &serde_json::to_string(&validation.filter_columns)
-                    .map_err(|error| DbError::internal(format!("failed to encode scope columns: {error}")))?,
-            ),
+            filter_columns_json =
+                sql_text_literal(&serde_json::to_string(&validation.filter_columns).map_err(
+                    |error| DbError::internal(format!("failed to encode scope columns: {error}"))
+                )?,),
             created_at_micros = created_at_micros,
             updated_at_micros = updated_at_micros,
         );
@@ -876,10 +876,10 @@ impl Db {
             options.scope_name = Some(shape.scope_name);
             scoped_from_shape = true;
         }
-        if let Some(scope_name) = options.scope_name.as_deref() {
-            if !scoped_from_shape {
-                self.sync_authorize_scope(options.principal.as_ref(), scope_name)?;
-            }
+        if let Some(scope_name) = options.scope_name.as_deref()
+            && !scoped_from_shape
+        {
+            self.sync_authorize_scope(options.principal.as_ref(), scope_name)?;
         }
 
         let max_records = options
@@ -1213,10 +1213,10 @@ impl Db {
             scope_authorized_via_shape = true;
             self.sync_authorize_shape(options.principal.as_ref(), &shape)?;
         }
-        if let Some(scope_name) = changeset.scope_name.as_deref() {
-            if !scope_authorized_via_shape {
-                self.sync_authorize_scope(options.principal.as_ref(), scope_name)?;
-            }
+        if let Some(scope_name) = changeset.scope_name.as_deref()
+            && !scope_authorized_via_shape
+        {
+            self.sync_authorize_scope(options.principal.as_ref(), scope_name)?;
         }
         if matches!(
             options.compatibility_mode,
@@ -1558,12 +1558,13 @@ impl Db {
         })?;
         self.sync_authorize_shape(principal.as_ref(), &shape)?;
         let retention = self.sync_retention_report()?;
-        if let Some(first_sequence) = retention.first_sequence {
-            if since_watermark > 0 && since_watermark < first_sequence {
-                return Err(DbError::sql(format!(
-                    "SHAPE_RESYNC_REQUIRED: since checkpoint {since_watermark} is below retained first sequence {first_sequence}"
-                )));
-            }
+        if let Some(first_sequence) = retention.first_sequence
+            && since_watermark > 0
+            && since_watermark < first_sequence
+        {
+            return Err(DbError::sql(format!(
+                "SHAPE_RESYNC_REQUIRED: since checkpoint {since_watermark} is below retained first sequence {first_sequence}"
+            )));
         }
         let changeset = self.sync_create_changeset(CreateChangesetOptions {
             source: SyncChangesetSource::Checkpoint {
@@ -1764,13 +1765,13 @@ impl Db {
         principal: Option<&SyncPrincipal>,
         scope_name: &str,
     ) -> Result<()> {
-        if let Some(principal) = principal {
-            if !principal.allows_scope(scope_name) {
-                return Err(DbError::sql(format!(
-                    "SCOPE_UNAUTHORIZED: principal '{}' cannot access scope '{}'",
-                    principal.subject_id, scope_name
-                )));
-            }
+        if let Some(principal) = principal
+            && !principal.allows_scope(scope_name)
+        {
+            return Err(DbError::sql(format!(
+                "SCOPE_UNAUTHORIZED: principal '{}' cannot access scope '{}'",
+                principal.subject_id, scope_name
+            )));
         }
         Ok(())
     }
@@ -2135,13 +2136,13 @@ impl Db {
             None => None,
         };
 
-        if let Some(local_replica_id) = local_replica_id.as_deref() {
-            if batch_source_replica_id == Some(local_replica_id) {
-                return Err(DbError::sql(format!(
-                    "cannot import batch from same replica '{}'",
-                    local_replica_id
-                )));
-            }
+        if let Some(local_replica_id) = local_replica_id.as_deref()
+            && batch_source_replica_id == Some(local_replica_id)
+        {
+            return Err(DbError::sql(format!(
+                "cannot import batch from same replica '{}'",
+                local_replica_id
+            )));
         }
 
         let _suppress_capture = self.inner.sync_ctx.suppress_capture();
@@ -2165,23 +2166,20 @@ impl Db {
             }
         }
 
-        if let Some(batch_watermark) = batch_watermark {
-            if current_peer_watermark.is_some_and(|watermark| batch_watermark <= watermark) {
-                if let Some(replica_id) = batch_source_replica_id {
-                    let watermark = current_peer_watermark
-                        .map_or(batch_watermark, |current| current.max(batch_watermark));
-                    self.sync_upsert_metadata(
-                        &peer_watermark_key(replica_id),
-                        &watermark.to_string(),
-                    )?;
-                }
-                return Ok(SyncImportSummary {
-                    seen: batch.record_count,
-                    applied: 0,
-                    skipped: batch.record_count,
-                    conflicted: 0,
-                });
+        if let Some(batch_watermark) = batch_watermark
+            && current_peer_watermark.is_some_and(|watermark| batch_watermark <= watermark)
+        {
+            if let Some(replica_id) = batch_source_replica_id {
+                let watermark = current_peer_watermark
+                    .map_or(batch_watermark, |current| current.max(batch_watermark));
+                self.sync_upsert_metadata(&peer_watermark_key(replica_id), &watermark.to_string())?;
             }
+            return Ok(SyncImportSummary {
+                seen: batch.record_count,
+                applied: 0,
+                skipped: batch.record_count,
+                conflicted: 0,
+            });
         }
 
         let tx = SyncImportTransaction::new(self)?;
@@ -2191,20 +2189,20 @@ impl Db {
         let mut stop_conflict: Option<(SyncJournalRecord, SyncConflictRecordData)> = None;
 
         for record in &batch.records {
-            if let Some(local_replica_id) = local_replica_id.as_deref() {
-                if record.replica_id == local_replica_id {
-                    return Err(DbError::sql(format!(
-                        "cannot import record from same replica '{}'",
-                        local_replica_id
-                    )));
-                }
+            if let Some(local_replica_id) = local_replica_id.as_deref()
+                && record.replica_id == local_replica_id
+            {
+                return Err(DbError::sql(format!(
+                    "cannot import record from same replica '{}'",
+                    local_replica_id
+                )));
             }
 
-            if let Some(watermark) = current_peer_watermark {
-                if record.sequence <= watermark {
-                    skipped += 1;
-                    continue;
-                }
+            if let Some(watermark) = current_peer_watermark
+                && record.sequence <= watermark
+            {
+                skipped += 1;
+                continue;
             }
 
             if record.schema_version != 1 {
@@ -2615,12 +2613,12 @@ impl Db {
         );
         match self.execute(&sql) {
             Ok(result) => {
-                if let Some(row) = result.rows().first() {
-                    if let Some(val) = row.values().first() {
-                        match val {
-                            Value::Text(s) => return Ok(Some(s.clone())),
-                            _ => return Ok(None),
-                        }
+                if let Some(row) = result.rows().first()
+                    && let Some(val) = row.values().first()
+                {
+                    match val {
+                        Value::Text(s) => return Ok(Some(s.clone())),
+                        _ => return Ok(None),
                     }
                 }
                 Ok(None)

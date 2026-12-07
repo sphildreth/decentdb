@@ -3,7 +3,7 @@ mod tests {
     use proptest::prelude::*;
 
     use crate::wal::delta::{
-        apply_page_delta_in_place, encode_page_delta, DELTA_FRAME_PAYLOAD_SIZE,
+        DELTA_FRAME_PAYLOAD_SIZE, apply_page_delta_in_place, encode_page_delta,
     };
 
     fn byte_vec_strategy(max_len: usize) -> impl Strategy<Value = Vec<u8>> {

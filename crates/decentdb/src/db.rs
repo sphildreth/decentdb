@@ -15,24 +15,23 @@ use crate::benchmark::{
     READ_PATH_WRITE_TXN_LOCK_COUNT,
 };
 use crate::catalog::{
-    identifiers_equal, CatalogHandle, CheckConstraint, ColumnSchema, ColumnType, ForeignKeyAction,
+    CatalogHandle, CheckConstraint, ColumnSchema, ColumnType, ForeignKeyAction,
     ForeignKeyConstraint, IndexColumn, IndexKind, IndexSchema, TableSchema, TriggerEvent,
-    TriggerKind, TriggerSchema, ViewSchema,
+    TriggerKind, TriggerSchema, ViewSchema, identifiers_equal,
 };
 use crate::config::{DbConfig, ProcessCoordinationMode, WalSyncMode};
 use crate::error::{DbError, Result};
 use crate::exec::dml::{
-    resolve_prepared_simple_value, row_id_alias_column_name, PreparedDeleteLookup,
-    PreparedSimpleDelete, PreparedSimpleInsert, PreparedSimpleUpdate, PreparedSimpleValueSource,
+    PreparedDeleteLookup, PreparedSimpleDelete, PreparedSimpleInsert, PreparedSimpleUpdate,
+    PreparedSimpleValueSource, resolve_prepared_simple_value, row_id_alias_column_name,
 };
 use crate::exec::{
-    contiguous_row_ids, read_persisted_table_row_count,
-    read_table_payload_live_row_count_from_bytes, row_satisfies_expression, statement_is_read_only,
     BulkLoadOptions, EngineRuntime, QueryResult, QueryRow, ResolvedSimpleJoinProjection,
     ResolvedSimpleOrderedRowIdProjectionRequest, ResolvedSimpleRowIdJoinProjectionRequest,
     ResolvedSimpleRowIdProjectionRequest, ResolvedSimpleRowIdRangeProjectionRequest, RuntimeIndex,
     RuntimeRowIdSet, SimpleJoinProjectionSide, SimpleRangeBoundValue, SimpleRowIdProjectionRequest,
-    TableData,
+    TableData, contiguous_row_ids, read_persisted_table_row_count,
+    read_table_payload_live_row_count_from_bytes, row_satisfies_expression, statement_is_read_only,
 };
 use crate::metadata::{
     CheckConstraintInfo, ColumnInfo, ForeignKeyInfo, HeaderInfo, IndexInfo, IndexVerification,
@@ -48,10 +47,10 @@ use crate::reactive::{
 };
 use crate::record::overflow::read_overflow;
 use crate::record::value::{
-    format_cidr, format_date_days, format_interval, format_ip_addr, format_mac_addr,
+    Value, format_cidr, format_date_days, format_interval, format_ip_addr, format_mac_addr,
     format_time_micros, format_timestamp_tz_micros, normalize_decimal, parse_cidr, parse_date_days,
     parse_decimal_text, parse_interval, parse_ip_addr, parse_mac_addr, parse_time_micros,
-    parse_timestamp_tz_micros, Value,
+    parse_timestamp_tz_micros,
 };
 use crate::search::fulltext::analyzer::{
     AnalyzerConfig, AnalyzerDiacritics, AnalyzerLanguage, AnalyzerStemmer, AnalyzerStopwords,
@@ -66,25 +65,25 @@ use crate::storage::page::{self, PageId, PageStore};
 use crate::storage::{self, DatabaseHeader, PagerHandle};
 use crate::sync::SyncContext;
 use crate::sync::{
-    current_time_micros, validate_sync_scope_definition, ApplyChangesetOptions,
-    CreateChangesetOptions, CreateShapeOptions, InspectChangesetOptions, InvertChangesetOptions,
-    ShapeAckOptions, SyncChangeBatch, SyncChangeset, SyncChangesetApplyResult,
-    SyncChangesetCapabilities, SyncChangesetCheckpoint, SyncChangesetCompatibility,
-    SyncChangesetHistory, SyncChangesetInspection, SyncChangesetLimits, SyncChangesetRecord,
-    SyncChangesetSource, SyncConflict, SyncConflictPolicy, SyncConflictPolicyConfig,
-    SyncDoctorSeverity, SyncImportSummary, SyncJournalIntegrityReport, SyncJournalIssue,
-    SyncJournalRecord, SyncOperation, SyncOperationalDoctorReport, SyncPeer, SyncPeerLag,
-    SyncPeerScopeBinding, SyncPrincipal, SyncPruneSummary, SyncRelaySession, SyncRelayStatus,
-    SyncRetentionReport, SyncRunDirection, SyncRunSummary, SyncScope, SyncSession, SyncShape,
-    SyncShapeCheckpoint, SyncShapeClient, SyncShapeDelivery, SyncStatus,
+    ApplyChangesetOptions, CreateChangesetOptions, CreateShapeOptions, InspectChangesetOptions,
+    InvertChangesetOptions, ShapeAckOptions, SyncChangeBatch, SyncChangeset,
+    SyncChangesetApplyResult, SyncChangesetCapabilities, SyncChangesetCheckpoint,
+    SyncChangesetCompatibility, SyncChangesetHistory, SyncChangesetInspection, SyncChangesetLimits,
+    SyncChangesetRecord, SyncChangesetSource, SyncConflict, SyncConflictPolicy,
+    SyncConflictPolicyConfig, SyncDoctorSeverity, SyncImportSummary, SyncJournalIntegrityReport,
+    SyncJournalIssue, SyncJournalRecord, SyncOperation, SyncOperationalDoctorReport, SyncPeer,
+    SyncPeerLag, SyncPeerScopeBinding, SyncPrincipal, SyncPruneSummary, SyncRelaySession,
+    SyncRelayStatus, SyncRetentionReport, SyncRunDirection, SyncRunSummary, SyncScope, SyncSession,
+    SyncShape, SyncShapeCheckpoint, SyncShapeClient, SyncShapeDelivery, SyncStatus,
+    current_time_micros, validate_sync_scope_definition,
 };
 use crate::vfs::faulty::{self, FailAction, Failpoint};
 use crate::vfs::{
-    is_memory_path, read_exact_at, write_all_at, FileKind, OpenMode, VfsFile, VfsHandle,
+    FileKind, OpenMode, VfsFile, VfsHandle, is_memory_path, read_exact_at, write_all_at,
 };
+use crate::wal::WalHandle;
 use crate::wal::reader_registry::ReaderGuard;
 use crate::wal::savepoint::StatementSavepoint;
-use crate::wal::WalHandle;
 use crate::write_queue::{QueuedWriteOptions, WriteQueue, WriteQueueMetricsSnapshot};
 use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
@@ -642,12 +641,15 @@ impl PreparedAggregateCacheMetrics {
 
 impl PreparedScalarAggregateCache {
     fn get(&mut self, key: &PreparedScalarAggregateCacheKey) -> Option<QueryResult> {
-        if let Some(result) = self.entries.get(key).cloned() {
-            self.hits = self.hits.saturating_add(1);
-            Some(result)
-        } else {
-            self.misses = self.misses.saturating_add(1);
-            None
+        match self.entries.get(key).cloned() {
+            Some(result) => {
+                self.hits = self.hits.saturating_add(1);
+                Some(result)
+            }
+            _ => {
+                self.misses = self.misses.saturating_add(1);
+                None
+            }
         }
     }
 
@@ -663,10 +665,10 @@ impl PreparedScalarAggregateCache {
             *existing = result;
             return;
         }
-        if self.entries.len() >= PREPARED_SCALAR_AGGREGATE_CACHE_LIMIT {
-            if let Some(evicted) = self.insertion_order.pop_front() {
-                self.entries.remove(&evicted);
-            }
+        if self.entries.len() >= PREPARED_SCALAR_AGGREGATE_CACHE_LIMIT
+            && let Some(evicted) = self.insertion_order.pop_front()
+        {
+            self.entries.remove(&evicted);
         }
         self.insertion_order.push_back(key);
         self.entries.insert(key, result);
@@ -1908,15 +1910,14 @@ impl Db {
         // this handle's logical WAL end is reset to 0 even though the database
         // header may retain the last folded checkpoint LSN.
         let mut latest_snapshot = self.inner.wal.latest_snapshot();
-        if latest_snapshot == 0 {
-            if let Some(coordination_snapshot) = self.inner.wal.process_coordination_snapshot()? {
-                if coordination_snapshot.wal_end_lsn != latest_snapshot {
-                    self.inner
-                        .wal
-                        .refresh_from_coordination(&self.inner.pager)?;
-                    latest_snapshot = self.inner.wal.latest_snapshot();
-                }
-            }
+        if latest_snapshot == 0
+            && let Some(coordination_snapshot) = self.inner.wal.process_coordination_snapshot()?
+            && coordination_snapshot.wal_end_lsn != latest_snapshot
+        {
+            self.inner
+                .wal
+                .refresh_from_coordination(&self.inner.pager)?;
+            latest_snapshot = self.inner.wal.latest_snapshot();
         }
         if latest_snapshot != 0 {
             self.checkpoint_wal()?;
@@ -2852,7 +2853,7 @@ impl Db {
             _ => {
                 return Err(DbError::sql(format!(
                     "unknown tracing kind for reset: {kind}"
-                )))
+                )));
             }
         }
         Ok(())
@@ -2982,53 +2983,45 @@ impl Db {
                 results.push(result);
                 continue;
             }
-            if params.is_empty() {
-                if let Some(result) =
+            if params.is_empty()
+                && let Some(result) =
                     self.try_execute_simple_row_id_range_delete_sql_fast_path(trimmed)?
-                {
-                    self.record_statement_trace(
-                        trimmed,
-                        false,
-                        std::time::Duration::ZERO,
-                        0,
-                        Ok(&result),
-                    );
-                    results.push(result);
-                    continue;
-                }
+            {
+                self.record_statement_trace(
+                    trimmed,
+                    false,
+                    std::time::Duration::ZERO,
+                    0,
+                    Ok(&result),
+                );
+                results.push(result);
+                continue;
             }
-            if !self.inner.sql_txn_active.load(Ordering::Acquire) && params.is_empty() {
-                if let Ok(prepared_sql) = prepared_statement_sql(trimmed) {
-                    if let Some(prepared) = self.try_prepare_from_plan_cache(&prepared_sql)? {
-                        if prepared.read_only {
-                            let start = if self.inner.tracing.any_enabled() {
-                                Some((
-                                    std::time::Instant::now(),
-                                    std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .unwrap_or_default()
-                                        .as_millis() as i64,
-                                ))
-                            } else {
-                                None
-                            };
-                            let result = self.execute_prepared_statement(&prepared, params);
-                            if let Some((t0, unix_ms)) = start {
-                                let dur = t0.elapsed();
-                                self.record_statement_trace(
-                                    trimmed,
-                                    true,
-                                    dur,
-                                    unix_ms,
-                                    result.as_ref(),
-                                );
-                            }
-                            let result = result?;
-                            results.push(result);
-                            continue;
-                        }
-                    }
+            if !self.inner.sql_txn_active.load(Ordering::Acquire)
+                && params.is_empty()
+                && let Ok(prepared_sql) = prepared_statement_sql(trimmed)
+                && let Some(prepared) = self.try_prepare_from_plan_cache(&prepared_sql)?
+                && prepared.read_only
+            {
+                let start = if self.inner.tracing.any_enabled() {
+                    Some((
+                        std::time::Instant::now(),
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis() as i64,
+                    ))
+                } else {
+                    None
+                };
+                let result = self.execute_prepared_statement(&prepared, params);
+                if let Some((t0, unix_ms)) = start {
+                    let dur = t0.elapsed();
+                    self.record_statement_trace(trimmed, true, dur, unix_ms, result.as_ref());
                 }
+                let result = result?;
+                results.push(result);
+                continue;
             }
 
             reject_unsupported_collated_key_sql(trimmed)?;
@@ -3935,7 +3928,11 @@ impl Db {
             wal_resident_versions,
             wal_on_disk_versions,
             warnings.len(),
-            if self.inner.wal.is_shared() { "true" } else { "false" },
+            if self.inner.wal.is_shared() {
+                "true"
+            } else {
+                "false"
+            },
             bytes_total,
             rows_total,
             table_count,
@@ -4145,7 +4142,7 @@ impl Db {
             _ => {
                 return Err(DbError::internal(format!(
                     "unsupported failpoint action {action}"
-                )))
+                )));
             }
         };
         faulty::install_failpoint(Failpoint {
@@ -4653,15 +4650,14 @@ impl Db {
         }
         let extension_execution_enabled = self.inner.config.extension_unsigned_development_mode
             || !self.inner.config.extension_trust_anchors.is_empty();
-        if !extension_execution_enabled {
-            if let Some(runtime) =
+        if !extension_execution_enabled
+            && let Some(runtime) =
                 self.try_resident_read_for_single_process_statement(statement, prepared)?
-            {
-                let result =
-                    runtime.execute_read_statement(statement, params, self.inner.config.page_size);
-                drop(runtime);
-                return self.finalize_row_source_autocommit_statement(statement, result);
-            }
+        {
+            let result =
+                runtime.execute_read_statement(statement, params, self.inner.config.page_size);
+            drop(runtime);
+            return self.finalize_row_source_autocommit_statement(statement, result);
         }
         if !self.inner.config.defer_table_materialization {
             self.refresh_engine_from_storage()?;
@@ -4692,16 +4688,15 @@ impl Db {
         READ_PATH_WAL_READER_BEGIN_COUNT.fetch_add(1, Ordering::Relaxed);
         let mut reader = self.inner.wal.begin_reader_with_pager(&self.inner.pager)?;
         let mut snapshot_lsn = reader.snapshot_lsn();
-        if !extension_execution_enabled {
-            if let Some(runtime) =
+        if !extension_execution_enabled
+            && let Some(runtime) =
                 self.try_resident_read_for_statement_at_snapshot(statement, prepared, snapshot_lsn)?
-            {
-                let result =
-                    runtime.execute_read_statement(statement, params, self.inner.config.page_size);
-                drop(runtime);
-                drop(reader);
-                return self.finalize_row_source_autocommit_statement(statement, result);
-            }
+        {
+            let result =
+                runtime.execute_read_statement(statement, params, self.inner.config.page_size);
+            drop(runtime);
+            drop(reader);
+            return self.finalize_row_source_autocommit_statement(statement, result);
         }
 
         self.refresh_engine_from_snapshot(snapshot_lsn)?;
@@ -4714,146 +4709,85 @@ impl Db {
             )?;
         }
         let security_active = self.ensure_security_tables_loaded_at_snapshot(snapshot_lsn)?;
-        if let SqlStatement::Explain(explain) = statement {
-            if !explain.analyze {
-                let runtime = self
-                    .inner
+        if let SqlStatement::Explain(explain) = statement
+            && !explain.analyze
+        {
+            let runtime = self
+                .inner
+                .engine
+                .read()
+                .map_err(|_| DbError::internal("engine runtime lock poisoned"))?;
+            self.validate_prepared_against_runtime(prepared, &runtime)?;
+            let result =
+                runtime.execute_read_statement(statement, params, self.inner.config.page_size);
+            drop(runtime);
+            drop(reader);
+            return self.finalize_row_source_autocommit_statement(statement, result);
+        }
+        if !security_active && let SqlStatement::Query(query) = statement {
+            let mut runtime_guard = Some(
+                self.inner
                     .engine
                     .read()
-                    .map_err(|_| DbError::internal("engine runtime lock poisoned"))?;
-                self.validate_prepared_against_runtime(prepared, &runtime)?;
-                let result =
-                    runtime.execute_read_statement(statement, params, self.inner.config.page_size);
-                drop(runtime);
-                drop(reader);
-                return self.finalize_row_source_autocommit_statement(statement, result);
-            }
-        }
-        if !security_active {
-            if let SqlStatement::Query(query) = statement {
-                let mut runtime_guard = Some(
-                    self.inner
-                        .engine
-                        .read()
-                        .map_err(|_| DbError::internal("engine runtime lock poisoned"))?,
-                );
+                    .map_err(|_| DbError::internal("engine runtime lock poisoned"))?,
+            );
 
-                let missing_runtime_btree = {
-                    let runtime = runtime_guard
-                        .as_ref()
-                        .ok_or_else(|| DbError::internal("runtime guard missing"))?;
-                    self.validate_prepared_against_runtime(prepared, runtime)?;
-                    if let Some(result) = runtime.try_execute_simple_deferred_count_query(
-                        query,
-                        &self.inner.pager,
-                        &self.inner.wal,
-                        snapshot_lsn,
-                    )? {
-                        drop(runtime_guard);
-                        return self
-                            .finalize_row_source_autocommit_statement(statement, Ok(result));
-                    }
-                    if let Some(result) = runtime.try_execute_simple_deferred_min_max_query(
-                        query,
-                        &self.inner.pager,
-                        &self.inner.wal,
-                        snapshot_lsn,
-                    )? {
-                        drop(runtime_guard);
-                        return self
-                            .finalize_row_source_autocommit_statement(statement, Ok(result));
-                    }
-                    let missing_pk_root = if self.inner.config.persistent_pk_index {
-                        let missing_pk_root = runtime
-                            .simple_indexed_projection_missing_persistent_pk_root(query, params)?;
-                        if missing_pk_root.is_some() {
-                            missing_pk_root
-                        } else {
-                            runtime.simple_ordered_projection_missing_persistent_pk_root(
-                                query, params,
-                            )?
-                        }
+            let missing_runtime_btree = {
+                let runtime = runtime_guard
+                    .as_ref()
+                    .ok_or_else(|| DbError::internal("runtime guard missing"))?;
+                self.validate_prepared_against_runtime(prepared, runtime)?;
+                if let Some(result) = runtime.try_execute_simple_deferred_count_query(
+                    query,
+                    &self.inner.pager,
+                    &self.inner.wal,
+                    snapshot_lsn,
+                )? {
+                    drop(runtime_guard);
+                    return self.finalize_row_source_autocommit_statement(statement, Ok(result));
+                }
+                if let Some(result) = runtime.try_execute_simple_deferred_min_max_query(
+                    query,
+                    &self.inner.pager,
+                    &self.inner.wal,
+                    snapshot_lsn,
+                )? {
+                    drop(runtime_guard);
+                    return self.finalize_row_source_autocommit_statement(statement, Ok(result));
+                }
+                let missing_pk_root = if self.inner.config.persistent_pk_index {
+                    let missing_pk_root = runtime
+                        .simple_indexed_projection_missing_persistent_pk_root(query, params)?;
+                    if missing_pk_root.is_some() {
+                        missing_pk_root
                     } else {
-                        None
-                    };
-                    if let Some(table_name) = missing_pk_root {
-                        let table_name = table_name.to_string();
-                        drop(runtime_guard.take());
-                        drop(reader);
-                        self.backfill_missing_persistent_pk_index_for_table(table_name.as_str())?;
-                        reader = self.inner.wal.begin_reader_with_pager(&self.inner.pager)?;
-                        snapshot_lsn = reader.snapshot_lsn();
-                        self.refresh_engine_from_snapshot(snapshot_lsn)?;
-                        runtime_guard = Some(
-                            self.inner
-                                .engine
-                                .read()
-                                .map_err(|_| DbError::internal("engine runtime lock poisoned"))?,
-                        );
+                        runtime
+                            .simple_ordered_projection_missing_persistent_pk_root(query, params)?
                     }
-
-                    let runtime = runtime_guard
-                        .as_ref()
-                        .ok_or_else(|| DbError::internal("runtime guard missing"))?;
-                    self.validate_prepared_against_runtime(prepared, runtime)?;
-                    if let Some(result) = runtime
-                        .try_execute_simple_deferred_indexed_projection_query(
-                            query,
-                            params,
-                            &self.inner.pager,
-                            &self.inner.wal,
-                            snapshot_lsn,
-                            self.inner.config.persistent_pk_index,
-                        )?
-                    {
-                        drop(runtime_guard);
-                        return self
-                            .finalize_row_source_autocommit_statement(statement, Ok(result));
-                    }
-                    runtime.simple_indexed_projection_missing_runtime_btree(query, params)?
+                } else {
+                    None
                 };
-
-                if let Some((table_name, index_name)) = missing_runtime_btree {
+                if let Some(table_name) = missing_pk_root {
                     let table_name = table_name.to_string();
-                    let index_name = index_name.to_string();
                     drop(runtime_guard.take());
-                    self.hydrate_deferred_runtime_index_at_snapshot(
-                        table_name.as_str(),
-                        index_name.as_str(),
-                        snapshot_lsn,
-                    )?;
+                    drop(reader);
+                    self.backfill_missing_persistent_pk_index_for_table(table_name.as_str())?;
+                    reader = self.inner.wal.begin_reader_with_pager(&self.inner.pager)?;
+                    snapshot_lsn = reader.snapshot_lsn();
+                    self.refresh_engine_from_snapshot(snapshot_lsn)?;
                     runtime_guard = Some(
                         self.inner
                             .engine
                             .read()
                             .map_err(|_| DbError::internal("engine runtime lock poisoned"))?,
                     );
-
-                    let runtime = runtime_guard
-                        .as_ref()
-                        .ok_or_else(|| DbError::internal("runtime guard missing"))?;
-                    self.validate_prepared_against_runtime(prepared, runtime)?;
-                    if let Some(result) = runtime
-                        .try_execute_simple_deferred_indexed_projection_query(
-                            query,
-                            params,
-                            &self.inner.pager,
-                            &self.inner.wal,
-                            snapshot_lsn,
-                            self.inner.config.persistent_pk_index,
-                        )?
-                    {
-                        drop(runtime_guard);
-                        return self
-                            .finalize_row_source_autocommit_statement(statement, Ok(result));
-                    }
                 }
 
                 let runtime = runtime_guard
                     .as_ref()
                     .ok_or_else(|| DbError::internal("runtime guard missing"))?;
                 self.validate_prepared_against_runtime(prepared, runtime)?;
-                if let Some(result) = runtime.try_execute_simple_deferred_paged_query(
+                if let Some(result) = runtime.try_execute_simple_deferred_indexed_projection_query(
                     query,
                     params,
                     &self.inner.pager,
@@ -4864,43 +4798,90 @@ impl Db {
                     drop(runtime_guard);
                     return self.finalize_row_source_autocommit_statement(statement, Ok(result));
                 }
-                if prepared.is_none() {
-                    if let Some(result) = self
-                        .try_execute_indexed_join_grouped_count_query_at_snapshot(
-                            runtime,
-                            query,
-                            params,
-                            snapshot_lsn,
-                        )?
-                    {
-                        drop(runtime_guard);
-                        return self
-                            .finalize_row_source_autocommit_statement(statement, Ok(result));
-                    }
-                    if let Some(result) = self
-                        .try_execute_simple_indexed_join_projection_query_at_snapshot(
-                            runtime,
-                            statement,
-                            query,
-                            params,
-                            snapshot_lsn,
-                        )?
-                    {
-                        drop(runtime_guard);
-                        return self
-                            .finalize_row_source_autocommit_statement(statement, Ok(result));
-                    }
-                    if let Some(result) = self.try_execute_query_with_row_sources_at_snapshot(
+                runtime.simple_indexed_projection_missing_runtime_btree(query, params)?
+            };
+
+            if let Some((table_name, index_name)) = missing_runtime_btree {
+                let table_name = table_name.to_string();
+                let index_name = index_name.to_string();
+                drop(runtime_guard.take());
+                self.hydrate_deferred_runtime_index_at_snapshot(
+                    table_name.as_str(),
+                    index_name.as_str(),
+                    snapshot_lsn,
+                )?;
+                runtime_guard = Some(
+                    self.inner
+                        .engine
+                        .read()
+                        .map_err(|_| DbError::internal("engine runtime lock poisoned"))?,
+                );
+
+                let runtime = runtime_guard
+                    .as_ref()
+                    .ok_or_else(|| DbError::internal("runtime guard missing"))?;
+                self.validate_prepared_against_runtime(prepared, runtime)?;
+                if let Some(result) = runtime.try_execute_simple_deferred_indexed_projection_query(
+                    query,
+                    params,
+                    &self.inner.pager,
+                    &self.inner.wal,
+                    snapshot_lsn,
+                    self.inner.config.persistent_pk_index,
+                )? {
+                    drop(runtime_guard);
+                    return self.finalize_row_source_autocommit_statement(statement, Ok(result));
+                }
+            }
+
+            let runtime = runtime_guard
+                .as_ref()
+                .ok_or_else(|| DbError::internal("runtime guard missing"))?;
+            self.validate_prepared_against_runtime(prepared, runtime)?;
+            if let Some(result) = runtime.try_execute_simple_deferred_paged_query(
+                query,
+                params,
+                &self.inner.pager,
+                &self.inner.wal,
+                snapshot_lsn,
+                self.inner.config.persistent_pk_index,
+            )? {
+                drop(runtime_guard);
+                return self.finalize_row_source_autocommit_statement(statement, Ok(result));
+            }
+            if prepared.is_none() {
+                if let Some(result) = self
+                    .try_execute_indexed_join_grouped_count_query_at_snapshot(
                         runtime,
-                        statement,
+                        query,
                         params,
                         snapshot_lsn,
-                        false,
-                    )? {
-                        drop(runtime_guard);
-                        return self
-                            .finalize_row_source_autocommit_statement(statement, Ok(result));
-                    }
+                    )?
+                {
+                    drop(runtime_guard);
+                    return self.finalize_row_source_autocommit_statement(statement, Ok(result));
+                }
+                if let Some(result) = self
+                    .try_execute_simple_indexed_join_projection_query_at_snapshot(
+                        runtime,
+                        statement,
+                        query,
+                        params,
+                        snapshot_lsn,
+                    )?
+                {
+                    drop(runtime_guard);
+                    return self.finalize_row_source_autocommit_statement(statement, Ok(result));
+                }
+                if let Some(result) = self.try_execute_query_with_row_sources_at_snapshot(
+                    runtime,
+                    statement,
+                    params,
+                    snapshot_lsn,
+                    false,
+                )? {
+                    drop(runtime_guard);
+                    return self.finalize_row_source_autocommit_statement(statement, Ok(result));
                 }
             }
         }
@@ -4910,32 +4891,28 @@ impl Db {
                 .engine
                 .read()
                 .map_err(|_| DbError::internal("engine runtime lock poisoned"))?;
-            if runtime.has_deferred_tables() {
-                if let Some(base_tables) =
+            if runtime.has_deferred_tables()
+                && let Some(base_tables) =
                     self.safe_referenced_base_tables_in_runtime(&runtime, statement)
+            {
+                let mut names: Vec<&str> = base_tables.iter().map(|s| s.as_str()).collect();
+                if self.inner.config.extension_unsigned_development_mode
+                    || !self.inner.config.extension_trust_anchors.is_empty()
                 {
-                    let mut names: Vec<&str> = base_tables.iter().map(|s| s.as_str()).collect();
-                    if self.inner.config.extension_unsigned_development_mode
-                        || !self.inner.config.extension_trust_anchors.is_empty()
-                    {
-                        names.extend(crate::extensions::extension_catalog_table_names());
-                    }
-                    drop(runtime);
-                    self.ensure_table_row_sources_loaded_at_snapshot(&names, snapshot_lsn)?;
-                    let runtime = self
-                        .inner
-                        .engine
-                        .read()
-                        .map_err(|_| DbError::internal("engine runtime lock poisoned"))?;
-                    self.validate_prepared_against_runtime(prepared, &runtime)?;
-                    let result = runtime.execute_read_statement(
-                        statement,
-                        params,
-                        self.inner.config.page_size,
-                    );
-                    drop(runtime);
-                    return self.finalize_row_source_autocommit_statement(statement, result);
+                    names.extend(crate::extensions::extension_catalog_table_names());
                 }
+                drop(runtime);
+                self.ensure_table_row_sources_loaded_at_snapshot(&names, snapshot_lsn)?;
+                let runtime = self
+                    .inner
+                    .engine
+                    .read()
+                    .map_err(|_| DbError::internal("engine runtime lock poisoned"))?;
+                self.validate_prepared_against_runtime(prepared, &runtime)?;
+                let result =
+                    runtime.execute_read_statement(statement, params, self.inner.config.page_size);
+                drop(runtime);
+                return self.finalize_row_source_autocommit_statement(statement, result);
             }
         }
 
@@ -5309,16 +5286,14 @@ impl Db {
                             snapshot_lsn,
                             &mut state.indexes_maybe_stale,
                             &mut state.prepared_insert_runtime_cache,
-                        )? {
-                            if Self::prepared_insert_uses_direct_positional_params(
-                                prepared_insert.as_ref(),
-                                param_count,
-                            ) {
-                                let mut candidate =
-                                    Vec::with_capacity(prepared_insert.columns.len());
-                                for row_index in 0..row_count {
-                                    build_params(row_index, &mut params)?;
-                                    let affected = state
+                        )? && Self::prepared_insert_uses_direct_positional_params(
+                            prepared_insert.as_ref(),
+                            param_count,
+                        ) {
+                            let mut candidate = Vec::with_capacity(prepared_insert.columns.len());
+                            for row_index in 0..row_count {
+                                build_params(row_index, &mut params)?;
+                                let affected = state
                                         .runtime
                                         .execute_prepared_simple_insert_positional_params_in_place_with_candidate(
                                             prepared_insert.as_ref(),
@@ -5326,11 +5301,10 @@ impl Db {
                                             &mut candidate,
                                             self.inner.config.page_size,
                                         )?;
-                                    total_affected = total_affected.saturating_add(affected);
-                                }
-                                state.persistent_changed = true;
-                                return Ok(total_affected);
+                                total_affected = total_affected.saturating_add(affected);
                             }
+                            state.persistent_changed = true;
+                            return Ok(total_affected);
                         }
                     }
                     for row_index in 0..row_count {
@@ -5477,47 +5451,42 @@ impl Db {
         params: &[Value],
     ) -> Result<QueryResult> {
         let use_fast_paths = !self.fast_paths_disabled();
-        if use_fast_paths && params.is_empty() {
-            if let Some(result) =
+        if use_fast_paths
+            && params.is_empty()
+            && let Some(result) =
                 self.try_execute_prepared_simple_ordered_row_id_projection(prepared)?
-            {
-                return Ok(result);
-            }
+        {
+            return Ok(result);
         }
-        if use_fast_paths {
-            if let Some(result) =
+        if use_fast_paths
+            && let Some(result) =
                 self.try_execute_prepared_simple_row_id_projection(prepared, params)?
-            {
-                return Ok(result);
-            }
+        {
+            return Ok(result);
         }
-        if use_fast_paths {
-            if let Some(result) =
+        if use_fast_paths
+            && let Some(result) =
                 self.try_execute_prepared_simple_indexed_projection(prepared, params)?
-            {
-                return Ok(result);
-            }
+        {
+            return Ok(result);
         }
-        if use_fast_paths {
-            if let Some(result) =
+        if use_fast_paths
+            && let Some(result) =
                 self.try_execute_prepared_simple_row_id_range_projection(prepared, params)?
-            {
-                return Ok(result);
-            }
+        {
+            return Ok(result);
         }
-        if use_fast_paths {
-            if let Some(result) =
+        if use_fast_paths
+            && let Some(result) =
                 self.try_execute_prepared_simple_row_id_join_projection(prepared, params)?
-            {
-                return Ok(result);
-            }
+        {
+            return Ok(result);
         }
-        if use_fast_paths {
-            if let Some(result) =
+        if use_fast_paths
+            && let Some(result) =
                 self.try_execute_prepared_simple_scalar_filtered_aggregate(prepared, params)?
-            {
-                return Ok(result);
-            }
+        {
+            return Ok(result);
         }
         if !self.inner.sql_txn_active.load(Ordering::Acquire) {
             self.validate_prepared_against_connection_state(prepared)?;
@@ -5590,32 +5559,32 @@ impl Db {
             .lock()
             .map_err(|_| DbError::internal("SQL writer lock poisoned"))?;
         self.record_lock_wait(lw_start, "sql_write", "ok");
-        if let Some(prepared_update) = prepared.prepared_update.as_deref() {
-            if let Some(result) = self.try_execute_autocommit_prepared_update_in_place(
+        if let Some(prepared_update) = prepared.prepared_update.as_deref()
+            && let Some(result) = self.try_execute_autocommit_prepared_update_in_place(
                 prepared,
                 prepared_update,
                 params,
-            )? {
-                return Ok(result);
-            }
+            )?
+        {
+            return Ok(result);
         }
-        if let Some(prepared_delete) = prepared.prepared_delete.as_deref() {
-            if let Some(result) = self.try_execute_autocommit_prepared_delete_in_place(
+        if let Some(prepared_delete) = prepared.prepared_delete.as_deref()
+            && let Some(result) = self.try_execute_autocommit_prepared_delete_in_place(
                 prepared,
                 prepared_delete,
                 params,
-            )? {
-                return Ok(result);
-            }
+            )?
+        {
+            return Ok(result);
         }
-        if let Some(prepared_insert) = prepared.prepared_insert.as_deref() {
-            if let Some(result) = self.try_execute_autocommit_prepared_insert_in_place(
+        if let Some(prepared_insert) = prepared.prepared_insert.as_deref()
+            && let Some(result) = self.try_execute_autocommit_prepared_insert_in_place(
                 prepared,
                 prepared_insert,
                 params,
-            )? {
-                return Ok(result);
-            }
+            )?
+        {
+            return Ok(result);
         }
         {
             let runtime = self
@@ -5704,14 +5673,14 @@ impl Db {
                 .lock()
                 .map_err(|_| DbError::internal("SQL writer lock poisoned"))?;
             self.record_lock_wait(lw_start, "sql_write", "ok");
-            if let Some(prepared_insert) = prepared.prepared_insert.as_deref() {
-                if let Some(result) = self.try_execute_autocommit_prepared_insert_in_place_mut(
+            if let Some(prepared_insert) = prepared.prepared_insert.as_deref()
+                && let Some(result) = self.try_execute_autocommit_prepared_insert_in_place_mut(
                     prepared,
                     prepared_insert,
                     params,
-                )? {
-                    return Ok(result);
-                }
+                )?
+            {
+                return Ok(result);
             }
         }
 
@@ -5763,12 +5732,10 @@ impl Db {
         if matches!(
             statement,
             crate::sql::ast::Statement::Update(_) | crate::sql::ast::Statement::Delete(_)
-        ) {
-            if let Some(result) =
-                self.try_execute_cached_autocommit_prepared_dml(sql, statement, params)?
-            {
-                return Ok(result);
-            }
+        ) && let Some(result) =
+            self.try_execute_cached_autocommit_prepared_dml(sql, statement, params)?
+        {
+            return Ok(result);
         }
         if let crate::sql::ast::Statement::Update(update) = statement {
             let prepared = {
@@ -6347,13 +6314,12 @@ impl Db {
             .lock()
             .map_err(|_| DbError::internal("statement cache lock poisoned"))?
             .get_or_parse(&current_key.sql_text)?;
-        if Self::statement_can_enter_plan_cache(statement.as_ref()) {
-            if let Ok(mut plan_cache) = self.inner.plan_cache.lock() {
-                if plan_cache.should_admit_missed_key(&current_key) {
-                    let size = crate::plan_cache::statement_accounted_size(&statement);
-                    plan_cache.insert(current_key, Arc::clone(&statement), size);
-                }
-            }
+        if Self::statement_can_enter_plan_cache(statement.as_ref())
+            && let Ok(mut plan_cache) = self.inner.plan_cache.lock()
+            && plan_cache.should_admit_missed_key(&current_key)
+        {
+            let size = crate::plan_cache::statement_accounted_size(&statement);
+            plan_cache.insert(current_key, Arc::clone(&statement), size);
         }
         Ok(statement)
     }
@@ -6402,52 +6368,52 @@ impl Db {
                 read_only: bundle.read_only,
             });
         }
-        if let Some(request) = parse_simple_row_id_range_delete_sql(&prepared_sql) {
-            if let Some(prepared_delete) = runtime.prepare_simple_row_id_range_delete(
+        if let Some(request) = parse_simple_row_id_range_delete_sql(&prepared_sql)
+            && let Some(prepared_delete) = runtime.prepare_simple_row_id_range_delete(
                 &request.table_name,
                 &request.column_name,
                 request.low,
                 request.high,
-            )? {
-                let statement = Arc::new(simple_row_id_range_delete_statement(&request));
-                let bundle = PreparedPlanBundle {
-                    statement: Arc::clone(&statement),
-                    simple_row_id_projection: None,
-                    simple_indexed_projection: None,
-                    simple_row_id_range_projection: None,
-                    simple_ordered_row_id_projection: None,
-                    simple_row_id_join_projection: None,
-                    simple_scalar_filtered_aggregate: None,
-                    prepared_insert: None,
-                    prepared_update: None,
-                    prepared_delete: Some(Arc::new(prepared_delete)),
-                    read_only: false,
-                };
-                if let Ok(mut cache) = self.inner.prepared_plan_cache.lock() {
-                    cache.insert(
-                        key,
-                        bundle.clone(),
-                        Self::prepared_plan_accounted_size(&bundle),
-                    );
-                }
-                return Ok(PreparedStatement {
-                    db: self.clone(),
-                    schema_cookie: runtime.catalog.schema_cookie,
-                    temp_schema_cookie: runtime.temp_schema_cookie,
-                    statement,
-                    prepared_sql: prepared_sql.clone(),
-                    simple_row_id_projection: None,
-                    simple_indexed_projection: None,
-                    simple_row_id_range_projection: None,
-                    simple_ordered_row_id_projection: None,
-                    simple_row_id_join_projection: None,
-                    simple_scalar_filtered_aggregate: None,
-                    prepared_insert: None,
-                    prepared_update: None,
-                    prepared_delete: bundle.prepared_delete,
-                    read_only: false,
-                });
+            )?
+        {
+            let statement = Arc::new(simple_row_id_range_delete_statement(&request));
+            let bundle = PreparedPlanBundle {
+                statement: Arc::clone(&statement),
+                simple_row_id_projection: None,
+                simple_indexed_projection: None,
+                simple_row_id_range_projection: None,
+                simple_ordered_row_id_projection: None,
+                simple_row_id_join_projection: None,
+                simple_scalar_filtered_aggregate: None,
+                prepared_insert: None,
+                prepared_update: None,
+                prepared_delete: Some(Arc::new(prepared_delete)),
+                read_only: false,
+            };
+            if let Ok(mut cache) = self.inner.prepared_plan_cache.lock() {
+                cache.insert(
+                    key,
+                    bundle.clone(),
+                    Self::prepared_plan_accounted_size(&bundle),
+                );
             }
+            return Ok(PreparedStatement {
+                db: self.clone(),
+                schema_cookie: runtime.catalog.schema_cookie,
+                temp_schema_cookie: runtime.temp_schema_cookie,
+                statement,
+                prepared_sql: prepared_sql.clone(),
+                simple_row_id_projection: None,
+                simple_indexed_projection: None,
+                simple_row_id_range_projection: None,
+                simple_ordered_row_id_projection: None,
+                simple_row_id_join_projection: None,
+                simple_scalar_filtered_aggregate: None,
+                prepared_insert: None,
+                prepared_update: None,
+                prepared_delete: bundle.prepared_delete,
+                read_only: false,
+            });
         }
         let statement = self.parsed_statement(&prepared_sql)?;
         let read_only = statement_is_read_only(statement.as_ref());
@@ -6494,14 +6460,14 @@ impl Db {
             prepared_delete,
             read_only,
         };
-        if Self::statement_can_enter_plan_cache(bundle.statement.as_ref()) {
-            if let Ok(mut cache) = self.inner.prepared_plan_cache.lock() {
-                cache.insert(
-                    key,
-                    bundle.clone(),
-                    Self::prepared_plan_accounted_size(&bundle),
-                );
-            }
+        if Self::statement_can_enter_plan_cache(bundle.statement.as_ref())
+            && let Ok(mut cache) = self.inner.prepared_plan_cache.lock()
+        {
+            cache.insert(
+                key,
+                bundle.clone(),
+                Self::prepared_plan_accounted_size(&bundle),
+            );
         }
         Ok(PreparedStatement {
             db: self.clone(),
@@ -6872,14 +6838,14 @@ impl Db {
             }
         }
 
-        if let Some(table) = runtime.catalog.table(table_name) {
-            if let Some(stats) = runtime.catalog.table_stats.get(&table.name) {
-                // Presence, rather than a non-zero value, distinguishes an
-                // analyzed empty table from a legacy catalog whose row count
-                // is unknown. Mutations invalidate these stats before the
-                // runtime is persisted.
-                return Ok(usize::try_from(stats.row_count.max(0)).unwrap_or(usize::MAX));
-            }
+        if let Some(table) = runtime.catalog.table(table_name)
+            && let Some(stats) = runtime.catalog.table_stats.get(&table.name)
+        {
+            // Presence, rather than a non-zero value, distinguishes an
+            // analyzed empty table from a legacy catalog whose row count
+            // is unknown. Mutations invalidate these stats before the
+            // runtime is persisted.
+            return Ok(usize::try_from(stats.row_count.max(0)).unwrap_or(usize::MAX));
         }
 
         let Some(state) = state else {
@@ -6922,12 +6888,12 @@ impl Db {
             }
         }
 
-        if let Some(table) = runtime.catalog.table(table_name) {
-            if let Some(stats) = runtime.catalog.table_stats.get(&table.name) {
-                return Ok(Some(
-                    usize::try_from(stats.row_count.max(0)).unwrap_or(usize::MAX),
-                ));
-            }
+        if let Some(table) = runtime.catalog.table(table_name)
+            && let Some(stats) = runtime.catalog.table_stats.get(&table.name)
+        {
+            return Ok(Some(
+                usize::try_from(stats.row_count.max(0)).unwrap_or(usize::MAX),
+            ));
         }
 
         if state.is_none() {
@@ -8082,14 +8048,13 @@ impl Db {
                 }
             }
             for base_table in base_tables {
-                if let Some(table_name) = runtime.canonical_catalog_table_name(&base_table) {
-                    if runtime
+                if let Some(table_name) = runtime.canonical_catalog_table_name(&base_table)
+                    && runtime
                         .persisted_tables
                         .get(&table_name)
                         .is_some_and(|state| state.pointer.is_table_paged_manifest())
-                    {
-                        touched_tables.insert(table_name);
-                    }
+                {
+                    touched_tables.insert(table_name);
                 }
             }
             (touched_tables, all_paged_tables)
@@ -8602,41 +8567,40 @@ impl Db {
         if self.statement_is_temp_only(runtime, statement) {
             return runtime.execute_read_statement(statement, params, self.inner.config.page_size);
         }
-        if !security_active && !*indexes_maybe_stale {
-            if let SqlStatement::Query(query) = statement {
-                if let Some(result) = self
-                    .try_execute_indexed_join_grouped_count_query_at_snapshot(
-                        runtime,
-                        query,
-                        params,
-                        snapshot_lsn,
-                    )?
-                {
-                    return Ok(result);
-                }
-                if let Some(result) = self
-                    .try_execute_simple_indexed_join_projection_query_at_snapshot(
-                        runtime,
-                        statement,
-                        query,
-                        params,
-                        snapshot_lsn,
-                    )?
-                {
-                    return Ok(result);
-                }
+        if !security_active
+            && !*indexes_maybe_stale
+            && let SqlStatement::Query(query) = statement
+        {
+            if let Some(result) = self.try_execute_indexed_join_grouped_count_query_at_snapshot(
+                runtime,
+                query,
+                params,
+                snapshot_lsn,
+            )? {
+                return Ok(result);
+            }
+            if let Some(result) = self
+                .try_execute_simple_indexed_join_projection_query_at_snapshot(
+                    runtime,
+                    statement,
+                    query,
+                    params,
+                    snapshot_lsn,
+                )?
+            {
+                return Ok(result);
             }
         }
-        if !security_active {
-            if let Some(result) = self.try_execute_query_with_row_sources_at_snapshot(
+        if !security_active
+            && let Some(result) = self.try_execute_query_with_row_sources_at_snapshot(
                 runtime,
                 statement,
                 params,
                 snapshot_lsn,
                 *indexes_maybe_stale,
-            )? {
-                return Ok(result);
-            }
+            )?
+        {
+            return Ok(result);
         }
         let targeted_ok = self.ensure_runtime_tables_loaded_for_statement_at_snapshot(
             runtime,
@@ -9022,8 +8986,8 @@ impl Db {
         )? {
             return Ok(result);
         }
-        if let Some(prepared_update) = prepared.prepared_update.as_deref() {
-            if let Some(result) = self.try_execute_prepared_update_in_runtime_state(
+        if let Some(prepared_update) = prepared.prepared_update.as_deref()
+            && let Some(result) = self.try_execute_prepared_update_in_runtime_state(
                 prepared,
                 prepared_update,
                 params,
@@ -9031,12 +8995,12 @@ impl Db {
                 snapshot_lsn,
                 &mut state.persistent_changed,
                 &mut state.indexes_maybe_stale,
-            )? {
-                return Ok(result);
-            }
+            )?
+        {
+            return Ok(result);
         }
-        if let Some(prepared_delete) = prepared.prepared_delete.as_deref() {
-            if let Some(result) = self.try_execute_prepared_delete_in_runtime_state(
+        if let Some(prepared_delete) = prepared.prepared_delete.as_deref()
+            && let Some(result) = self.try_execute_prepared_delete_in_runtime_state(
                 prepared,
                 prepared_delete,
                 params,
@@ -9044,9 +9008,9 @@ impl Db {
                 snapshot_lsn,
                 &mut state.persistent_changed,
                 &mut state.indexes_maybe_stale,
-            )? {
-                return Ok(result);
-            }
+            )?
+        {
+            return Ok(result);
         }
         self.execute_write_in_runtime_state(
             prepared.statement.as_ref(),
@@ -9116,12 +9080,11 @@ impl Db {
         params: &mut [Value],
         state: &mut ExclusiveSqlTxnState<'_>,
     ) -> Result<QueryResult> {
-        if !prepared.read_only {
-            if let Some(result) = self
+        if !prepared.read_only
+            && let Some(result) = self
                 .try_execute_last_prepared_insert_in_exclusive_state_mut(prepared, params, state)?
-            {
-                return Ok(result);
-            }
+        {
+            return Ok(result);
         }
         Self::flush_exclusive_prepared_insert_next_row_id(state)?;
         if !Arc::ptr_eq(&self.inner, &prepared.db.inner) {
@@ -9163,8 +9126,8 @@ impl Db {
         )? {
             return Ok(result);
         }
-        if let Some(prepared_update) = prepared.prepared_update.as_deref() {
-            if let Some(result) = self.try_execute_prepared_update_in_runtime_state(
+        if let Some(prepared_update) = prepared.prepared_update.as_deref()
+            && let Some(result) = self.try_execute_prepared_update_in_runtime_state(
                 prepared,
                 prepared_update,
                 params,
@@ -9172,12 +9135,12 @@ impl Db {
                 snapshot_lsn,
                 &mut state.persistent_changed,
                 &mut state.indexes_maybe_stale,
-            )? {
-                return Ok(result);
-            }
+            )?
+        {
+            return Ok(result);
         }
-        if let Some(prepared_delete) = prepared.prepared_delete.as_deref() {
-            if let Some(result) = self.try_execute_prepared_delete_in_runtime_state(
+        if let Some(prepared_delete) = prepared.prepared_delete.as_deref()
+            && let Some(result) = self.try_execute_prepared_delete_in_runtime_state(
                 prepared,
                 prepared_delete,
                 params,
@@ -9185,9 +9148,9 @@ impl Db {
                 snapshot_lsn,
                 &mut state.persistent_changed,
                 &mut state.indexes_maybe_stale,
-            )? {
-                return Ok(result);
-            }
+            )?
+        {
+            return Ok(result);
         }
         self.execute_write_in_runtime_state(
             prepared.statement.as_ref(),

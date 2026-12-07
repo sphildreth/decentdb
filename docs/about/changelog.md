@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Released the dependency and toolchain modernization waves. Toolchains now
+  target Rust 1.100.1 (2024 edition), Node 24.23.0 with npm 12.2.3, .NET SDK
+  10.0.404, Java 25 with Gradle 9.9.3, Go 1.27.4, Python 3.15, and Flutter
+  3.50.2 / Dart 3.14.2. The web build uses wasm-bindgen CLI 0.2.130.
+- Updated Rust dependencies to the latest compatible releases, including
+  `pg_query` 18.1.0 (PostgreSQL 18 parser), `rusqlite` 0.43.0,
+  `windows-sys` 0.101.0, DuckDB 1.20001.0, `serde_json` 1.0.157, and the
+  current patch releases of the remaining workspace crates.
+- Updated binding dependencies: Playwright 1.65.2, .NET patch releases
+  (Dapper 2.1.100, NodaTime 3.3.7, Microsoft.NET.Test.Sdk 18.12.0, xunit
+  4.0.4), current Go modules, refreshed Dart/Flutter lockfiles, and Python
+  minimums (SQLAlchemy 2.1.10, pytest 9.2.0, pandas 3.1.2, DuckDB 2.0.1).
+- Migrated the Flutter example from `flutter/material.dart` to `material_ui`
+  for Flutter 3.50 compatibility while retaining the Flutter 3.47 package
+  minimum.
 - Added `DbConfig::disable_fast_paths` (and `DDB_DISABLE_FAST_PATHS=1`) to
   force read/query execution through the generic evaluator for differential
   testing, plus a fast-path differential test corpus and public prepared
@@ -36,6 +51,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   records prepared-cache hits, misses, and hit rate. The previous published
   aggregate p95 was dominated by prepared scalar aggregate cache hits; runs now
   assert a hit rate at or below 1%.
+
+> **Compatibility holds:** Entity Framework Core 11 and
+> `Microsoft.Data.Sqlite` 11 target `net11.0`, so the bindings remain on the
+> latest 10.x releases while the packages target `net10.0`. JDBC/DBeaver
+> bytecode remains on Java 17/21 for host compatibility, and the documented
+> Python minimum remains 3.12. Go test-only transitive modules pinned by
+> upstream remain at their upstream-selected versions. No database/WAL format,
+> C ABI, or Java/C# consumer ABI was changed by this refresh.
 
 ## [3.0.0] - [2026-10-16]
 

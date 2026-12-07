@@ -3,12 +3,12 @@ use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use decentdb::{Db, DbConfig, DbError, StorageInfo, Value};
 
 use crate::output::stringify_value;
@@ -318,15 +318,15 @@ fn route_request(
         return write_empty_response(stream, 204, state);
     }
 
-    if context.path.starts_with("/api/v1") {
-        if let Err(error) = authorize(context.authorization.as_deref(), &state.auth) {
-            return write_json_response(
-                stream,
-                error.status,
-                api_error(error.code, error.message),
-                state,
-            );
-        }
+    if context.path.starts_with("/api/v1")
+        && let Err(error) = authorize(context.authorization.as_deref(), &state.auth)
+    {
+        return write_json_response(
+            stream,
+            error.status,
+            api_error(error.code, error.message),
+            state,
+        );
     }
 
     match (context.method.as_str(), context.path.as_str()) {
@@ -1126,10 +1126,10 @@ fn parse_duration(raw: &str, flag_name: &str) -> Result<Duration> {
 }
 
 fn host_from_bind(bind: &str) -> String {
-    if let Some(rest) = bind.strip_prefix('[') {
-        if let Some((host, _)) = rest.split_once(']') {
-            return host.to_string();
-        }
+    if let Some(rest) = bind.strip_prefix('[')
+        && let Some((host, _)) = rest.split_once(']')
+    {
+        return host.to_string();
     }
     bind.rsplit_once(':')
         .map(|(host, _)| host.to_string())

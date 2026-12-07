@@ -15,7 +15,7 @@ use crate::error::{DbError, Result};
 use super::{FileKind, OpenMode, Vfs, VfsFile};
 
 #[wasm_bindgen]
-extern "C" {
+unsafe extern "C" {
     #[wasm_bindgen(js_namespace = globalThis, js_name = __decentdb_opfs_open, catch)]
     fn js_opfs_open(path: &str, mode: &str, kind: &str) -> std::result::Result<(), JsValue>;
 
