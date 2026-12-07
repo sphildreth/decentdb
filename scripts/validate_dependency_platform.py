@@ -66,9 +66,14 @@ def main() -> None:
         "benchmarks/python_embedded_compare/helpers/litedb/LiteDbBenchmark.csproj",
     ):
         run("dotnet", "build", project, "-c", "Release", "-warnaserror")
-    for module in ("bindings/go/decentdb-go", "bindings/go/examples/bun"):
-        run("go", "test", "-count=1", "./...", cwd=module)
-        run("go", "vet", "./...", cwd=module)
+    if system == "Windows":
+        # Go's cgo toolchain on Windows is MinGW, but this validation builds
+        # the native library with MSVC. Track cross-toolchain support in DDB-57.
+        print("SKIP: Go cgo on Windows requires a MinGW-built native library (DDB-57).")
+    else:
+        for module in ("bindings/go/decentdb-go", "bindings/go/examples/bun"):
+            run("go", "test", "-count=1", "./...", cwd=module)
+            run("go", "vet", "./...", cwd=module)
     npm = "npm.cmd" if system == "Windows" else "npm"
     for package in ("bindings/node/decentdb", "bindings/node/knex-decentdb"):
         run(npm, "ci", cwd=package)
