@@ -1,6 +1,10 @@
 import 'dart:typed_data';
 
 import 'package:decentdb_flutter/decentdb_flutter.dart';
+// Flutter 3.50 deprecates this import in favor of package:material_ui, but the
+// plugin still supports the repository's Flutter 3.47 minimum. Revisit when the
+// minimum Flutter version is raised.
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart' hide Row;
 import 'package:path_provider/path_provider.dart';
 

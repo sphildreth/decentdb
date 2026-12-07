@@ -179,6 +179,7 @@ pub(crate) enum JoinConstraint {
 pub(crate) struct OrderBy {
     pub(crate) expr: Expr,
     pub(crate) descending: bool,
+    pub(crate) nulls_first: Option<bool>,
     pub(crate) collation: Option<Collation>,
 }
 
@@ -828,10 +829,16 @@ impl OrderBy {
             sql.push_str(&collation.to_sql());
         }
         if self.descending {
-            format!("{sql} DESC")
-        } else {
-            sql
+            sql.push_str(" DESC");
         }
+        if let Some(nulls_first) = self.nulls_first {
+            sql.push_str(if nulls_first {
+                " NULLS FIRST"
+            } else {
+                " NULLS LAST"
+            });
+        }
+        sql
     }
 }
 

@@ -1504,6 +1504,15 @@ fn normalize_order_by_node(node: &protobuf::Node) -> Result<OrderBy> {
                     .ok_or_else(|| unsupported("ORDER BY term is missing its expression"))?,
             )?;
             let (expr, collation) = split_collation_expr(expr);
+            let nulls_first = match protobuf::SortByNulls::try_from(sort.sortby_nulls)
+                .unwrap_or(protobuf::SortByNulls::SortbyNullsDefault)
+            {
+                protobuf::SortByNulls::SortbyNullsFirst => Some(true),
+                protobuf::SortByNulls::SortbyNullsLast => Some(false),
+                protobuf::SortByNulls::SortbyNullsDefault | protobuf::SortByNulls::Undefined => {
+                    None
+                }
+            };
             Ok(OrderBy {
                 expr,
                 descending: matches!(
@@ -1511,6 +1520,7 @@ fn normalize_order_by_node(node: &protobuf::Node) -> Result<OrderBy> {
                         .unwrap_or(protobuf::SortByDir::SortbyDefault),
                     protobuf::SortByDir::SortbyDesc
                 ),
+                nulls_first,
                 collation,
             })
         }
@@ -3895,9 +3905,42 @@ mod tests {
     }
 
     #[test]
+    fn order_by_nulls_first_normalizes() {
+        if let Statement::Query(q) = norm("SELECT * FROM t ORDER BY x ASC NULLS FIRST") {
+            assert!(!q.order_by[0].descending);
+            assert_eq!(q.order_by[0].nulls_first, Some(true));
+            assert!(q.order_by[0].to_sql().contains("NULLS FIRST"));
+        } else {
+            panic!("expected query");
+        }
+    }
+
+    #[test]
+    fn order_by_nulls_last_normalizes() {
+        if let Statement::Query(q) = norm("SELECT * FROM t ORDER BY x DESC NULLS LAST") {
+            assert!(q.order_by[0].descending);
+            assert_eq!(q.order_by[0].nulls_first, Some(false));
+            assert!(q.order_by[0].to_sql().contains("NULLS LAST"));
+        } else {
+            panic!("expected query");
+        }
+    }
+
+    #[test]
+    fn order_by_nulls_default_stays_unspecified() {
+        if let Statement::Query(q) = norm("SELECT * FROM t ORDER BY x DESC") {
+            assert_eq!(q.order_by[0].nulls_first, None);
+            assert_eq!(q.order_by[0].to_sql(), "x DESC");
+        } else {
+            panic!("expected query");
+        }
+    }
+
+    #[test]
     fn order_by_asc() {
         if let Statement::Query(q) = norm("SELECT * FROM t ORDER BY x ASC") {
             assert!(!q.order_by[0].descending);
+            assert_eq!(q.order_by[0].nulls_first, None);
         }
     }
 

@@ -542,12 +542,14 @@ impl Db {
             row_count: state.row_count,
             param_value: *param_value,
         };
-        if let Some(result) = plan
-            .cache
-            .lock()
-            .map_err(|_| DbError::internal("prepared aggregate cache lock poisoned"))?
-            .get(&key)
-        {
+        let cached_result = {
+            let mut cache = plan
+                .cache
+                .lock()
+                .map_err(|_| DbError::internal("prepared aggregate cache lock poisoned"))?;
+            cache.get(&key)
+        };
+        if let Some(result) = cached_result {
             drop(runtime);
             drop(reader);
             return Ok(Some(result));

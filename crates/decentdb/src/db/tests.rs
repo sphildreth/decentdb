@@ -13178,6 +13178,9 @@ fn paged_row_storage_grouped_numeric_aggregate_keeps_deferred_table_unloaded() {
 
 #[test]
 fn paged_row_storage_scalar_filtered_aggregate_keeps_deferred_table_unloaded() {
+    if std::env::var_os("DDB_DISABLE_FAST_PATHS").is_some() {
+        return;
+    }
     let tempdir = TempDir::new().expect("tempdir");
     let path = tempdir
         .path()
@@ -13274,6 +13277,9 @@ fn paged_row_storage_scalar_filtered_aggregate_keeps_deferred_table_unloaded() {
 
 #[test]
 fn resident_scalar_filtered_aggregate_cache_invalidates_after_write() {
+    if std::env::var_os("DDB_DISABLE_FAST_PATHS").is_some() {
+        return;
+    }
     let tempdir = TempDir::new().expect("tempdir");
     let path = tempdir
         .path()

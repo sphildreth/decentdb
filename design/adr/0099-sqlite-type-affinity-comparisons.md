@@ -42,6 +42,7 @@ The coercion is applied symmetrically (a vs b and b vs a).
 - `42 < 'abc'` now returns `true` (numeric < non-numeric text, matches SQLite)
 - `42.0 = '42.0'` now returns `true`
 - Ordering of mixed-type columns now follows SQLite's collation: NULL < INTEGER/REAL < TEXT < BLOB
+- This describes value comparison. `ORDER BY` NULL placement is applied separately and follows PostgreSQL defaults and explicit `NULLS FIRST`/`NULLS LAST` per ADR 0219.
 - No persistent format changes — this only affects in-memory evaluation
 - No changes to indexing or storage — indexes store typed values as before
 

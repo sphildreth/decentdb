@@ -402,9 +402,16 @@ fn order_by_desc_nulls() {
     let db = mem_db();
     exec(&db, "CREATE TABLE odn (id INT PRIMARY KEY, val INT)");
     exec(&db, "INSERT INTO odn VALUES (1, 10), (2, NULL), (3, 20)");
+    // PostgreSQL-compatible default: DESC places NULLs first.
     let r = exec(&db, "SELECT id FROM odn ORDER BY val DESC");
-    // Just verify ordering works; NULLS FIRST may not be supported
-    assert_eq!(r.rows().len(), 3);
+    assert_eq!(
+        rows(&r),
+        vec![
+            vec![Value::Int64(2)],
+            vec![Value::Int64(3)],
+            vec![Value::Int64(1)],
+        ]
+    );
 }
 
 #[test]
@@ -452,29 +459,89 @@ fn order_by_multiple_columns() {
     assert_eq!(r.rows()[1].values()[0], Value::Int64(3)); // a,1
 }
 
+fn ordered_vals(db: &Db, sql: &str) -> Vec<Value> {
+    rows(&exec(db, sql))
+        .into_iter()
+        .map(|row| row[0].clone())
+        .collect()
+}
+
+fn assert_nulls_order_matrix(db: &Db, table: &str) {
+    let iv = |value| Value::Int64(value);
+    let nv = Value::Null;
+    let base = format!("SELECT val FROM {table}");
+    assert_eq!(
+        ordered_vals(db, &format!("{base} ORDER BY val ASC")),
+        vec![iv(1), iv(2), iv(3), nv.clone()],
+        "ASC default must place NULLs last"
+    );
+    assert_eq!(
+        ordered_vals(db, &format!("{base} ORDER BY val ASC NULLS LAST")),
+        vec![iv(1), iv(2), iv(3), nv.clone()]
+    );
+    assert_eq!(
+        ordered_vals(db, &format!("{base} ORDER BY val ASC NULLS FIRST")),
+        vec![nv.clone(), iv(1), iv(2), iv(3)]
+    );
+    assert_eq!(
+        ordered_vals(db, &format!("{base} ORDER BY val DESC")),
+        vec![nv.clone(), iv(3), iv(2), iv(1)],
+        "DESC default must place NULLs first"
+    );
+    assert_eq!(
+        ordered_vals(db, &format!("{base} ORDER BY val DESC NULLS FIRST")),
+        vec![nv.clone(), iv(3), iv(2), iv(1)]
+    );
+    assert_eq!(
+        ordered_vals(db, &format!("{base} ORDER BY val DESC NULLS LAST")),
+        vec![iv(3), iv(2), iv(1), nv]
+    );
+}
+
 #[test]
 fn order_by_nulls_first_last() {
     let db = mem_db();
     db.execute("CREATE TABLE t(val INT64)").unwrap();
-    db.execute("INSERT INTO t VALUES (1),(NULL),(3),(NULL),(2)")
+    db.execute("INSERT INTO t VALUES (1),(NULL),(3),(2)")
         .unwrap();
-    // Verify NULLS FIRST/LAST syntax parses and returns results
-    let r = db
-        .execute("SELECT val FROM t ORDER BY val ASC NULLS FIRST")
+    assert_nulls_order_matrix(&db, "t");
+}
+
+#[test]
+fn order_by_nulls_first_last_with_index() {
+    let db = mem_db();
+    db.execute("CREATE TABLE t(val INT64)").unwrap();
+    db.execute("CREATE INDEX t_val_idx ON t(val)").unwrap();
+    db.execute("INSERT INTO t VALUES (1),(NULL),(3),(2)")
         .unwrap();
-    assert_eq!(rows(&r).len(), 5);
-    let r2 = db
-        .execute("SELECT val FROM t ORDER BY val ASC NULLS LAST")
+    // Index scans encode NULL first; the executor must fall back to the
+    // generic sort for a nullable ordered column instead of returning the
+    // index's natural order.
+    assert_nulls_order_matrix(&db, "t");
+}
+
+#[test]
+fn order_by_nulls_view_round_trip() {
+    let db = mem_db();
+    db.execute("CREATE TABLE vt(val INT64)").unwrap();
+    db.execute("INSERT INTO vt VALUES (1),(NULL),(3),(2)")
         .unwrap();
-    assert_eq!(rows(&r2).len(), 5);
-    let r3 = db
-        .execute("SELECT val FROM t ORDER BY val DESC NULLS FIRST")
+    db.execute("CREATE VIEW vt_ordered AS SELECT val FROM vt ORDER BY val ASC NULLS LAST")
         .unwrap();
-    assert_eq!(rows(&r3).len(), 5);
-    let r4 = db
-        .execute("SELECT val FROM t ORDER BY val DESC NULLS LAST")
-        .unwrap();
-    assert_eq!(rows(&r4).len(), 5);
+    assert_eq!(
+        ordered_vals(&db, "SELECT val FROM vt_ordered"),
+        vec![
+            Value::Int64(1),
+            Value::Int64(2),
+            Value::Int64(3),
+            Value::Null
+        ]
+    );
+    let dump = db.dump_sql().unwrap();
+    assert!(
+        dump.contains("NULLS LAST"),
+        "view definition must round-trip NULLS LAST: {dump}"
+    );
 }
 
 #[test]
@@ -1258,4 +1325,41 @@ fn test_offset_fetch() {
         Ok(_) => println!("OFFSET ... FETCH: OK"),
         Err(e) => println!("OFFSET ... FETCH: Error: {}", e),
     }
+}
+
+#[test]
+fn order_by_nulls_in_window_functions() {
+    let db = mem_db();
+    db.execute("CREATE TABLE w(grp TEXT, val INT64)").unwrap();
+    db.execute("INSERT INTO w VALUES ('a', 1), ('a', NULL), ('a', 3)")
+        .unwrap();
+    let r = exec(
+        &db,
+        "SELECT val, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY val ASC) AS rn
+         FROM w ORDER BY val ASC",
+    );
+    let v = rows(&r);
+    assert_eq!(v[0][0], Value::Int64(1));
+    assert_eq!(v[0][1], Value::Int64(1));
+    assert_eq!(v[1][0], Value::Int64(3));
+    assert_eq!(v[1][1], Value::Int64(2));
+    assert_eq!(v[2][0], Value::Null);
+    assert_eq!(v[2][1], Value::Int64(3));
+}
+
+#[test]
+fn order_by_nulls_with_distinct_on() {
+    let db = mem_db();
+    db.execute("CREATE TABLE d(grp TEXT, val INT64)").unwrap();
+    db.execute("INSERT INTO d VALUES ('a', NULL), ('a', 5), ('b', 2)")
+        .unwrap();
+    let r = exec(
+        &db,
+        "SELECT DISTINCT ON (grp) grp, val FROM d ORDER BY grp, val ASC NULLS LAST",
+    );
+    let v = rows(&r);
+    assert_eq!(v[0][0], Value::Text("a".into()));
+    assert_eq!(v[0][1], Value::Int64(5));
+    assert_eq!(v[1][0], Value::Text("b".into()));
+    assert_eq!(v[1][1], Value::Int64(2));
 }

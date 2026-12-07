@@ -88,6 +88,12 @@ Rust ecosystem expectations.
 - Use integration, property, crash-injection, and binding tests where relevant.
 - Run `cargo check`, `cargo clippy`, and the relevant targeted test suites while
   working.
+- Run `python scripts/do-pre-commit-checks.py --mode fast` for iterative
+  feedback, but **a change is not complete until
+  `python scripts/do-pre-commit-checks.py` (the full paranoid suite) passes**.
+  This runner is a required quality gate, not an optional release-only step.
+- `--skip CHECK` makes the result incomplete; incomplete validation is not a
+  passing quality gate and must not be reported as done.
 - If a change touches the C ABI or binding semantics, run the corresponding
   binding validation or smoke coverage.
 

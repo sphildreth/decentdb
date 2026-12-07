@@ -1173,7 +1173,14 @@ def _check_skip_reason(check: Check) -> str | None:
     if check.key == "java-dbeaver":
         configured = env.get("DBEAVER_PLUGIN_DIR")
         candidates = [Path(configured)] if configured else []
-        candidates += [Path("/usr/lib/dbeaver/plugins"), Path("/usr/share/dbeaver/plugins")]
+        candidates += [
+            Path("/usr/lib/dbeaver/plugins"),
+            Path("/usr/share/dbeaver/plugins"),
+            # Fedora/RHEL's dbeaver-ce RPM installs the Eclipse bundles here.
+            Path("/usr/share/dbeaver-ce/plugins"),
+            Path("/opt/dbeaver/plugins"),
+            Path("/opt/dbeaver-ce/plugins"),
+        ]
         if not any(path.is_dir() and any(path.glob("*.jar")) for path in candidates):
             return "DBeaver SDK not found; set DBEAVER_PLUGIN_DIR to its plugins directory"
     return None

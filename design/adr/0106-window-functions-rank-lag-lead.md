@@ -43,7 +43,7 @@ Implementation approach:
 
 - The `ekWindowRowNumber` variant name becomes slightly misleading since it now carries all window functions. Acceptable vs. a 23-site rename.
 - LAG/LEAD offset must be a non-negative integer literal in v1.5 (no expression offsets). This matches common usage and avoids runtime type-check overhead.
-- NULL ordering follows existing `compareValues` behaviour (NULL < everything), which differs from PostgreSQL's default NULLS LAST. This is consistent with ROW_NUMBER behaviour already shipped.
+- NULL ordering now follows ADR 0219: PostgreSQL-compatible defaults (`ASC NULLS LAST`, `DESC NULLS FIRST`) with explicit `NULLS FIRST`/`NULLS LAST` support. This ADR originally recorded the pre-0219 divergence.
 
 ### References
 

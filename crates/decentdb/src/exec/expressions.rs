@@ -4062,11 +4062,13 @@ pub(super) fn sort_aggregate_row_indexes(
     let mut sort_error = None;
     keyed.sort_by(|(left_index, left_keys), (right_index, right_keys)| {
         for (order, (left, right)) in order_by.iter().zip(left_keys.iter().zip(right_keys.iter())) {
-            let ordering = match compare_values_with_runtime_collation(
+            let ordering = match compare_order_values(
                 Some(runtime),
                 left,
                 right,
                 order.collation.clone(),
+                order.descending,
+                order.nulls_first,
             ) {
                 Ok(ordering) => ordering,
                 Err(error) => {
@@ -4077,11 +4079,7 @@ pub(super) fn sort_aggregate_row_indexes(
                 }
             };
             if ordering != std::cmp::Ordering::Equal {
-                return if order.descending {
-                    ordering.reverse()
-                } else {
-                    ordering
-                };
+                return ordering;
             }
         }
         left_index.cmp(right_index)
@@ -4882,6 +4880,65 @@ pub(super) fn compare_values_with_runtime_collation(
                 .ok_or_else(|| DbError::sql(format!("unsupported collation {name}")))
         }
         _ => compare_values_with_collation(left, right, collation),
+    }
+}
+
+/// Resolves whether NULL values sort first for an ORDER BY item.
+///
+/// PostgreSQL-compatible default: `ASC` places NULLs last and `DESC` places
+/// them first. An explicit `NULLS FIRST`/`NULLS LAST` overrides the direction.
+pub(super) fn order_nulls_first(descending: bool, nulls_first: Option<bool>) -> bool {
+    nulls_first.unwrap_or(descending)
+}
+
+/// Returns whether an index-ordered scan already produces the requested NULL
+/// placement.
+///
+/// Index keys encode NULL before every non-NULL value, so an ascending scan
+/// yields NULLs first and a descending scan yields them last. A nullable
+/// ordered column can only use the index order directly when the request
+/// matches that natural placement; otherwise the caller must fall back to the
+/// generic path and sort.
+pub(super) fn index_order_satisfies_nulls(
+    descending: bool,
+    nulls_first: Option<bool>,
+    nullable: bool,
+) -> bool {
+    !nullable || order_nulls_first(descending, nulls_first) == !descending
+}
+
+/// Compares two ORDER BY key values, honoring direction, collation, and NULL
+/// placement. NULL placement is applied independently of `descending`, matching
+/// PostgreSQL's `NULLS FIRST`/`NULLS LAST` semantics.
+pub(super) fn compare_order_values(
+    runtime: Option<&EngineRuntime>,
+    left: &Value,
+    right: &Value,
+    collation: Option<Collation>,
+    descending: bool,
+    nulls_first: Option<bool>,
+) -> Result<std::cmp::Ordering> {
+    let nulls_first = order_nulls_first(descending, nulls_first);
+    match (left, right) {
+        (Value::Null, Value::Null) => Ok(std::cmp::Ordering::Equal),
+        (Value::Null, _) => Ok(if nulls_first {
+            std::cmp::Ordering::Less
+        } else {
+            std::cmp::Ordering::Greater
+        }),
+        (_, Value::Null) => Ok(if nulls_first {
+            std::cmp::Ordering::Greater
+        } else {
+            std::cmp::Ordering::Less
+        }),
+        _ => {
+            let ordering = compare_values_with_runtime_collation(runtime, left, right, collation)?;
+            Ok(if descending {
+                ordering.reverse()
+            } else {
+                ordering
+            })
+        }
     }
 }
 

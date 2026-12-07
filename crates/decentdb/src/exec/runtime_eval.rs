@@ -205,21 +205,17 @@ pub(crate) fn sort_dataset_by_projection_order(
     let mut sort_error = None;
     dataset.rows_mut().sort_by(|left, right| {
         for order in order_by {
-            let ordering = compare_values_with_runtime_collation(
+            let ordering = compare_order_values(
                 runtime,
                 &left[order.projection_index],
                 &right[order.projection_index],
                 order.collation.clone(),
+                order.descending,
+                order.nulls_first,
             );
             match ordering {
                 Ok(std::cmp::Ordering::Equal) => continue,
-                Ok(ordering) => {
-                    return if order.descending {
-                        ordering.reverse()
-                    } else {
-                        ordering
-                    };
-                }
+                Ok(ordering) => return ordering,
                 Err(error) => {
                     if sort_error.is_none() {
                         sort_error = Some(error);
@@ -347,9 +343,7 @@ impl EngineRuntime {
                     dataset
                         .columns
                         .iter()
-                        .filter(|column| {
-                            !column.hidden && column.table.as_deref() == Some(table.as_str())
-                        })
+                        .filter(|column| column.visible_in_qualified_wildcard(table.as_str()))
                         .map(ColumnBinding::as_output),
                 ),
             }
@@ -408,7 +402,7 @@ impl EngineRuntime {
                     }
                     SelectItem::QualifiedWildcard(table) => {
                         for (binding, value) in dataset.columns.iter().zip(row) {
-                            if !binding.hidden && binding.table.as_deref() == Some(table.as_str()) {
+                            if binding.visible_in_qualified_wildcard(table.as_str()) {
                                 output.push(self.masked_output_value(
                                     binding, value, dataset, row, params, ctes,
                                 )?);
@@ -1872,11 +1866,13 @@ impl EngineRuntime {
             for (order_clause, (left_value, right_value)) in
                 order_by.iter().zip(left_key.iter().zip(right_key.iter()))
             {
-                let ordering = match compare_values_with_runtime_collation(
+                let ordering = match compare_order_values(
                     Some(self),
                     left_value,
                     right_value,
                     order_clause.collation.clone(),
+                    order_clause.descending,
+                    order_clause.nulls_first,
                 ) {
                     Ok(ordering) => ordering,
                     Err(error) => {
@@ -1887,11 +1883,7 @@ impl EngineRuntime {
                     }
                 };
                 if ordering != std::cmp::Ordering::Equal {
-                    return if order_clause.descending {
-                        ordering.reverse()
-                    } else {
-                        ordering
-                    };
+                    return ordering;
                 }
             }
             left_index.cmp(right_index)

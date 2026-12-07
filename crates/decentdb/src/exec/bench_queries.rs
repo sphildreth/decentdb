@@ -375,6 +375,7 @@ pub(crate) fn showdown_window_column_order_matches(
     descending: bool,
 ) -> bool {
     order_by.descending == descending
+        && order_by.nulls_first.is_none()
         && order_by.collation.is_none()
         && showdown_column_expr_matches(&order_by.expr, table_name, binding_name, column_name)
 }
@@ -384,7 +385,10 @@ pub(crate) fn showdown_window_alias_order_matches(
     alias: &str,
     descending: bool,
 ) -> bool {
-    if order_by.descending != descending || order_by.collation.is_some() {
+    if order_by.descending != descending
+        || order_by.nulls_first.is_some()
+        || order_by.collation.is_some()
+    {
         return false;
     }
     matches!(
@@ -2439,6 +2443,7 @@ impl EngineRuntime {
         if order_by.len() != 1
             || order_by[0].projection_index != 4
             || !order_by[0].descending
+            || order_by[0].nulls_first.is_some()
             || order_by[0].collation.is_some()
         {
             return Ok(None);
@@ -4231,8 +4236,10 @@ impl EngineRuntime {
             if order_by.len() != 2
                 || order_by[0].projection_index != 6
                 || !order_by[0].descending
+                || order_by[0].nulls_first.is_some()
                 || order_by[1].projection_index != 0
                 || order_by[1].descending
+                || order_by[1].nulls_first.is_some()
             {
                 return Ok(None);
             }
@@ -5011,11 +5018,9 @@ impl EngineRuntime {
         if !(1..=2).contains(&query.order_by.len()) {
             return None;
         }
-        if query
-            .order_by
-            .iter()
-            .any(|order| order.descending || order.collation.is_some())
-        {
+        if query.order_by.iter().any(|order| {
+            order.descending || order.nulls_first.is_some() || order.collation.is_some()
+        }) {
             return None;
         }
         let first_schema = self.table_schema(tables[0].name)?;
@@ -5328,6 +5333,7 @@ impl EngineRuntime {
         }
 
         if !query.order_by[0].descending
+            || query.order_by[0].nulls_first.is_some()
             || !expr_matches_binding_column(&query.order_by[0].expr, order_binding, "id")
         {
             return Ok(None);
@@ -6166,6 +6172,7 @@ impl EngineRuntime {
             return false;
         };
         order.descending
+            && order.nulls_first.is_none()
             && order.collation.is_none()
             && table.is_none()
             && identifiers_equal(column, "revenue")

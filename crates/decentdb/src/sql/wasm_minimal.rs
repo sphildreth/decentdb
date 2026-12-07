@@ -660,23 +660,52 @@ fn parse_order_by(sql: &str) -> Result<Vec<OrderBy>> {
     split_top_level(sql, ',')
         .into_iter()
         .map(|item| {
-            let tokens = tokenize_words(&item);
-            let (expr_sql, descending) = match tokens.last() {
+            let mut expr_sql = item.trim();
+            let mut tokens = tokenize_words(expr_sql);
+            let mut nulls_first = None;
+            if tokens.len() >= 2 && token_eq(&tokens[tokens.len() - 2], "NULLS") {
+                let placement = tokens.last().expect("checked length");
+                if token_eq(placement, "FIRST") {
+                    nulls_first = Some(true);
+                } else if token_eq(placement, "LAST") {
+                    nulls_first = Some(false);
+                }
+                if nulls_first.is_some() {
+                    expr_sql = trim_trailing_tokens(expr_sql, 2);
+                    tokens.truncate(tokens.len() - 2);
+                }
+            }
+            let descending = match tokens.last() {
                 Some(last) if token_eq(last, "DESC") => {
-                    (item[..item.len().saturating_sub(last.len())].trim(), true)
+                    expr_sql = trim_trailing_tokens(expr_sql, 1);
+                    true
                 }
                 Some(last) if token_eq(last, "ASC") => {
-                    (item[..item.len().saturating_sub(last.len())].trim(), false)
+                    expr_sql = trim_trailing_tokens(expr_sql, 1);
+                    false
                 }
-                _ => (item.trim(), false),
+                _ => false,
             };
             Ok(OrderBy {
                 expr: parse_expr(expr_sql)?,
                 descending,
+                nulls_first,
                 collation: None,
             })
         })
         .collect()
+}
+
+fn trim_trailing_tokens(sql: &str, count: usize) -> &str {
+    let mut end = sql.len();
+    for _ in 0..count {
+        let trimmed = sql[..end].trim_end();
+        let start = trimmed
+            .rfind(|ch: char| ch.is_whitespace())
+            .map_or(0, |index| index + 1);
+        end = start;
+    }
+    sql[..end].trim_end()
 }
 
 fn parse_select_item(sql: &str) -> Result<SelectItem> {

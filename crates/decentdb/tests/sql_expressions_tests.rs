@@ -1208,9 +1208,10 @@ fn expr_case_when_simple() {
         .execute("SELECT x, CASE WHEN x = 1 THEN 'one' WHEN x = 2 THEN 'two' ELSE 'other' END AS label FROM t ORDER BY x")
         .unwrap();
     let v = rows(&r);
-    assert_eq!(v[0][1], Value::Text("other".into())); // NULL row sorts first
-    assert_eq!(v[1][1], Value::Text("one".into()));
-    assert_eq!(v[2][1], Value::Text("two".into()));
+    // PostgreSQL-compatible default: ASC places NULLs last.
+    assert_eq!(v[0][1], Value::Text("one".into()));
+    assert_eq!(v[1][1], Value::Text("two".into()));
+    assert_eq!(v[2][1], Value::Text("other".into()));
     assert_eq!(v[3][1], Value::Text("other".into()));
 }
 

@@ -43,12 +43,22 @@ If a change materially affects one of those surfaces, check whether docs, tests,
 
 ## Validation expectations
 
-For Rust changes, run the smallest relevant validation set:
+For Rust changes, run the smallest relevant validation set while iterating:
 
 - `cargo fmt --check`
 - `cargo check`
 - `cargo clippy --all-targets --all-features -- -D warnings`
 - targeted tests for the touched behavior
+
+Before reporting a change complete, run the full repository quality gate:
+
+```bash
+python scripts/do-pre-commit-checks.py
+```
+
+The paranoid suite must pass. `--mode fast` is an iteration aid, not a
+completion gate, and `--skip CHECK` leaves the validation incomplete; neither
+counts as done.
 
 Add binding validation or crash/recovery validation when the change affects those surfaces.
 

@@ -263,6 +263,7 @@ impl EngineRuntime {
         if !config.defer_table_materialization || runtime.deferred_tables.is_empty() {
             runtime.rebuild_indexes(pager.page_size())?;
         }
+        runtime.fast_paths_disabled = config.fast_paths_disabled();
         Ok(runtime)
     }
     /// Returns `true` when one or more tables still have their row data

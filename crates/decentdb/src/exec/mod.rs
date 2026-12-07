@@ -1633,6 +1633,9 @@ pub(crate) struct EngineRuntime {
     root_state: Option<RootHeader>,
     pub(crate) index_state_epoch: u64,
     pub(crate) paged_row_storage: bool,
+    /// Test-only switch that forces query execution through the generic
+    /// evaluator instead of specialized fast paths.
+    pub(crate) fast_paths_disabled: bool,
     manifest_template: Option<ManifestTemplate>,
     overflow_chain_caches: BTreeMap<String, OverflowChainCache>,
     manifest_chain_cache: Option<OverflowChainCache>,
@@ -1824,6 +1827,7 @@ impl Clone for EngineRuntime {
             root_state: self.root_state,
             index_state_epoch: self.index_state_epoch,
             paged_row_storage: self.paged_row_storage,
+            fast_paths_disabled: self.fast_paths_disabled,
             // These caches are keyed by persisted overflow pointers and remain
             // valid across clone-and-replace write transactions until the
             // corresponding table is rewritten.
@@ -1960,6 +1964,7 @@ impl EngineRuntime {
             root_state: None,
             index_state_epoch: 0,
             paged_row_storage: config.paged_row_storage,
+            fast_paths_disabled: config.fast_paths_disabled(),
             manifest_template: None,
             overflow_chain_caches: BTreeMap::new(),
             manifest_chain_cache: None,
@@ -3990,7 +3995,7 @@ impl EngineRuntime {
         self.clear_fts_eval_context()?;
         match statement {
             Statement::Query(query) => {
-                if self.security_rules_active()? {
+                if self.fast_paths_disabled || self.security_rules_active()? {
                     return self
                         .evaluate_query(query, params, &BTreeMap::new())
                         .map(dataset_to_result);
@@ -5701,13 +5706,20 @@ fn compare_window_sorted_rows(
         .iter()
         .zip(left.order_keys.iter().zip(right.order_keys.iter()))
     {
-        let ordering = compare_values(left_value, right_value).unwrap_or(std::cmp::Ordering::Equal);
+        // Window sorting is synchronous and has no runtime for extension
+        // collations; keep the pre-existing binary comparison for values and
+        // layer NULL placement on top.
+        let ordering = compare_order_values(
+            None,
+            left_value,
+            right_value,
+            None,
+            order.descending,
+            order.nulls_first,
+        )
+        .unwrap_or(std::cmp::Ordering::Equal);
         if ordering != std::cmp::Ordering::Equal {
-            return if order.descending {
-                ordering.reverse()
-            } else {
-                ordering
-            };
+            return ordering;
         }
     }
     left.row_index.cmp(&right.row_index)
@@ -9054,6 +9066,7 @@ impl BenchmarkReportAggregate {
 pub(crate) struct SimpleOrderByPlan {
     projection_index: usize,
     descending: bool,
+    nulls_first: Option<bool>,
     collation: Option<Collation>,
 }
 
@@ -10589,20 +10602,18 @@ fn compare_query_row_order_values(
     order_by: &[crate::sql::ast::OrderBy],
 ) -> Result<std::cmp::Ordering> {
     for (index, order) in order_by.iter().enumerate() {
-        let ordering = compare_values_with_runtime_collation(
+        let ordering = compare_order_values(
             runtime,
             &left_order[index],
             &right_order[index],
             order.collation.clone(),
+            order.descending,
+            order.nulls_first,
         )?;
         if ordering == std::cmp::Ordering::Equal {
             continue;
         }
-        return Ok(if order.descending {
-            ordering.reverse()
-        } else {
-            ordering
-        });
+        return Ok(ordering);
     }
     Ok(std::cmp::Ordering::Equal)
 }
@@ -10668,21 +10679,17 @@ pub(crate) fn sort_query_rows_by_projection_order(
     let mut sort_error = None;
     rows.sort_by(|left, right| {
         for order in order_by {
-            let ordering = compare_values_with_runtime_collation(
+            let ordering = compare_order_values(
                 runtime,
                 &left.values()[order.projection_index],
                 &right.values()[order.projection_index],
                 order.collation.clone(),
+                order.descending,
+                order.nulls_first,
             );
             match ordering {
                 Ok(std::cmp::Ordering::Equal) => continue,
-                Ok(ordering) => {
-                    return if order.descending {
-                        ordering.reverse()
-                    } else {
-                        ordering
-                    };
-                }
+                Ok(ordering) => return ordering,
                 Err(error) => {
                     if sort_error.is_none() {
                         sort_error = Some(error);
@@ -10706,20 +10713,18 @@ fn compare_query_rows_by_projection_order(
     order_by: &[SimpleOrderByPlan],
 ) -> Result<std::cmp::Ordering> {
     for order in order_by {
-        let ordering = compare_values_with_runtime_collation(
+        let ordering = compare_order_values(
             runtime,
             &left.values()[order.projection_index],
             &right.values()[order.projection_index],
             order.collation.clone(),
+            order.descending,
+            order.nulls_first,
         )?;
         if ordering == std::cmp::Ordering::Equal {
             continue;
         }
-        return Ok(if order.descending {
-            ordering.reverse()
-        } else {
-            ordering
-        });
+        return Ok(ordering);
     }
     Ok(std::cmp::Ordering::Equal)
 }
@@ -12835,6 +12840,7 @@ fn projection_order_by_plan(
             order_by_projection_index(entry, projection).map(|projection_index| SimpleOrderByPlan {
                 projection_index,
                 descending: entry.descending,
+                nulls_first: entry.nulls_first,
                 collation: entry.collation.clone(),
             })
         })
@@ -13088,7 +13094,7 @@ fn try_project_simple_select_items(
             SelectItem::QualifiedWildcard(table) => {
                 let mut matched = false;
                 for (source_index, binding) in dataset.columns.iter().enumerate() {
-                    if binding.hidden || binding.table.as_deref() != Some(table.as_str()) {
+                    if !binding.visible_in_qualified_wildcard(table.as_str()) {
                         continue;
                     }
                     projection_plan.push(source_index);

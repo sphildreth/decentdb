@@ -608,13 +608,54 @@ struct PreparedScalarAggregateCacheKey {
 struct PreparedScalarAggregateCache {
     entries: HashMap<PreparedScalarAggregateCacheKey, QueryResult>,
     insertion_order: VecDeque<PreparedScalarAggregateCacheKey>,
+    hits: u64,
+    misses: u64,
 }
 
 const PREPARED_SCALAR_AGGREGATE_CACHE_LIMIT: usize = 256;
 
+/// Aggregate result-cache counters for a prepared statement.
+///
+/// The prepared scalar aggregate fast path can skip execution when the same
+/// snapshot, table state, and parameter value are requested repeatedly. These
+/// counters expose that behavior to diagnostics and benchmarks.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PreparedAggregateCacheMetrics {
+    /// Number of executions served from the cache.
+    pub hits: u64,
+    /// Number of executions that ran the aggregate.
+    pub misses: u64,
+}
+
+impl PreparedAggregateCacheMetrics {
+    /// Returns the cache-hit rate in the range `0.0..=1.0`.
+    #[must_use]
+    pub fn hit_rate(self) -> f64 {
+        let total = self.hits.saturating_add(self.misses);
+        if total == 0 {
+            0.0
+        } else {
+            self.hits as f64 / total as f64
+        }
+    }
+}
+
 impl PreparedScalarAggregateCache {
-    fn get(&self, key: &PreparedScalarAggregateCacheKey) -> Option<QueryResult> {
-        self.entries.get(key).cloned()
+    fn get(&mut self, key: &PreparedScalarAggregateCacheKey) -> Option<QueryResult> {
+        if let Some(result) = self.entries.get(key).cloned() {
+            self.hits = self.hits.saturating_add(1);
+            Some(result)
+        } else {
+            self.misses = self.misses.saturating_add(1);
+            None
+        }
+    }
+
+    fn metrics(&self) -> PreparedAggregateCacheMetrics {
+        PreparedAggregateCacheMetrics {
+            hits: self.hits,
+            misses: self.misses,
+        }
     }
 
     fn insert(&mut self, key: PreparedScalarAggregateCacheKey, result: QueryResult) {
@@ -695,6 +736,15 @@ impl PreparedStatement {
         params: &mut [Value],
     ) -> Result<QueryResult> {
         txn.execute_prepared_mut(self, params)
+    }
+
+    /// Returns aggregate result-cache counters when this prepared statement
+    /// uses the prepared scalar aggregate fast path.
+    #[must_use]
+    pub fn aggregate_cache_metrics(&self) -> Option<PreparedAggregateCacheMetrics> {
+        let plan = self.simple_scalar_filtered_aggregate.as_ref()?;
+        let cache = plan.cache.lock().ok()?;
+        Some(cache.metrics())
     }
 
     #[cfg(test)]
@@ -894,6 +944,7 @@ impl Drop for SqlTransaction<'_> {
 struct DbInner {
     path: PathBuf,
     config: DbConfig,
+    fast_paths_disabled: bool,
     vfs: VfsHandle,
     pager: PagerHandle,
     wal: WalHandle,
@@ -4359,10 +4410,12 @@ impl Db {
             .saturating_sub(prepared_budget);
         prepared_plan_cache_config.max_size_bytes = prepared_budget;
 
+        let fast_paths_disabled = effective_config.fast_paths_disabled();
         let db = Self {
             inner: Arc::new(DbInner {
                 path: path.clone(),
                 config: effective_config.clone(),
+                fast_paths_disabled,
                 vfs,
                 pager,
                 wal,
@@ -4413,6 +4466,13 @@ impl Db {
     #[must_use]
     pub fn config(&self) -> &DbConfig {
         &self.inner.config
+    }
+
+    /// Returns whether this handle forces query execution through the generic
+    /// evaluator, bypassing prepared and specialized fast paths.
+    #[must_use]
+    pub fn fast_paths_disabled(&self) -> bool {
+        self.inner.fast_paths_disabled
     }
 
     #[must_use]
@@ -5416,37 +5476,48 @@ impl Db {
         prepared: &PreparedStatement,
         params: &[Value],
     ) -> Result<QueryResult> {
-        if params.is_empty() {
+        let use_fast_paths = !self.fast_paths_disabled();
+        if use_fast_paths && params.is_empty() {
             if let Some(result) =
                 self.try_execute_prepared_simple_ordered_row_id_projection(prepared)?
             {
                 return Ok(result);
             }
         }
-        if let Some(result) =
-            self.try_execute_prepared_simple_row_id_projection(prepared, params)?
-        {
-            return Ok(result);
+        if use_fast_paths {
+            if let Some(result) =
+                self.try_execute_prepared_simple_row_id_projection(prepared, params)?
+            {
+                return Ok(result);
+            }
         }
-        if let Some(result) =
-            self.try_execute_prepared_simple_indexed_projection(prepared, params)?
-        {
-            return Ok(result);
+        if use_fast_paths {
+            if let Some(result) =
+                self.try_execute_prepared_simple_indexed_projection(prepared, params)?
+            {
+                return Ok(result);
+            }
         }
-        if let Some(result) =
-            self.try_execute_prepared_simple_row_id_range_projection(prepared, params)?
-        {
-            return Ok(result);
+        if use_fast_paths {
+            if let Some(result) =
+                self.try_execute_prepared_simple_row_id_range_projection(prepared, params)?
+            {
+                return Ok(result);
+            }
         }
-        if let Some(result) =
-            self.try_execute_prepared_simple_row_id_join_projection(prepared, params)?
-        {
-            return Ok(result);
+        if use_fast_paths {
+            if let Some(result) =
+                self.try_execute_prepared_simple_row_id_join_projection(prepared, params)?
+            {
+                return Ok(result);
+            }
         }
-        if let Some(result) =
-            self.try_execute_prepared_simple_scalar_filtered_aggregate(prepared, params)?
-        {
-            return Ok(result);
+        if use_fast_paths {
+            if let Some(result) =
+                self.try_execute_prepared_simple_scalar_filtered_aggregate(prepared, params)?
+            {
+                return Ok(result);
+            }
         }
         if !self.inner.sql_txn_active.load(Ordering::Acquire) {
             self.validate_prepared_against_connection_state(prepared)?;

@@ -7,14 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added `DbConfig::disable_fast_paths` (and `DDB_DISABLE_FAST_PATHS=1`) to
+  force read/query execution through the generic evaluator for differential
+  testing, plus a fast-path differential test corpus and public prepared
+  aggregate cache counters.
+
 ### Changed
 
+- `ORDER BY` now uses PostgreSQL-compatible NULL placement by default:
+  ascending order places NULLs last and descending order places them first.
+  Add `NULLS FIRST`/`NULLS LAST` to override. This is a query-visible behavior
+  change for nullable sort keys; the decision is recorded in ADR 0219.
 - Retired the legacy roadmap and WIN design documents. Remaining goals, design
   detail, and acceptance criteria now live on the Hamstik DDB work items; the
   full retired text is attached to those items and indexed in
   `design/HISTORY.md`.
 - Documented Hamstik (DDB) as the project ALM, roadmap, and backlog source, with
   links from the README, contributor guide, docs index, and design history.
+
+### Fixed
+
+- `ORDER BY ... NULLS FIRST|LAST` is now honored instead of being silently
+  ignored. NULL placement is preserved in view definitions, SQL dumps, window
+  functions, aggregate `ORDER BY`, `DISTINCT ON`, and set operations.
+- The native aggregate benchmark now uses 10,000 distinct parameter values and
+  records prepared-cache hits, misses, and hit rate. The previous published
+  aggregate p95 was dominated by prepared scalar aggregate cache hits; runs now
+  assert a hit rate at or below 1%.
 
 ## [3.0.0] - [2026-10-16]
 

@@ -125,6 +125,10 @@ pub(crate) struct ColumnBinding {
     pub(crate) column_type: Option<ColumnType>,
     pub(crate) name: String,
     pub(crate) hidden: bool,
+    /// Hidden from unqualified `*` but still visible through `table.*`.
+    /// JOIN USING/NATURAL marks the merged key columns this way so that
+    /// `left.*` and `right.*` keep every physical column.
+    pub(crate) wildcard_hidden: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -185,6 +189,7 @@ impl ColumnBinding {
             table,
             name,
             hidden: false,
+            wildcard_hidden: false,
         }
     }
 
@@ -200,6 +205,7 @@ impl ColumnBinding {
             column_type: None,
             name,
             hidden: false,
+            wildcard_hidden: false,
         }
     }
 
@@ -215,6 +221,7 @@ impl ColumnBinding {
             column_type: None,
             name,
             hidden: true,
+            wildcard_hidden: false,
         }
     }
 
@@ -222,6 +229,15 @@ impl ColumnBinding {
     pub(crate) fn with_type(mut self, column_type: ColumnType) -> Self {
         self.column_type = Some(column_type);
         self
+    }
+
+    /// Returns whether this binding belongs to `table.*`.
+    ///
+    /// USING/NATURAL key columns are hidden from unqualified `*` but must
+    /// remain visible through a qualified wildcard.
+    #[must_use]
+    pub(crate) fn visible_in_qualified_wildcard(&self, table: &str) -> bool {
+        self.table.as_deref() == Some(table) && (!self.hidden || self.wildcard_hidden)
     }
 
     #[must_use]
@@ -232,6 +248,7 @@ impl ColumnBinding {
             column_type: self.column_type,
             name: self.name.clone(),
             hidden: false,
+            wildcard_hidden: false,
         }
     }
 }

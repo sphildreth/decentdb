@@ -20,6 +20,34 @@ This page collects the current Python embedded comparison charts and a plain-lan
 | Apache Derby (`JDBC`) | 10.16.1000001.1901046 | Installed `derby.jar` manifest |
 | HSQLDB (`JDBC`) | 2.7.4 | Installed `hsqldb.jar` manifest specification version |
 
+## Native aggregate metric and prepared caches
+
+The native `embedded_compare` harness measures a prepared `COUNT(*)`/`SUM(amount)`
+aggregate over the `orders` table. An earlier revision executed that query only
+100 distinct `user_id` values, all of which fit in the prepared scalar aggregate
+cache (256 entries). The reported p95 was therefore mostly a cache hit
+(`0.0005 ms`) rather than aggregate execution.
+
+The corrected workload uses `10,000` distinct `user_id` values over `10,000`
+executions, so a cache entry cannot be reused. The harness also records
+`aggregate_cache_hits`, `aggregate_cache_misses`, and
+`aggregate_cache_hit_rate` in `data/bench_summary.json`; the run asserts that the
+hit rate stays at or below 1% and labels the metric `valid` or
+`not_applicable`. Point-read, join, range-scan, and concurrent-read metrics use
+the prepared *plan* cache only, with no result cache that can skip execution.
+
+The Python harness Aggregate number on this page is a different workload
+(workload A groups a time range by status); at the 500-operation sweep point it
+reports roughly `103 us/op` for DecentDB. That is not directly comparable to the
+native prepared scalar aggregate, and in particular the old `0.0005 ms` native
+value must not be read as a like-for-like win. Both numbers are published so the
+difference is explicit rather than hidden.
+
+> **Snapshot status:** the checked-in native summary and README chart still
+> contain the pre-fix aggregate value. They are regenerated only from the
+> accepted release benchmark lane (DDB-7); do not cite the current native
+> aggregate bar until that refresh lands.
+
 ## Overview
 
 These benchmark results come from the Python embedded comparison harness in `benchmarks/python_embedded_compare/`.

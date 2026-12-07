@@ -75,6 +75,38 @@ jobs:
         # minimal pager/snapshot/transaction path within the 30-minute budget.
         run: cargo miri run -p decentdb --release --bin miri_smoke
 
+  fast-path-differential:
+    name: Fast-Path Differential Corpus
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run differential corpus
+        run: cargo test -p decentdb --test differential_fast_paths -- --test-threads=1
+
+  generic-executor-suite:
+    name: Generic Executor Suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run engine suite with fast paths disabled
+        env:
+          DDB_DISABLE_FAST_PATHS: "1"
+        run: cargo test -p decentdb -- --test-threads=1
+
   wal-fuzz:
     name: WAL Corruption Fuzz
     runs-on: ubuntu-latest

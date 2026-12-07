@@ -20,6 +20,7 @@ const JOIN_COUNT: usize = 1_000;
 const JOIN_DATASET_COUNT: usize = 10_000;
 const RANGE_SCAN_COUNT: usize = 10_000;
 const AGGREGATE_COUNT: usize = 10_000;
+const AGGREGATE_DISTINCT_USERS: usize = 10_000;
 const POINT_READ_STRIDE: usize = 8_191;
 const JOIN_READ_STRIDE: usize = 37;
 const RANGE_SCAN_STRIDE: usize = 1_019;
@@ -72,7 +73,11 @@ fn range_scan_params(iteration: usize) -> (usize, usize, usize) {
 }
 
 fn aggregate_user_id(iteration: usize) -> usize {
-    (iteration * AGGREGATE_STRIDE) % 100
+    (iteration * AGGREGATE_STRIDE) % AGGREGATE_DISTINCT_USERS
+}
+
+fn aggregate_seed_amount(iteration: usize) -> f64 {
+    (iteration % 100) as f64 + 0.5
 }
 
 fn p95_index(len: usize) -> usize {
@@ -125,6 +130,10 @@ struct EngineMetrics {
     range_scan_p95_stddev_ms: f64,
     aggregate_p95_ms: f64,
     aggregate_p95_stddev_ms: f64,
+    aggregate_cache_hits: u64,
+    aggregate_cache_misses: u64,
+    aggregate_cache_hit_rate: f64,
+    aggregate_cache_status: String,
     concurrent_read_p95_ms: f64,
     concurrent_read_p95_stddev_ms: f64,
     concurrent_read_threads: usize,
@@ -179,6 +188,9 @@ trait DatabaseBenchmarker {
     fn join_reads(&mut self) -> Vec<u64>;
     fn range_scans(&mut self) -> Vec<u64>;
     fn aggregates(&mut self) -> Vec<u64>;
+    fn aggregate_cache_metrics(&self) -> Option<decentdb::PreparedAggregateCacheMetrics> {
+        None
+    }
     fn concurrent_reads(&mut self, thread_count: usize) -> Vec<u64>;
     fn teardown(&mut self) -> StorageSizes;
 }
@@ -262,6 +274,22 @@ impl DatabaseBenchmarker for SqliteBenchmarker {
             wal_autocheckpoint, 0,
             "expected SQLite wal_autocheckpoint=0"
         );
+
+        conn.execute_batch("BEGIN").unwrap();
+        {
+            let mut seed = conn
+                .prepare("INSERT INTO orders (id, user_id, amount) VALUES (?, ?, ?)")
+                .unwrap();
+            for i in 0..AGGREGATE_DISTINCT_USERS {
+                seed.execute(rusqlite::params![
+                    1_000_000_i64 + i as i64,
+                    i as i64,
+                    aggregate_seed_amount(i)
+                ])
+                .unwrap();
+            }
+        }
+        conn.execute_batch("COMMIT").unwrap();
 
         self.conn = Some(conn);
     }
@@ -518,6 +546,22 @@ impl DatabaseBenchmarker for DuckDbBenchmarker {
         )
         .unwrap();
 
+        conn.execute_batch("BEGIN TRANSACTION;").unwrap();
+        {
+            let mut seed = conn
+                .prepare("INSERT INTO orders (id, user_id, amount) VALUES (?, ?, ?)")
+                .unwrap();
+            for i in 0..AGGREGATE_DISTINCT_USERS {
+                seed.execute(duckdb::params![
+                    1_000_000_i64 + i as i64,
+                    i as i64,
+                    aggregate_seed_amount(i)
+                ])
+                .unwrap();
+            }
+        }
+        conn.execute_batch("COMMIT;").unwrap();
+
         self.conn = Some(conn);
     }
 
@@ -681,6 +725,7 @@ struct DecentDbBenchmarker {
     db: Option<decentdb::Db>,
     db_path: PathBuf,
     join_seeded: bool,
+    last_aggregate_cache_metrics: Option<decentdb::PreparedAggregateCacheMetrics>,
     profile: DecentDbProfile,
 }
 
@@ -690,6 +735,7 @@ impl DecentDbBenchmarker {
             db: None,
             db_path: PathBuf::new(),
             join_seeded: false,
+            last_aggregate_cache_metrics: None,
             profile,
         }
     }
@@ -752,6 +798,27 @@ impl DatabaseBenchmarker for DecentDbBenchmarker {
             .unwrap();
         db.execute("CREATE TABLE join_profiles (id INT64 PRIMARY KEY, bio TEXT);")
             .unwrap();
+
+        {
+            let mut txn = db.transaction().unwrap();
+            {
+                let insert = txn
+                    .prepare("INSERT INTO orders (id, user_id, amount) VALUES ($1, $2, $3);")
+                    .unwrap();
+                let mut params = vec![
+                    decentdb::Value::Int64(0),
+                    decentdb::Value::Int64(0),
+                    decentdb::Value::Float64(0.0),
+                ];
+                for i in 0..AGGREGATE_DISTINCT_USERS {
+                    params[0] = decentdb::Value::Int64(1_000_000 + i as i64);
+                    params[1] = decentdb::Value::Int64(i as i64);
+                    params[2] = decentdb::Value::Float64(aggregate_seed_amount(i));
+                    insert.execute_in_mut(&mut txn, &mut params).unwrap();
+                }
+            }
+            txn.commit().unwrap();
+        }
 
         self.db = Some(db);
     }
@@ -918,7 +985,12 @@ impl DatabaseBenchmarker for DecentDbBenchmarker {
             latencies.push(elapsed_nanos(start));
         }
 
+        self.last_aggregate_cache_metrics = agg.aggregate_cache_metrics();
         latencies
+    }
+
+    fn aggregate_cache_metrics(&self) -> Option<decentdb::PreparedAggregateCacheMetrics> {
+        self.last_aggregate_cache_metrics
     }
 
     fn concurrent_reads(&mut self, thread_count: usize) -> Vec<u64> {
@@ -1035,6 +1107,25 @@ fn run_single(benchmarker: &mut dyn DatabaseBenchmarker) -> EngineMetrics {
     // 7. Aggregates
     let mut agg_latencies = benchmarker.aggregates();
     metrics.aggregate_p95_ms = compute_p95_ms(&mut agg_latencies);
+    if let Some(cache) = benchmarker.aggregate_cache_metrics() {
+        metrics.aggregate_cache_hits = cache.hits;
+        metrics.aggregate_cache_misses = cache.misses;
+        metrics.aggregate_cache_hit_rate = cache.hit_rate();
+        println!(
+            "  -> Aggregate cache: {} hits / {} misses ({:.2}%)",
+            cache.hits,
+            cache.misses,
+            cache.hit_rate() * 100.0
+        );
+        assert!(
+            cache.hit_rate() <= 0.01,
+            "aggregate cache hit rate {:.2}% exceeds 1%; the aggregate metric is invalid",
+            cache.hit_rate() * 100.0
+        );
+        metrics.aggregate_cache_status = "valid".to_string();
+    } else {
+        metrics.aggregate_cache_status = "not_applicable".to_string();
+    }
     println!("  -> Aggregate p95: {:.6} ms", metrics.aggregate_p95_ms);
 
     // 8. Concurrent reads
@@ -1067,6 +1158,9 @@ fn run_engine(benchmarker: &mut dyn DatabaseBenchmarker) -> EngineMetrics {
     let mut insert_rps_samples: Vec<f64> = Vec::with_capacity(BENCH_RUNS);
     let mut range_p95_samples: Vec<f64> = Vec::with_capacity(BENCH_RUNS);
     let mut agg_p95_samples: Vec<f64> = Vec::with_capacity(BENCH_RUNS);
+    let mut agg_cache_hits: u64 = 0;
+    let mut agg_cache_misses: u64 = 0;
+    let mut agg_cache_measured = false;
     let mut concurrent_p95_samples: Vec<f64> = Vec::with_capacity(BENCH_RUNS);
     let mut db_size_samples: Vec<f64> = Vec::with_capacity(BENCH_RUNS);
     let mut db_size_main_samples: Vec<f64> = Vec::with_capacity(BENCH_RUNS);
@@ -1087,6 +1181,9 @@ fn run_engine(benchmarker: &mut dyn DatabaseBenchmarker) -> EngineMetrics {
         insert_rps_samples.push(single.insert_rows_per_sec);
         range_p95_samples.push(single.range_scan_p95_ms);
         agg_p95_samples.push(single.aggregate_p95_ms);
+        agg_cache_hits = agg_cache_hits.saturating_add(single.aggregate_cache_hits);
+        agg_cache_misses = agg_cache_misses.saturating_add(single.aggregate_cache_misses);
+        agg_cache_measured |= single.aggregate_cache_status == "valid";
         concurrent_p95_samples.push(single.concurrent_read_p95_ms);
         db_size_samples.push(single.db_size_mb);
         db_size_main_samples.push(single.db_size_mb_main);
@@ -1107,6 +1204,18 @@ fn run_engine(benchmarker: &mut dyn DatabaseBenchmarker) -> EngineMetrics {
         range_scan_p95_stddev_ms: stddev_f64(&range_p95_samples),
         aggregate_p95_ms: mean_f64(&agg_p95_samples),
         aggregate_p95_stddev_ms: stddev_f64(&agg_p95_samples),
+        aggregate_cache_hits: agg_cache_hits,
+        aggregate_cache_misses: agg_cache_misses,
+        aggregate_cache_hit_rate: if agg_cache_hits.saturating_add(agg_cache_misses) == 0 {
+            0.0
+        } else {
+            agg_cache_hits as f64 / agg_cache_hits.saturating_add(agg_cache_misses) as f64
+        },
+        aggregate_cache_status: if agg_cache_measured {
+            "valid".to_string()
+        } else {
+            "not_applicable".to_string()
+        },
         concurrent_read_p95_ms: mean_f64(&concurrent_p95_samples),
         concurrent_read_p95_stddev_ms: stddev_f64(&concurrent_p95_samples),
         concurrent_read_threads: CONCURRENT_READ_THREADS,
@@ -1138,8 +1247,12 @@ fn run_engine(benchmarker: &mut dyn DatabaseBenchmarker) -> EngineMetrics {
         aggregated.range_scan_p95_ms, aggregated.range_scan_p95_stddev_ms
     );
     println!(
-        "  -> Aggregate p95: {:.6} +/- {:.6} ms",
-        aggregated.aggregate_p95_ms, aggregated.aggregate_p95_stddev_ms
+        "  -> Aggregate p95: {:.6} +/- {:.6} ms (cache {} hits / {} misses, status {})",
+        aggregated.aggregate_p95_ms,
+        aggregated.aggregate_p95_stddev_ms,
+        aggregated.aggregate_cache_hits,
+        aggregated.aggregate_cache_misses,
+        aggregated.aggregate_cache_status
     );
     println!(
         "  -> Concurrent read p95 ({} threads): {:.6} +/- {:.6} ms",
@@ -1298,7 +1411,41 @@ fn main() {
     );
     summary.metadata.insert(
         "aggregate_workload".to_string(),
-        "prepared_count_sum_aggregate_on_user_id".to_string(),
+        format!(
+            "prepared_count_sum_aggregate_on_user_id with {} distinct user_id values over {} executions",
+            AGGREGATE_DISTINCT_USERS, AGGREGATE_COUNT
+        ),
+    );
+    summary.metadata.insert(
+        "aggregate_cache_audit".to_string(),
+        "the prepared scalar aggregate cache is keyed by snapshot, table state, row count, and parameter value with a 256-entry limit; the workload uses 10,000 distinct values so the headline aggregate metric cannot be dominated by cache hits"
+            .to_string(),
+    );
+    summary.metadata.insert(
+        "aggregate_cache_invalidation".to_string(),
+        "aggregate_cache_status is valid only when the measured hit rate is <= 1%; the run asserts otherwise"
+            .to_string(),
+    );
+    summary.metadata.insert(
+        "read_cache_audit".to_string(),
+        "point reads and concurrent reads use the prepared plan cache only; no prepared result cache can skip execution".to_string(),
+    );
+    summary.metadata.insert(
+        "join_cache_audit".to_string(),
+        "join lookups use the prepared plan cache only; no prepared result cache can skip execution".to_string(),
+    );
+    summary.metadata.insert(
+        "range_scan_cache_audit".to_string(),
+        "range scans use the prepared plan cache only; no prepared result cache can skip execution"
+            .to_string(),
+    );
+    summary.metadata.insert(
+        "commit_cache_audit".to_string(),
+        "durable commits are writes and are not served by a prepared read cache".to_string(),
+    );
+    summary.metadata.insert(
+        "concurrent_read_cache_audit".to_string(),
+        "concurrent point reads use the prepared plan cache only; no prepared result cache can skip execution".to_string(),
     );
     summary.metadata.insert(
         "concurrent_read_workload".to_string(),

@@ -97,6 +97,7 @@ pub(crate) fn join_output_columns(
         let mut binding = binding.clone();
         if left_hidden.contains(&index) {
             binding.hidden = true;
+            binding.wildcard_hidden = true;
         }
         columns.push(binding);
     }
@@ -104,6 +105,7 @@ pub(crate) fn join_output_columns(
         let mut binding = binding.clone();
         if right_hidden.contains(&index) {
             binding.hidden = true;
+            binding.wildcard_hidden = true;
         }
         columns.push(binding);
     }

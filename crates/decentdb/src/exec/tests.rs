@@ -247,6 +247,7 @@ fn simple_projection_postprocessing_with_order_uses_bounded_top_n() {
         Some(&[SimpleOrderByPlan {
             projection_index: 0,
             descending: true,
+            nulls_first: None,
             collation: None,
         }]),
         Some(2),

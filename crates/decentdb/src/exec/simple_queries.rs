@@ -2275,6 +2275,7 @@ pub(crate) fn simple_join_projection_order_by_plan(
             projection_index.map(|projection_index| SimpleOrderByPlan {
                 projection_index,
                 descending: entry.descending,
+                nulls_first: entry.nulls_first,
                 collation: entry.collation.clone(),
             })
         })
@@ -3565,6 +3566,7 @@ impl EngineRuntime {
             &[SimpleOrderByPlan {
                 projection_index: 0,
                 descending: false,
+                nulls_first: None,
                 collation: None,
             }],
         )?;
@@ -4957,6 +4959,13 @@ impl EngineRuntime {
         let Some(order_column_schema) = root_schema.columns.get(order_column_index) else {
             return Ok(None);
         };
+        if !index_order_satisfies_nulls(
+            order_by[0].descending,
+            order_by[0].nulls_first,
+            order_column_schema.nullable,
+        ) {
+            return Ok(None);
+        }
 
         let root_filter_columns = if let Some(filter) = view_select.filter.as_ref() {
             let Some(root_columns) = indexed_join_table_eval_columns(&plan.tables[..1], self)
@@ -8070,6 +8079,13 @@ impl EngineRuntime {
         let Some(order_column) = table_schema.columns.get(order_column_index) else {
             return Ok(None);
         };
+        if !index_order_satisfies_nulls(
+            order_by.descending,
+            order_by.nulls_first,
+            order_column.nullable,
+        ) {
+            return Ok(None);
+        }
         let Some(index) = self.single_column_btree_index(table_name, &order_column.name) else {
             return Ok(None);
         };
@@ -12254,6 +12270,7 @@ impl EngineRuntime {
                 Some(SimpleOrderByPlan {
                     projection_index: order_projection_index,
                     descending: entry.descending,
+                    nulls_first: entry.nulls_first,
                     collation: entry.collation.clone(),
                 })
             })
@@ -12320,6 +12337,7 @@ impl EngineRuntime {
                 Some(SimpleOrderByPlan {
                     projection_index,
                     descending: entry.descending,
+                    nulls_first: entry.nulls_first,
                     collation: entry.collation.clone(),
                 })
             })

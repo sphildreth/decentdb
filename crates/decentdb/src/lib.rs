@@ -77,7 +77,8 @@ pub use crate::config::{
     DbConfig, DbEncryptionConfig, EncryptionKey, ProcessCoordinationMode, WalSyncMode,
 };
 pub use crate::db::{
-    evict_shared_wal, Db, PreparedStatement, PreparedStatementBatch, SqlTransaction,
+    evict_shared_wal, Db, PreparedAggregateCacheMetrics, PreparedStatement, PreparedStatementBatch,
+    SqlTransaction,
 };
 pub use crate::doctor::{
     render_markdown, run_doctor, sort_findings, DoctorCategory, DoctorCheckSelection,
