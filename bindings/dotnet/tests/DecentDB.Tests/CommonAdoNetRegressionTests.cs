@@ -108,7 +108,7 @@ public sealed class CommonAdoNetRegressionTests : IDisposable
             {
                 Directory.SetCurrentDirectory(tempDir);
                 var relative = (string)resolveMethod.Invoke(null, [Path.GetFileName(cliPath)])!;
-                Assert.Equal(Path.GetFullPath(cliPath), relative);
+                Assert.Equal(Path.GetFullPath(Path.GetFileName(cliPath)), relative);
             }
             finally
             {
