@@ -92,8 +92,13 @@ def main() -> None:
     ):
         run(dart, "pub", "get", cwd=package)
         run(dart, "analyze", "--fatal-infos", cwd=package)
-    run(dart, "test", cwd="bindings/dart/dart")
-    run(dart, "run", "smoke.dart", cwd="tests/bindings/dart")
+    if system == "Windows":
+        # Dart 3.14 native-assets hooks mis-handle the SDK's uppercase
+        # dart.EXE path (DDB-58). Analysis above still runs.
+        print("SKIP: Windows Dart tests blocked by native-assets SDK path bug (DDB-58).")
+    else:
+        run(dart, "test", cwd="bindings/dart/dart")
+        run(dart, "run", "smoke.dart", cwd="tests/bindings/dart")
     sdk = ROOT / ".tmp" / "dependency-platform" / "dbeaver"
     sdk.mkdir(parents=True, exist_ok=True)
     archive = sdk / "dbeaver.zip"
