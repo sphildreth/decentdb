@@ -63,6 +63,57 @@ except ImportError:
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LOG_ROOT = REPO_ROOT / ".tmp" / "pre-commit-checks"
+
+
+def _prefer_repo_toolchains() -> None:
+    """Prefer locally bootstrapped toolchains over older host binaries.
+
+    The repository declares a specific Node, Flutter/Dart, .NET, JDK, and
+    wasm-bindgen matrix. Developer shells often resolve older system versions.
+    When the bootstrap directories exist under ``.tmp/``, put them first on
+    ``PATH`` (and select the JDK via ``JAVA_HOME``) so the required gate runs
+    against the declared matrix without manual shell setup.
+    """
+    tool_root = REPO_ROOT / ".tmp" / "toolchains"
+    if not tool_root.is_dir():
+        return
+
+    def version_key(name: str) -> tuple[int, ...]:
+        return tuple(int(part) for part in re.findall(r"\d+", name))
+
+    entries: list[Path] = []
+
+    node_dirs = [path for path in tool_root.glob("node-v*/bin") if path.is_dir()]
+    if node_dirs:
+        entries.append(max(node_dirs, key=lambda path: version_key(path.parent.name)))
+
+    flutter_bin = tool_root / "flutter" / "bin"
+    if flutter_bin.is_dir():
+        entries.append(flutter_bin)
+
+    dotnet_dir = tool_root / "dotnet"
+    if dotnet_dir.is_dir():
+        entries.append(dotnet_dir)
+
+    jdk_dirs = [path for path in tool_root.glob("jdk-25*/bin") if path.is_dir()]
+    if jdk_dirs:
+        jdk_bin = max(jdk_dirs, key=lambda path: version_key(path.parent.name))
+        entries.append(jdk_bin)
+        os.environ["JAVA_HOME"] = str(jdk_bin.parent)
+
+    wasm_root = REPO_ROOT / ".tmp" / "tools" / "wasm-bindgen"
+    wasm_dirs = [path for path in wasm_root.glob("0.2.*") if path.is_dir()]
+    if wasm_dirs:
+        entries.append(max(wasm_dirs, key=lambda path: version_key(path.name)))
+
+    if not entries:
+        return
+    current_path = os.environ.get("PATH", "")
+    os.environ["PATH"] = os.pathsep.join(
+        [*(str(entry) for entry in entries), current_path]
+        if current_path
+        else [str(entry) for entry in entries]
+    )
 BENCHMARK_BASELINE_PATH = LOG_ROOT / "benchmark-comparison-baselines.json"
 COMPARISON_HEADER_RE = re.compile(r"^===\s*(.+?)\s*===\s*$")
 
@@ -1188,6 +1239,7 @@ def _check_skip_reason(check: Check) -> str | None:
 
 def main() -> int:
     global _lockfile_hashes
+    _prefer_repo_toolchains()
     args = parse_args()
     all_checks = build_checks()
 
