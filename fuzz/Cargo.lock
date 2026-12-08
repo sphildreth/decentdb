@@ -240,9 +240,9 @@ dependencies = [
  "getrandom",
  "js-sys",
  "libc",
- "libpg_query_sys",
  "md5",
  "miniz_oxide",
+ "pg_query",
  "regex",
  "serde",
  "serde_json",
@@ -542,13 +542,6 @@ checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
 dependencies = [
  "cfg-if",
  "windows-link 0.2.1",
-]
-
-[[package]]
-name = "libpg_query_sys"
-version = "3.0.0"
-dependencies = [
- "pg_query",
 ]
 
 [[package]]

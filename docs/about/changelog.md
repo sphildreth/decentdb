@@ -5,7 +5,12 @@ All notable changes to DecentDB will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.0.0] - 2026-12-08
+
+This major release raises supported runtime and package minimums, refreshes
+the dependency and validation toolchains, and restores benchmark integrity.
+Existing database and WAL formats and the C ABI remain compatible; the major
+bump reflects the binding and toolchain requirements.
 
 ### Added
 
@@ -28,6 +33,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   force read/query execution through the generic evaluator for differential
   testing, plus a fast-path differential test corpus and public prepared
   aggregate cache counters.
+- Published the `decentdb` crate to crates.io with a
+  `cargo add decentdb` install path. The unpublished `libpg_query_sys` path
+  wrapper was removed in favor of the registry `pg_query` dependency, and the
+  CLI, migration, and benchmark crates remain unpublished internals.
 
 ### Changed
 
@@ -54,36 +63,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Documented Hamstik (DDB) as the project ALM, roadmap, and backlog source, with
   links from the README, contributor guide, docs index, and design history.
 
-### Fixed
-
-- Moved coordination-sidecar lock bytes outside the header and reader-slot
-  payloads. Windows enforces byte-range locks against writes, so the old
-  layout could fail shared-WAL coordination writes under concurrent readers.
-  The sidecar format version is bumped to 2 and old sidecars are rebuilt.
-- `ORDER BY ... NULLS FIRST|LAST` is now honored instead of being silently
-  ignored. NULL placement is preserved in view definitions, SQL dumps, window
-  functions, aggregate `ORDER BY`, `DISTINCT ON`, and set operations.
-- The native aggregate benchmark now uses 10,000 distinct parameter values and
-  records prepared-cache hits, misses, and hit rate. The previous published
-  aggregate p95 was dominated by prepared scalar aggregate cache hits; runs now
-  assert a hit rate at or below 1%.
-
-> **Compatibility holds:** Entity Framework Core 11 and
-> `Microsoft.Data.Sqlite` 11 target `net11.0`, so the bindings remain on the
-> latest 10.x releases while the packages target `net10.0`. JDBC/DBeaver
-> bytecode remains on Java 17/21 for host compatibility, and the documented
-> Python minimum remains 3.12. Go test-only transitive modules pinned by
-> upstream remain at their upstream-selected versions. No database/WAL format,
-> C ABI, or Java/C# consumer ABI was changed by this refresh.
-
-## [3.0.0] - [2026-10-16]
-
-This major release raises supported runtime and package minimums as part of the
-dependency refresh. Existing database and WAL formats and the C ABI remain
-compatible; the major bump reflects the binding and toolchain requirements.
-
-### Changed
-
 - Raised minimum versions to Rust 1.99.1, Python 3.12, Node 24.22.0,
   Go 1.27.2, Dart 3.13.5, and Flutter 3.47.7. The Knex integration now requires
   Knex 3.3.0 or newer. Upgrade these runtimes and dependencies before moving
@@ -103,6 +82,18 @@ compatible; the major bump reflects the binding and toolchain requirements.
 
 ### Fixed
 
+- Moved coordination-sidecar lock bytes outside the header and reader-slot
+  payloads. Windows enforces byte-range locks against writes, so the old
+  layout could fail shared-WAL coordination writes under concurrent readers.
+  The sidecar format version is bumped to 2 and old sidecars are rebuilt.
+- `ORDER BY ... NULLS FIRST|LAST` is now honored instead of being silently
+  ignored. NULL placement is preserved in view definitions, SQL dumps, window
+  functions, aggregate `ORDER BY`, `DISTINCT ON`, and set operations.
+- The native aggregate benchmark now uses 10,000 distinct parameter values and
+  records prepared-cache hits, misses, and hit rate. The previous published
+  aggregate p95 was dominated by prepared scalar aggregate cache hits; runs now
+  assert a hit rate at or below 1%.
+
 - Added pre-commit timeouts and child-process cancellation, enforced warning
   failures and locked dependency restores, and rejected dependency files changed
   during validation. Benchmark comparisons are explicitly informational and
@@ -121,6 +112,14 @@ compatible; the major bump reflects the binding and toolchain requirements.
   nightly failures. C and Python Valgrind probes now share narrow exceptions for
   known Rust process-lifetime thread and coordination registry allocations while
   continuing to fail on other definite and possible leaks.
+
+> **Compatibility holds:** Entity Framework Core 11 and
+> `Microsoft.Data.Sqlite` 11 target `net11.0`, so the bindings remain on the
+> latest 10.x releases while the packages target `net10.0`. JDBC/DBeaver
+> bytecode remains on Java 17/21 for host compatibility, and the documented
+> Python minimum remains 3.12. Go test-only transitive modules pinned by
+> upstream remain at their upstream-selected versions. No database/WAL format,
+> C ABI, or Java/C# consumer ABI was changed by this refresh.
 
 ## [2.18.0] - [2026-10-15]
 

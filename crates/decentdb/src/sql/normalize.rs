@@ -1,7 +1,7 @@
 //! libpg_query tree normalization for the supported DecentDB SQL subset.
 
-use libpg_query_sys::protobuf;
-use libpg_query_sys::protobuf::node::Node as NodeEnum;
+use super::pg_query_support::NodeEnum;
+use super::pg_query_support::protobuf;
 
 use crate::catalog::{
     ColumnType, EnumLabel, EnumTypeInfo, SpatialDimensions, SpatialSubtype, SpatialTypeInfo,
@@ -62,7 +62,7 @@ pub(crate) fn normalize_statement_text_with_generated_modes(
 ) -> Result<Statement> {
     // Pre-rewrite: make CREATE VIEW IF NOT EXISTS parsable by pg_query.
     let rewritten = detect_and_rewrite_create_view_if_not_exists(sql);
-    let parsed = libpg_query_sys::parse_statement(&rewritten)
+    let parsed = super::pg_query_support::parse_statement(&rewritten)
         .map_err(|error| DbError::sql(error.message().to_string()))?;
     let raw = parsed
         .stmts

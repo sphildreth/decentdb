@@ -368,10 +368,10 @@ update_dart_path_lock_versions "tests/bindings/dart/pubspec.lock" decentdb
 update "tests/bindings/dart/pubspec.lock" "local DecentDB path package version"
 
 # --- Secondary Rust lockfiles outside the workspace root ---
-update_cargo_lock_path_versions "benchmarks/rust-baseline/Cargo.lock" decentdb libpg_query_sys
+update_cargo_lock_path_versions "benchmarks/rust-baseline/Cargo.lock" decentdb
 update "benchmarks/rust-baseline/Cargo.lock" "local workspace path package versions"
 
-update_cargo_lock_path_versions "fuzz/Cargo.lock" decentdb libpg_query_sys
+update_cargo_lock_path_versions "fuzz/Cargo.lock" decentdb
 update "fuzz/Cargo.lock" "local workspace path package versions"
 
 # --- Release-facing docs (roadmap/backlog lives in Hamstik DDB) ---

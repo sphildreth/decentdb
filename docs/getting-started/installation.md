@@ -1,5 +1,16 @@
 # Installation
 
+## Rust crate
+
+```bash
+cargo add decentdb
+```
+
+Rust 1.100.1 or newer is required. The default `lua-extensions` feature builds
+vendored Lua 5.4; use `--no-default-features` when extensions are not needed.
+See the [crate README](https://github.com/sphildreth/decentdb/blob/main/crates/decentdb/README.md)
+for a quick start.
+
 ## Prefer prebuilt releases
 
 GitHub Releases publish native archives for:
