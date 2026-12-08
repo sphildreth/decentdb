@@ -5,7 +5,7 @@ This page collects the current Python embedded comparison charts and a plain-lan
 ## Benchmark snapshot metadata
 
 <!-- BENCHMARK_AUTOGEN_METADATA_START -->
-- Document updated: 2026-12-08 17:23:00 UTC
+- Document updated: 2026-12-08 21:19:05 UTC
 - Ranking snapshot: final sweep point at `500` operations from the exported benchmark bundles in `docs/assets/benchmarks/python-embedded-compare/`
 <!-- BENCHMARK_AUTOGEN_METADATA_END -->
 
@@ -90,14 +90,14 @@ The summary table below uses the latest sweep point shown in the charts: `500` o
 <!-- BENCHMARK_AUTOGEN_SUMMARY_START -->
 | Workload | Benchmark | Leader at 500 ops | Leader mean latency (us/op) | DecentDB mean latency (us/op) | DecentDB rank | Reading |
 | --- | --- | --- | ---: | ---: | --- | --- |
-| Workload C | Full scan | SQLite_wal_full | 541.87 | 1439.87 | 3rd of 6 | Trailing |
-| Workload C | Point select | SQLite_wal_full | 5.89 | 17.65 | 2nd of 6 | Near the front |
-| Workload A | Point select | SQLite_wal_full | 5.96 | 20.93 | 2nd of 6 | Near the front |
-| Workload A | Aggregate | SQLite_wal_full | 57.61 | 177.01 | 2nd of 6 | Near the front |
-| Workload A | Join | SQLite_wal_full | 29.20 | 278.59 | 2nd of 6 | Near the front |
-| Workload A | Range scan | SQLite_wal_full | 5.81 | 34.85 | 2nd of 6 | Near the front |
-| Workload A | Delete | H2(JDBC) | 40.76 | 411.24 | 5th of 6 | Trailing |
-| Workload A | Update | H2(JDBC) | 60.94 | 482.86 | 5th of 6 | Trailing |
+| Workload C | Full scan | SQLite_wal_full | 552.34 | 1486.93 | 3rd of 6 | Trailing |
+| Workload C | Point select | SQLite_wal_full | 6.18 | 17.96 | 2nd of 6 | Near the front |
+| Workload A | Point select | SQLite_wal_full | 6.13 | 22.04 | 2nd of 6 | Near the front |
+| Workload A | Aggregate | SQLite_wal_full | 60.96 | 172.30 | 2nd of 6 | Near the front |
+| Workload A | Join | SQLite_wal_full | 29.96 | 273.11 | 2nd of 6 | Near the front |
+| Workload A | Range scan | SQLite_wal_full | 6.28 | 34.57 | 2nd of 6 | Near the front |
+| Workload A | Delete | H2(JDBC) | 45.02 | 410.92 | 5th of 6 | Trailing |
+| Workload A | Update | H2(JDBC) | 58.52 | 459.07 | 5th of 6 | Trailing |
 <!-- BENCHMARK_AUTOGEN_SUMMARY_END -->
 
 Notes:
