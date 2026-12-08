@@ -2,6 +2,7 @@
 
 This directory contains the historical and active ADRs for DecentDB.
 
+- **0220-coordination-lock-region-outside-sidecar-data.md**: Moves coordination lock bytes after the header and reader slots so Windows mandatory range locks never overlap sidecar writes; bumps the sidecar version and re-enables the Windows shared-WAL regression test.
 - **0219-order-by-null-placement.md**: Defines PostgreSQL-compatible `ORDER BY` NULL placement, explicit `NULLS FIRST`/`NULLS LAST`, AST/serialization round-tripping, and nullable index-scan fallback.
 - **0218-stable-dependency-and-lts-toolchain-refresh.md**: Defines the repository-wide stable package and LTS toolchain refresh, compatibility boundaries, warning policy, and complete local/platform validation.
 - **0217-warning-free-quality-validation.md**: Defines native/WASM compile boundaries, the maintained Gungraun benchmark dependency, and deterministic pre-commit shell/JDK setup.

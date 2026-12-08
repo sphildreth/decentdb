@@ -24,7 +24,7 @@ use crate::vfs::{
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::vfs::{FileKind, OpenMode};
 
-pub(crate) const COORDINATION_SIDECAR_VERSION: u16 = 1;
+pub(crate) const COORDINATION_SIDECAR_VERSION: u16 = 2;
 pub(crate) const READER_SLOT_COUNT: u16 = 64;
 
 const MAGIC: &[u8; 8] = b"DDBCRD01";
@@ -34,12 +34,16 @@ const READER_SLOT_LEN: u64 = 128;
 const READER_SLOT_CHECKSUM_OFFSET: usize = READER_SLOT_LEN as usize - 4;
 const READER_SLOTS_BYTES: usize = READER_SLOT_COUNT as usize * READER_SLOT_LEN as usize;
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-const INIT_LOCK_OFFSET: u64 = 0;
-const WRITER_LOCK_OFFSET: u64 = 1;
-const META_LOCK_OFFSET: u64 = 2;
-const READER_ADMISSION_LOCK_OFFSET: u64 = 3;
-const READER_LOCK_BASE: u64 = 4096;
+// OS byte-range locks live after the header and reader-slot payloads. Windows
+// enforces range locks against writes, so a lock byte inside the header or a
+// reader slot would block the write that publishes that record.
+const LOCK_REGION_OFFSET: u64 = HEADER_LEN + READER_SLOTS_BYTES as u64;
+const INIT_LOCK_OFFSET: u64 = LOCK_REGION_OFFSET;
+const WRITER_LOCK_OFFSET: u64 = LOCK_REGION_OFFSET + 1;
+const META_LOCK_OFFSET: u64 = LOCK_REGION_OFFSET + 2;
+const READER_ADMISSION_LOCK_OFFSET: u64 = LOCK_REGION_OFFSET + 3;
+const READER_LOCK_BASE: u64 = LOCK_REGION_OFFSET + 4;
+const SIDECAR_LEN: u64 = READER_LOCK_BASE + READER_SLOT_COUNT as u64;
 
 const READER_STATE_EMPTY: u8 = 0;
 const READER_STATE_ACTIVE: u8 = 1;
@@ -1025,6 +1029,12 @@ impl ProcessCoordinator {
 
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     fn initialize_or_rebuild(&self) -> Result<()> {
+        // Grow the sidecar before taking the initialization lock so the lock
+        // range exists and no truncate/extend happens under a Windows range
+        // lock.
+        if self.inner.file.file_size()? < SIDECAR_LEN {
+            self.inner.file.set_len(SIDECAR_LEN)?;
+        }
         let _init = lock_range_with_timeout(
             self.inner.file.as_ref(),
             INIT_LOCK_OFFSET,
@@ -1032,28 +1042,15 @@ impl ProcessCoordinator {
             true,
             self.inner.timeout,
         )?;
-        let min_len = HEADER_LEN + u64::from(READER_SLOT_COUNT) * READER_SLOT_LEN;
-        let file_len = self.inner.file.file_size()?;
         let header = self.initial_header();
-        if file_len == 0 {
-            self.inner.file.set_len(min_len)?;
-            self.write_header(&header)?;
-            self.clear_all_reader_slots_bulk()?;
-            return Ok(());
-        }
-
         let rebuild = match self.read_header() {
             Ok(header) => self.validate_header_identity(&header).is_err(),
             Err(_) => true,
         };
         if rebuild {
-            self.inner.file.set_len(min_len)?;
+            self.inner.file.set_len(SIDECAR_LEN)?;
             self.write_header(&header)?;
             self.clear_all_reader_slots_bulk()?;
-        } else {
-            if file_len < min_len {
-                self.inner.file.set_len(min_len)?;
-            }
         }
         // The coordination sidecar contains live-process coordination state,
         // not authoritative database content. If a crash loses a create or

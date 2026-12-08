@@ -44,6 +44,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Moved coordination-sidecar lock bytes outside the header and reader-slot
+  payloads. Windows enforces byte-range locks against writes, so the old
+  layout could fail shared-WAL coordination writes under concurrent readers.
+  The sidecar format version is bumped to 2 and old sidecars are rebuilt.
 - `ORDER BY ... NULLS FIRST|LAST` is now honored instead of being silently
   ignored. NULL placement is preserved in view definitions, SQL dumps, window
   functions, aggregate `ORDER BY`, `DISTINCT ON`, and set operations.
