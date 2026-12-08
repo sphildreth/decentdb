@@ -2,6 +2,37 @@
 
 This guide will get you up and running with DecentDB in 5 minutes.
 
+## Use from Rust
+
+Add the published crate:
+
+```bash
+cargo add decentdb
+```
+
+```rust
+use decentdb::{Db, DbConfig};
+
+fn main() -> decentdb::Result<()> {
+    let db = Db::open(":memory:", DbConfig::default())?;
+    db.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")?;
+    db.execute("INSERT INTO users (id, name) VALUES (1, 'Alice')")?;
+
+    let rows = db.execute("SELECT id, name FROM users")?;
+    assert_eq!(rows.rows().len(), 1);
+    Ok(())
+}
+```
+
+See the [Rust API reference](../api/rust-api.md) for transactions, branching,
+security, and reactive subscriptions. The rest of this page uses the CLI.
+
+## Use the CLI
+
+Install the CLI from the latest release or with `cargo install --path
+crates/decentdb-cli` from a checkout; see [Installation](installation.md).
+Then create your first database:
+
 ## Create Your First Database
 
 ```bash

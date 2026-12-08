@@ -75,6 +75,19 @@ queries, syncable offline data, and language bindings that feel native.
 
 ## Quick Start
 
+### Use from Rust
+
+```bash
+cargo add decentdb
+```
+
+The engine is published as [`decentdb`](https://crates.io/crates/decentdb) with
+API documentation on [docs.rs](https://docs.rs/decentdb). The
+[Rust API reference](api/rust-api.md) covers database creation, queries,
+transactions, branching, security, and subscriptions.
+
+### Install the CLI
+
 Install the CLI from the latest release:
 
 1. Download the archive for your platform from

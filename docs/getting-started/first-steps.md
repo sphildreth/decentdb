@@ -2,6 +2,10 @@
 
 Now that you have DecentDB installed, let's explore the basics.
 
+> Using the Rust crate? Add it with `cargo add decentdb` and start with the
+> [Rust quick start](quickstart.md#use-from-rust) and
+> [Rust API reference](../api/rust-api.md). This page uses the CLI.
+
 ## Creating Your First Database
 
 DecentDB databases are single files, making them easy to manage:
