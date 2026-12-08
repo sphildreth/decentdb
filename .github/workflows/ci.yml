@@ -49,6 +49,10 @@ jobs:
       - name: Benchmark Schema Guard
         run: python3 scripts/check_no_benchmark_schema_paths.py
 
+      - name: Benchmark Chart Metadata
+        run: |
+          python3 scripts/validate_release_benchmark_narrative.py             --summary data/bench_summary.json --min-tuned-sqlite-wins 3
+
   msrv:
     if: github.event_name != 'push' || !endsWith(github.actor, '[bot]')
     runs-on: ubuntu-latest

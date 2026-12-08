@@ -88,9 +88,11 @@ It preserves a **one writer** and **many concurrent readers** concurrency model 
 ## Performance (at a glance)
 
 <p align="center">
-    <img src="assets/decentdb-speedup.png" alt="Decent performance..." width="65%" />
-    <img src="assets/decentdb-radar.png" alt="Decent radar compare..." width="65%" />
+    <img src="assets/decentdb-speedup.png" alt="DecentDB balanced, low-memory, and tuned durable profiles (wal_sync_full; 16, 4, and 64 MB cache; process_coordination=single_process_unsafe) compared with SQLite WAL+FULL and DuckDB engine defaults; values normalized to SQLite." width="65%" />
+    <img src="assets/decentdb-radar.png" alt="DecentDB radar comparison using the same durable profiles and single_process_unsafe coordination mode against SQLite WAL+FULL and DuckDB defaults." width="65%" />
 </p>
+
+<p align="center"><sub>DecentDB rows use <code>wal_sync_full</code> and <code>process_coordination=single_process_unsafe</code>; SQLite uses WAL + <code>synchronous=FULL</code>; DuckDB uses engine defaults. See <a href="docs/user-guide/benchmark-methodology.md">Benchmark Methodology</a> for datasets, SQL, cache state, and native-vs-Python reconciliation.</sub></p>
 
 **How this chart is produced**
 
@@ -123,7 +125,7 @@ It preserves a **one writer** and **many concurrent readers** concurrency model 
   - `read_p95_ms`, `join_p95_ms`, `range_scan_p95_ms`, `aggregate_p95_ms`, `concurrent_read_p95_ms`, `commit_p95_ms`, `insert_rows_per_sec`.
 - For "lower is better" latency metrics, inversion is applied so **higher bars mean better**.
 - For missing per-metric coverage, chart scripts render explicit N/A markers and keep H2/HSQLDB out of the all-axis radar panel rather than forcing zero scores.
-- Full methodology and all profile metadata lives in `crates/decentdb/benches/embedded_compare.rs`, and the generated summary lives in `data/bench_summary.json`.
+- Full methodology, per-metric SQL, and native-vs-Python reconciliation live in [Benchmark Methodology](docs/user-guide/benchmark-methodology.md); profile metadata is in `crates/decentdb/benches/embedded_compare.rs`, and the generated summary is `data/bench_summary.json`.
 
 **Regenerate**
 

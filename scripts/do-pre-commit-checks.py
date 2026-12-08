@@ -408,6 +408,16 @@ def build_checks() -> list[Check]:
             env={}, modes=("fast", "paranoid"),
         ),
         Check(
+            key="benchmark-narrative",
+            title="Benchmark chart metadata and narrative",
+            cwd=REPO_ROOT,
+            command=(
+                f"{python_exec} scripts/validate_release_benchmark_narrative.py "
+                "--summary data/bench_summary.json --min-tuned-sqlite-wins 3"
+            ),
+            env={}, modes=("fast", "paranoid"),
+        ),
+        Check(
             key="python-tooling-tests", title="Repository Python automation tests",
             cwd=REPO_ROOT,
             command=f"{python_exec} -W error -m unittest discover -s scripts/tests -p 'test_*.py'",

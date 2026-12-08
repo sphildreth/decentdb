@@ -31,6 +31,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Published `docs/user-guide/benchmark-methodology.md` with per-metric SQL,
+  dataset sizes, operation counts, cache state, profiles, durability,
+  coordination mode, and native-vs-Python reconciliation. Refreshed the README
+  chart assets and captions from the post-DDB-4 summary, and added chart
+  metadata validation to CI and pre-commit.
 - Removed the benchmark-schema-specific executor paths (CRM revenue, MovieDB
   tag/watchlist/top-rated/busiest-people, Showdown window/director queries,
   genre popularity, and the CRM revenue summary insert). Fast paths now
