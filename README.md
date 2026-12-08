@@ -12,6 +12,9 @@
     <a href="https://crates.io/crates/decentdb">
         <img src="https://img.shields.io/crates/v/decentdb.svg" alt="crates.io" />
     </a>
+    <a href="https://docs.rs/decentdb">
+        <img src="https://img.shields.io/docsrs/decentdb" alt="docs.rs" />
+    </a>
     <a href="https://github.com/sphildreth/decentdb/actions/workflows/ci.yml">
         <img src="https://github.com/sphildreth/decentdb/actions/workflows/ci.yml/badge.svg" alt="Build Tests" />
     </a>
@@ -156,29 +159,35 @@ cargo run --release -- --engine sqlite --benchmark --out-dir ../../.tmp/rust-bas
 
 ### Rust crate
 
+Published on [crates.io](https://crates.io/crates/decentdb); API docs are on
+[docs.rs](https://docs.rs/decentdb).
+
 ```bash
 cargo add decentdb
+# or pin the first published release
+cargo add decentdb@3.0.0
 ```
 
 ```rust
 use decentdb::{Db, DbConfig};
 
-let db = Db::create("example.ddb", DbConfig::default())?;
-db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")?;
-db.execute("INSERT INTO items (id, name) VALUES (1, 'first')")?;
-let rows = db.execute("SELECT id, name FROM items")?;
+fn main() -> decentdb::Result<()> {
+    let db = Db::create("example.ddb", DbConfig::default())?;
+    db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")?;
+    db.execute("INSERT INTO items (id, name) VALUES (1, 'first')")?;
+
+    let rows = db.execute("SELECT id, name FROM items ORDER BY id")?;
+    for row in rows.rows() {
+        println!("{:?}", row.values());
+    }
+    Ok(())
+}
 ```
 
-The crate requires Rust 1.100.1 or newer. See the
-[crate README](crates/decentdb/README.md) for features and `no-default-features`
-usage.
+The crate requires Rust 1.100.1 or newer. The default `lua-extensions` feature
+builds vendored Lua 5.4; use `--no-default-features` when extensions are not
+needed. See the [crate README](crates/decentdb/README.md) for details.
 
-
-### Prerequisites
-
-- [Rust](https://rustup.rs) (includes `cargo` + `rustc`)
-- libpg_query (C library + headers)
-- Python 3 (optional; for test harness)
 
 ### Download a prebuilt release
 
@@ -198,6 +207,15 @@ JDBC and DBeaver assets are published alongside the CLI/native library bundles a
 Raspberry Pi.
 
 ### Build from source
+
+Source builds are for contributors and native artifacts; application developers
+should use the published crate above.
+
+Prerequisites:
+
+- [Rust](https://rustup.rs) (includes `cargo` + `rustc`)
+- A C/C++ toolchain and libclang for the vendored `pg_query` bindgen build
+- Python 3 (optional; for test harness)
 
 ```bash
 cargo build

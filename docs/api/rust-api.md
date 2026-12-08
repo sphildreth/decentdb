@@ -1,6 +1,23 @@
 # Rust API Reference
 
-The native Rust API lives in the `decentdb` crate.
+The native Rust API lives in the `decentdb` crate, published on
+[crates.io](https://crates.io/crates/decentdb) with API documentation on
+[docs.rs](https://docs.rs/decentdb).
+
+## Installation
+
+```bash
+cargo add decentdb
+# or pin the first published release
+cargo add decentdb@3.0.0
+```
+
+Rust 1.100.1 or newer is required. The default `lua-extensions` feature builds
+vendored Lua 5.4. Disable it when extensions are not needed:
+
+```bash
+cargo add decentdb --no-default-features
+```
 
 ## Opening a database
 

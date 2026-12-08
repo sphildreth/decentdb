@@ -37,6 +37,9 @@ bump reflects the binding and toolchain requirements.
   `cargo add decentdb` install path. The unpublished `libpg_query_sys` path
   wrapper was removed in favor of the registry `pg_query` dependency, and the
   CLI, migration, and benchmark crates remain unpublished internals.
+- Documented the published Rust crate across the README, installation guide,
+  quick start, docs home, and Rust API reference, including pinned
+  `cargo add decentdb@3.0.0`, docs.rs links, MSRV, and feature guidance.
 
 ### Changed
 

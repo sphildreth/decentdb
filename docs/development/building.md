@@ -1,7 +1,9 @@
 # Building from Source
 
-This repository contains the DecentDB Rust engine. The supported local workflow
-is Cargo-based.
+This repository contains the DecentDB Rust engine. Application developers
+should normally consume the published [`decentdb`](https://crates.io/crates/decentdb)
+crate with `cargo add decentdb`; the source-build workflow below is for engine
+contributors and native artifacts.
 
 ## Prerequisites
 

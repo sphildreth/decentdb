@@ -2,14 +2,21 @@
 
 ## Rust crate
 
+The engine is published as the [`decentdb`](https://crates.io/crates/decentdb)
+crate. API documentation is available on
+[docs.rs](https://docs.rs/decentdb).
+
 ```bash
 cargo add decentdb
+# or pin the first published release
+cargo add decentdb@3.0.0
 ```
 
 Rust 1.100.1 or newer is required. The default `lua-extensions` feature builds
 vendored Lua 5.4; use `--no-default-features` when extensions are not needed.
-See the [crate README](https://github.com/sphildreth/decentdb/blob/main/crates/decentdb/README.md)
-for a quick start.
+The [Rust API reference](../api/rust-api.md) and
+[crate README](https://github.com/sphildreth/decentdb/blob/main/crates/decentdb/README.md)
+cover opening a database and executing SQL.
 
 ## Prefer prebuilt releases
 
