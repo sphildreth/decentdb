@@ -24,9 +24,10 @@ For a normal release:
    workflow succeeds.
 
 Publishing also starts the NuGet and Mobile Native Artifacts workflows.
-NuGet builds and publishes the .NET packages using `NUGET_API_KEY`; mobile
-builds are uploaded as workflow artifacts. These workflows run independently
-of the GitHub release workflow's validation and artifact builds.
+NuGet builds and publishes the .NET packages using NuGet Trusted Publishing
+(short-lived GitHub OIDC credentials); mobile builds are uploaded as workflow
+artifacts. These workflows run independently of the GitHub release workflow's
+validation and artifact builds.
 
 For manual recovery, `release.yml` supports `workflow_dispatch`. To build all
 assets and create/update a release, run it against the existing version tag
@@ -51,6 +52,34 @@ run to push packages to NuGet.org.
 If you want manual recovery runs kept in a separate workflow list, the optional
 `.github/workflows/nuget-manual.yml` workflow provides the same manual path in a
 dedicated workflow entry.
+
+### NuGet Trusted Publishing setup
+
+The NuGet workflows use GitHub OIDC instead of a long-lived `NUGET_API_KEY`:
+
+- `pack-and-push` requests `id-token: write`.
+- `NuGet/login@v1` exchanges the GitHub token for a one-hour NuGet API key.
+- `dotnet nuget push` uses that temporary key.
+
+On nuget.org, create a **Trusted Publishing** policy under the account that
+owns the packages:
+
+| Field | Value |
+| --- | --- |
+| Repository Owner | `sphildreth` |
+| Repository | `decentdb` |
+| Workflow File | `nuget.yml` |
+| Environment | leave empty (the workflow does not use an environment) |
+| Policy owner | your nuget.org account or organization |
+| Scopes | push new packages and package versions |
+| Package glob | `DecentDB.*` |
+
+Add a repository secret named `NUGET_USER` containing the nuget.org **profile
+name** (not an email address). The old `NUGET_API_KEY` secret is no longer used
+and can be removed after the first successful Trusted Publishing run.
+
+The optional `nuget-manual.yml` workflow needs its own policy with Workflow
+File `nuget-manual.yml` if you use it.
 
 ## crates.io publication
 
