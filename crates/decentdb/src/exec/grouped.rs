@@ -31,55 +31,6 @@ pub(crate) fn aggregate_matches_single_binding_column(
     expr_matches_binding_column(&args[0], binding, column)
 }
 
-pub(crate) fn aggregate_matches_count_star(expr: &Expr) -> bool {
-    let Expr::Aggregate {
-        name,
-        args,
-        distinct,
-        star,
-        order_by,
-        within_group,
-    } = expr
-    else {
-        return false;
-    };
-    name.eq_ignore_ascii_case("count")
-        && *star
-        && args.is_empty()
-        && !*distinct
-        && order_by.is_empty()
-        && !*within_group
-}
-
-pub(crate) fn aggregate_matches_single_binding_column_or_unqualified(
-    expr: &Expr,
-    aggregate_name: &str,
-    binding: TableBindingRef<'_>,
-    column: &str,
-) -> bool {
-    let Expr::Aggregate {
-        name,
-        args,
-        distinct,
-        star,
-        order_by,
-        within_group,
-    } = expr
-    else {
-        return false;
-    };
-    if !name.eq_ignore_ascii_case(aggregate_name)
-        || *distinct
-        || *star
-        || !order_by.is_empty()
-        || *within_group
-        || args.len() != 1
-    {
-        return false;
-    }
-    expr_matches_binding_column_or_unqualified(&args[0], binding, column)
-}
-
 pub(crate) fn aggregate_matches_status_case_sum(
     expr: &Expr,
     aggregate_name: &str,

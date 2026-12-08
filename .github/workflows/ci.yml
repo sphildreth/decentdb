@@ -46,6 +46,9 @@ jobs:
       - name: Vendored Header Drift Check
         run: python3 scripts/check_vendored_headers.py
 
+      - name: Benchmark Schema Guard
+        run: python3 scripts/check_no_benchmark_schema_paths.py
+
   msrv:
     if: github.event_name != 'push' || !endsWith(github.actor, '[bot]')
     runs-on: ubuntu-latest

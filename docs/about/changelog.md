@@ -31,6 +31,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Removed the benchmark-schema-specific executor paths (CRM revenue, MovieDB
+  tag/watchlist/top-rated/busiest-people, Showdown window/director queries,
+  genre popularity, and the CRM revenue summary insert). Fast paths now
+  dispatch only on query shape; a CI guard rejects dataset table/column names
+  in production executor sources. Benchmark summaries and charts are
+  regenerated from the post-change engine.
+
 - `ORDER BY` now uses PostgreSQL-compatible NULL placement by default:
   ascending order places NULLs last and descending order places them first.
   Add `NULLS FIRST`/`NULLS LAST` to override. This is a query-visible behavior
