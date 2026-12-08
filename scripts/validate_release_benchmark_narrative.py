@@ -151,6 +151,47 @@ def validate_summary(
                 "process_coordination=single_process_unsafe"
             )
 
+    for key in (
+        "machine",
+        "os",
+        "statistical_runs",
+        "process_state",
+        "storage_state",
+        "os_cache_state",
+        "decentdb_durability",
+    ):
+        if not metadata.get(key):
+            issues.append(f"benchmark metadata is missing {key!r}")
+
+    metric_metadata = {
+        "read_p95_ms": ("read_workload", "read_cache_audit"),
+        "join_p95_ms": ("join_workload", "join_cache_audit"),
+        "range_scan_p95_ms": ("range_scan_workload", "range_scan_cache_audit"),
+        "aggregate_p95_ms": ("aggregate_workload", "aggregate_cache_audit"),
+        "concurrent_read_p95_ms": (
+            "concurrent_read_workload",
+            "concurrent_read_cache_audit",
+        ),
+        "commit_p95_ms": ("commit_workload", "commit_cache_audit"),
+        "insert_rows_per_sec": ("insert_workload", "insert_timing_scope"),
+    }
+    for metric, (workload_key, cache_key) in metric_metadata.items():
+        for key in (workload_key, cache_key):
+            if not metadata.get(key):
+                issues.append(
+                    f"benchmark metric {metric!r} is charted without metadata {key!r}"
+                )
+
+    for engine_name, engine in engines.items():
+        if not isinstance(engine, dict) or not engine_name.startswith("decentdb_"):
+            continue
+        status = engine.get("aggregate_cache_status")
+        if status is not None and status != "valid":
+            issues.append(
+                f"{engine_name} aggregate_cache_status is {status!r}; "
+                "charted DecentDB aggregate metrics require a cache-audited valid run"
+            )
+
     sqlite = engines["sqlite"]
     tuned = engines["decentdb_tuned_durable"]
     if not isinstance(sqlite, dict) or not isinstance(tuned, dict):

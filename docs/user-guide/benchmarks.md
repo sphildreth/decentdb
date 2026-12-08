@@ -38,19 +38,21 @@ the prepared *plan* cache only, with no result cache that can skip execution.
 
 The Python harness Aggregate number on this page is a different workload
 (workload A groups a time range by status); at the 500-operation sweep point it
-reports roughly `103 us/op` for DecentDB. That is not directly comparable to the
+reports roughly `102 us/op` for DecentDB. That is not directly comparable to the
 native prepared scalar aggregate, and in particular the old `0.0005 ms` native
 value must not be read as a like-for-like win. Both numbers are published so the
 difference is explicit rather than hidden.
 
-> **Snapshot status:** the checked-in native summary and README chart still
-> contain the pre-fix aggregate value. They are regenerated only from the
-> accepted release benchmark lane (DDB-7); do not cite the current native
-> aggregate bar until that refresh lands.
+> **Snapshot status:** the native summary, Python comparison assets, and README
+> chart are refreshed from the release benchmark lane. The native aggregate p95
+> is measured from a cache-audited run (0 hits / 50,005 misses). See
+> [Benchmark Methodology](benchmark-methodology.md) for datasets, SQL, profiles,
+> and the native-vs-Python reconciliation before comparing the two harnesses.
 
 ## Overview
 
 These benchmark results come from the Python embedded comparison harness in `benchmarks/python_embedded_compare/`.
+The native release harness is documented separately in [Benchmark Methodology](benchmark-methodology.md).
 The goal of that harness is not to produce a single marketing number, but to compare DecentDB against other embedded engines across a small set of repeatable workloads using the same orchestrator, dataset shape, and measurement flow.
 
 What this benchmark is measuring:

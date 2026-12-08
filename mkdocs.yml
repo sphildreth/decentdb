@@ -38,6 +38,7 @@ nav:
     - Indexes: user-guide/indexes.md
     - Performance Tuning: user-guide/performance.md
     - Benchmarks: user-guide/benchmarks.md
+    - Benchmark Methodology: user-guide/benchmark-methodology.md
     - Comparison Overview: user-guide/comparison.md
     - DecentDB vs SQLite: user-guide/decentdb-vs-sqlite.md
     - DecentDB vs libSQL: user-guide/decentdb-vs-libsql.md
