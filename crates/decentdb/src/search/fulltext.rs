@@ -15,8 +15,8 @@ pub(crate) mod ranking;
 pub(crate) use analyzer::{
     AnalyzerConfig, AnalyzerDiacritics, AnalyzerStopwords, AnalyzerTokenization,
 };
-use query::{parse_fts_query, FtsQuery, FtsQueryTerm, FtsQueryTermKind};
-use ranking::{bm25_score_iter, Bm25Context, Bm25DocumentStats, Bm25TermStats};
+use query::{FtsQuery, FtsQueryTerm, FtsQueryTermKind, parse_fts_query};
+use ranking::{Bm25Context, Bm25DocumentStats, Bm25TermStats, bm25_score_iter};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct FullTextIndexError {
@@ -847,9 +847,11 @@ mod runtime_tests {
         index.insert_document(2, &[Some("Search engine"), Some("not a database")]);
 
         assert!(index.matches_query(1, "embedded database").expect("query"));
-        assert!(index
-            .matches_query(1, "\"embedded database\"")
-            .expect("query"));
+        assert!(
+            index
+                .matches_query(1, "\"embedded database\"")
+                .expect("query")
+        );
         assert!(!index.matches_query(1, "\"engine fast\"").expect("query"));
         assert!(index.matches_query(2, "search -durable").expect("query"));
     }

@@ -294,6 +294,8 @@ SELECT * FROM orders NATURAL JOIN order_details;
 | CTAS `WITH NO DATA` | ✅ | ❌ | ✅ | ✅ (`WITH NO DATA`) |
 | LATERAL subqueries/table functions | ✅ | ⚠️ (implicit only) | ✅ | ✅ |
 
+DecentDB note: `ORDER BY` follows PostgreSQL NULL placement by default (`ASC NULLS LAST`, `DESC NULLS FIRST`). Explicit `NULLS FIRST`/`NULLS LAST` is supported and round-trips through views and SQL dumps.
+
 DecentDB note: `VALUES` works both as a standalone query body and as a table source in `FROM`, joins, `INSERT ... SELECT`, and row-value membership tests such as `WHERE (a, b) IN (VALUES (...), (...))`.
 
 ### Examples

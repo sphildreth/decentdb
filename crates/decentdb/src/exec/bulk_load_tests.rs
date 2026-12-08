@@ -137,10 +137,12 @@ mod tests {
         let options = crate::BulkLoadOptions::default();
         let result = db.bulk_load_rows("base_view", &["id"], &rows, options);
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("bulk load targets must be base tables"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("bulk load targets must be base tables")
+        );
 
         Ok(())
     }
@@ -254,10 +256,12 @@ mod tests {
         };
         let result = db.bulk_load_rows("test", &["id"], &rows, options);
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("batch_size and sync_interval must be greater than zero"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("batch_size and sync_interval must be greater than zero")
+        );
 
         let options2 = crate::BulkLoadOptions {
             batch_size: 10,

@@ -203,9 +203,11 @@ fn fulltext_errors_are_specific() {
     let bm25_error = db
         .execute("SELECT bm25('idx_docs_body') FROM docs")
         .expect_err("bm25 should require fulltext_match");
-    assert!(bm25_error
-        .to_string()
-        .contains("FTS semantic error: bm25 requires fulltext_match"));
+    assert!(
+        bm25_error
+            .to_string()
+            .contains("FTS semantic error: bm25 requires fulltext_match")
+    );
 
     let prefix_error = db
         .execute("SELECT id FROM docs WHERE fulltext_match('idx_docs_body', 'al*')")

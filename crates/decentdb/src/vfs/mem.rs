@@ -174,7 +174,7 @@ impl VfsFile for MemVfsFile {
 
 #[cfg(test)]
 mod tests {
-    use crate::vfs::{read_exact_at, write_all_at, FileKind, OpenMode, Vfs};
+    use crate::vfs::{FileKind, OpenMode, Vfs, read_exact_at, write_all_at};
 
     use super::MemVfs;
 

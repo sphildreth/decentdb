@@ -97,6 +97,7 @@ pub(crate) fn join_output_columns(
         let mut binding = binding.clone();
         if left_hidden.contains(&index) {
             binding.hidden = true;
+            binding.wildcard_hidden = true;
         }
         columns.push(binding);
     }
@@ -104,6 +105,7 @@ pub(crate) fn join_output_columns(
         let mut binding = binding.clone();
         if right_hidden.contains(&index) {
             binding.hidden = true;
+            binding.wildcard_hidden = true;
         }
         columns.push(binding);
     }
@@ -524,13 +526,13 @@ impl EngineRuntime {
             let Some(root_row) = sources[0].row_by_id(root_row_id)? else {
                 return Ok(false);
             };
-            if let (Some(filter), Some(dataset)) = (root_filter, root_filter_dataset.as_ref()) {
-                if !matches!(
+            if let (Some(filter), Some(dataset)) = (root_filter, root_filter_dataset.as_ref())
+                && !matches!(
                     self.eval_expr(filter, dataset, root_row.values(), params, &ctes, None)?,
                     Value::Bool(true)
-                ) {
-                    return Ok(false);
-                }
+                )
+            {
+                return Ok(false);
             }
 
             if plan.tables.len() == 2 {
@@ -1166,29 +1168,27 @@ impl EngineRuntime {
                     Vec::new(),
                 )));
             };
-            if let Some(index_schema) = self.catalog.index(index_name) {
-                if identifiers_equal(&index_schema.table_name, name)
-                    && index_schema.fresh
-                    && index_schema.kind == IndexKind::FullText
-                {
-                    if let Some(RuntimeIndex::FullText { index }) = self.index(&index_schema.name) {
-                        let row_ids = index
-                            .search(query_text)
-                            .map_err(|error| DbError::sql(error.message))?
-                            .into_iter()
-                            .filter_map(|hit| i64::try_from(hit.row_id).ok())
-                            .collect::<Vec<_>>();
-                        return self
-                            .dataset_from_row_id_set(
-                                table,
-                                row_source,
-                                alias,
-                                RuntimeRowIdSet::Many(&row_ids),
-                                true,
-                            )
-                            .map(Some);
-                    }
-                }
+            if let Some(index_schema) = self.catalog.index(index_name)
+                && identifiers_equal(&index_schema.table_name, name)
+                && index_schema.fresh
+                && index_schema.kind == IndexKind::FullText
+                && let Some(RuntimeIndex::FullText { index }) = self.index(&index_schema.name)
+            {
+                let row_ids = index
+                    .search(query_text)
+                    .map_err(|error| DbError::sql(error.message))?
+                    .into_iter()
+                    .filter_map(|hit| i64::try_from(hit.row_id).ok())
+                    .collect::<Vec<_>>();
+                return self
+                    .dataset_from_row_id_set(
+                        table,
+                        row_source,
+                        alias,
+                        RuntimeRowIdSet::Many(&row_ids),
+                        true,
+                    )
+                    .map(Some);
             }
         }
 
@@ -1858,18 +1858,17 @@ impl EngineRuntime {
                         .visible_view(name, NameResolutionScope::Session)
                         .is_none()
                     && !self.visible_table_is_temporary(name)
-                {
-                    if let Some(dataset) = self.indexed_table_lookup(
+                    && let Some(dataset) = self.indexed_table_lookup(
                         name,
                         alias,
                         filter_column,
                         value_expr,
                         params,
                         ctes,
-                    )? {
-                        *applied_prefilter = true;
-                        return Ok(dataset);
-                    }
+                    )?
+                {
+                    *applied_prefilter = true;
+                    return Ok(dataset);
                 }
                 self.evaluate_from_item(item, params, ctes)
             }

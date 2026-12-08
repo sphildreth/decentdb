@@ -1208,9 +1208,10 @@ fn expr_case_when_simple() {
         .execute("SELECT x, CASE WHEN x = 1 THEN 'one' WHEN x = 2 THEN 'two' ELSE 'other' END AS label FROM t ORDER BY x")
         .unwrap();
     let v = rows(&r);
-    assert_eq!(v[0][1], Value::Text("other".into())); // NULL row sorts first
-    assert_eq!(v[1][1], Value::Text("one".into()));
-    assert_eq!(v[2][1], Value::Text("two".into()));
+    // PostgreSQL-compatible default: ASC places NULLs last.
+    assert_eq!(v[0][1], Value::Text("one".into()));
+    assert_eq!(v[1][1], Value::Text("two".into()));
+    assert_eq!(v[2][1], Value::Text("other".into()));
     assert_eq!(v[3][1], Value::Text("other".into()));
 }
 
@@ -3310,7 +3311,10 @@ fn string_functions_comprehensive() {
 #[test]
 fn string_functions_coverage() {
     let db = mem_db();
-    let r = exec(&db, "SELECT UPPER('hello'), LOWER('WORLD'), LENGTH('test'), SUBSTR('abcdef', 2, 3), REPLACE('hello', 'l', 'r'), TRIM('  hi  ')");
+    let r = exec(
+        &db,
+        "SELECT UPPER('hello'), LOWER('WORLD'), LENGTH('test'), SUBSTR('abcdef', 2, 3), REPLACE('hello', 'l', 'r'), TRIM('  hi  ')",
+    );
     assert_eq!(r.rows()[0].values()[0], Value::Text("HELLO".into()));
     assert_eq!(r.rows()[0].values()[1], Value::Text("world".into()));
     assert_eq!(r.rows()[0].values()[2], Value::Int64(4));
@@ -4202,24 +4206,32 @@ fn slice_6_scalar_function_type_errors_are_explicit() {
     let db = Db::open_or_create(":memory:", DbConfig::default()).unwrap();
 
     let abs_error = db.execute("SELECT ABS('not-a-number')").unwrap_err();
-    assert!(abs_error
-        .to_string()
-        .contains("ABS expects numeric input for first argument"));
+    assert!(
+        abs_error
+            .to_string()
+            .contains("ABS expects numeric input for first argument")
+    );
 
     let left_error = db.execute("SELECT LEFT(123, 2)").unwrap_err();
-    assert!(left_error
-        .to_string()
-        .contains("LEFT expects text for first argument"));
+    assert!(
+        left_error
+            .to_string()
+            .contains("LEFT expects text for first argument")
+    );
 
     let uuid_error = db.execute("SELECT UUID_PARSE('not-a-uuid')").unwrap_err();
-    assert!(uuid_error
-        .to_string()
-        .contains("UUID_PARSE expects canonical UUID text"));
+    assert!(
+        uuid_error
+            .to_string()
+            .contains("UUID_PARSE expects canonical UUID text")
+    );
 
     let json_operator_error = db.execute("SELECT 1->>'name'").unwrap_err();
-    assert!(json_operator_error
-        .to_string()
-        .contains("JSON operators expect text JSON input"));
+    assert!(
+        json_operator_error
+            .to_string()
+            .contains("JSON operators expect text JSON input")
+    );
 
     let json_each_error = db
         .execute("SELECT * FROM json_each('not json')")

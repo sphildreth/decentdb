@@ -162,10 +162,12 @@ mod tests {
             .expect("execute succeeded");
         assert_eq!(res.affected_rows(), 1);
         assert!(runtime.tables.get("t").unwrap().resident_data().row_count() == 0);
-        assert!(runtime
-            .paged_mutations
-            .get("t")
-            .is_some_and(|delta| delta.deleted_rows.contains(&1)));
+        assert!(
+            runtime
+                .paged_mutations
+                .get("t")
+                .is_some_and(|delta| delta.deleted_rows.contains(&1))
+        );
     }
 
     #[test]

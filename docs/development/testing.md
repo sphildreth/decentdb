@@ -44,7 +44,10 @@ python scripts/do-pre-commit-checks.py --mode fast
 python scripts/do-pre-commit-checks.py --mode paranoid
 ```
 
-Both modes run `cargo deny check` against `deny.toml` for the main workspace,
+The full paranoid suite is the required completion gate for every change; the
+fast mode is only an iteration aid. A run with `--skip CHECK` is reported as
+incomplete and does not satisfy the gate. Both modes run `cargo deny check`
+against `deny.toml` for the main workspace,
 the standalone Rust baseline benchmark, and the independent fuzz workspace,
 checking security advisories, licenses, dependency bans, and dependency sources. A missing
 `cargo-deny` installation fails the check. Run this check on its own with
@@ -256,6 +259,39 @@ Pre-commit exposes those slices as:
 python scripts/do-pre-commit-checks.py --only rust-benchmark-phase1-native
 python scripts/do-pre-commit-checks.py --only rust-benchmark-phase1-queued-writers
 ```
+
+## Fast-path differential testing
+
+Specialized executor paths must return exactly what the generic evaluator
+returns. `DbConfig::disable_fast_paths` (or `DDB_DISABLE_FAST_PATHS=1` at open
+time) forces read/query execution through the generic evaluator and skips the
+prepared read fast paths. It is a test-only switch, not a tuning option.
+
+`crates/decentdb/tests/differential_fast_paths.rs` builds two identical
+in-memory databases, runs a deterministic corpus against both, and compares
+column names, inferred result contracts, row values, row order when `ORDER BY`
+is present, affected-row counts, and error codes/messages. The corpus includes
+hand-written statement shapes plus generated point/range/ordered cases; the fast
+CI suite runs more than 500 cases.
+
+```bash
+cargo test -p decentdb --test differential_fast_paths
+
+# Run the whole engine suite against the generic executor. Tests that assert
+# fast-path-specific internals skip themselves in this mode.
+DDB_DISABLE_FAST_PATHS=1 cargo test -p decentdb
+```
+
+The differential test enables the switch on one database only. Setting
+`DDB_DISABLE_FAST_PATHS=1` for the whole process disables both sides and is
+therefore not useful for this test; use the `DbConfig` field when you need a
+single generic handle.
+
+To add coverage, add a `Case` in `static_cases()` or extend `generated_cases()`.
+A failure prints the case name, SQL, bound parameters, the deterministic
+`CORPUS_SEED`, and the fast/generic outcomes. Intentional differences belong in
+`INTENTIONAL_DIVERGENCES` with the follow-up work-item key, never in a skipped
+comparison.
 
 ## Adding new tests
 

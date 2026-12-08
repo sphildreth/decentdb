@@ -28,10 +28,10 @@ use std::thread;
 
 use crate::config::{DbConfig, WalSyncMode};
 use crate::error::{DbError, Result};
-use crate::storage::page::PageId;
 use crate::storage::PagerHandle;
+use crate::storage::page::PageId;
 use crate::vfs::VfsHandle;
-use crate::vfs::{read_exact_at, VfsFile};
+use crate::vfs::{VfsFile, read_exact_at};
 
 #[cfg(feature = "bench-internals")]
 use crate::benchmark::{
@@ -715,10 +715,10 @@ impl WalHandle {
             self.inner
                 .max_page_count
                 .fetch_max(recovered_max_page_id, Ordering::AcqRel);
-            if end_lsn < previous_end_lsn {
-                if let Some(async_commit) = self.inner.async_commit.as_ref() {
-                    async_commit.rebase_clean_lsn(end_lsn)?;
-                }
+            if end_lsn < previous_end_lsn
+                && let Some(async_commit) = self.inner.async_commit.as_ref()
+            {
+                async_commit.rebase_clean_lsn(end_lsn)?;
             }
             let nonempty_tail = end_lsn > 0;
             self.inner
@@ -1135,19 +1135,19 @@ impl WalHandle {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
-    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
     use crate::config::{DbConfig, WalSyncMode};
     use crate::error::DbError;
     use crate::storage::page;
-    use crate::storage::{write_database_bootstrap_vfs, DatabaseHeader, PagerHandle};
+    use crate::storage::{DatabaseHeader, PagerHandle, write_database_bootstrap_vfs};
     use crate::vfs::mem::MemVfs;
     use crate::vfs::{FileKind, OpenMode, Vfs, VfsFile, VfsHandle};
 
+    use super::WalHandle;
     use super::format::FrameEncoding;
     use super::index::WalVersionPayload;
-    use super::WalHandle;
 
     fn test_pager(vfs: &VfsHandle, path: &Path) -> PagerHandle {
         let file = vfs

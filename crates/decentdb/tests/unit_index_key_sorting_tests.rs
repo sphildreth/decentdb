@@ -116,7 +116,7 @@ fn multi_column_ordering() {
 }
 
 #[test]
-fn order_by_nulls_sort_first_in_ascending() {
+fn order_by_nulls_sort_last_in_ascending() {
     let db = mem_db();
     exec(&db, "CREATE TABLE t(id INT64, val INT64)");
     exec(&db, "INSERT INTO t VALUES (1, 10)");
@@ -125,10 +125,16 @@ fn order_by_nulls_sort_first_in_ascending() {
     exec(&db, "INSERT INTO t VALUES (4, NULL)");
     let r = exec(&db, "SELECT val FROM t ORDER BY val");
     assert_eq!(r.rows().len(), 4);
-    assert!(matches!(r.rows()[0].values()[0], Value::Null));
-    assert!(matches!(r.rows()[1].values()[0], Value::Null));
-    assert_eq!(r.rows()[2].values()[0], Value::Int64(5));
-    assert_eq!(r.rows()[3].values()[0], Value::Int64(10));
+    assert_eq!(r.rows()[0].values()[0], Value::Int64(5));
+    assert_eq!(r.rows()[1].values()[0], Value::Int64(10));
+    assert!(matches!(r.rows()[2].values()[0], Value::Null));
+    assert!(matches!(r.rows()[3].values()[0], Value::Null));
+
+    let desc = exec(&db, "SELECT val FROM t ORDER BY val DESC");
+    assert!(matches!(desc.rows()[0].values()[0], Value::Null));
+    assert!(matches!(desc.rows()[1].values()[0], Value::Null));
+    assert_eq!(desc.rows()[2].values()[0], Value::Int64(10));
+    assert_eq!(desc.rows()[3].values()[0], Value::Int64(5));
 }
 
 #[test]

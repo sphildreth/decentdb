@@ -1,14 +1,14 @@
-pandas>=3.0.6
-numpy>=2.5.4
-pyyaml>=6.0.3
+pandas>=3.1.2
+numpy>=2.5.5
+pyyaml>=6.0.4
 psutil>=7.2.2
 matplotlib>=3.11.2
 
-duckdb>=1.5.6
+duckdb>=2.0.1
 
 JayDeBeApi>=1.2.3
-JPype1>=1.7.1
+JPype1>=1.8.1
 
-pytest>=9.1.1
-click>=8.5.0
+pytest>=9.2.0
+click>=8.5.1
 rich>=15.0.0

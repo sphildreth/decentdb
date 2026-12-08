@@ -4,13 +4,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::error::{DbError, Result};
-use crate::storage::page::PageId;
 use crate::storage::PagerHandle;
-use crate::vfs::{read_exact_at, write_all_at, VfsFile};
+use crate::storage::page::PageId;
+use crate::vfs::{VfsFile, read_exact_at, write_all_at};
 
 use super::delta::apply_page_delta_in_place;
 use super::format::{
-    FrameEncoding, FrameType, WalFrame, WalHeader, WAL_HEADER_SIZE, WAL_HEADER_SIZE_USIZE,
+    FrameEncoding, FrameType, WAL_HEADER_SIZE, WAL_HEADER_SIZE_USIZE, WalFrame, WalHeader,
 };
 use super::index::{WalIndex, WalVersion};
 use super::index_sidecar::WalIndexSidecar;
@@ -241,13 +241,13 @@ mod tests {
 
     use crate::config::{DbConfig, ProcessCoordinationMode, WalSyncMode};
     use crate::storage::page;
-    use crate::storage::{write_database_bootstrap_vfs, DatabaseHeader, PagerHandle};
-    use crate::vfs::{faulty, write_all_at, FileKind, OpenMode, Vfs, VfsHandle};
+    use crate::storage::{DatabaseHeader, PagerHandle, write_database_bootstrap_vfs};
+    use crate::vfs::{FileKind, OpenMode, Vfs, VfsHandle, faulty, write_all_at};
     use crate::{Db, DbError, Value};
 
-    use super::{initialize_or_recover, persist_header, MAX_PENDING_RECOVERY_FRAMES};
-    use crate::wal::format::{WalHeader, WAL_HEADER_SIZE};
+    use super::{MAX_PENDING_RECOVERY_FRAMES, initialize_or_recover, persist_header};
     use crate::wal::WalHandle;
+    use crate::wal::format::{WAL_HEADER_SIZE, WalHeader};
 
     fn test_pager(vfs: &crate::vfs::mem::MemVfs, path: &Path) -> PagerHandle {
         let file = vfs
@@ -1292,8 +1292,10 @@ mod tests {
         let error =
             initialize_or_recover(&file, &pager, ps, 0, None).expect_err("pending overflow");
         assert!(matches!(error, crate::error::DbError::Corruption { .. }));
-        assert!(error
-            .to_string()
-            .contains("more than 1,000,000 uncommitted page frames"));
+        assert!(
+            error
+                .to_string()
+                .contains("more than 1,000,000 uncommitted page frames")
+        );
     }
 }

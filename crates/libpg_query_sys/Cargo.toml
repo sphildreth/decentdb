@@ -7,7 +7,7 @@ authors.workspace = true
 license.workspace = true
 
 [dependencies]
-pg_query = "=6.2.1"
+pg_query = "=18.1.0"
 
 [build-dependencies]
 

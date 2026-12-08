@@ -61,7 +61,7 @@ pub(crate) fn decompress(bytes: &[u8]) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decompress, maybe_compress, CompressionMode};
+    use super::{CompressionMode, decompress, maybe_compress};
 
     #[test]
     fn compression_roundtrip_preserves_bytes() {

@@ -1,8 +1,9 @@
 //! DDL execution helpers.
 
 use crate::catalog::{
-    identifiers_equal, CheckConstraint, ColumnSchema, ColumnType, EnumTypeInfo, ForeignKeyAction,
+    CheckConstraint, ColumnSchema, ColumnType, EnumTypeInfo, ForeignKeyAction,
     ForeignKeyConstraint, IndexColumn, IndexKind, IndexSchema, SchemaInfo, TableSchema,
+    identifiers_equal,
 };
 use crate::error::{DbError, Result};
 use crate::record::value::Value;
@@ -17,7 +18,7 @@ use crate::sql::ast::{
 use crate::sql::parser::parse_expression_sql;
 
 use super::constraints::auto_index_name;
-use super::{table_row_dataset, EngineRuntime, StoredRow, TableData, TableRowSource};
+use super::{EngineRuntime, StoredRow, TableData, TableRowSource, table_row_dataset};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -343,7 +344,7 @@ impl EngineRuntime {
             other => {
                 return Err(DbError::sql(format!(
                     "unsupported index access method {other}"
-                )))
+                )));
             }
         };
         let full_text_config = if kind == IndexKind::FullText {
@@ -489,23 +490,22 @@ impl EngineRuntime {
                 IndexExpression::Expr(_) => {
                     return Err(DbError::sql(
                         "partial indexes require a plain indexed column",
-                    ))
+                    ));
                 }
             };
         }
 
         for column in &statement.columns {
-            if let IndexExpression::Column(column_name) = column {
-                if !table
+            if let IndexExpression::Column(column_name) = column
+                && !table
                     .columns
                     .iter()
                     .any(|column| identifiers_equal(&column.name, column_name))
-                {
-                    return Err(DbError::sql(format!(
-                        "index column {} does not exist on {}",
-                        column_name, table.name
-                    )));
-                }
+            {
+                return Err(DbError::sql(format!(
+                    "index column {} does not exist on {}",
+                    column_name, table.name
+                )));
             }
         }
         for (include_index, include_column) in statement.include_columns.iter().enumerate() {
@@ -1549,11 +1549,7 @@ fn stable_enum_type_id(table_name: &str, column_name: &str, enum_type: &EnumType
         hash = feed(hash, label.label.as_bytes());
         hash = feed(hash, &[0]);
     }
-    if hash == 0 {
-        1
-    } else {
-        hash
-    }
+    if hash == 0 { 1 } else { hash }
 }
 
 fn foreign_key_constraint_from_definition(
@@ -1687,13 +1683,13 @@ fn validate_generated_expr(
             table: qualifier,
             column,
         } => {
-            if let Some(qualifier) = qualifier {
-                if !identifiers_equal(qualifier, &table.name) {
-                    return Err(DbError::sql(format!(
-                        "generated column {} may only reference columns from {}",
-                        generated_column_name, table.name
-                    )));
-                }
+            if let Some(qualifier) = qualifier
+                && !identifiers_equal(qualifier, &table.name)
+            {
+                return Err(DbError::sql(format!(
+                    "generated column {} may only reference columns from {}",
+                    generated_column_name, table.name
+                )));
             }
             let referenced = table
                 .columns
@@ -2056,10 +2052,10 @@ fn rename_table_references(runtime: &mut EngineRuntime, old_name: &str, new_name
             }
         }
         for column in &mut table.columns {
-            if let Some(foreign_key) = &mut column.foreign_key {
-                if identifiers_equal(&foreign_key.referenced_table, old_name) {
-                    foreign_key.referenced_table = new_name.to_string();
-                }
+            if let Some(foreign_key) = &mut column.foreign_key
+                && identifiers_equal(&foreign_key.referenced_table, old_name)
+            {
+                foreign_key.referenced_table = new_name.to_string();
             }
         }
     }

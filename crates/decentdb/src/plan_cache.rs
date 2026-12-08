@@ -21,8 +21,8 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 #[cfg(all(not(miri), not(all(target_arch = "wasm32", target_os = "unknown"))))]
 use std::time::{SystemTime, UNIX_EPOCH};

@@ -11,5 +11,5 @@ dependencies:
   ffi: ^2.2.0
 
 dev_dependencies:
-  sqlite3: ^3.7.1
+  sqlite3: ^3.9.3
   test: ^1.33.0

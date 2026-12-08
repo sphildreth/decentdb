@@ -133,6 +133,16 @@ pub struct DbConfig {
     pub page_size: u32,
     pub cache_size_mb: usize,
     pub cached_payloads_max_entries: usize,
+    /// Test-only switch that forces read/query execution through the generic
+    /// `evaluate_query` path, bypassing prepared and specialized fast paths.
+    ///
+    /// This is intended for differential testing of fast paths against the
+    /// generic executor and is not a performance-tuning option. Setting
+    /// `DDB_DISABLE_FAST_PATHS=1` (or `true`) in the environment enables the
+    /// same behavior at database open time.
+    ///
+    /// Default: `false`.
+    pub disable_fast_paths: bool,
     /// Maximum number of reusable page-sized buffers retained by each pager.
     ///
     /// The pool only recycles buffers already created by pager hot paths and
@@ -386,6 +396,21 @@ pub struct DbConfig {
 }
 
 impl DbConfig {
+    /// Returns whether fast paths are disabled by configuration or by the
+    /// `DDB_DISABLE_FAST_PATHS` environment variable.
+    ///
+    /// The environment value is read when a database handle is opened.
+    #[must_use]
+    pub fn fast_paths_disabled(&self) -> bool {
+        if self.disable_fast_paths {
+            return true;
+        }
+        std::env::var("DDB_DISABLE_FAST_PATHS").is_ok_and(|value| {
+            let value = value.trim();
+            value == "1" || value.eq_ignore_ascii_case("true")
+        })
+    }
+
     /// Returns the named balanced durable profile used by applications that can
     /// spend more memory on the page cache than the default profile.
     ///
@@ -496,6 +521,7 @@ impl Default for DbConfig {
             page_size: page::DEFAULT_PAGE_SIZE,
             cache_size_mb: 4,
             cached_payloads_max_entries: 1024,
+            disable_fast_paths: false,
             page_pool_max: 256,
             wal_sync_mode: WalSyncMode::Full,
             process_coordination: ProcessCoordinationMode::Auto,
@@ -557,6 +583,7 @@ mod tests {
         assert_eq!(config.page_size, page::DEFAULT_PAGE_SIZE);
         assert_eq!(config.cache_size_mb, 4);
         assert_eq!(config.cached_payloads_max_entries, 1024);
+        assert!(!config.disable_fast_paths);
         assert_eq!(config.page_pool_max, 256);
         assert_eq!(config.wal_sync_mode, WalSyncMode::Full);
         assert_eq!(config.process_coordination, ProcessCoordinationMode::Auto);

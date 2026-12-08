@@ -8,8 +8,8 @@
 use std::sync::atomic::Ordering;
 
 use crate::error::{DbError, Result};
-use crate::storage::page::PageId;
 use crate::storage::PagerHandle;
+use crate::storage::page::PageId;
 
 use super::index::WalVersion;
 use super::writer;
@@ -263,10 +263,10 @@ pub(crate) fn checkpoint(wal: &WalHandle, pager: &PagerHandle, timeout_sec: u64)
     let truncate_outcome = writer::finish_truncate_to_header(pending_truncate, final_sync_result);
 
     let mut final_publish_error = None;
-    if truncate_outcome.final_sync_succeeded {
-        if let Err(error) = wal.publish_process_checkpoint(safe_lsn, wal.latest_snapshot()) {
-            final_publish_error = Some(error);
-        }
+    if truncate_outcome.final_sync_succeeded
+        && let Err(error) = wal.publish_process_checkpoint(safe_lsn, wal.latest_snapshot())
+    {
+        final_publish_error = Some(error);
     }
 
     if let Some(error) = truncate_outcome.post_logical_error {

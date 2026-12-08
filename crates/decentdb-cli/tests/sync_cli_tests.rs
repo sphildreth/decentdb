@@ -4,8 +4,8 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
     Arc,
+    atomic::{AtomicUsize, Ordering},
 };
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -956,12 +956,16 @@ fn sync_scoped_http_sync_prevents_tenant_leakage() {
     assert!(local_rows.contains(&(1, 11, "remote-t1".to_string())));
     assert!(remote_rows.contains(&(1, 1, "local-t1".to_string())));
     assert!(remote_rows.contains(&(1, 11, "remote-t1".to_string())));
-    assert!(!local_rows
-        .iter()
-        .any(|row| row.0 == 2 && row.2 == "remote-t2"));
-    assert!(!remote_rows
-        .iter()
-        .any(|row| row.0 == 2 && row.2 == "local-t2"));
+    assert!(
+        !local_rows
+            .iter()
+            .any(|row| row.0 == 2 && row.2 == "remote-t2")
+    );
+    assert!(
+        !remote_rows
+            .iter()
+            .any(|row| row.0 == 2 && row.2 == "local-t2")
+    );
 }
 
 #[test]
@@ -1214,9 +1218,11 @@ fn sync_relay_v2_changes_requires_since_query_param() {
     );
     assert_eq!(status, 400);
     assert_eq!(body["error_code"], "RELAY_ERROR");
-    assert!(body["error"]
-        .as_str()
-        .is_some_and(|value| value.contains("since")));
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|value| value.contains("since"))
+    );
 }
 
 #[test]
@@ -1273,9 +1279,11 @@ fn sync_relay_v2_shape_snapshot_and_changes_return_delta() {
     );
     assert_eq!(changes_status, 200, "{changes_body}");
     assert_eq!(changes_body["message_type"], "changeset");
-    assert!(changes_body["changeset"]["records"]
-        .as_array()
-        .is_some_and(|records| !records.is_empty()));
+    assert!(
+        changes_body["changeset"]["records"]
+            .as_array()
+            .is_some_and(|records| !records.is_empty())
+    );
 
     drop(server);
 }
@@ -1384,10 +1392,10 @@ fn send_http_json_request(
         if trimmed.is_empty() {
             break;
         }
-        if trimmed.to_ascii_lowercase().starts_with("content-length:") {
-            if let Some((_, value)) = trimmed.split_once(':') {
-                content_length = value.trim().parse().unwrap_or(0);
-            }
+        if trimmed.to_ascii_lowercase().starts_with("content-length:")
+            && let Some((_, value)) = trimmed.split_once(':')
+        {
+            content_length = value.trim().parse().unwrap_or(0);
         }
     }
     let mut response = vec![0u8; content_length];
@@ -1474,10 +1482,10 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> (String, String, Vec<u
         if trimmed.is_empty() {
             break;
         }
-        if let Some((name, value)) = trimmed.split_once(':') {
-            if name.eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse().expect("content length");
-            }
+        if let Some((name, value)) = trimmed.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            content_length = value.trim().parse().expect("content length");
         }
     }
     let mut body = vec![0u8; content_length];

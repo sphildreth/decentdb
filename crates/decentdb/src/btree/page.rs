@@ -297,7 +297,7 @@ pub(crate) fn decode_page(bytes: &[u8]) -> Result<BtreePage> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_page, BtreePage, InternalCell, InternalPage, LeafCell, LeafPage};
+    use super::{BtreePage, InternalCell, InternalPage, LeafCell, LeafPage, decode_page};
 
     #[test]
     fn leaf_page_roundtrip_preserves_cells() {

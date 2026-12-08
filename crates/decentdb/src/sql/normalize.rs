@@ -142,7 +142,7 @@ fn normalize_truncate(statement: &protobuf::TruncateStmt) -> Result<Statement> {
             return Err(unsupported(format!(
                 "TRUNCATE target {} is not supported",
                 describe_node(other)
-            )))
+            )));
         }
     };
     let behavior = protobuf::DropBehavior::try_from(statement.behavior)
@@ -224,7 +224,7 @@ fn normalize_query_body(statement: &protobuf::SelectStmt) -> Result<QueryBody> {
                     return Err(unsupported(format!(
                         "set operation {} is not supported",
                         op.as_str_name()
-                    )))
+                    )));
                 }
             },
             all: statement.all,
@@ -306,10 +306,17 @@ fn normalize_insert(statement: &protobuf::InsertStmt) -> Result<InsertStatement>
         .map(normalize_on_conflict)
         .transpose()?;
     let mut returning = statement
-        .returning_list
-        .iter()
-        .map(normalize_select_item)
-        .collect::<Result<Vec<_>>>()?;
+        .returning_clause
+        .as_ref()
+        .map(|clause| {
+            clause
+                .exprs
+                .iter()
+                .map(normalize_select_item)
+                .collect::<Result<Vec<_>>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
     if let Some(alias) = statement
         .relation
         .as_ref()
@@ -459,10 +466,17 @@ fn normalize_update(statement: &protobuf::UpdateStmt) -> Result<UpdateStatement>
             .map(normalize_expr_node)
             .transpose()?,
         returning: statement
-            .returning_list
-            .iter()
-            .map(normalize_select_item)
-            .collect::<Result<Vec<_>>>()?,
+            .returning_clause
+            .as_ref()
+            .map(|clause| {
+                clause
+                    .exprs
+                    .iter()
+                    .map(normalize_select_item)
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?
+            .unwrap_or_default(),
     };
     if let Some(alias) = statement
         .relation
@@ -503,10 +517,17 @@ fn normalize_delete(statement: &protobuf::DeleteStmt) -> Result<DeleteStatement>
             .map(normalize_expr_node)
             .transpose()?,
         returning: statement
-            .returning_list
-            .iter()
-            .map(normalize_select_item)
-            .collect::<Result<Vec<_>>>()?,
+            .returning_clause
+            .as_ref()
+            .map(|clause| {
+                clause
+                    .exprs
+                    .iter()
+                    .map(normalize_select_item)
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?
+            .unwrap_or_default(),
     };
     if let Some(alias) = statement
         .relation
@@ -564,7 +585,7 @@ fn normalize_create_table(
                 return Err(unsupported(format!(
                     "CREATE TABLE element {} is not supported",
                     describe_node(other)
-                )))
+                )));
             }
         }
     }
@@ -585,15 +606,14 @@ fn normalize_create_table(
         )
         .collect::<Vec<_>>();
     for element in &statement.table_elts {
-        if let NodeEnum::ColumnDef(column) = node_kind(element)? {
-            if is_serial_type(column.type_name.as_ref())?
-                && (primary_keys.len() != 1
-                    || !crate::catalog::identifiers_equal(primary_keys[0], &column.colname))
-            {
-                return Err(unsupported(
-                    "SERIAL requires a single integer PRIMARY KEY in DecentDB",
-                ));
-            }
+        if let NodeEnum::ColumnDef(column) = node_kind(element)?
+            && is_serial_type(column.type_name.as_ref())?
+            && (primary_keys.len() != 1
+                || !crate::catalog::identifiers_equal(primary_keys[0], &column.colname))
+        {
+            return Err(unsupported(
+                "SERIAL requires a single integer PRIMARY KEY in DecentDB",
+            ));
         }
     }
     Ok(CreateTableStatement {
@@ -730,7 +750,7 @@ fn normalize_column_definition(
                         return Err(unsupported(format!(
                             "column constraint {} is not supported",
                             other.as_str_name()
-                        )))
+                        )));
                     }
                 }
             }
@@ -738,7 +758,7 @@ fn normalize_column_definition(
                 return Err(unsupported(format!(
                     "column constraint element {} is not supported",
                     describe_node(other)
-                )))
+                )));
             }
         }
     }
@@ -1504,6 +1524,15 @@ fn normalize_order_by_node(node: &protobuf::Node) -> Result<OrderBy> {
                     .ok_or_else(|| unsupported("ORDER BY term is missing its expression"))?,
             )?;
             let (expr, collation) = split_collation_expr(expr);
+            let nulls_first = match protobuf::SortByNulls::try_from(sort.sortby_nulls)
+                .unwrap_or(protobuf::SortByNulls::SortbyNullsDefault)
+            {
+                protobuf::SortByNulls::SortbyNullsFirst => Some(true),
+                protobuf::SortByNulls::SortbyNullsLast => Some(false),
+                protobuf::SortByNulls::SortbyNullsDefault | protobuf::SortByNulls::Undefined => {
+                    None
+                }
+            };
             Ok(OrderBy {
                 expr,
                 descending: matches!(
@@ -1511,6 +1540,7 @@ fn normalize_order_by_node(node: &protobuf::Node) -> Result<OrderBy> {
                         .unwrap_or(protobuf::SortByDir::SortbyDefault),
                     protobuf::SortByDir::SortbyDesc
                 ),
+                nulls_first,
                 collation,
             })
         }
@@ -1687,7 +1717,7 @@ fn normalize_sql_value_function(value: &protobuf::SqlValueFunction) -> Result<Ex
             return Err(unsupported(format!(
                 "SQL value function {} is not supported",
                 other.as_str_name()
-            )))
+            )));
         }
     };
     Ok(Expr::Function {
@@ -1962,7 +1992,7 @@ fn normalize_compare_subquery(
         _ => {
             return Err(unsupported(format!(
                 "subquery comparison operator {operator} is not supported"
-            )))
+            )));
         }
     };
     let NodeEnum::SubLink(link) = node_kind(right)? else {
@@ -1977,7 +2007,7 @@ fn normalize_compare_subquery(
             return Err(unsupported(format!(
                 "subquery comparison kind {} is not supported",
                 kind.as_str_name()
-            )))
+            )));
         }
     };
     let expected_sub_link = match quantifier {
@@ -2384,7 +2414,7 @@ fn normalize_sublink(link: &protobuf::SubLink) -> Result<Expr> {
                 _ => {
                     return Err(unsupported(format!(
                         "subquery comparison operator {operator} is not supported"
-                    )))
+                    )));
                 }
             };
             let quantifier = match sub_link {
@@ -2609,7 +2639,7 @@ fn normalize_spatial_type_modifier(
             | SpatialSubtype::MultiLineString => {
                 return Err(unsupported(
                     "GEOGRAPHY supports POINT, POLYGON, and MULTIPOLYGON in DecentDB 1.0",
-                ))
+                ));
             }
         }
     }
@@ -2698,7 +2728,7 @@ fn parse_spatial_subtype_token(token: &str) -> Result<(SpatialSubtype, SpatialDi
         _ => {
             return Err(unsupported(format!(
                 "spatial subtype {token} is not supported"
-            )))
+            )));
         }
     };
     Ok((subtype, dimensions))
@@ -2980,31 +3010,31 @@ mod tests {
 
     #[test]
     fn const_boolean_true() {
-        if let Statement::Query(q) = norm("SELECT true") {
-            if let QueryBody::Select(s) = q.body {
-                assert!(matches!(
-                    &s.projection[0],
-                    SelectItem::Expr {
-                        expr: Expr::Literal(Value::Bool(true)),
-                        ..
-                    }
-                ));
-            }
+        if let Statement::Query(q) = norm("SELECT true")
+            && let QueryBody::Select(s) = q.body
+        {
+            assert!(matches!(
+                &s.projection[0],
+                SelectItem::Expr {
+                    expr: Expr::Literal(Value::Bool(true)),
+                    ..
+                }
+            ));
         }
     }
 
     #[test]
     fn const_boolean_false() {
-        if let Statement::Query(q) = norm("SELECT false") {
-            if let QueryBody::Select(s) = q.body {
-                assert!(matches!(
-                    &s.projection[0],
-                    SelectItem::Expr {
-                        expr: Expr::Literal(Value::Bool(false)),
-                        ..
-                    }
-                ));
-            }
+        if let Statement::Query(q) = norm("SELECT false")
+            && let QueryBody::Select(s) = q.body
+        {
+            assert!(matches!(
+                &s.projection[0],
+                SelectItem::Expr {
+                    expr: Expr::Literal(Value::Bool(false)),
+                    ..
+                }
+            ));
         }
     }
 
@@ -3012,73 +3042,73 @@ mod tests {
 
     #[test]
     fn aexpr_ilike() {
-        if let Statement::Query(q) = norm("SELECT * FROM t WHERE name ILIKE 'alice'") {
-            if let QueryBody::Select(s) = q.body {
-                if let Some(Expr::Like {
-                    case_insensitive, ..
-                }) = &s.filter
-                {
-                    assert!(case_insensitive);
-                } else {
-                    panic!("expected LIKE expr");
-                }
+        if let Statement::Query(q) = norm("SELECT * FROM t WHERE name ILIKE 'alice'")
+            && let QueryBody::Select(s) = q.body
+        {
+            if let Some(Expr::Like {
+                case_insensitive, ..
+            }) = &s.filter
+            {
+                assert!(case_insensitive);
+            } else {
+                panic!("expected LIKE expr");
             }
         }
     }
 
     #[test]
     fn aexpr_not_like_marks_like_negated() {
-        if let Statement::Query(q) = norm("SELECT * FROM t WHERE name NOT LIKE 'alice'") {
-            if let QueryBody::Select(s) = q.body {
-                if let Some(Expr::Like { negated, .. }) = &s.filter {
-                    assert!(*negated);
-                } else {
-                    panic!("expected LIKE expr");
-                }
+        if let Statement::Query(q) = norm("SELECT * FROM t WHERE name NOT LIKE 'alice'")
+            && let QueryBody::Select(s) = q.body
+        {
+            if let Some(Expr::Like { negated, .. }) = &s.filter {
+                assert!(*negated);
+            } else {
+                panic!("expected LIKE expr");
             }
         }
     }
 
     #[test]
     fn aexpr_not_between() {
-        if let Statement::Query(q) = norm("SELECT * FROM t WHERE x NOT BETWEEN 1 AND 10") {
-            if let QueryBody::Select(s) = q.body {
-                // NOT BETWEEN normalizes to Unary Not wrapping Between, or Between{negated:true}
-                assert!(s.filter.is_some());
-            }
+        if let Statement::Query(q) = norm("SELECT * FROM t WHERE x NOT BETWEEN 1 AND 10")
+            && let QueryBody::Select(s) = q.body
+        {
+            // NOT BETWEEN normalizes to Unary Not wrapping Between, or Between{negated:true}
+            assert!(s.filter.is_some());
         }
     }
 
     #[test]
     fn aexpr_nullif() {
-        if let Statement::Query(q) = norm("SELECT NULLIF(1, 2)") {
-            if let QueryBody::Select(s) = q.body {
-                assert!(matches!(
-                    &s.projection[0],
-                    SelectItem::Expr {
-                        expr: Expr::Case { .. },
-                        ..
-                    }
-                ));
-            }
+        if let Statement::Query(q) = norm("SELECT NULLIF(1, 2)")
+            && let QueryBody::Select(s) = q.body
+        {
+            assert!(matches!(
+                &s.projection[0],
+                SelectItem::Expr {
+                    expr: Expr::Case { .. },
+                    ..
+                }
+            ));
         }
     }
 
     #[test]
     fn aexpr_concat_operator() {
-        if let Statement::Query(q) = norm("SELECT 'a' || 'b'") {
-            if let QueryBody::Select(s) = q.body {
-                assert!(matches!(
-                    &s.projection[0],
-                    SelectItem::Expr {
-                        expr: Expr::Binary {
-                            op: BinaryOp::Concat,
-                            ..
-                        },
+        if let Statement::Query(q) = norm("SELECT 'a' || 'b'")
+            && let QueryBody::Select(s) = q.body
+        {
+            assert!(matches!(
+                &s.projection[0],
+                SelectItem::Expr {
+                    expr: Expr::Binary {
+                        op: BinaryOp::Concat,
                         ..
-                    }
-                ));
-            }
+                    },
+                    ..
+                }
+            ));
         }
     }
 
@@ -3086,66 +3116,65 @@ mod tests {
     fn aexpr_regex_operators() {
         if let Statement::Query(q) = norm(
             "SELECT * FROM t WHERE name ~ '^a' OR name ~* '^A' OR name !~ 'z$' OR name !~* 'Z$'",
-        ) {
-            if let QueryBody::Select(s) = q.body {
-                let filter = s.filter.expect("expected filter");
-                let sql = filter.to_sql();
-                assert!(sql.contains("~ '^a'"));
-                assert!(sql.contains("~* '^A'"));
-                assert!(sql.contains("!~ 'z$'"));
-                assert!(sql.contains("!~* 'Z$'"));
-            }
+        ) && let QueryBody::Select(s) = q.body
+        {
+            let filter = s.filter.expect("expected filter");
+            let sql = filter.to_sql();
+            assert!(sql.contains("~ '^a'"));
+            assert!(sql.contains("~* '^A'"));
+            assert!(sql.contains("!~ 'z$'"));
+            assert!(sql.contains("!~* 'Z$'"));
         }
     }
 
     #[test]
     fn aexpr_modulo_operator() {
-        if let Statement::Query(q) = norm("SELECT 10 % 3") {
-            if let QueryBody::Select(s) = q.body {
-                assert!(matches!(
-                    &s.projection[0],
-                    SelectItem::Expr {
-                        expr: Expr::Binary {
-                            op: BinaryOp::Mod,
-                            ..
-                        },
+        if let Statement::Query(q) = norm("SELECT 10 % 3")
+            && let QueryBody::Select(s) = q.body
+        {
+            assert!(matches!(
+                &s.projection[0],
+                SelectItem::Expr {
+                    expr: Expr::Binary {
+                        op: BinaryOp::Mod,
                         ..
-                    }
-                ));
-            }
+                    },
+                    ..
+                }
+            ));
         }
     }
 
     #[test]
     fn aexpr_not_equal() {
-        if let Statement::Query(q) = norm("SELECT * FROM t WHERE a != b") {
-            if let QueryBody::Select(s) = q.body {
-                assert!(matches!(
-                    &s.filter,
-                    Some(Expr::Binary {
-                        op: BinaryOp::NotEq,
-                        ..
-                    })
-                ));
-            }
+        if let Statement::Query(q) = norm("SELECT * FROM t WHERE a != b")
+            && let QueryBody::Select(s) = q.body
+        {
+            assert!(matches!(
+                &s.filter,
+                Some(Expr::Binary {
+                    op: BinaryOp::NotEq,
+                    ..
+                })
+            ));
         }
     }
 
     #[test]
     fn aexpr_unary_negate() {
-        if let Statement::Query(q) = norm("SELECT -x FROM t") {
-            if let QueryBody::Select(s) = q.body {
-                assert!(matches!(
-                    &s.projection[0],
-                    SelectItem::Expr {
-                        expr: Expr::Unary {
-                            op: UnaryOp::Negate,
-                            ..
-                        },
+        if let Statement::Query(q) = norm("SELECT -x FROM t")
+            && let QueryBody::Select(s) = q.body
+        {
+            assert!(matches!(
+                &s.projection[0],
+                SelectItem::Expr {
+                    expr: Expr::Unary {
+                        op: UnaryOp::Negate,
                         ..
-                    }
-                ));
-            }
+                    },
+                    ..
+                }
+            ));
         }
     }
 
@@ -3153,46 +3182,46 @@ mod tests {
 
     #[test]
     fn bool_not_expr() {
-        if let Statement::Query(q) = norm("SELECT * FROM t WHERE NOT (a = 1)") {
-            if let QueryBody::Select(s) = q.body {
-                assert!(matches!(
-                    &s.filter,
-                    Some(Expr::Unary {
-                        op: UnaryOp::Not,
-                        ..
-                    })
-                ));
-            }
+        if let Statement::Query(q) = norm("SELECT * FROM t WHERE NOT (a = 1)")
+            && let QueryBody::Select(s) = q.body
+        {
+            assert!(matches!(
+                &s.filter,
+                Some(Expr::Unary {
+                    op: UnaryOp::Not,
+                    ..
+                })
+            ));
         }
     }
 
     #[test]
     fn bool_or_expr() {
-        if let Statement::Query(q) = norm("SELECT * FROM t WHERE a = 1 OR b = 2") {
-            if let QueryBody::Select(s) = q.body {
-                assert!(matches!(
-                    &s.filter,
-                    Some(Expr::Binary {
-                        op: BinaryOp::Or,
-                        ..
-                    })
-                ));
-            }
+        if let Statement::Query(q) = norm("SELECT * FROM t WHERE a = 1 OR b = 2")
+            && let QueryBody::Select(s) = q.body
+        {
+            assert!(matches!(
+                &s.filter,
+                Some(Expr::Binary {
+                    op: BinaryOp::Or,
+                    ..
+                })
+            ));
         }
     }
 
     #[test]
     fn bool_multi_or() {
-        if let Statement::Query(q) = norm("SELECT * FROM t WHERE a = 1 OR b = 2 OR c = 3") {
-            if let QueryBody::Select(s) = q.body {
-                assert!(matches!(
-                    &s.filter,
-                    Some(Expr::Binary {
-                        op: BinaryOp::Or,
-                        ..
-                    })
-                ));
-            }
+        if let Statement::Query(q) = norm("SELECT * FROM t WHERE a = 1 OR b = 2 OR c = 3")
+            && let QueryBody::Select(s) = q.body
+        {
+            assert!(matches!(
+                &s.filter,
+                Some(Expr::Binary {
+                    op: BinaryOp::Or,
+                    ..
+                })
+            ));
         }
     }
 
@@ -3200,65 +3229,63 @@ mod tests {
 
     #[test]
     fn func_count_distinct() {
-        if let Statement::Query(q) = norm("SELECT COUNT(DISTINCT a) FROM t") {
-            if let QueryBody::Select(s) = q.body {
-                if let SelectItem::Expr {
-                    expr: Expr::Aggregate { distinct, .. },
-                    ..
-                } = &s.projection[0]
-                {
-                    assert!(distinct);
-                } else {
-                    panic!("expected aggregate");
-                }
+        if let Statement::Query(q) = norm("SELECT COUNT(DISTINCT a) FROM t")
+            && let QueryBody::Select(s) = q.body
+        {
+            if let SelectItem::Expr {
+                expr: Expr::Aggregate { distinct, .. },
+                ..
+            } = &s.projection[0]
+            {
+                assert!(distinct);
+            } else {
+                panic!("expected aggregate");
             }
         }
     }
 
     #[test]
     fn func_count_star() {
-        if let Statement::Query(q) = norm("SELECT COUNT(*) FROM t") {
-            if let QueryBody::Select(s) = q.body {
-                if let SelectItem::Expr {
-                    expr: Expr::Aggregate { star, .. },
-                    ..
-                } = &s.projection[0]
-                {
-                    assert!(star);
-                }
-            }
+        if let Statement::Query(q) = norm("SELECT COUNT(*) FROM t")
+            && let QueryBody::Select(s) = q.body
+            && let SelectItem::Expr {
+                expr: Expr::Aggregate { star, .. },
+                ..
+            } = &s.projection[0]
+        {
+            assert!(star);
         }
     }
 
     #[test]
     fn type_cast_interval_normalizes_to_interval_function() {
-        if let Statement::Query(q) = norm("SELECT INTERVAL '2 days'") {
-            if let QueryBody::Select(s) = q.body {
-                assert!(matches!(
-                    &s.projection[0],
-                    SelectItem::Expr {
-                        expr: Expr::Function { name, .. },
-                        ..
-                    } if name == "interval"
-                ));
-            }
+        if let Statement::Query(q) = norm("SELECT INTERVAL '2 days'")
+            && let QueryBody::Select(s) = q.body
+        {
+            assert!(matches!(
+                &s.projection[0],
+                SelectItem::Expr {
+                    expr: Expr::Function { name, .. },
+                    ..
+                } if name == "interval"
+            ));
         }
     }
 
     #[test]
     fn func_string_agg_order_by_normalizes() {
-        if let Statement::Query(q) = norm("SELECT STRING_AGG(name, ',' ORDER BY id DESC) FROM t") {
-            if let QueryBody::Select(s) = q.body {
-                if let SelectItem::Expr {
-                    expr: Expr::Aggregate { order_by, .. },
-                    ..
-                } = &s.projection[0]
-                {
-                    assert_eq!(order_by.len(), 1);
-                    assert!(order_by[0].descending);
-                } else {
-                    panic!("expected aggregate");
-                }
+        if let Statement::Query(q) = norm("SELECT STRING_AGG(name, ',' ORDER BY id DESC) FROM t")
+            && let QueryBody::Select(s) = q.body
+        {
+            if let SelectItem::Expr {
+                expr: Expr::Aggregate { order_by, .. },
+                ..
+            } = &s.projection[0]
+            {
+                assert_eq!(order_by.len(), 1);
+                assert!(order_by[0].descending);
+            } else {
+                panic!("expected aggregate");
             }
         }
     }
@@ -3267,146 +3294,145 @@ mod tests {
     fn func_percentile_within_group_normalizes() {
         if let Statement::Query(q) =
             norm("SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY salary) FROM t")
+            && let QueryBody::Select(s) = q.body
         {
-            if let QueryBody::Select(s) = q.body {
-                if let SelectItem::Expr {
-                    expr:
-                        Expr::Aggregate {
-                            name,
-                            within_group,
-                            order_by,
-                            ..
-                        },
-                    ..
-                } = &s.projection[0]
-                {
-                    assert_eq!(name, "percentile_cont");
-                    assert!(*within_group);
-                    assert_eq!(order_by.len(), 1);
-                } else {
-                    panic!("expected ordered-set aggregate");
-                }
+            if let SelectItem::Expr {
+                expr:
+                    Expr::Aggregate {
+                        name,
+                        within_group,
+                        order_by,
+                        ..
+                    },
+                ..
+            } = &s.projection[0]
+            {
+                assert_eq!(name, "percentile_cont");
+                assert!(*within_group);
+                assert_eq!(order_by.len(), 1);
+            } else {
+                panic!("expected ordered-set aggregate");
             }
         }
     }
 
     #[test]
     fn func_window_row_number() {
-        if let Statement::Query(q) = norm("SELECT ROW_NUMBER() OVER (ORDER BY id) FROM t") {
-            if let QueryBody::Select(s) = q.body {
-                assert!(matches!(
-                    &s.projection[0],
-                    SelectItem::Expr {
-                        expr: Expr::RowNumber { .. },
-                        ..
-                    }
-                ));
-            }
+        if let Statement::Query(q) = norm("SELECT ROW_NUMBER() OVER (ORDER BY id) FROM t")
+            && let QueryBody::Select(s) = q.body
+        {
+            assert!(matches!(
+                &s.projection[0],
+                SelectItem::Expr {
+                    expr: Expr::RowNumber { .. },
+                    ..
+                }
+            ));
         }
     }
 
     #[test]
     fn func_window_rank() {
-        if let Statement::Query(q) = norm("SELECT RANK() OVER (ORDER BY id) FROM t") {
-            if let QueryBody::Select(s) = q.body {
-                assert!(matches!(
-                    &s.projection[0],
-                    SelectItem::Expr {
-                        expr: Expr::WindowFunction { .. },
-                        ..
-                    }
-                ));
-            }
+        if let Statement::Query(q) = norm("SELECT RANK() OVER (ORDER BY id) FROM t")
+            && let QueryBody::Select(s) = q.body
+        {
+            assert!(matches!(
+                &s.projection[0],
+                SelectItem::Expr {
+                    expr: Expr::WindowFunction { .. },
+                    ..
+                }
+            ));
         }
     }
 
     #[test]
     fn func_window_lag() {
-        if let Statement::Query(q) = norm("SELECT LAG(val, 1) OVER (ORDER BY id) FROM t") {
-            if let QueryBody::Select(s) = q.body {
-                assert!(matches!(
-                    &s.projection[0],
-                    SelectItem::Expr {
-                        expr: Expr::WindowFunction { .. },
-                        ..
-                    }
-                ));
-            }
+        if let Statement::Query(q) = norm("SELECT LAG(val, 1) OVER (ORDER BY id) FROM t")
+            && let QueryBody::Select(s) = q.body
+        {
+            assert!(matches!(
+                &s.projection[0],
+                SelectItem::Expr {
+                    expr: Expr::WindowFunction { .. },
+                    ..
+                }
+            ));
         }
     }
 
     #[test]
     fn func_window_lead() {
-        if let Statement::Query(q) = norm("SELECT LEAD(val, 1) OVER (ORDER BY id) FROM t") {
-            if let QueryBody::Select(s) = q.body {
-                assert!(matches!(
-                    &s.projection[0],
-                    SelectItem::Expr {
-                        expr: Expr::WindowFunction { .. },
-                        ..
-                    }
-                ));
-            }
+        if let Statement::Query(q) = norm("SELECT LEAD(val, 1) OVER (ORDER BY id) FROM t")
+            && let QueryBody::Select(s) = q.body
+        {
+            assert!(matches!(
+                &s.projection[0],
+                SelectItem::Expr {
+                    expr: Expr::WindowFunction { .. },
+                    ..
+                }
+            ));
         }
     }
 
     #[test]
     fn func_window_first_value() {
-        if let Statement::Query(q) = norm("SELECT FIRST_VALUE(val) OVER (ORDER BY id) FROM t") {
-            if let QueryBody::Select(s) = q.body {
-                assert!(matches!(
-                    &s.projection[0],
-                    SelectItem::Expr {
-                        expr: Expr::WindowFunction { .. },
-                        ..
-                    }
-                ));
-            }
+        if let Statement::Query(q) = norm("SELECT FIRST_VALUE(val) OVER (ORDER BY id) FROM t")
+            && let QueryBody::Select(s) = q.body
+        {
+            assert!(matches!(
+                &s.projection[0],
+                SelectItem::Expr {
+                    expr: Expr::WindowFunction { .. },
+                    ..
+                }
+            ));
         }
     }
 
     #[test]
     fn func_window_last_value() {
-        if let Statement::Query(q) = norm("SELECT LAST_VALUE(val) OVER (ORDER BY id) FROM t") {
-            if let QueryBody::Select(s) = q.body {
-                assert!(matches!(
-                    &s.projection[0],
-                    SelectItem::Expr {
-                        expr: Expr::WindowFunction { .. },
-                        ..
-                    }
-                ));
-            }
+        if let Statement::Query(q) = norm("SELECT LAST_VALUE(val) OVER (ORDER BY id) FROM t")
+            && let QueryBody::Select(s) = q.body
+        {
+            assert!(matches!(
+                &s.projection[0],
+                SelectItem::Expr {
+                    expr: Expr::WindowFunction { .. },
+                    ..
+                }
+            ));
         }
     }
 
     #[test]
     fn func_window_nth_value() {
-        if let Statement::Query(q) = norm("SELECT NTH_VALUE(val, 2) OVER (ORDER BY id) FROM t") {
-            if let QueryBody::Select(s) = q.body {
-                assert!(matches!(
-                    &s.projection[0],
-                    SelectItem::Expr {
-                        expr: Expr::WindowFunction { .. },
-                        ..
-                    }
-                ));
-            }
+        if let Statement::Query(q) = norm("SELECT NTH_VALUE(val, 2) OVER (ORDER BY id) FROM t")
+            && let QueryBody::Select(s) = q.body
+        {
+            assert!(matches!(
+                &s.projection[0],
+                SelectItem::Expr {
+                    expr: Expr::WindowFunction { .. },
+                    ..
+                }
+            ));
         }
     }
 
     #[test]
     fn func_window_dense_rank() {
-        if let Statement::Query(q) = norm("SELECT DENSE_RANK() OVER (ORDER BY id) FROM t") {
-            if let QueryBody::Select(s) = q.body {
-                assert!(matches!(
-                    &s.projection[0],
-                    SelectItem::Expr {
-                        expr: Expr::WindowFunction { .. },
-                        ..
-                    }
-                ));
-            }
+        if let Statement::Query(q) = norm("SELECT DENSE_RANK() OVER (ORDER BY id) FROM t")
+            && let QueryBody::Select(s) = q.body
+        {
+            assert!(matches!(
+                &s.projection[0],
+                SelectItem::Expr {
+                    expr: Expr::WindowFunction { .. },
+                    ..
+                }
+            ));
         }
     }
 
@@ -3414,33 +3440,30 @@ mod tests {
     fn func_window_with_partition() {
         if let Statement::Query(q) =
             norm("SELECT ROW_NUMBER() OVER (PARTITION BY cat ORDER BY id) FROM t")
+            && let QueryBody::Select(s) = q.body
+            && let SelectItem::Expr {
+                expr: Expr::RowNumber { partition_by, .. },
+                ..
+            } = &s.projection[0]
         {
-            if let QueryBody::Select(s) = q.body {
-                if let SelectItem::Expr {
-                    expr: Expr::RowNumber { partition_by, .. },
-                    ..
-                } = &s.projection[0]
-                {
-                    assert!(!partition_by.is_empty());
-                }
-            }
+            assert!(!partition_by.is_empty());
         }
     }
 
     #[test]
     fn func_window_ntile() {
-        if let Statement::Query(q) = norm("SELECT NTILE(4) OVER (ORDER BY id) FROM t") {
-            if let QueryBody::Select(s) = q.body {
-                if let SelectItem::Expr {
-                    expr: Expr::WindowFunction { name, args, .. },
-                    ..
-                } = &s.projection[0]
-                {
-                    assert_eq!(name, "ntile");
-                    assert_eq!(args.len(), 1);
-                } else {
-                    panic!("expected NTILE window function");
-                }
+        if let Statement::Query(q) = norm("SELECT NTILE(4) OVER (ORDER BY id) FROM t")
+            && let QueryBody::Select(s) = q.body
+        {
+            if let SelectItem::Expr {
+                expr: Expr::WindowFunction { name, args, .. },
+                ..
+            } = &s.projection[0]
+            {
+                assert_eq!(name, "ntile");
+                assert_eq!(args.len(), 1);
+            } else {
+                panic!("expected NTILE window function");
             }
         }
     }
@@ -3449,28 +3472,27 @@ mod tests {
     fn func_window_percent_rank_and_cume_dist() {
         if let Statement::Query(q) =
             norm("SELECT PERCENT_RANK() OVER (ORDER BY id), CUME_DIST() OVER (ORDER BY id) FROM t")
+            && let QueryBody::Select(s) = q.body
         {
-            if let QueryBody::Select(s) = q.body {
-                if let SelectItem::Expr {
-                    expr: Expr::WindowFunction { name, args, .. },
-                    ..
-                } = &s.projection[0]
-                {
-                    assert_eq!(name, "percent_rank");
-                    assert!(args.is_empty());
-                } else {
-                    panic!("expected PERCENT_RANK window function");
-                }
-                if let SelectItem::Expr {
-                    expr: Expr::WindowFunction { name, args, .. },
-                    ..
-                } = &s.projection[1]
-                {
-                    assert_eq!(name, "cume_dist");
-                    assert!(args.is_empty());
-                } else {
-                    panic!("expected CUME_DIST window function");
-                }
+            if let SelectItem::Expr {
+                expr: Expr::WindowFunction { name, args, .. },
+                ..
+            } = &s.projection[0]
+            {
+                assert_eq!(name, "percent_rank");
+                assert!(args.is_empty());
+            } else {
+                panic!("expected PERCENT_RANK window function");
+            }
+            if let SelectItem::Expr {
+                expr: Expr::WindowFunction { name, args, .. },
+                ..
+            } = &s.projection[1]
+            {
+                assert_eq!(name, "cume_dist");
+                assert!(args.is_empty());
+            } else {
+                panic!("expected CUME_DIST window function");
             }
         }
     }
@@ -3479,23 +3501,22 @@ mod tests {
     fn func_window_aggregate_with_frame() {
         if let Statement::Query(q) = norm(
             "SELECT SUM(val) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t",
-        ) {
-            if let QueryBody::Select(s) = q.body {
-                if let SelectItem::Expr {
-                    expr:
-                        Expr::WindowFunction {
-                            name,
-                            frame: Some(frame),
-                            ..
-                        },
-                    ..
-                } = &s.projection[0]
-                {
-                    assert_eq!(name, "sum");
-                    assert!(matches!(frame.unit, WindowFrameUnit::Rows));
-                } else {
-                    panic!("expected aggregate window function with frame");
-                }
+        ) && let QueryBody::Select(s) = q.body
+        {
+            if let SelectItem::Expr {
+                expr:
+                    Expr::WindowFunction {
+                        name,
+                        frame: Some(frame),
+                        ..
+                    },
+                ..
+            } = &s.projection[0]
+            {
+                assert_eq!(name, "sum");
+                assert!(matches!(frame.unit, WindowFrameUnit::Rows));
+            } else {
+                panic!("expected aggregate window function with frame");
             }
         }
     }
@@ -3504,66 +3525,66 @@ mod tests {
 
     #[test]
     fn sublink_exists() {
-        if let Statement::Query(q) = norm("SELECT * FROM t WHERE EXISTS (SELECT 1 FROM u)") {
-            if let QueryBody::Select(s) = q.body {
-                assert!(matches!(&s.filter, Some(Expr::Exists(_))));
-            }
+        if let Statement::Query(q) = norm("SELECT * FROM t WHERE EXISTS (SELECT 1 FROM u)")
+            && let QueryBody::Select(s) = q.body
+        {
+            assert!(matches!(&s.filter, Some(Expr::Exists(_))));
         }
     }
 
     #[test]
     fn sublink_in_subquery() {
-        if let Statement::Query(q) = norm("SELECT * FROM t WHERE id IN (SELECT id FROM u)") {
-            if let QueryBody::Select(s) = q.body {
-                assert!(matches!(&s.filter, Some(Expr::InSubquery { .. })));
-            }
+        if let Statement::Query(q) = norm("SELECT * FROM t WHERE id IN (SELECT id FROM u)")
+            && let QueryBody::Select(s) = q.body
+        {
+            assert!(matches!(&s.filter, Some(Expr::InSubquery { .. })));
         }
     }
 
     #[test]
     fn sublink_scalar() {
-        if let Statement::Query(q) = norm("SELECT (SELECT MAX(val) FROM u) FROM t") {
-            if let QueryBody::Select(s) = q.body {
-                assert!(matches!(
-                    &s.projection[0],
-                    SelectItem::Expr {
-                        expr: Expr::ScalarSubquery(_),
-                        ..
-                    }
-                ));
-            }
+        if let Statement::Query(q) = norm("SELECT (SELECT MAX(val) FROM u) FROM t")
+            && let QueryBody::Select(s) = q.body
+        {
+            assert!(matches!(
+                &s.projection[0],
+                SelectItem::Expr {
+                    expr: Expr::ScalarSubquery(_),
+                    ..
+                }
+            ));
         }
     }
 
     #[test]
     fn sublink_any_comparison() {
-        if let Statement::Query(q) = norm("SELECT * FROM t WHERE x > ANY (SELECT y FROM u)") {
-            if let QueryBody::Select(s) = q.body {
-                assert!(matches!(
-                    &s.filter,
-                    Some(Expr::CompareSubquery {
-                        op: BinaryOp::Gt,
-                        quantifier: SubqueryQuantifier::Any,
-                        ..
-                    })
-                ));
-            }
+        if let Statement::Query(q) = norm("SELECT * FROM t WHERE x > ANY (SELECT y FROM u)")
+            && let QueryBody::Select(s) = q.body
+        {
+            assert!(matches!(
+                &s.filter,
+                Some(Expr::CompareSubquery {
+                    op: BinaryOp::Gt,
+                    quantifier: SubqueryQuantifier::Any,
+                    ..
+                })
+            ));
         }
     }
 
     #[test]
     fn sublink_all_comparison() {
-        if let Statement::Query(q) = norm("SELECT * FROM t WHERE x <= ALL (SELECT y FROM u)") {
-            if let QueryBody::Select(s) = q.body {
-                assert!(matches!(
-                    &s.filter,
-                    Some(Expr::CompareSubquery {
-                        op: BinaryOp::LtEq,
-                        quantifier: SubqueryQuantifier::All,
-                        ..
-                    })
-                ));
-            }
+        if let Statement::Query(q) = norm("SELECT * FROM t WHERE x <= ALL (SELECT y FROM u)")
+            && let QueryBody::Select(s) = q.body
+        {
+            assert!(matches!(
+                &s.filter,
+                Some(Expr::CompareSubquery {
+                    op: BinaryOp::LtEq,
+                    quantifier: SubqueryQuantifier::All,
+                    ..
+                })
+            ));
         }
     }
 
@@ -3573,39 +3594,32 @@ mod tests {
     fn case_with_operand() {
         if let Statement::Query(q) =
             norm("SELECT CASE x WHEN 1 THEN 'a' WHEN 2 THEN 'b' ELSE 'c' END FROM t")
+            && let QueryBody::Select(s) = q.body
+            && let SelectItem::Expr {
+                expr: Expr::Case {
+                    operand, else_expr, ..
+                },
+                ..
+            } = &s.projection[0]
         {
-            if let QueryBody::Select(s) = q.body {
-                if let SelectItem::Expr {
-                    expr:
-                        Expr::Case {
-                            operand, else_expr, ..
-                        },
-                    ..
-                } = &s.projection[0]
-                {
-                    assert!(operand.is_some());
-                    assert!(else_expr.is_some());
-                }
-            }
+            assert!(operand.is_some());
+            assert!(else_expr.is_some());
         }
     }
 
     #[test]
     fn case_without_operand() {
-        if let Statement::Query(q) = norm("SELECT CASE WHEN x > 1 THEN 'hi' END FROM t") {
-            if let QueryBody::Select(s) = q.body {
-                if let SelectItem::Expr {
-                    expr:
-                        Expr::Case {
-                            operand, else_expr, ..
-                        },
-                    ..
-                } = &s.projection[0]
-                {
-                    assert!(operand.is_none());
-                    assert!(else_expr.is_none());
-                }
-            }
+        if let Statement::Query(q) = norm("SELECT CASE WHEN x > 1 THEN 'hi' END FROM t")
+            && let QueryBody::Select(s) = q.body
+            && let SelectItem::Expr {
+                expr: Expr::Case {
+                    operand, else_expr, ..
+                },
+                ..
+            } = &s.projection[0]
+        {
+            assert!(operand.is_none());
+            assert!(else_expr.is_none());
         }
     }
 
@@ -3613,35 +3627,35 @@ mod tests {
 
     #[test]
     fn expr_type_cast() {
-        if let Statement::Query(q) = norm("SELECT CAST(1 AS TEXT)") {
-            if let QueryBody::Select(s) = q.body {
-                assert!(matches!(
-                    &s.projection[0],
-                    SelectItem::Expr {
-                        expr: Expr::Cast { .. },
-                        ..
-                    }
-                ));
-            }
+        if let Statement::Query(q) = norm("SELECT CAST(1 AS TEXT)")
+            && let QueryBody::Select(s) = q.body
+        {
+            assert!(matches!(
+                &s.projection[0],
+                SelectItem::Expr {
+                    expr: Expr::Cast { .. },
+                    ..
+                }
+            ));
         }
     }
 
     #[test]
     fn expr_is_null() {
-        if let Statement::Query(q) = norm("SELECT * FROM t WHERE x IS NULL") {
-            if let QueryBody::Select(s) = q.body {
-                assert!(matches!(&s.filter, Some(Expr::IsNull { .. })));
-            }
+        if let Statement::Query(q) = norm("SELECT * FROM t WHERE x IS NULL")
+            && let QueryBody::Select(s) = q.body
+        {
+            assert!(matches!(&s.filter, Some(Expr::IsNull { .. })));
         }
     }
 
     #[test]
     fn expr_is_not_null() {
-        if let Statement::Query(q) = norm("SELECT * FROM t WHERE x IS NOT NULL") {
-            if let QueryBody::Select(s) = q.body {
-                // IS NOT NULL normalizes to IsNull{negated:true} or Unary Not
-                assert!(s.filter.is_some());
-            }
+        if let Statement::Query(q) = norm("SELECT * FROM t WHERE x IS NOT NULL")
+            && let QueryBody::Select(s) = q.body
+        {
+            // IS NOT NULL normalizes to IsNull{negated:true} or Unary Not
+            assert!(s.filter.is_some());
         }
     }
 
@@ -3649,31 +3663,31 @@ mod tests {
 
     #[test]
     fn current_timestamp() {
-        if let Statement::Query(q) = norm("SELECT CURRENT_TIMESTAMP") {
-            if let QueryBody::Select(s) = q.body {
-                assert!(matches!(
-                    &s.projection[0],
-                    SelectItem::Expr {
-                        expr: Expr::Function { .. },
-                        ..
-                    }
-                ));
-            }
+        if let Statement::Query(q) = norm("SELECT CURRENT_TIMESTAMP")
+            && let QueryBody::Select(s) = q.body
+        {
+            assert!(matches!(
+                &s.projection[0],
+                SelectItem::Expr {
+                    expr: Expr::Function { .. },
+                    ..
+                }
+            ));
         }
     }
 
     #[test]
     fn current_date_fn() {
-        if let Statement::Query(q) = norm("SELECT CURRENT_DATE") {
-            if let QueryBody::Select(s) = q.body {
-                assert!(matches!(
-                    &s.projection[0],
-                    SelectItem::Expr {
-                        expr: Expr::Function { .. },
-                        ..
-                    }
-                ));
-            }
+        if let Statement::Query(q) = norm("SELECT CURRENT_DATE")
+            && let QueryBody::Select(s) = q.body
+        {
+            assert!(matches!(
+                &s.projection[0],
+                SelectItem::Expr {
+                    expr: Expr::Function { .. },
+                    ..
+                }
+            ));
         }
     }
 
@@ -3681,85 +3695,83 @@ mod tests {
 
     #[test]
     fn from_join_left() {
-        if let Statement::Query(q) = norm("SELECT * FROM t LEFT JOIN u ON t.id = u.id") {
-            if let QueryBody::Select(s) = q.body {
-                assert!(matches!(
-                    &s.from[0],
-                    FromItem::Join {
-                        kind: JoinKind::Left,
-                        ..
-                    }
-                ));
-            }
+        if let Statement::Query(q) = norm("SELECT * FROM t LEFT JOIN u ON t.id = u.id")
+            && let QueryBody::Select(s) = q.body
+        {
+            assert!(matches!(
+                &s.from[0],
+                FromItem::Join {
+                    kind: JoinKind::Left,
+                    ..
+                }
+            ));
         }
     }
 
     #[test]
     fn from_join_right() {
-        if let Statement::Query(q) = norm("SELECT * FROM t RIGHT JOIN u ON t.id = u.id") {
-            if let QueryBody::Select(s) = q.body {
-                assert!(matches!(
-                    &s.from[0],
-                    FromItem::Join {
-                        kind: JoinKind::Right,
-                        ..
-                    }
-                ));
-            }
+        if let Statement::Query(q) = norm("SELECT * FROM t RIGHT JOIN u ON t.id = u.id")
+            && let QueryBody::Select(s) = q.body
+        {
+            assert!(matches!(
+                &s.from[0],
+                FromItem::Join {
+                    kind: JoinKind::Right,
+                    ..
+                }
+            ));
         }
     }
 
     #[test]
     fn from_join_full() {
-        if let Statement::Query(q) = norm("SELECT * FROM t FULL OUTER JOIN u ON t.id = u.id") {
-            if let QueryBody::Select(s) = q.body {
-                assert!(matches!(
-                    &s.from[0],
-                    FromItem::Join {
-                        kind: JoinKind::Full,
-                        ..
-                    }
-                ));
-            }
+        if let Statement::Query(q) = norm("SELECT * FROM t FULL OUTER JOIN u ON t.id = u.id")
+            && let QueryBody::Select(s) = q.body
+        {
+            assert!(matches!(
+                &s.from[0],
+                FromItem::Join {
+                    kind: JoinKind::Full,
+                    ..
+                }
+            ));
         }
     }
 
     #[test]
     fn from_join_cross() {
-        if let Statement::Query(q) = norm("SELECT * FROM t CROSS JOIN u") {
-            if let QueryBody::Select(s) = q.body {
-                assert!(matches!(
-                    &s.from[0],
-                    FromItem::Join {
-                        kind: JoinKind::Cross,
-                        ..
-                    }
-                ));
-            }
+        if let Statement::Query(q) = norm("SELECT * FROM t CROSS JOIN u")
+            && let QueryBody::Select(s) = q.body
+        {
+            assert!(matches!(
+                &s.from[0],
+                FromItem::Join {
+                    kind: JoinKind::Cross,
+                    ..
+                }
+            ));
         }
     }
 
     #[test]
     fn from_subquery() {
-        if let Statement::Query(q) = norm("SELECT * FROM (SELECT 1 AS x) AS sub") {
-            if let QueryBody::Select(s) = q.body {
-                assert!(matches!(&s.from[0], FromItem::Subquery { .. }));
-            }
+        if let Statement::Query(q) = norm("SELECT * FROM (SELECT 1 AS x) AS sub")
+            && let QueryBody::Select(s) = q.body
+        {
+            assert!(matches!(&s.from[0], FromItem::Subquery { .. }));
         }
     }
 
     #[test]
     fn from_join_using() {
-        if let Statement::Query(q) = norm("SELECT * FROM t JOIN u USING (id)") {
-            if let QueryBody::Select(s) = q.body {
-                if let FromItem::Join {
-                    constraint: JoinConstraint::Using(cols),
-                    ..
-                } = &s.from[0]
-                {
-                    assert_eq!(cols, &["id"]);
-                }
-            }
+        if let Statement::Query(q) = norm("SELECT * FROM t JOIN u USING (id)")
+            && let QueryBody::Select(s) = q.body
+            && let FromItem::Join {
+                constraint: JoinConstraint::Using(cols),
+                ..
+            } = &s.from[0]
+        {
+            assert_eq!(cols, &["id"]);
         }
     }
 
@@ -3781,21 +3793,20 @@ mod tests {
 
     #[test]
     fn select_qualified_wildcard() {
-        if let Statement::Query(q) = norm("SELECT t.* FROM t") {
-            if let QueryBody::Select(s) = q.body {
-                assert!(matches!(&s.projection[0], SelectItem::QualifiedWildcard(_)));
-            }
+        if let Statement::Query(q) = norm("SELECT t.* FROM t")
+            && let QueryBody::Select(s) = q.body
+        {
+            assert!(matches!(&s.projection[0], SelectItem::QualifiedWildcard(_)));
         }
     }
 
     #[test]
     fn select_alias() {
-        if let Statement::Query(q) = norm("SELECT 1 AS my_alias") {
-            if let QueryBody::Select(s) = q.body {
-                if let SelectItem::Expr { alias, .. } = &s.projection[0] {
-                    assert_eq!(alias.as_deref(), Some("my_alias"));
-                }
-            }
+        if let Statement::Query(q) = norm("SELECT 1 AS my_alias")
+            && let QueryBody::Select(s) = q.body
+            && let SelectItem::Expr { alias, .. } = &s.projection[0]
+        {
+            assert_eq!(alias.as_deref(), Some("my_alias"));
         }
     }
 
@@ -3895,9 +3906,42 @@ mod tests {
     }
 
     #[test]
+    fn order_by_nulls_first_normalizes() {
+        if let Statement::Query(q) = norm("SELECT * FROM t ORDER BY x ASC NULLS FIRST") {
+            assert!(!q.order_by[0].descending);
+            assert_eq!(q.order_by[0].nulls_first, Some(true));
+            assert!(q.order_by[0].to_sql().contains("NULLS FIRST"));
+        } else {
+            panic!("expected query");
+        }
+    }
+
+    #[test]
+    fn order_by_nulls_last_normalizes() {
+        if let Statement::Query(q) = norm("SELECT * FROM t ORDER BY x DESC NULLS LAST") {
+            assert!(q.order_by[0].descending);
+            assert_eq!(q.order_by[0].nulls_first, Some(false));
+            assert!(q.order_by[0].to_sql().contains("NULLS LAST"));
+        } else {
+            panic!("expected query");
+        }
+    }
+
+    #[test]
+    fn order_by_nulls_default_stays_unspecified() {
+        if let Statement::Query(q) = norm("SELECT * FROM t ORDER BY x DESC") {
+            assert_eq!(q.order_by[0].nulls_first, None);
+            assert_eq!(q.order_by[0].to_sql(), "x DESC");
+        } else {
+            panic!("expected query");
+        }
+    }
+
+    #[test]
     fn order_by_asc() {
         if let Statement::Query(q) = norm("SELECT * FROM t ORDER BY x ASC") {
             assert!(!q.order_by[0].descending);
+            assert_eq!(q.order_by[0].nulls_first, None);
         }
     }
 
@@ -3939,10 +3983,9 @@ mod tests {
     fn insert_on_conflict_constraint() {
         if let Statement::Insert(ins) =
             norm("INSERT INTO t VALUES (1) ON CONFLICT ON CONSTRAINT pk_t DO NOTHING")
+            && let Some(ConflictAction::DoNothing { target }) = ins.on_conflict
         {
-            if let Some(ConflictAction::DoNothing { target }) = ins.on_conflict {
-                assert!(matches!(target, ConflictTarget::Constraint(_)));
-            }
+            assert!(matches!(target, ConflictTarget::Constraint(_)));
         }
     }
 
@@ -4079,10 +4122,11 @@ mod tests {
         if let Statement::CreateTable(ct) =
             norm("CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, UNIQUE (a, b))")
         {
-            assert!(ct
-                .constraints
-                .iter()
-                .any(|c| matches!(c, TableConstraint::Unique { .. })));
+            assert!(
+                ct.constraints
+                    .iter()
+                    .any(|c| matches!(c, TableConstraint::Unique { .. }))
+            );
         }
     }
 
@@ -4091,10 +4135,11 @@ mod tests {
         if let Statement::CreateTable(ct) =
             norm("CREATE TABLE t (id INT PRIMARY KEY, a INT, CHECK (a > 0))")
         {
-            assert!(ct
-                .constraints
-                .iter()
-                .any(|c| matches!(c, TableConstraint::Check { .. })));
+            assert!(
+                ct.constraints
+                    .iter()
+                    .any(|c| matches!(c, TableConstraint::Check { .. }))
+            );
         }
     }
 
@@ -4103,10 +4148,11 @@ mod tests {
         if let Statement::CreateTable(ct) = norm(
             "CREATE TABLE t (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES parent(id))",
         ) {
-            assert!(ct
-                .constraints
-                .iter()
-                .any(|c| matches!(c, TableConstraint::ForeignKey { .. })));
+            assert!(
+                ct.constraints
+                    .iter()
+                    .any(|c| matches!(c, TableConstraint::ForeignKey { .. }))
+            );
         }
     }
 
@@ -4114,21 +4160,23 @@ mod tests {
 
     #[test]
     fn fk_cascade_actions() {
-        if let Statement::CreateTable(ct) = norm("CREATE TABLE t (id INT PRIMARY KEY, pid INT REFERENCES p(id) ON DELETE CASCADE ON UPDATE CASCADE)") {
-            if let Some(fk) = &ct.columns[1].references {
-                assert_eq!(fk.on_delete, ForeignKeyActionSpec::Cascade);
-                assert_eq!(fk.on_update, ForeignKeyActionSpec::Cascade);
-            }
+        if let Statement::CreateTable(ct) = norm(
+            "CREATE TABLE t (id INT PRIMARY KEY, pid INT REFERENCES p(id) ON DELETE CASCADE ON UPDATE CASCADE)",
+        ) && let Some(fk) = &ct.columns[1].references
+        {
+            assert_eq!(fk.on_delete, ForeignKeyActionSpec::Cascade);
+            assert_eq!(fk.on_update, ForeignKeyActionSpec::Cascade);
         }
     }
 
     #[test]
     fn fk_set_null_actions() {
-        if let Statement::CreateTable(ct) = norm("CREATE TABLE t (id INT PRIMARY KEY, pid INT REFERENCES p(id) ON DELETE SET NULL ON UPDATE SET NULL)") {
-            if let Some(fk) = &ct.columns[1].references {
-                assert_eq!(fk.on_delete, ForeignKeyActionSpec::SetNull);
-                assert_eq!(fk.on_update, ForeignKeyActionSpec::SetNull);
-            }
+        if let Statement::CreateTable(ct) = norm(
+            "CREATE TABLE t (id INT PRIMARY KEY, pid INT REFERENCES p(id) ON DELETE SET NULL ON UPDATE SET NULL)",
+        ) && let Some(fk) = &ct.columns[1].references
+        {
+            assert_eq!(fk.on_delete, ForeignKeyActionSpec::SetNull);
+            assert_eq!(fk.on_update, ForeignKeyActionSpec::SetNull);
         }
     }
 
@@ -4136,10 +4184,9 @@ mod tests {
     fn fk_restrict_action() {
         if let Statement::CreateTable(ct) =
             norm("CREATE TABLE t (id INT PRIMARY KEY, pid INT REFERENCES p(id) ON DELETE RESTRICT)")
+            && let Some(fk) = &ct.columns[1].references
         {
-            if let Some(fk) = &ct.columns[1].references {
-                assert_eq!(fk.on_delete, ForeignKeyActionSpec::Restrict);
-            }
+            assert_eq!(fk.on_delete, ForeignKeyActionSpec::Restrict);
         }
     }
 
@@ -4184,10 +4231,11 @@ mod tests {
     #[test]
     fn create_index_expression() {
         if let Statement::CreateIndex(ci) = norm("CREATE INDEX idx ON t ((col + 1))") {
-            assert!(ci
-                .columns
-                .iter()
-                .any(|c| matches!(c, IndexExpression::Expr(_))));
+            assert!(
+                ci.columns
+                    .iter()
+                    .any(|c| matches!(c, IndexExpression::Expr(_)))
+            );
         }
     }
 
@@ -4398,7 +4446,9 @@ mod tests {
 
     #[test]
     fn create_trigger_after_insert() {
-        if let Statement::CreateTrigger(ct) = norm("CREATE TRIGGER trg AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION decentdb_exec_sql('SELECT 1')") {
+        if let Statement::CreateTrigger(ct) = norm(
+            "CREATE TRIGGER trg AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION decentdb_exec_sql('SELECT 1')",
+        ) {
             assert_eq!(ct.kind, TriggerKindSpec::After);
             assert_eq!(ct.event, TriggerEventSpec::Insert);
         }
@@ -4406,7 +4456,9 @@ mod tests {
 
     #[test]
     fn create_trigger_instead_of() {
-        if let Statement::CreateTrigger(ct) = norm("CREATE TRIGGER trg INSTEAD OF INSERT ON v FOR EACH ROW EXECUTE FUNCTION decentdb_exec_sql('SELECT 1')") {
+        if let Statement::CreateTrigger(ct) = norm(
+            "CREATE TRIGGER trg INSTEAD OF INSERT ON v FOR EACH ROW EXECUTE FUNCTION decentdb_exec_sql('SELECT 1')",
+        ) {
             assert_eq!(ct.kind, TriggerKindSpec::InsteadOf);
         }
     }
@@ -4415,7 +4467,9 @@ mod tests {
 
     #[test]
     fn with_recursive() {
-        if let Statement::Query(q) = norm("WITH RECURSIVE cte AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM cte WHERE n < 5) SELECT * FROM cte") {
+        if let Statement::Query(q) = norm(
+            "WITH RECURSIVE cte AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM cte WHERE n < 5) SELECT * FROM cte",
+        ) {
             assert!(q.recursive);
         }
     }
@@ -4502,20 +4556,20 @@ mod tests {
 
     #[test]
     fn select_distinct() {
-        if let Statement::Query(q) = norm("SELECT DISTINCT a FROM t") {
-            if let QueryBody::Select(s) = q.body {
-                assert!(s.distinct);
-            }
+        if let Statement::Query(q) = norm("SELECT DISTINCT a FROM t")
+            && let QueryBody::Select(s) = q.body
+        {
+            assert!(s.distinct);
         }
     }
 
     #[test]
     fn select_distinct_on() {
-        if let Statement::Query(q) = norm("SELECT DISTINCT ON (a) a, b FROM t") {
-            if let QueryBody::Select(s) = q.body {
-                assert!(s.distinct);
-                assert!(!s.distinct_on.is_empty());
-            }
+        if let Statement::Query(q) = norm("SELECT DISTINCT ON (a) a, b FROM t")
+            && let QueryBody::Select(s) = q.body
+        {
+            assert!(s.distinct);
+            assert!(!s.distinct_on.is_empty());
         }
     }
 
@@ -4523,12 +4577,11 @@ mod tests {
 
     #[test]
     fn like_with_escape() {
-        if let Statement::Query(q) = norm("SELECT * FROM t WHERE name LIKE 'a%' ESCAPE '\\'") {
-            if let QueryBody::Select(s) = q.body {
-                if let Some(Expr::Like { escape, .. }) = &s.filter {
-                    assert!(escape.is_some());
-                }
-            }
+        if let Statement::Query(q) = norm("SELECT * FROM t WHERE name LIKE 'a%' ESCAPE '\\'")
+            && let QueryBody::Select(s) = q.body
+            && let Some(Expr::Like { escape, .. }) = &s.filter
+        {
+            assert!(escape.is_some());
         }
     }
 
@@ -4543,12 +4596,11 @@ mod tests {
 
     #[test]
     fn parameter_reference() {
-        if let Statement::Query(q) = norm("SELECT * FROM t WHERE id = $1") {
-            if let QueryBody::Select(s) = q.body {
-                if let Some(Expr::Binary { right, .. }) = &s.filter {
-                    assert!(matches!(right.as_ref(), Expr::Parameter(1)));
-                }
-            }
+        if let Statement::Query(q) = norm("SELECT * FROM t WHERE id = $1")
+            && let QueryBody::Select(s) = q.body
+            && let Some(Expr::Binary { right, .. }) = &s.filter
+        {
+            assert!(matches!(right.as_ref(), Expr::Parameter(1)));
         }
     }
 

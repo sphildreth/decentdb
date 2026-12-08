@@ -7,14 +7,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use serde::Serialize;
 
 use crate::artifacts::{
     EnvironmentCapture, ManifestPaths, RunManifest, RunSummary, ScenarioSummary,
 };
 use crate::cli::{InspectStorageArgs, InternalArgs, RunArgs};
-use crate::profiles::{resolve_profile, ProfileOverrides, ResolvedProfile};
+use crate::profiles::{ProfileOverrides, ResolvedProfile, resolve_profile};
 use crate::scenarios::{execute_internal_command, run_scenario};
 use crate::storage_inspector::inspect_db_file;
 use crate::targets::{assess_run, default_targets_path};
@@ -723,10 +723,12 @@ mod tests {
         let run_dir = &run_entries[0];
         assert!(run_dir.join("manifest.json").exists());
         assert!(run_dir.join("summary.json").exists());
-        assert!(run_dir
-            .join("scenarios")
-            .join("durable_commit_single.json")
-            .exists());
+        assert!(
+            run_dir
+                .join("scenarios")
+                .join("durable_commit_single.json")
+                .exists()
+        );
 
         let summary: JsonValue =
             serde_json::from_slice(&fs::read(run_dir.join("summary.json")).expect("read summary"))
@@ -775,9 +777,11 @@ mod tests {
             Err(anyhow!("synthetic harness failure"))
         })
         .expect_err("failing scenario should return error");
-        assert!(error
-            .to_string()
-            .contains("benchmark run completed with 1 failed scenario"));
+        assert!(
+            error
+                .to_string()
+                .contains("benchmark run completed with 1 failed scenario")
+        );
 
         let runs_dir = artifact_root.join("runs");
         let mut run_entries = fs::read_dir(&runs_dir)

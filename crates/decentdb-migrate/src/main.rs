@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use clap::Parser;
 use decentdb::Db;
 use std::fs::OpenOptions;
@@ -122,7 +122,10 @@ fn main() -> Result<()> {
             migrate_v13_file(&source_path, &dest_path)?;
         }
         _ => {
-            return Err(anyhow!("Migration for format version {} is not supported by this version of decentdb-migrate.", header.format_version));
+            return Err(anyhow!(
+                "Migration for format version {} is not supported by this version of decentdb-migrate.",
+                header.format_version
+            ));
         }
     }
 
@@ -730,10 +733,10 @@ const fn build_crc32c_table() -> [u32; 256] {
 #[cfg(test)]
 mod tests {
     use super::{
-        migrate_v10_file, migrate_v11_file, migrate_v12_file, migrate_v13_file, migrate_v8_file,
-        migrate_v9_file, patch_header_format_version, wal_path_for_db,
+        migrate_v8_file, migrate_v9_file, migrate_v10_file, migrate_v11_file, migrate_v12_file,
+        migrate_v13_file, patch_header_format_version, wal_path_for_db,
     };
-    use decentdb::{Db, DbConfig, DB_FORMAT_VERSION};
+    use decentdb::{DB_FORMAT_VERSION, Db, DbConfig};
     use std::path::Path;
     use tempfile::TempDir;
 

@@ -3,15 +3,15 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use decentdb::{
     BulkLoadOptions, ColumnInfo, Db, ForeignKeyInfo, IndexInfo, QueryResult, SchemaSnapshot,
     TableInfo, Value, ViewInfo,
 };
-use rustyline::error::ReadlineError;
 use rustyline::DefaultEditor;
+use rustyline::error::ReadlineError;
 
-use crate::output::{json_escape, render_exec_success_json, stringify_value, OutputFormat};
+use crate::output::{OutputFormat, json_escape, render_exec_success_json, stringify_value};
 
 pub fn run_repl(db: Db, format: OutputFormat, branch: Option<&str>) -> Result<()> {
     let mut editor = DefaultEditor::new()?;

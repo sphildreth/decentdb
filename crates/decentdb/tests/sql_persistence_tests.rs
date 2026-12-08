@@ -329,7 +329,10 @@ fn dump_sql_with_complex_views() {
 #[test]
 fn dump_sql_with_default_values() {
     let db = mem_db();
-    exec(&db, "CREATE TABLE dump_defaults (id INT PRIMARY KEY, val TEXT DEFAULT 'hello', num INT DEFAULT 42)");
+    exec(
+        &db,
+        "CREATE TABLE dump_defaults (id INT PRIMARY KEY, val TEXT DEFAULT 'hello', num INT DEFAULT 42)",
+    );
     let sql = db.dump_sql().unwrap();
     assert!(sql.contains("DEFAULT"));
 }
@@ -398,7 +401,9 @@ fn covering_index_include_columns_persist_after_reopen() {
         vec!["payload".to_string(), "flag".to_string()]
     );
     let sql = reopened.dump_sql().unwrap();
-    assert!(sql.contains("CREATE INDEX \"cip_idx\" ON \"cip\" (k) INCLUDE (\"payload\", \"flag\")"));
+    assert!(
+        sql.contains("CREATE INDEX \"cip_idx\" ON \"cip\" (k) INCLUDE (\"payload\", \"flag\")")
+    );
     cleanup_db(&path);
 }
 

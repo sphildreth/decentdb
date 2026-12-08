@@ -26,10 +26,9 @@ pub(super) fn sync_read_metadata_from_runtime(
         let values = row.values();
         if let (Some(Value::Text(row_key)), Some(Value::Text(row_value))) =
             (values.get(key_index), values.get(value_index))
+            && row_key == key
         {
-            if row_key == key {
-                return Ok(Some(row_value.clone()));
-            }
+            return Ok(Some(row_value.clone()));
         }
     }
     Ok(None)
@@ -367,10 +366,10 @@ pub(super) fn json_from_branch_value(value: &str) -> serde_json::Value {
     if let Ok(value) = trimmed.parse::<i64>() {
         return serde_json::Value::Number(value.into());
     }
-    if let Ok(value) = trimmed.parse::<f64>() {
-        if let Some(number) = serde_json::Number::from_f64(value) {
-            return serde_json::Value::Number(number);
-        }
+    if let Ok(value) = trimmed.parse::<f64>()
+        && let Some(number) = serde_json::Number::from_f64(value)
+    {
+        return serde_json::Value::Number(number);
     }
     serde_json::Value::String(trimmed.to_string())
 }
@@ -563,7 +562,7 @@ pub(super) fn sync_conflict_from_row(row: &QueryRow) -> Result<SyncConflict> {
         _ => {
             return Err(DbError::corruption(
                 "malformed sync conflict row: conflict_id",
-            ))
+            ));
         }
     };
     let batch_id = match values.get(1) {
@@ -772,7 +771,7 @@ pub(super) fn sync_peer_from_row(row: &QueryRow) -> Result<SyncPeer> {
         _ => {
             return Err(DbError::corruption(
                 "malformed sync peer row: created_at_micros",
-            ))
+            ));
         }
     };
     let updated_at_micros = match values.get(4) {
@@ -781,7 +780,7 @@ pub(super) fn sync_peer_from_row(row: &QueryRow) -> Result<SyncPeer> {
         _ => {
             return Err(DbError::corruption(
                 "malformed sync peer row: updated_at_micros",
-            ))
+            ));
         }
     };
 
@@ -805,7 +804,7 @@ pub(super) fn sync_scope_from_row(row: &QueryRow) -> Result<SyncScope> {
         _ => {
             return Err(DbError::corruption(
                 "malformed sync scope row: include_tables_json",
-            ))
+            ));
         }
     };
     let row_filter = match values.get(2) {
@@ -818,7 +817,7 @@ pub(super) fn sync_scope_from_row(row: &QueryRow) -> Result<SyncScope> {
         _ => {
             return Err(DbError::corruption(
                 "malformed sync scope row: filter_columns_json",
-            ))
+            ));
         }
     };
     let created_at_micros = match values.get(4) {
@@ -827,7 +826,7 @@ pub(super) fn sync_scope_from_row(row: &QueryRow) -> Result<SyncScope> {
         _ => {
             return Err(DbError::corruption(
                 "malformed sync scope row: created_at_micros",
-            ))
+            ));
         }
     };
     let updated_at_micros = match values.get(5) {
@@ -836,7 +835,7 @@ pub(super) fn sync_scope_from_row(row: &QueryRow) -> Result<SyncScope> {
         _ => {
             return Err(DbError::corruption(
                 "malformed sync scope row: updated_at_micros",
-            ))
+            ));
         }
     };
 
@@ -866,7 +865,7 @@ pub(super) fn sync_peer_scope_binding_from_row(row: &QueryRow) -> Result<SyncPee
         _ => {
             return Err(DbError::corruption(
                 "malformed sync peer scope row: peer_name",
-            ))
+            ));
         }
     };
     let scope_name = match values.get(1) {
@@ -874,7 +873,7 @@ pub(super) fn sync_peer_scope_binding_from_row(row: &QueryRow) -> Result<SyncPee
         _ => {
             return Err(DbError::corruption(
                 "malformed sync peer scope row: scope_name",
-            ))
+            ));
         }
     };
     let created_at_micros = match values.get(2) {
@@ -883,7 +882,7 @@ pub(super) fn sync_peer_scope_binding_from_row(row: &QueryRow) -> Result<SyncPee
         _ => {
             return Err(DbError::corruption(
                 "malformed sync peer scope row: created_at_micros",
-            ))
+            ));
         }
     };
     let updated_at_micros = match values.get(3) {
@@ -892,7 +891,7 @@ pub(super) fn sync_peer_scope_binding_from_row(row: &QueryRow) -> Result<SyncPee
         _ => {
             return Err(DbError::corruption(
                 "malformed sync peer scope row: updated_at_micros",
-            ))
+            ));
         }
     };
 
@@ -912,7 +911,7 @@ pub(super) fn sync_session_from_row(row: &QueryRow) -> Result<SyncSession> {
         _ => {
             return Err(DbError::corruption(
                 "malformed sync session row: session_id",
-            ))
+            ));
         }
     };
     let peer_name = match values.get(1) {
@@ -929,7 +928,7 @@ pub(super) fn sync_session_from_row(row: &QueryRow) -> Result<SyncSession> {
         _ => {
             return Err(DbError::corruption(
                 "malformed sync session row: remote_replica_id",
-            ))
+            ));
         }
     };
     let started_at_micros = match values.get(4) {
@@ -938,7 +937,7 @@ pub(super) fn sync_session_from_row(row: &QueryRow) -> Result<SyncSession> {
         _ => {
             return Err(DbError::corruption(
                 "malformed sync session row: started_at_micros",
-            ))
+            ));
         }
     };
     let ended_at_micros = match values.get(5) {
@@ -948,7 +947,7 @@ pub(super) fn sync_session_from_row(row: &QueryRow) -> Result<SyncSession> {
         _ => {
             return Err(DbError::corruption(
                 "malformed sync session row: ended_at_micros",
-            ))
+            ));
         }
     };
     let status = match values.get(6) {
@@ -966,7 +965,7 @@ pub(super) fn sync_session_from_row(row: &QueryRow) -> Result<SyncSession> {
         _ => {
             return Err(DbError::corruption(
                 "malformed sync session row: pushed_batch_id",
-            ))
+            ));
         }
     };
     let pulled_batch_id = match values.get(9) {
@@ -975,7 +974,7 @@ pub(super) fn sync_session_from_row(row: &QueryRow) -> Result<SyncSession> {
         _ => {
             return Err(DbError::corruption(
                 "malformed sync session row: pulled_batch_id",
-            ))
+            ));
         }
     };
     let pushed_seen = parse_sync_i64(values.get(10), "pushed_seen")?;

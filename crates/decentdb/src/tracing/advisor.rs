@@ -146,24 +146,24 @@ impl AdvisorEngine {
                 max_fingerprint = Some((e, *count));
             }
         }
-        if let Some((event, count)) = max_fingerprint {
-            if count >= 3 {
-                self.findings.push(AdvisorFinding {
-                    advisor_id: "slow-query-recurring".to_string(),
-                    category: AdvisorCategory::Query,
-                    severity: AdvisorSeverity::Warning,
-                    confidence: AdvisorConfidence::Medium,
-                    title: "Recurring slow query pattern detected".to_string(),
-                    description: format!(
-                        "Fingerprint '{}' appeared {} times above threshold.",
-                        event.sql_fingerprint, count
-                    ),
-                    evidence: vec![format!("duration_us={}", event.duration_us)],
-                    recommendation: "Review query plan; consider adding or rebuilding indexes."
-                        .to_string(),
-                    fix_plan: None,
-                });
-            }
+        if let Some((event, count)) = max_fingerprint
+            && count >= 3
+        {
+            self.findings.push(AdvisorFinding {
+                advisor_id: "slow-query-recurring".to_string(),
+                category: AdvisorCategory::Query,
+                severity: AdvisorSeverity::Warning,
+                confidence: AdvisorConfidence::Medium,
+                title: "Recurring slow query pattern detected".to_string(),
+                description: format!(
+                    "Fingerprint '{}' appeared {} times above threshold.",
+                    event.sql_fingerprint, count
+                ),
+                evidence: vec![format!("duration_us={}", event.duration_us)],
+                recommendation: "Review query plan; consider adding or rebuilding indexes."
+                    .to_string(),
+                fix_plan: None,
+            });
         }
     }
 
@@ -182,24 +182,24 @@ impl AdvisorEngine {
                 max_wait = Some((e, *count));
             }
         }
-        if let Some((event, count)) = max_wait {
-            if count >= 3 {
-                self.findings.push(AdvisorFinding {
-                    advisor_id: "lock-wait-contention".to_string(),
-                    category: AdvisorCategory::Contention,
-                    severity: AdvisorSeverity::Warning,
-                    confidence: AdvisorConfidence::Medium,
-                    title: "Frequent lock-wait contention".to_string(),
-                    description: format!(
-                        "Source '{}' waited {} times above threshold.",
-                        event.wait_source, count
-                    ),
-                    evidence: vec![format!("max_duration_us={}", event.duration_us)],
-                    recommendation: "Consider reducing transaction scope or batching writes."
-                        .to_string(),
-                    fix_plan: None,
-                });
-            }
+        if let Some((event, count)) = max_wait
+            && count >= 3
+        {
+            self.findings.push(AdvisorFinding {
+                advisor_id: "lock-wait-contention".to_string(),
+                category: AdvisorCategory::Contention,
+                severity: AdvisorSeverity::Warning,
+                confidence: AdvisorConfidence::Medium,
+                title: "Frequent lock-wait contention".to_string(),
+                description: format!(
+                    "Source '{}' waited {} times above threshold.",
+                    event.wait_source, count
+                ),
+                evidence: vec![format!("max_duration_us={}", event.duration_us)],
+                recommendation: "Consider reducing transaction scope or batching writes."
+                    .to_string(),
+                fix_plan: None,
+            });
         }
     }
 

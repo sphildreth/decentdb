@@ -231,10 +231,10 @@ impl EngineRuntime {
             return None;
         }
         for item in &select.projection {
-            if let SelectItem::Expr { expr, .. } = item {
-                if expr_contains_window(expr) {
-                    return None;
-                }
+            if let SelectItem::Expr { expr, .. } = item
+                && expr_contains_window(expr)
+            {
+                return None;
             }
         }
         if select.having.as_ref().is_some_and(expr_contains_window) {
@@ -418,15 +418,17 @@ impl EngineRuntime {
                 if let Some(order_plan) = &projection_order_plan {
                     let mut ord = std::cmp::Ordering::Equal;
                     for (i, plan) in order_plan.iter().enumerate() {
-                        match compare_values_with_runtime_collation(
+                        match compare_order_values(
                             Some(self),
                             &left_order[i],
                             &right_order[i],
                             plan.collation.clone(),
+                            plan.descending,
+                            plan.nulls_first,
                         ) {
                             Ok(std::cmp::Ordering::Equal) => continue,
                             Ok(o) => {
-                                ord = if plan.descending { o.reverse() } else { o };
+                                ord = o;
                                 break;
                             }
                             Err(error) => {

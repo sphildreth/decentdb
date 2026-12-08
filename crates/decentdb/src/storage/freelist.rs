@@ -36,7 +36,7 @@ pub(crate) fn decode_freelist_next(page: &[u8]) -> Result<PageId> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_freelist_next, encode_freelist_page, FreelistState, FREELIST_NEXT_OFFSET};
+    use super::{FREELIST_NEXT_OFFSET, FreelistState, decode_freelist_next, encode_freelist_page};
 
     #[test]
     fn freelist_state_default_has_zero_values() {

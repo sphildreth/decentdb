@@ -88,7 +88,10 @@ fn main() -> Result<()> {
         }
         println!(
             "  RSS {label:<28} VmRSS {:>9.1} MB  Anon {:>9.1} MB  File {:>9.1} MB   (peak VmRSS {:>9.1} MB)",
-            mb(vm), mb(anon), mb(file), mb(peak)
+            mb(vm),
+            mb(anon),
+            mb(file),
+            mb(peak)
         );
         vm
     };
@@ -151,7 +154,7 @@ fn main() -> Result<()> {
 
     // Ask glibc to release freed arenas back to the OS.
     unsafe {
-        extern "C" {
+        unsafe extern "C" {
             fn malloc_trim(pad: usize) -> i32;
         }
         malloc_trim(0);

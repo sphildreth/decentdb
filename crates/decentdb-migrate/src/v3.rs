@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use flate2::read::ZlibDecoder;
 use serde_json::Value as JsonValue;
 use std::fs::File;
@@ -591,20 +591,19 @@ fn build_create_table(name: &str, columns_str: &str, checks_str: &str) -> Result
         parts.push(format!("PRIMARY KEY ({})", pks));
     }
 
-    if !checks_str.is_empty() {
-        if let Ok(checks_json) = serde_json::from_str::<JsonValue>(checks_str) {
-            if let Some(arr) = checks_json.as_array() {
-                for check in arr {
-                    if let Some(expr) = check.get("expr").and_then(|e| e.as_str()) {
-                        if let Some(n) = check.get("name").and_then(|n| n.as_str()) {
-                            if !n.is_empty() {
-                                parts.push(format!("CONSTRAINT \"{}\" CHECK ({})", n, expr));
-                                continue;
-                            }
-                        }
-                        parts.push(format!("CHECK ({})", expr));
-                    }
+    if !checks_str.is_empty()
+        && let Ok(checks_json) = serde_json::from_str::<JsonValue>(checks_str)
+        && let Some(arr) = checks_json.as_array()
+    {
+        for check in arr {
+            if let Some(expr) = check.get("expr").and_then(|e| e.as_str()) {
+                if let Some(n) = check.get("name").and_then(|n| n.as_str())
+                    && !n.is_empty()
+                {
+                    parts.push(format!("CONSTRAINT \"{}\" CHECK ({})", n, expr));
+                    continue;
                 }
+                parts.push(format!("CHECK ({})", expr));
             }
         }
     }

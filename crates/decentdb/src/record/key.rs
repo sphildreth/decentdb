@@ -9,8 +9,8 @@ use smallvec::SmallVec;
 
 use crate::error::{DbError, Result};
 use crate::record::value::{
-    compare_cidr, compare_decimal, compare_interval, compare_ip_addr, compare_mac_addr,
-    normalize_decimal, Value, IP_FAMILY_V4,
+    IP_FAMILY_V4, Value, compare_cidr, compare_decimal, compare_interval, compare_ip_addr,
+    compare_mac_addr, normalize_decimal,
 };
 
 const TAG_NULL: u8 = 0;
@@ -366,8 +366,8 @@ mod tests {
     use crate::record::value::Value;
 
     use super::{
-        compare_index_values, encode_index_key, encode_runtime_index_key, RuntimeEncodedKey,
-        RUNTIME_ENCODED_KEY_INLINE_BYTES,
+        RUNTIME_ENCODED_KEY_INLINE_BYTES, RuntimeEncodedKey, compare_index_values,
+        encode_index_key, encode_runtime_index_key,
     };
 
     fn assert_order(values: &[Value]) {

@@ -338,7 +338,7 @@ SELECT * FROM table_name;
 SELECT col1, col2 FROM table_name WHERE condition;
 SELECT DISTINCT col1 FROM table_name;
 SELECT DISTINCT ON (category) category, name FROM products ORDER BY category, price;
-SELECT * FROM table_name ORDER BY col1 ASC, col2 DESC;
+SELECT * FROM table_name ORDER BY col1 ASC, col2 DESC NULLS LAST;
 SELECT * FROM table_name LIMIT 10 OFFSET 20;
 SELECT * FROM table_name OFFSET 20 ROWS FETCH FIRST 10 ROWS ONLY;  -- SQL:2008 syntax
 SELECT id FROM a UNION ALL SELECT id FROM b;
@@ -392,6 +392,16 @@ NULL handling follows SQL three-valued logic:
 - `NOT NULL` is `NULL`
 - In `WHERE`, only `TRUE` keeps a row (`FALSE` and `NULL` are both filtered out)
 - `IS DISTINCT FROM` treats `NULL` as a comparable value: `NULL IS DISTINCT FROM NULL` is `FALSE`, and `NULL IS DISTINCT FROM 1` is `TRUE`. `IS NOT DISTINCT FROM` is the inverse.
+
+`ORDER BY` uses PostgreSQL-compatible NULL placement by default: ascending order
+places NULLs last, and descending order places them first. Add an explicit
+`NULLS FIRST` or `NULLS LAST` clause to override the default; the clause is
+independent of `ASC`/`DESC` and is preserved in views and SQL dumps.
+
+```sql
+SELECT name, score FROM players ORDER BY score DESC NULLS LAST;
+SELECT name, score FROM players ORDER BY score ASC NULLS FIRST;
+```
 
 ```sql
 SELECT * FROM users WHERE age > 18 AND name LIKE '%son%';

@@ -47,7 +47,7 @@ pub fn parse_statement(sql: &str) -> Result<protobuf::ParseResult> {
 
 /// Parses one or more SQL statements into the libpg_query protobuf tree.
 pub fn parse_statements(sql: &str) -> Result<protobuf::ParseResult> {
-    pg_query::parse(sql)
+    pg_query::parse(sql, 0)
         .map(|parsed| parsed.protobuf)
         .map_err(|error| ParserError::new(error.to_string()))
 }

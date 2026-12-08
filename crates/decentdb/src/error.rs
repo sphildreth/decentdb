@@ -207,10 +207,10 @@ fn first_parameter_index(message: &str) -> Option<u32> {
         while end < bytes.len() && bytes[end].is_ascii_digit() {
             end += 1;
         }
-        if end > index + 1 {
-            if let Ok(value) = message[index + 1..end].parse::<u32>() {
-                return Some(value);
-            }
+        if end > index + 1
+            && let Ok(value) = message[index + 1..end].parse::<u32>()
+        {
+            return Some(value);
         }
     }
     None
@@ -544,12 +544,11 @@ impl DbDiagnosticContext {
         if self.details.is_none() {
             self.details = Some(BTreeMap::new());
         }
-        if let Some(details) = &mut self.details {
-            if details.len() < MAX_DETAIL_KEYS {
-                if let Some(safe) = sanitize_detail_value(value) {
-                    details.insert(key.into(), safe);
-                }
-            }
+        if let Some(details) = &mut self.details
+            && details.len() < MAX_DETAIL_KEYS
+            && let Some(safe) = sanitize_detail_value(value)
+        {
+            details.insert(key.into(), safe);
         }
         self
     }
@@ -1537,8 +1536,8 @@ mod tests {
         SUBCODE_QUEUE_CANCELED, SUBCODE_QUEUE_FULL, SUBCODE_SQL_RELATION_NOT_FOUND,
         SUBCODE_SQL_SYNTAX, SUBCODE_SQL_UNKNOWN,
     };
-    use serde_json::json;
     use serde_json::Value;
+    use serde_json::json;
 
     #[test]
     fn error_categories_map_to_stable_numeric_codes() {
@@ -1586,7 +1585,10 @@ mod tests {
         let diagnostic = DbError::sql("generic engine failure").diagnostic();
         assert_eq!(diagnostic.subcode, SUBCODE_SQL_UNKNOWN);
         let actual = diagnostic.to_json().expect("diagnostic json");
-        assert_eq!(actual, "{\"version\":1,\"code\":5,\"code_name\":\"ERR_SQL\",\"subcode\":\"sql.unknown\",\"message\":\"generic engine failure\",\"retryable\":false,\"permanent\":true,\"redaction\":\"default\"}");
+        assert_eq!(
+            actual,
+            "{\"version\":1,\"code\":5,\"code_name\":\"ERR_SQL\",\"subcode\":\"sql.unknown\",\"message\":\"generic engine failure\",\"retryable\":false,\"permanent\":true,\"redaction\":\"default\"}"
+        );
     }
 
     #[test]
@@ -1662,11 +1664,13 @@ mod tests {
             DbDiagnosticPath::redacted("/tmp/decentdb/main.ddb", DbDiagnosticPathKind::Database);
         assert_eq!(path.display, "main.ddb");
         assert!(path.fingerprint.is_some());
-        assert!(!path
-            .fingerprint
-            .as_ref()
-            .expect("fingerprint")
-            .contains('/'));
+        assert!(
+            !path
+                .fingerprint
+                .as_ref()
+                .expect("fingerprint")
+                .contains('/')
+        );
 
         let options = DbDiagnosticOpenOptions::from_raw(
             "journal_mode=wal;encryption_key_hex=deadcafe;cache_size=256MB",

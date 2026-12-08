@@ -4,8 +4,8 @@ use std::error::Error;
 use std::path::Path;
 use std::sync::Arc;
 
-use js_sys::{Object, Reflect, Uint8Array, JSON};
-use serde_json::{json, Value as JsonValue};
+use js_sys::{JSON, Object, Reflect, Uint8Array};
+use serde_json::{Value as JsonValue, json};
 use wasm_bindgen::prelude::*;
 
 use crate::browser_result::encode_query_result_binary;
@@ -13,11 +13,11 @@ use crate::config::DbConfig;
 use crate::db::Db;
 use crate::error::{DbError, Result};
 use crate::record::value::Value;
-use crate::vfs::opfs::OpfsVfs;
 use crate::vfs::VfsHandle;
+use crate::vfs::opfs::OpfsVfs;
 
 #[wasm_bindgen]
-extern "C" {
+unsafe extern "C" {
     #[wasm_bindgen(js_namespace = globalThis, js_name = __decentdb_opfs_export_db, catch)]
     fn js_export_db(path: &str) -> std::result::Result<Uint8Array, JsValue>;
 }

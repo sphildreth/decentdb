@@ -1063,12 +1063,11 @@ pub(crate) fn rewrite_paged_table_from_manifest<S: PageStore>(
                     }
                     (None, _, _) => (None, None),
                 };
-                if let Some(previous_overlay_pointer) = chunk_state.overlay_pointer {
-                    if Some(previous_overlay_pointer) != overlay_pointer
-                        && previous_overlay_pointer.head_page_id != 0
-                    {
-                        replaced_overlay_pointers.push(previous_overlay_pointer);
-                    }
+                if let Some(previous_overlay_pointer) = chunk_state.overlay_pointer
+                    && Some(previous_overlay_pointer) != overlay_pointer
+                    && previous_overlay_pointer.head_page_id != 0
+                {
+                    replaced_overlay_pointers.push(previous_overlay_pointer);
                 }
                 let visible = table_page_manifest_chunk_visible_row_count(current_chunk)?;
                 new_chunks.push(PersistedTableChunkState {
@@ -1209,10 +1208,10 @@ pub(crate) fn rewrite_paged_table_from_manifest<S: PageStore>(
             continue;
         }
         free_overflow(store, chunk_state.pointer.head_page_id)?;
-        if let Some(overlay_pointer) = chunk_state.overlay_pointer {
-            if overlay_pointer.head_page_id != 0 {
-                free_overflow(store, overlay_pointer.head_page_id)?;
-            }
+        if let Some(overlay_pointer) = chunk_state.overlay_pointer
+            && overlay_pointer.head_page_id != 0
+        {
+            free_overflow(store, overlay_pointer.head_page_id)?;
         }
     }
     for overlay_pointer in replaced_overlay_pointers {

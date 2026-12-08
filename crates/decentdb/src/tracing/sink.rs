@@ -1,5 +1,5 @@
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::tracing::config::RuntimeTracingConfig;
@@ -250,10 +250,10 @@ impl RuntimeTraceState {
                 t.snapshot(self.database_id_hash.clone())
             })
             .ok();
-        if let Some(s) = snapshot {
-            if let Ok(mut buf) = self.recent_sessions.lock() {
-                buf.push(s);
-            }
+        if let Some(s) = snapshot
+            && let Ok(mut buf) = self.recent_sessions.lock()
+        {
+            buf.push(s);
         }
     }
 }

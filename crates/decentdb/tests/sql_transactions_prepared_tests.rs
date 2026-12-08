@@ -189,9 +189,10 @@ fn error_multiple_statements_in_execute() {
     let db = mem_db();
     db.execute("CREATE TABLE t(id INT64)").unwrap();
     let err = db.execute("SELECT 1; SELECT 2").unwrap_err();
-    assert!(err
-        .to_string()
-        .contains("expected exactly one SQL statement"));
+    assert!(
+        err.to_string()
+            .contains("expected exactly one SQL statement")
+    );
 }
 
 #[test]

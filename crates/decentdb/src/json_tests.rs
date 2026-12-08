@@ -2,7 +2,7 @@
 
 #[cfg(test)]
 mod tests {
-    use crate::json::{parse_json, parse_json_path, JsonPathSegment, JsonValue};
+    use crate::json::{JsonPathSegment, JsonValue, parse_json, parse_json_path};
     use std::collections::BTreeMap;
 
     #[test]
@@ -312,10 +312,12 @@ mod tests {
     fn test_parse_json_path_invalid_no_root() {
         let result = parse_json_path("key");
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("invalid JSON path"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("invalid JSON path")
+        );
     }
 
     #[test]
@@ -829,7 +831,7 @@ mod savepoint_tests {
 #[cfg(test)]
 mod in_memory_page_store_tests {
     use crate::storage::page::{
-        InMemoryPageStore, PageStore, CATALOG_ROOT_PAGE_ID, DEFAULT_PAGE_SIZE, SUPPORTED_PAGE_SIZES,
+        CATALOG_ROOT_PAGE_ID, DEFAULT_PAGE_SIZE, InMemoryPageStore, PageStore, SUPPORTED_PAGE_SIZES,
     };
 
     #[test]
@@ -1033,7 +1035,7 @@ mod vfs_helper_tests {
     use std::path::Path;
 
     use crate::vfs::mem::MemVfs;
-    use crate::vfs::{is_memory_path, read_exact_at, write_all_at, FileKind, OpenMode, Vfs};
+    use crate::vfs::{FileKind, OpenMode, Vfs, is_memory_path, read_exact_at, write_all_at};
 
     fn mem_file(vfs: &MemVfs, name: &str) -> std::sync::Arc<dyn crate::vfs::VfsFile> {
         vfs.open(Path::new(name), OpenMode::CreateNew, FileKind::Database)

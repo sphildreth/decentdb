@@ -96,7 +96,13 @@ fn decimal_mixed_operands_negation_and_rounding() {
             Value::Float64(1.75),
         ]
     );
-    assert_eq!(values(&db, "SELECT CAST('1.25' AS NUMERIC) + NULL, CAST('1' AS NUMERIC) / 0, CAST('1' AS NUMERIC) % 0"), vec![Value::Null; 3]);
+    assert_eq!(
+        values(
+            &db,
+            "SELECT CAST('1.25' AS NUMERIC) + NULL, CAST('1' AS NUMERIC) / 0, CAST('1' AS NUMERIC) % 0"
+        ),
+        vec![Value::Null; 3]
+    );
 }
 
 #[test]
@@ -107,11 +113,12 @@ fn decimal_overflow_is_a_sql_error() {
         "SELECT CAST('9223372036854775807' AS NUMERIC) * 2",
         "SELECT -CAST('-9223372036854775808' AS NUMERIC)",
     ] {
-        assert!(db
-            .execute(sql)
-            .unwrap_err()
-            .to_string()
-            .contains("DECIMAL arithmetic overflow"));
+        assert!(
+            db.execute(sql)
+                .unwrap_err()
+                .to_string()
+                .contains("DECIMAL arithmetic overflow")
+        );
     }
     // Normalize before narrowing the coefficient: the product's intermediate
     // exceeds i64, while the exact normalized result fits.
@@ -157,19 +164,38 @@ fn decimal_arithmetic_in_grouped_queries_and_updates() {
 #[test]
 fn issue_62_cast_stays_fixed_and_timestamp_epoch_has_timezone() {
     let db = db();
-    assert_eq!(values(&db, "SELECT CAST(CAST(10.2 AS DECIMAL(10,2)) AS TEXT), TO_TIMESTAMP(1711929600123456 / 1000000.0)"), vec![Value::Text("10.2".to_string()), Value::TimestampTzMicros(1_711_929_600_123_456)]);
-    assert_eq!(values(&db, "SELECT TO_TIMESTAMP(CAST('1711929600.123456' AS NUMERIC)), TO_TIMESTAMP(CAST('-0.0000005' AS NUMERIC))"), vec![Value::TimestampTzMicros(1_711_929_600_123_456), Value::TimestampTzMicros(-1)]);
+    assert_eq!(
+        values(
+            &db,
+            "SELECT CAST(CAST(10.2 AS DECIMAL(10,2)) AS TEXT), TO_TIMESTAMP(1711929600123456 / 1000000.0)"
+        ),
+        vec![
+            Value::Text("10.2".to_string()),
+            Value::TimestampTzMicros(1_711_929_600_123_456)
+        ]
+    );
+    assert_eq!(
+        values(
+            &db,
+            "SELECT TO_TIMESTAMP(CAST('1711929600.123456' AS NUMERIC)), TO_TIMESTAMP(CAST('-0.0000005' AS NUMERIC))"
+        ),
+        vec![
+            Value::TimestampTzMicros(1_711_929_600_123_456),
+            Value::TimestampTzMicros(-1)
+        ]
+    );
     for parameter in [
         Value::Float64(f64::NAN),
         Value::Float64(f64::INFINITY),
         Value::Float64(1e100),
         Value::Int64(i64::MAX),
     ] {
-        assert!(db
-            .execute_with_params("SELECT TO_TIMESTAMP($1)", &[parameter])
-            .unwrap_err()
-            .to_string()
-            .contains("out of range"));
+        assert!(
+            db.execute_with_params("SELECT TO_TIMESTAMP($1)", &[parameter])
+                .unwrap_err()
+                .to_string()
+                .contains("out of range")
+        );
     }
 }
 
@@ -224,14 +250,22 @@ fn to_timestamp_composes_with_existing_temporal_operations() {
         "SELECT value FROM GENERATE_SERIES(TO_TIMESTAMP(0), CAST('1970-01-01 00:00:02' AS TIMESTAMP), INTERVAL '1 second')",
     ] {
         let result = db.execute(sql).unwrap();
-        let series: Vec<_> = result.rows().iter().map(|row| row.values()[0].clone()).collect();
-        assert_eq!(series, [0, 1_000_000, 2_000_000].map(Value::TimestampTzMicros));
+        let series: Vec<_> = result
+            .rows()
+            .iter()
+            .map(|row| row.values()[0].clone())
+            .collect();
+        assert_eq!(
+            series,
+            [0, 1_000_000, 2_000_000].map(Value::TimestampTzMicros)
+        );
     }
-    assert!(db
-        .execute("SELECT * FROM GENERATE_SERIES(TO_TIMESTAMP(0), TO_TIMESTAMP(2))")
-        .unwrap_err()
-        .to_string()
-        .contains("requires an INTERVAL"));
+    assert!(
+        db.execute("SELECT * FROM GENERATE_SERIES(TO_TIMESTAMP(0), TO_TIMESTAMP(2))")
+            .unwrap_err()
+            .to_string()
+            .contains("requires an INTERVAL")
+    );
 }
 
 #[test]
@@ -262,11 +296,12 @@ fn issue_65_pg_typeof_reports_native_sql_types() {
         .map(|value| Value::Text(value.to_string()))
     );
     for sql in ["SELECT PG_TYPEOF()", "SELECT PG_TYPEOF(1, 2)"] {
-        assert!(db
-            .execute(sql)
-            .unwrap_err()
-            .to_string()
-            .contains("expects 1 argument"));
+        assert!(
+            db.execute(sql)
+                .unwrap_err()
+                .to_string()
+                .contains("expects 1 argument")
+        );
     }
 }
 
@@ -280,7 +315,10 @@ fn pg_typeof_preserves_nullable_column_and_parameter_types() {
         "SELECT PG_TYPEOF(MIN(t.amount)), PG_TYPEOF(SUM(t.amount)) FROM typed AS t HAVING PG_TYPEOF(MIN(t.amount)) = 'numeric'",
         "SELECT PG_TYPEOF(MIN(amount)), PG_TYPEOF(SUM(amount)) FROM typed WHERE 1 = 0",
     ] {
-        assert_eq!(values(&db, sql), vec![Value::Text("numeric".into()), Value::Text("numeric".into())]);
+        assert_eq!(
+            values(&db, sql),
+            vec![Value::Text("numeric".into()), Value::Text("numeric".into())]
+        );
     }
     assert_eq!(
         values(
@@ -366,10 +404,12 @@ fn pg_typeof_preserves_types_for_full_join_using_nulls_and_catalog_nulls() {
         )
         .unwrap();
     assert_eq!(result.rows().len(), 2);
-    assert!(result
-        .rows()
-        .iter()
-        .all(|row| row.values() == [Value::Text("numeric".into())]));
+    assert!(
+        result
+            .rows()
+            .iter()
+            .all(|row| row.values() == [Value::Text("numeric".into())])
+    );
 
     db.execute("CREATE TABLE catalog_type_probe (amount NUMERIC)")
         .unwrap();
@@ -414,7 +454,11 @@ fn mixed_timestamps_use_the_same_sql_equality_keys() {
             "SELECT COUNT(*) FROM stamps AS s LEFT JOIN epochs AS e ON s.stamp = e.stamp WHERE e.id IS NOT NULL",
             "SELECT COUNT(*) FROM stamps AS s JOIN epochs AS e ON s.stamp = e.stamp GROUP BY s.id",
         ] {
-            assert_eq!(values(&db, sql), vec![Value::Int64(1)], "indexed={indexed}: {sql}");
+            assert_eq!(
+                values(&db, sql),
+                vec![Value::Int64(1)],
+                "indexed={indexed}: {sql}"
+            );
         }
     }
     for sql in [
@@ -423,7 +467,13 @@ fn mixed_timestamps_use_the_same_sql_equality_keys() {
     ] {
         assert_eq!(values(&db, sql), vec![Value::Int64(1)], "{sql}");
     }
-    assert_eq!(values(&db, "SELECT COUNT(*) FROM (SELECT stamp FROM stamps UNION ALL SELECT stamp FROM epochs) AS t GROUP BY stamp"), vec![Value::Int64(2)]);
+    assert_eq!(
+        values(
+            &db,
+            "SELECT COUNT(*) FROM (SELECT stamp FROM stamps UNION ALL SELECT stamp FROM epochs) AS t GROUP BY stamp"
+        ),
+        vec![Value::Int64(2)]
+    );
 }
 
 #[test]

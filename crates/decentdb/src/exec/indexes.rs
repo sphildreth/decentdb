@@ -40,12 +40,11 @@ pub(crate) fn build_runtime_index(
                             index.name
                         )));
                     }
-                    if let Some(covering) = covering.as_mut() {
-                        if let Some(values) =
+                    if let Some(covering) = covering.as_mut()
+                        && let Some(values) =
                             covering_payload_values_for_row(index, table, row.values())
-                        {
-                            covering.insert_row_values(row.row_id(), values);
-                        }
+                    {
+                        covering.insert_row_values(row.row_id(), values);
                     }
                 }
                 Ok(RuntimeIndex::Btree {
@@ -70,12 +69,11 @@ pub(crate) fn build_runtime_index(
                             index.name
                         )));
                     }
-                    if let Some(covering) = covering.as_mut() {
-                        if let Some(values) =
+                    if let Some(covering) = covering.as_mut()
+                        && let Some(values) =
                             covering_payload_values_for_row(index, table, row.values())
-                        {
-                            covering.insert_row_values(row.row_id(), values);
-                        }
+                    {
+                        covering.insert_row_values(row.row_id(), values);
                     }
                 }
                 Ok(RuntimeIndex::Btree {
@@ -100,12 +98,11 @@ pub(crate) fn build_runtime_index(
                             index.name
                         )));
                     }
-                    if let Some(covering) = covering.as_mut() {
-                        if let Some(values) =
+                    if let Some(covering) = covering.as_mut()
+                        && let Some(values) =
                             covering_payload_values_for_row(index, table, row.values())
-                        {
-                            covering.insert_row_values(row.row_id(), values);
-                        }
+                    {
+                        covering.insert_row_values(row.row_id(), values);
                     }
                 }
                 Ok(RuntimeIndex::Btree {
@@ -125,12 +122,11 @@ pub(crate) fn build_runtime_index(
                         ));
                     };
                     keys.insert_row_id(key, row.row_id());
-                    if let Some(covering) = covering.as_mut() {
-                        if let Some(values) =
+                    if let Some(covering) = covering.as_mut()
+                        && let Some(values) =
                             covering_payload_values_for_row(index, table, row.values())
-                        {
-                            covering.insert_row_values(row.row_id(), values);
-                        }
+                    {
+                        covering.insert_row_values(row.row_id(), values);
                     }
                 }
                 Ok(RuntimeIndex::Btree {
@@ -150,12 +146,11 @@ pub(crate) fn build_runtime_index(
                         ));
                     };
                     keys.entry(key).or_default().push(row.row_id());
-                    if let Some(covering) = covering.as_mut() {
-                        if let Some(values) =
+                    if let Some(covering) = covering.as_mut()
+                        && let Some(values) =
                             covering_payload_values_for_row(index, table, row.values())
-                        {
-                            covering.insert_row_values(row.row_id(), values);
-                        }
+                    {
+                        covering.insert_row_values(row.row_id(), values);
                     }
                 }
                 Ok(RuntimeIndex::Btree {
@@ -248,11 +243,10 @@ pub(crate) fn build_runtime_index(
                             entry.get_mut().push(row.row_id());
                         }
                     }
-                    if let Some(covering) = covering.as_mut() {
-                        if let Some(values) = covering_payload_values_for_row(index, table, values)
-                        {
-                            covering.insert_row_values(row.row_id(), values);
-                        }
+                    if let Some(covering) = covering.as_mut()
+                        && let Some(values) = covering_payload_values_for_row(index, table, values)
+                    {
+                        covering.insert_row_values(row.row_id(), values);
                     }
                 }
                 Ok(RuntimeIndex::Btree {
@@ -282,31 +276,29 @@ pub(crate) fn build_runtime_index(
             for row in source.rows() {
                 let row = row?;
                 let values = row.values();
-                if has_predicate {
-                    if let Some(predicate_expr) = &predicate_expr {
-                        let row_materialized = if has_virtual_generated {
-                            let mut materialized = values.to_vec();
-                            runtime.apply_virtual_generated_columns(table, &mut materialized)?;
-                            Cow::Owned(materialized)
-                        } else {
-                            Cow::Borrowed(values)
-                        };
-                        let row_for_eval = row_materialized.as_ref();
-                        let dataset = table_row_dataset(table, row_for_eval, &table.name);
-                        let bindings = dataset.rows.first().map(Vec::as_slice).unwrap_or(&[]);
-                        if !matches!(
-                            runtime.eval_expr(
-                                predicate_expr,
-                                &dataset,
-                                bindings,
-                                &[],
-                                &BTreeMap::new(),
-                                None
-                            )?,
-                            Value::Bool(true)
-                        ) {
-                            continue;
-                        }
+                if has_predicate && let Some(predicate_expr) = &predicate_expr {
+                    let row_materialized = if has_virtual_generated {
+                        let mut materialized = values.to_vec();
+                        runtime.apply_virtual_generated_columns(table, &mut materialized)?;
+                        Cow::Owned(materialized)
+                    } else {
+                        Cow::Borrowed(values)
+                    };
+                    let row_for_eval = row_materialized.as_ref();
+                    let dataset = table_row_dataset(table, row_for_eval, &table.name);
+                    let bindings = dataset.rows.first().map(Vec::as_slice).unwrap_or(&[]);
+                    if !matches!(
+                        runtime.eval_expr(
+                            predicate_expr,
+                            &dataset,
+                            bindings,
+                            &[],
+                            &BTreeMap::new(),
+                            None
+                        )?,
+                        Value::Bool(true)
+                    ) {
+                        continue;
                     }
                 }
                 let text = if let Some(position) = single_text_position {
@@ -366,31 +358,29 @@ pub(crate) fn build_runtime_index(
             for row in source.rows() {
                 let row = row?;
                 let values = row.values();
-                if has_predicate {
-                    if let Some(predicate_expr) = &predicate_expr {
-                        let row_materialized = if has_virtual_generated {
-                            let mut materialized = values.to_vec();
-                            runtime.apply_virtual_generated_columns(table, &mut materialized)?;
-                            Cow::Owned(materialized)
-                        } else {
-                            Cow::Borrowed(values)
-                        };
-                        let row_for_eval = row_materialized.as_ref();
-                        let dataset = table_row_dataset(table, row_for_eval, &table.name);
-                        let bindings = dataset.rows.first().map(Vec::as_slice).unwrap_or(&[]);
-                        if !matches!(
-                            runtime.eval_expr(
-                                predicate_expr,
-                                &dataset,
-                                bindings,
-                                &[],
-                                &BTreeMap::new(),
-                                None
-                            )?,
-                            Value::Bool(true)
-                        ) {
-                            continue;
-                        }
+                if has_predicate && let Some(predicate_expr) = &predicate_expr {
+                    let row_materialized = if has_virtual_generated {
+                        let mut materialized = values.to_vec();
+                        runtime.apply_virtual_generated_columns(table, &mut materialized)?;
+                        Cow::Owned(materialized)
+                    } else {
+                        Cow::Borrowed(values)
+                    };
+                    let row_for_eval = row_materialized.as_ref();
+                    let dataset = table_row_dataset(table, row_for_eval, &table.name);
+                    let bindings = dataset.rows.first().map(Vec::as_slice).unwrap_or(&[]);
+                    if !matches!(
+                        runtime.eval_expr(
+                            predicate_expr,
+                            &dataset,
+                            bindings,
+                            &[],
+                            &BTreeMap::new(),
+                            None
+                        )?,
+                        Value::Bool(true)
+                    ) {
+                        continue;
                     }
                 }
                 if let Some(positions) = &text_positions {
@@ -555,11 +545,11 @@ impl EngineRuntime {
         {
             let catalog = self.catalog_mut();
             for name in index_names {
-                if let Some(index) = catalog.indexes.get_mut(name) {
-                    if index.fresh {
-                        index.fresh = false;
-                        changed = true;
-                    }
+                if let Some(index) = catalog.indexes.get_mut(name)
+                    && index.fresh
+                {
+                    index.fresh = false;
+                    changed = true;
                 }
             }
         }
@@ -737,12 +727,12 @@ impl EngineRuntime {
                     Some(_) => {
                         return Err(DbError::internal(format!(
                             "runtime index {name} is not a BTREE index"
-                        )))
+                        )));
                     }
                     None => {
                         return Err(DbError::internal(format!(
                             "runtime index {name} is missing"
-                        )))
+                        )));
                     }
                 },
                 PendingIndexInsert::Trigram { name, row_id, text } => match self.index_mut(&name) {
@@ -752,12 +742,12 @@ impl EngineRuntime {
                     Some(_) => {
                         return Err(DbError::internal(format!(
                             "runtime index {name} is not a trigram index"
-                        )))
+                        )));
                     }
                     None => {
                         return Err(DbError::internal(format!(
                             "runtime index {name} is missing"
-                        )))
+                        )));
                     }
                 },
                 PendingIndexInsert::Spatial {
@@ -771,12 +761,12 @@ impl EngineRuntime {
                     Some(_) => {
                         return Err(DbError::internal(format!(
                             "runtime index {name} is not a SPATIAL index"
-                        )))
+                        )));
                     }
                     None => {
                         return Err(DbError::internal(format!(
                             "runtime index {name} is missing"
-                        )))
+                        )));
                     }
                 },
                 PendingIndexInsert::FullText {
@@ -791,12 +781,12 @@ impl EngineRuntime {
                     Some(_) => {
                         return Err(DbError::internal(format!(
                             "runtime index {name} is not a fulltext index"
-                        )))
+                        )));
                     }
                     None => {
                         return Err(DbError::internal(format!(
                             "runtime index {name} is missing"
-                        )))
+                        )));
                     }
                 },
             }

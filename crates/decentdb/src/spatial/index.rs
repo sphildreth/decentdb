@@ -330,7 +330,7 @@ fn morton_interleave(x: u64, y: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use crate::spatial::index::{
-        candidate_cells_for_value, SpatialEnvelope, SpatialIndexBackend, SpatialRuntimeIndex,
+        SpatialEnvelope, SpatialIndexBackend, SpatialRuntimeIndex, candidate_cells_for_value,
     };
     use crate::spatial::types::{CoordinateDimensions, Position, SpatialGeometry, SpatialValue};
 

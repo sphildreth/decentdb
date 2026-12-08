@@ -208,10 +208,10 @@ impl VfsHandle {
     }
 
     pub(crate) fn canonicalize_path(&self, path: &Path) -> Result<PathBuf> {
-        if let Some(hint) = &self.canonical_path_hint {
-            if path == hint.0 {
-                return Ok(hint.1.clone());
-            }
+        if let Some(hint) = &self.canonical_path_hint
+            && path == hint.0
+        {
+            return Ok(hint.1.clone());
         }
         self.inner.canonicalize_path(path)
     }
@@ -334,7 +334,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
-    use super::{read_exact_at, write_all_at, FileKind, VfsFile};
+    use super::{FileKind, VfsFile, read_exact_at, write_all_at};
     use crate::error::{DbError, Result};
 
     #[derive(Debug)]

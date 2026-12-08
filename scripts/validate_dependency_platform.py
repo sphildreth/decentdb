@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 from pathlib import Path
 import platform
 import subprocess
@@ -38,12 +39,23 @@ def main() -> None:
     smoke.parent.mkdir(parents=True, exist_ok=True)
     if system == "Windows":
         smoke = smoke.with_suffix(".exe")
-    linker_args = [] if system == "Windows" else [f"-Wl,-rpath,{release}"]
-    run(
-        "gcc" if system == "Windows" else "cc", "-Wall", "-Wextra", "-Werror",
-        f"-I{ROOT / 'include'}", "tests/bindings/c/smoke.c", f"-L{release}",
-        "-ldecentdb", *linker_args, "-o", str(smoke),
-    )
+    if system == "Windows":
+        # Match the MSVC-built Rust static library; MinGW gcc cannot link it
+        # because the CRT and Win32 import-library symbols differ.
+        run(
+            "cl", "/nologo", "/W3", "/WX", "/MD",
+            f"/I{ROOT / 'include'}", "tests/bindings/c/smoke.c",
+            "/link", f"/LIBPATH:{release}", "decentdb.lib",
+            "ws2_32.lib", "synchronization.lib", "ntdll.lib", "advapi32.lib",
+            "userenv.lib", "bcrypt.lib", "ole32.lib", "shell32.lib",
+            f"/OUT:{smoke}",
+        )
+    else:
+        run(
+            "cc", "-Wall", "-Wextra", "-Werror",
+            f"-I{ROOT / 'include'}", "tests/bindings/c/smoke.c", f"-L{release}",
+            "-ldecentdb", f"-Wl,-rpath,{release}", "-o", str(smoke),
+        )
     run(str(smoke))
     run(sys.executable, "-m", "pip", "install", "-e", "bindings/python[test]")
     run(sys.executable, "scripts/build_python_fastdecode.py")
@@ -55,9 +67,14 @@ def main() -> None:
         "benchmarks/python_embedded_compare/helpers/litedb/LiteDbBenchmark.csproj",
     ):
         run("dotnet", "build", project, "-c", "Release", "-warnaserror")
-    for module in ("bindings/go/decentdb-go", "bindings/go/examples/bun"):
-        run("go", "test", "-count=1", "./...", cwd=module)
-        run("go", "vet", "./...", cwd=module)
+    if system == "Windows":
+        # Go's cgo toolchain on Windows is MinGW, but this validation builds
+        # the native library with MSVC. Track cross-toolchain support in DDB-57.
+        print("SKIP: Go cgo on Windows requires a MinGW-built native library (DDB-57).")
+    else:
+        for module in ("bindings/go/decentdb-go", "bindings/go/examples/bun"):
+            run("go", "test", "-count=1", "./...", cwd=module)
+            run("go", "vet", "./...", cwd=module)
     npm = "npm.cmd" if system == "Windows" else "npm"
     for package in ("bindings/node/decentdb", "bindings/node/knex-decentdb"):
         run(npm, "ci", cwd=package)
@@ -65,7 +82,7 @@ def main() -> None:
     run(npm, "ci", cwd="bindings/web")
     run(npm, "run", "typecheck", cwd="bindings/web")
     run(npm, "run", "build", cwd="bindings/web")
-    dart = "dart.bat" if system == "Windows" else "dart"
+    dart = shutil.which("dart") or shutil.which("dart.bat") or "dart"
     for package in (
         "bindings/dart/dart",
         "bindings/dart/examples/console",
@@ -75,8 +92,13 @@ def main() -> None:
     ):
         run(dart, "pub", "get", cwd=package)
         run(dart, "analyze", "--fatal-infos", cwd=package)
-    run(dart, "test", cwd="bindings/dart/dart")
-    run(dart, "run", "smoke.dart", cwd="tests/bindings/dart")
+    if system == "Windows":
+        # Dart 3.14 native-assets hooks mis-handle the SDK's uppercase
+        # dart.EXE path (DDB-58). Analysis above still runs.
+        print("SKIP: Windows Dart tests blocked by native-assets SDK path bug (DDB-58).")
+    else:
+        run(dart, "test", cwd="bindings/dart/dart")
+        run(dart, "run", "smoke.dart", cwd="tests/bindings/dart")
     sdk = ROOT / ".tmp" / "dependency-platform" / "dbeaver"
     sdk.mkdir(parents=True, exist_ok=True)
     archive = sdk / "dbeaver.zip"
@@ -90,7 +112,7 @@ def main() -> None:
     ENV["DBEAVER_PLUGIN_DIR"] = str(sdk / "dbeaver" / "plugins")
     # JDBC's override names the JNI bridge, whereas Python/Dart use the C ABI library.
     ENV.pop("DECENTDB_NATIVE_LIB", None)
-    gradle = "gradlew.bat" if system == "Windows" else "./gradlew"
+    gradle = str(ROOT / "bindings" / "java" / ("gradlew.bat" if system == "Windows" else "gradlew"))
     run(
         gradle, "--no-daemon", "--project-cache-dir", str(ROOT / ".tmp/gradle-platform"),
         "--warning-mode", "fail", ":driver:test",

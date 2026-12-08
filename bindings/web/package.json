@@ -31,10 +31,10 @@
   },
   "devDependencies": {
     "typescript": "^7.0.2",
-    "@playwright/test": "^1.64.1"
+    "@playwright/test": "^1.65.2"
   },
   "engines": {
     "node": ">=24.22.0"
   },
-  "packageManager": "npm@12.2.0"
+  "packageManager": "npm@12.2.3"
 }

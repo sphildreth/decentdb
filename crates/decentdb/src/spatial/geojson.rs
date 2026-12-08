@@ -1,7 +1,7 @@
 use crate::spatial::types::{
     CoordinateDimensions, Position, SpatialError, SpatialGeometry, SpatialKind, SpatialValue,
 };
-use serde_json::{json, Value as JsonValue};
+use serde_json::{Value as JsonValue, json};
 
 pub(crate) fn from_geojson(input: &str, default_srid: u32) -> Result<SpatialValue, SpatialError> {
     let json: JsonValue =
@@ -91,7 +91,7 @@ fn parse_position(value: &JsonValue) -> Result<Position, SpatialError> {
         n => {
             return Err(SpatialError::Parse(format!(
                 "unsupported coordinate length {n}"
-            )))
+            )));
         }
     };
 

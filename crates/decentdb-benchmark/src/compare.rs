@@ -3,12 +3,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 
 use crate::artifacts::{RunManifest, RunSummary};
 use crate::cli::CompareArgs;
-use crate::targets::{load_targets_catalog, TargetCatalog, TargetDirection};
+use crate::targets::{TargetCatalog, TargetDirection, load_targets_catalog};
 use crate::types::ScenarioResult;
 
 const BASELINE_ARTIFACT_KIND: &str = "decentdb_benchmark_baseline_snapshot";
@@ -1013,9 +1013,9 @@ fn write_json_file<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        baseline_snapshot_from_input, build_compare_artifact, compare_strictness, metric_id,
-        noise_thresholds_for, BaselineSource, ComparableRunInput, ComparableRunSnapshot,
-        MetricComparisonStatus, MetricPoint, StorageSnapshot,
+        BaselineSource, ComparableRunInput, ComparableRunSnapshot, MetricComparisonStatus,
+        MetricPoint, StorageSnapshot, baseline_snapshot_from_input, build_compare_artifact,
+        compare_strictness, metric_id, noise_thresholds_for,
     };
     use crate::targets::{TargetCatalog, TargetDirection, TargetMetricSpec};
 
@@ -1320,9 +1320,11 @@ mod tests {
         assert!(!strictness.strict);
         assert!(!strictness.meaningful);
         assert!(strictness.incompatible_context);
-        assert!(strictness
-            .reasons
-            .iter()
-            .any(|reason| reason.contains("candidate.status=failed")));
+        assert!(
+            strictness
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("candidate.status=failed"))
+        );
     }
 }

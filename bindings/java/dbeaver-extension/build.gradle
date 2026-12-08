@@ -26,6 +26,9 @@ def configuredDir = providers.gradleProperty('dbeaverPluginDir').orNull ?:
 if (configuredDir != null) candidateDirs << file(configuredDir)
 candidateDirs << new File('/usr/lib/dbeaver/plugins')
 candidateDirs << new File('/usr/share/dbeaver/plugins')
+candidateDirs << new File('/usr/share/dbeaver-ce/plugins')
+candidateDirs << new File('/opt/dbeaver/plugins')
+candidateDirs << new File('/opt/dbeaver-ce/plugins')
 def dbeaverPluginDir = candidateDirs.find { it.exists() && it.isDirectory() }
 
 dependencies {

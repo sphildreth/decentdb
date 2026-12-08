@@ -8,23 +8,23 @@ use std::str::FromStr;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use decentdb::{
-    evict_shared_wal, render_markdown, run_doctor, BranchDiffReport, BranchInfo, BranchLogEntry,
-    BranchMergeOperation, BranchMergeReport, BranchRestoreReport, BranchTableDiffStatus,
-    BulkLoadOptions, ColumnInfo, Db, DbConfig, DbError, DoctorCategory, DoctorCheckSelection,
-    DoctorIndexVerification, DoctorOptions, DoctorPathMode, DoctorReport, DoctorSeverity,
-    ExtensionTrustAnchor, ExtensionValidationOptions, ForeignKeyInfo, HeaderInfo,
-    IndexVerification, NamedSnapshot, QueryResult, ShapeAckOptions, StorageInfo, SyncChangeBatch,
-    SyncChangeset, SyncChangesetSource, SyncConflict, SyncConflictPolicy, SyncHandshake,
-    SyncImportSummary, SyncPeer, SyncPeerScopeBinding, SyncPrincipal, SyncRelayHello,
-    SyncRunDirection, SyncRunSummary, SyncScope, SyncShape, SyncSubjectKind, TableInfo, Value,
+    BranchDiffReport, BranchInfo, BranchLogEntry, BranchMergeOperation, BranchMergeReport,
+    BranchRestoreReport, BranchTableDiffStatus, BulkLoadOptions, ColumnInfo, Db, DbConfig, DbError,
+    DoctorCategory, DoctorCheckSelection, DoctorIndexVerification, DoctorOptions, DoctorPathMode,
+    DoctorReport, DoctorSeverity, ExtensionTrustAnchor, ExtensionValidationOptions, ForeignKeyInfo,
+    HeaderInfo, IndexVerification, NamedSnapshot, QueryResult, ShapeAckOptions, StorageInfo,
+    SyncChangeBatch, SyncChangeset, SyncChangesetSource, SyncConflict, SyncConflictPolicy,
+    SyncHandshake, SyncImportSummary, SyncPeer, SyncPeerScopeBinding, SyncPrincipal,
+    SyncRelayHello, SyncRunDirection, SyncRunSummary, SyncScope, SyncShape, SyncSubjectKind,
+    TableInfo, Value, evict_shared_wal, render_markdown, run_doctor,
 };
 
 use crate::output::{
-    render_error_json_for_error, render_exec_success_json, render_key_value_rows, render_rows,
-    rows_from_query_result, stringify_value, OutputFormat,
+    OutputFormat, render_error_json_for_error, render_exec_success_json, render_key_value_rows,
+    render_rows, rows_from_query_result, stringify_value,
 };
 use crate::repl::run_repl;
 
@@ -1668,7 +1668,7 @@ fn run_extension_test(command: ExtensionValidateCommand) -> Result<()> {
 fn run_serve(command: ServeCommand) -> Result<()> {
     let db = match (command.db, command.db_path) {
         (Some(_), Some(_)) => {
-            return Err(anyhow!("provide either --db or positional DB, not both"))
+            return Err(anyhow!("provide either --db or positional DB, not both"));
         }
         (Some(db), None) | (None, Some(db)) => db,
         (None, None) => return Err(anyhow!("missing database path; use --db <file>.ddb")),
@@ -2695,7 +2695,7 @@ fn run_sync_changeset_create(command: SyncChangesetCreateCommand) -> Result<()> 
         _ => {
             return Err(anyhow!(
                 "sync changeset create supports only json or table output"
-            ))
+            ));
         }
     }
     Ok(())
@@ -2742,7 +2742,7 @@ fn run_sync_changeset_inspect(command: SyncChangesetInspectCommand) -> Result<()
         _ => {
             return Err(anyhow!(
                 "sync changeset inspect supports only json or table output"
-            ))
+            ));
         }
     }
     Ok(())
@@ -2780,7 +2780,7 @@ fn run_sync_changeset_apply(command: SyncChangesetApplyCommand) -> Result<()> {
         _ => {
             return Err(anyhow!(
                 "sync changeset apply supports only json or table output"
-            ))
+            ));
         }
     }
     Ok(())
@@ -2801,7 +2801,7 @@ fn run_sync_changeset_invert(command: SyncChangesetInvertCommand) -> Result<()> 
         _ => {
             return Err(anyhow!(
                 "sync changeset invert supports only json or table output"
-            ))
+            ));
         }
     }
     Ok(())
@@ -3013,7 +3013,7 @@ fn run_relay_shape_drop(command: RelayShapeDropCommand) -> Result<()> {
         _ => {
             return Err(anyhow!(
                 "relay shape drop supports only json or table output"
-            ))
+            ));
         }
     }
     Ok(())
@@ -3038,7 +3038,7 @@ fn run_relay_shape_status(command: RelayShapeStatusCommand) -> Result<()> {
         _ => {
             return Err(anyhow!(
                 "relay shape status supports only json or table output"
-            ))
+            ));
         }
     }
     Ok(())
@@ -3057,7 +3057,7 @@ fn run_relay_shape_snapshot(command: RelayShapeSnapshotCommand) -> Result<()> {
         _ => {
             return Err(anyhow!(
                 "relay shape snapshot supports only json or table output"
-            ))
+            ));
         }
     }
     Ok(())
@@ -3070,7 +3070,7 @@ fn print_shape_output(format: OutputFormat, shape: &SyncShape) -> Result<()> {
         _ => {
             return Err(anyhow!(
                 "relay shape output supports only json or table output"
-            ))
+            ));
         }
     }
     Ok(())
@@ -3102,7 +3102,7 @@ fn print_shapes_output(format: OutputFormat, shapes: &[SyncShape]) -> Result<()>
         _ => {
             return Err(anyhow!(
                 "relay shape output supports only json or table output"
-            ))
+            ));
         }
     }
     Ok(())
@@ -3241,19 +3241,19 @@ fn handle_relay_http_connection(
         .next()
         .ok_or_else(|| anyhow!("malformed request line"))?;
     let (path, query) = split_request_target(target);
-    if path != "/decentdb/sync/v2/hello" {
-        if let Some(token) = expected_token {
-            let expected = format!("Bearer {token}");
-            let query_token = relay_query_param(query, "token");
-            if authorization.as_deref() != Some(expected.as_str())
-                && query_token.as_deref() != Some(token)
-            {
-                return write_sync_json_response(
-                    &mut stream,
-                    401,
-                    relay_error("AUTH_INVALID", "invalid or missing bearer token"),
-                );
-            }
+    if path != "/decentdb/sync/v2/hello"
+        && let Some(token) = expected_token
+    {
+        let expected = format!("Bearer {token}");
+        let query_token = relay_query_param(query, "token");
+        if authorization.as_deref() != Some(expected.as_str())
+            && query_token.as_deref() != Some(token)
+        {
+            return write_sync_json_response(
+                &mut stream,
+                401,
+                relay_error("AUTH_INVALID", "invalid or missing bearer token"),
+            );
         }
     }
     if path == "/decentdb/sync/v2/stream" {
@@ -5324,12 +5324,12 @@ fn percent_decode_query_value(value: &str) -> Result<String> {
 fn parse_sync_query_param_u64(query: Option<&str>, key: &str) -> Result<u64> {
     let query = query.ok_or_else(|| anyhow!("missing query string"))?;
     for part in query.split('&') {
-        if let Some((name, value)) = part.split_once('=') {
-            if name == key {
-                return value
-                    .parse::<u64>()
-                    .map_err(|error| anyhow!("invalid {key} query parameter: {error}"));
-            }
+        if let Some((name, value)) = part.split_once('=')
+            && name == key
+        {
+            return value
+                .parse::<u64>()
+                .map_err(|error| anyhow!("invalid {key} query parameter: {error}"));
         }
     }
     Err(anyhow!("missing {key} query parameter"))

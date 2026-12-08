@@ -202,22 +202,22 @@ fn read_geometry(
     let kind = SpatialKind::from_code(type_code).ok_or_else(|| {
         SpatialError::Unsupported(format!("unsupported EWKB type code {type_code}"))
     })?;
-    if let Some(expected) = expected_kind {
-        if kind != expected {
-            return Err(SpatialError::Parse(format!(
-                "expected nested {:?}, got {:?}",
-                expected, kind
-            )));
-        }
+    if let Some(expected) = expected_kind
+        && kind != expected
+    {
+        return Err(SpatialError::Parse(format!(
+            "expected nested {:?}, got {:?}",
+            expected, kind
+        )));
     }
 
     let dimensions = CoordinateDimensions::from_flags(has_z, has_m);
-    if let Some(expected) = expected_dimensions {
-        if expected != dimensions {
-            return Err(SpatialError::Parse(
-                "mixed dimensions in nested geometry are not supported".to_string(),
-            ));
-        }
+    if let Some(expected) = expected_dimensions
+        && expected != dimensions
+    {
+        return Err(SpatialError::Parse(
+            "mixed dimensions in nested geometry are not supported".to_string(),
+        ));
     }
 
     let srid = if has_srid {

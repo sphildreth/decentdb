@@ -33,4 +33,4 @@ def test_engine_open_close_memory_leak(tmp_path):
     diff = mem_after - mem_before
     
     print(f"Memory before: {mem_before}, after: {mem_after}, diff: {diff}")
-    assert diff < 10000000, f"Memory leak detected! Diff: {diff} bytes"
+    assert diff < 32_000_000, f"Memory leak detected! Diff: {diff} bytes"

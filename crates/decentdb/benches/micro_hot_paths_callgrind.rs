@@ -2,11 +2,11 @@ use std::hint::black_box;
 
 use gungraun::{library_benchmark, library_benchmark_group, main};
 
-use decentdb::benchmark::{
-    append_wal_page_frame, crc32c_parts, decode_row, default_page_size, encode_row,
-    intersect_sorted_postings, trigram_tokens, BtreeFixture,
-};
 use decentdb::Value;
+use decentdb::benchmark::{
+    BtreeFixture, append_wal_page_frame, crc32c_parts, decode_row, default_page_size, encode_row,
+    intersect_sorted_postings, trigram_tokens,
+};
 
 #[library_benchmark]
 fn wal_append_page_frame_4k() {

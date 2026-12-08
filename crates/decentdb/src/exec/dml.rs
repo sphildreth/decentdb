@@ -5,11 +5,11 @@ use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::Arc;
 
 use crate::catalog::{
-    identifiers_equal, ColumnType, ForeignKeyAction, ForeignKeyConstraint, IndexKind, IndexSchema,
-    TableSchema, TriggerEvent,
+    ColumnType, ForeignKeyAction, ForeignKeyConstraint, IndexKind, IndexSchema, TableSchema,
+    TriggerEvent, identifiers_equal,
 };
 use crate::error::{DbError, Result};
-use crate::record::key::{encode_index_key, encode_runtime_index_key, RuntimeEncodedKey};
+use crate::record::key::{RuntimeEncodedKey, encode_index_key, encode_runtime_index_key};
 use crate::record::row::Row;
 use crate::record::value::Value;
 use crate::sql::ast::{
@@ -22,12 +22,12 @@ use crate::sync::{self, SyncOperation};
 
 use super::row::{ColumnBinding, Dataset, QueryResult, QueryRow};
 use super::{
-    compare_values, compute_index_key, compute_index_values, covering_payload_values_for_row,
-    generated_columns_are_stored, infer_expr_name, plain_single_text_index_column_position,
-    row_satisfies_index_predicate, row_satisfies_index_predicate_with_expr,
-    spatial_index_value_for_row, table_row_dataset, EngineRuntime, PreparedTablePageAppend,
+    EngineRuntime, PAGED_TABLE_RESIDENT_APPEND_ROW_THRESHOLD, PreparedTablePageAppend,
     RuntimeBtreeKey, RuntimeBtreeKeys, RuntimeIndex, RuntimeRowIdSet, StoredRow, TablePageManifest,
-    TableRowRef, TableRowSource, PAGED_TABLE_RESIDENT_APPEND_ROW_THRESHOLD,
+    TableRowRef, TableRowSource, compare_values, compute_index_key, compute_index_values,
+    covering_payload_values_for_row, generated_columns_are_stored, infer_expr_name,
+    plain_single_text_index_column_position, row_satisfies_index_predicate,
+    row_satisfies_index_predicate_with_expr, spatial_index_value_for_row, table_row_dataset,
 };
 
 #[cfg(test)]
@@ -1163,7 +1163,7 @@ impl EngineRuntime {
                 return Err(DbError::internal(format!(
                     "table data for {} is missing",
                     prepared.table_name
-                )))
+                )));
             }
         };
 
@@ -1273,13 +1273,13 @@ impl EngineRuntime {
                     return Err(DbError::internal(format!(
                         "table row source for {} changed during UPDATE",
                         prepared.table_name
-                    )))
+                    )));
                 }
                 None => {
                     return Err(DbError::internal(format!(
                         "table data for {} is missing",
                         prepared.table_name
-                    )))
+                    )));
                 }
             };
             {
@@ -1787,13 +1787,13 @@ impl EngineRuntime {
                     return Err(DbError::internal(format!(
                         "table row source for {} changed during DELETE",
                         prepared.table_name
-                    )))
+                    )));
                 }
                 None => {
                     return Err(DbError::internal(format!(
                         "table data for {} is missing",
                         prepared.table_name
-                    )))
+                    )));
                 }
             };
             {
@@ -1905,19 +1905,19 @@ impl EngineRuntime {
             page_size,
             needs_stored_row,
         )?;
-        if affected > 0 {
-            if let (Some(schema), Some(stored_row)) = (sync_schema.as_ref(), stored_row.as_ref()) {
-                let pk = sync::build_primary_key_json(schema, &stored_row.values);
-                let after = sync::build_after_json(schema, &stored_row.values);
-                let schema_cookie = self.catalog.schema_cookie;
-                self.record_sync_mutation(
-                    &schema.name,
-                    SyncOperation::Insert,
-                    pk,
-                    Some(after),
-                    schema_cookie,
-                );
-            }
+        if affected > 0
+            && let (Some(schema), Some(stored_row)) = (sync_schema.as_ref(), stored_row.as_ref())
+        {
+            let pk = sync::build_primary_key_json(schema, &stored_row.values);
+            let after = sync::build_after_json(schema, &stored_row.values);
+            let schema_cookie = self.catalog.schema_cookie;
+            self.record_sync_mutation(
+                &schema.name,
+                SyncOperation::Insert,
+                pk,
+                Some(after),
+                schema_cookie,
+            );
         }
         Ok(QueryResult::with_affected_rows(affected))
     }
@@ -1952,19 +1952,19 @@ impl EngineRuntime {
             page_size,
             true,
         )?;
-        if affected > 0 {
-            if let (Some(schema), Some(stored_row)) = (sync_schema.as_ref(), stored_row.as_ref()) {
-                let pk = sync::build_primary_key_json(schema, &stored_row.values);
-                let after = sync::build_after_json(schema, &stored_row.values);
-                let schema_cookie = self.catalog.schema_cookie;
-                self.record_sync_mutation(
-                    &schema.name,
-                    SyncOperation::Insert,
-                    pk,
-                    Some(after),
-                    schema_cookie,
-                );
-            }
+        if affected > 0
+            && let (Some(schema), Some(stored_row)) = (sync_schema.as_ref(), stored_row.as_ref())
+        {
+            let pk = sync::build_primary_key_json(schema, &stored_row.values);
+            let after = sync::build_after_json(schema, &stored_row.values);
+            let schema_cookie = self.catalog.schema_cookie;
+            self.record_sync_mutation(
+                &schema.name,
+                SyncOperation::Insert,
+                pk,
+                Some(after),
+                schema_cookie,
+            );
         }
         if affected == 0 {
             Ok(QueryResult::with_affected_rows(0))
@@ -3938,8 +3938,7 @@ impl EngineRuntime {
         {
             if let Some(prepared_update) =
                 compile_prepared_bool_update(statement, &table, &assignment_columns)
-            {
-                if let Some(result) = self.try_execute_paged_bool_update(
+                && let Some(result) = self.try_execute_paged_bool_update(
                     &table,
                     &matching_row_ids,
                     &prepared_update,
@@ -3947,14 +3946,13 @@ impl EngineRuntime {
                     &statement.returning,
                     params,
                     page_size,
-                )? {
-                    return Ok(result);
-                }
+                )?
+            {
+                return Ok(result);
             }
             if let Some(prepared_update) =
                 compile_int_arithmetic_update(statement, &table, &assignment_columns)
-            {
-                if let Some(result) = self.try_execute_paged_int_arithmetic_update(
+                && let Some(result) = self.try_execute_paged_int_arithmetic_update(
                     &table,
                     &matching_row_ids,
                     &prepared_update,
@@ -3963,13 +3961,13 @@ impl EngineRuntime {
                     &statement.returning,
                     params,
                     page_size,
-                )? {
-                    return Ok(result);
-                }
+                )?
+            {
+                return Ok(result);
             }
         }
-        if !table.temporary {
-            if let Some(result) = self.try_execute_paged_generic_update(
+        if !table.temporary
+            && let Some(result) = self.try_execute_paged_generic_update(
                 statement,
                 &table,
                 &matching_row_ids,
@@ -3981,15 +3979,14 @@ impl EngineRuntime {
                 &indexes_to_update,
                 params,
                 page_size,
-            )? {
-                return Ok(result);
-            }
+            )?
+        {
+            return Ok(result);
         }
         if assignment_only_validation && !has_referencing_tables && !updates_foreign_key_columns {
             if let Some(prepared_update) =
                 compile_prepared_bool_update(statement, &table, &assignment_columns)
-            {
-                if let Some(result) = self.try_execute_resident_bool_update(
+                && let Some(result) = self.try_execute_resident_bool_update(
                     &table,
                     &matching_row_ids,
                     &prepared_update,
@@ -3997,14 +3994,13 @@ impl EngineRuntime {
                     &statement.returning,
                     params,
                     page_size,
-                )? {
-                    return Ok(result);
-                }
+                )?
+            {
+                return Ok(result);
             }
             if let Some(prepared_update) =
                 compile_int_arithmetic_update(statement, &table, &assignment_columns)
-            {
-                if let Some(result) = self.try_execute_resident_int_arithmetic_update(
+                && let Some(result) = self.try_execute_resident_int_arithmetic_update(
                     &table,
                     &matching_row_ids,
                     &prepared_update,
@@ -4013,9 +4009,9 @@ impl EngineRuntime {
                     &statement.returning,
                     params,
                     page_size,
-                )? {
-                    return Ok(result);
-                }
+                )?
+            {
+                return Ok(result);
             }
         }
         if updates_single_row_fast_path && assignment_columns.len() == 1 {
@@ -4441,17 +4437,18 @@ impl EngineRuntime {
             .filter(|index| identifiers_equal(&index.table_name, &table.name))
             .cloned()
             .collect::<Vec<_>>();
-        if statement.returning.is_empty() && restrict_only_delete {
-            if let Some(result) = self.try_execute_resident_restrict_delete(
+        if statement.returning.is_empty()
+            && restrict_only_delete
+            && let Some(result) = self.try_execute_resident_restrict_delete(
                 &table_name,
                 &table,
                 &matching_row_ids,
                 &restrict_children,
                 &table_indexes,
                 page_size,
-            )? {
-                return Ok(result);
-            }
+            )?
+        {
+            return Ok(result);
         };
         let delete_children = if table.temporary {
             Vec::new()
@@ -4459,8 +4456,8 @@ impl EngineRuntime {
             collect_parent_delete_children(self, &table)?
         };
         let has_referencing_tables = !table.temporary && !delete_children.is_empty();
-        if !table.temporary {
-            if let Some(result) = self.try_execute_paged_generic_delete(
+        if !table.temporary
+            && let Some(result) = self.try_execute_paged_generic_delete(
                 statement,
                 &table,
                 &matching_row_ids,
@@ -4470,9 +4467,9 @@ impl EngineRuntime {
                 &table_indexes,
                 params,
                 page_size,
-            )? {
-                return Ok(result);
-            }
+            )?
+        {
+            return Ok(result);
         }
         if statement.returning.is_empty() && !has_referencing_tables {
             let mut row_indices = {
@@ -5170,8 +5167,8 @@ impl EngineRuntime {
                 .collect(),
             vec![excluded_values.to_vec()],
         );
-        if let Some(filter) = filter {
-            if !matches!(
+        if let Some(filter) = filter
+            && !matches!(
                 self.eval_expr(
                     filter,
                     &dataset,
@@ -5181,9 +5178,9 @@ impl EngineRuntime {
                     Some(&excluded),
                 )?,
                 Value::Bool(true)
-            ) {
-                return Ok(None);
-            }
+            )
+        {
+            return Ok(None);
         }
 
         let mut next_values = current_row.values.clone();
@@ -5677,7 +5674,7 @@ impl EngineRuntime {
                         return Err(DbError::constraint(format!(
                             "UPDATE on {} violates a foreign key from {}",
                             table_name, child_table.name
-                        )))
+                        )));
                     }
                     crate::catalog::ForeignKeyAction::Cascade => {
                         let mut row_changes = BTreeMap::new();
@@ -6171,7 +6168,7 @@ pub(super) fn build_insert_row_values(
                     return Err(DbError::constraint(format!(
                         "auto-increment column {}.{} requires INT64 values",
                         table.name, column.name
-                    )))
+                    )));
                 }
             }
         }
@@ -7410,20 +7407,19 @@ fn materialize_company_revenue_summary(runtime: &EngineRuntime) -> Result<Option
     let mut user_company_ids = BTreeMap::new();
     let mut counted_company_users = BTreeSet::new();
     users_source.visit_int64_column_values(users_company_id_index, |row_id, company_id| {
-        if let Some(company_id) = company_id {
-            if company_ids.contains(&company_id) {
-                user_company_ids.insert(row_id, company_id);
-            }
+        if let Some(company_id) = company_id
+            && company_ids.contains(&company_id)
+        {
+            user_company_ids.insert(row_id, company_id);
         }
         Ok(())
     })?;
     users_source.visit_int64_column_values(users_id_index, |row_id, user_id| {
-        if let Some(user_id) = user_id {
-            if let Some(company_id) = user_company_ids.get(&row_id).copied() {
-                if counted_company_users.insert((company_id, user_id)) {
-                    *user_counts.entry(company_id).or_insert(0_i64) += 1;
-                }
-            }
+        if let Some(user_id) = user_id
+            && let Some(company_id) = user_company_ids.get(&row_id).copied()
+            && counted_company_users.insert((company_id, user_id))
+        {
+            *user_counts.entry(company_id).or_insert(0_i64) += 1;
         }
         Ok(())
     })?;
@@ -7585,10 +7581,9 @@ fn materialize_company_revenue_sparse(
         }
         if let Some((company_id, total)) =
             covering_company_total(values, company_id_offset, total_offset)?
+            && user_counts.contains_key(&company_id)
         {
-            if user_counts.contains_key(&company_id) {
-                *revenues.entry(company_id).or_insert(0.0) += total;
-            }
+            *revenues.entry(company_id).or_insert(0.0) += total;
         }
     }
     Ok(revenues)
@@ -7610,7 +7605,7 @@ fn covering_company_total(
         other => {
             return Err(DbError::sql(format!(
                 "idx_invoices_company_revenue company_id expected INT64 but found {other:?}"
-            )))
+            )));
         }
     };
     let Some(total) = values.get(total_offset) else {
@@ -7636,10 +7631,10 @@ fn materialize_company_revenue_from_invoice_rows(
 ) -> Result<BTreeMap<i64, f64>> {
     let mut invoice_company_ids = BTreeMap::new();
     invoices_source.visit_int64_column_values(company_id_index, |row_id, company_id| {
-        if let Some(company_id) = company_id {
-            if user_counts.contains_key(&company_id) {
-                invoice_company_ids.insert(row_id, company_id);
-            }
+        if let Some(company_id) = company_id
+            && user_counts.contains_key(&company_id)
+        {
+            invoice_company_ids.insert(row_id, company_id);
         }
         Ok(())
     })?;
@@ -7734,15 +7729,19 @@ fn is_company_revenue_summary_query(query: &Query) -> bool {
         return false;
     }
 
-    let [SelectItem::Expr {
-        expr: company_id_expr,
-        ..
-    }, SelectItem::Expr {
-        expr: user_count_expr,
-        ..
-    }, SelectItem::Expr {
-        expr: revenue_expr, ..
-    }] = &select.projection[..]
+    let [
+        SelectItem::Expr {
+            expr: company_id_expr,
+            ..
+        },
+        SelectItem::Expr {
+            expr: user_count_expr,
+            ..
+        },
+        SelectItem::Expr {
+            expr: revenue_expr, ..
+        },
+    ] = &select.projection[..]
     else {
         return false;
     };
@@ -8048,12 +8047,11 @@ fn indexed_row_ids_for_filter(
     let Some((filter_table, column_name, value_expr)) = simple_btree_lookup_filter(filter) else {
         return Ok(None);
     };
-    if let Some(filter_table) = filter_table {
-        if !identifiers_equal(filter_table, &table.name)
-            && !identifiers_equal(filter_table, table_ref)
-        {
-            return Ok(None);
-        }
+    if let Some(filter_table) = filter_table
+        && !identifiers_equal(filter_table, &table.name)
+        && !identifiers_equal(filter_table, table_ref)
+    {
+        return Ok(None);
     }
     let value = runtime.eval_expr(
         value_expr,
@@ -8709,12 +8707,11 @@ fn row_id_range_row_ids_for_filter(
     if !identifiers_equal(column_name, row_id_column) {
         return Ok(None);
     }
-    if let Some(filter_table) = filter_table {
-        if !identifiers_equal(filter_table, &table.name)
-            && !identifiers_equal(filter_table, table_ref)
-        {
-            return Ok(None);
-        }
+    if let Some(filter_table) = filter_table
+        && !identifiers_equal(filter_table, &table.name)
+        && !identifiers_equal(filter_table, table_ref)
+    {
+        return Ok(None);
     }
 
     let low_value = runtime.eval_expr(
@@ -9673,10 +9670,10 @@ fn collect_matching_foreign_key_children(
         let stored_row = materialize_foreign_key_child_row(runtime, child_table, row)?;
         let child_key =
             foreign_key_row_key_for_child_columns(&stored_row.values, child_column_indexes)?;
-        if let Some(child_key) = child_key {
-            if parent_key_set.contains(&child_key) {
-                matching_children.insert(stored_row.row_id, stored_row);
-            }
+        if let Some(child_key) = child_key
+            && parent_key_set.contains(&child_key)
+        {
+            matching_children.insert(stored_row.row_id, stored_row);
         }
     }
     Ok(matching_children.into_values().collect())
@@ -9820,16 +9817,14 @@ fn apply_runtime_index_update_for_row_change(
                 pre_parsed_predicate,
             )?;
             if old_key == new_key {
-                if old_key.is_some() {
-                    if let Some(RuntimeIndex::Btree { covering, .. }) =
+                if old_key.is_some()
+                    && let Some(RuntimeIndex::Btree { covering, .. }) =
                         runtime.index_mut(&index.name)
-                    {
-                        let covering_values =
-                            covering_payload_values_for_row(index, table, new_row_values);
-                        if let (Some(covering), Some(values)) = (covering.as_mut(), covering_values)
-                        {
-                            covering.insert_row_values(row_id, values);
-                        }
+                {
+                    let covering_values =
+                        covering_payload_values_for_row(index, table, new_row_values);
+                    if let (Some(covering), Some(values)) = (covering.as_mut(), covering_values) {
+                        covering.insert_row_values(row_id, values);
                     }
                 }
                 return Ok(true);
@@ -11246,9 +11241,11 @@ mod tests {
 
         assert!(prepared.delete_children_by_table.contains_key("movies"));
         assert!(prepared.delete_children_by_table.contains_key("reviews"));
-        assert!(prepared
-            .delete_children_by_table
-            .contains_key("review_votes"));
+        assert!(
+            prepared
+                .delete_children_by_table
+                .contains_key("review_votes")
+        );
         assert!(prepared.table_indexes_by_table.contains_key("movies"));
         assert!(prepared.table_indexes_by_table.contains_key("reviews"));
         assert!(prepared.table_indexes_by_table.contains_key("review_votes"));
@@ -11390,10 +11387,12 @@ mod tests {
             panic!("expected paged movies table");
         };
         assert!(manifest.tombstoned_row_ids.contains(&2));
-        assert!(manifest
-            .chunks
-            .iter()
-            .all(|chunk| chunk.overlay_payload.is_none()));
+        assert!(
+            manifest
+                .chunks
+                .iter()
+                .all(|chunk| chunk.overlay_payload.is_none())
+        );
 
         let remaining_movies = query_sql(&mut runtime, "SELECT id FROM movies ORDER BY id");
         let ids = remaining_movies
@@ -11511,12 +11510,16 @@ mod tests {
             .delete_row_source_dependency_tables(&delete)
             .expect("collect delete dependencies");
 
-        assert!(dependencies
-            .iter()
-            .any(|name| identifiers_equal(name, "request_comments")));
-        assert!(dependencies
-            .iter()
-            .any(|name| identifiers_equal(name, "request_participants")));
+        assert!(
+            dependencies
+                .iter()
+                .any(|name| identifiers_equal(name, "request_comments"))
+        );
+        assert!(
+            dependencies
+                .iter()
+                .any(|name| identifiers_equal(name, "request_participants"))
+        );
         assert_eq!(
             dependencies
                 .iter()
@@ -11638,13 +11641,14 @@ mod tests {
             unique: false,
             predicate_expr: None,
         };
-        if let RuntimeBtreeKey::Encoded(bytes) =
-            prepared_btree_index_key(&index3, &[Value::Text("x".to_string())]).unwrap()
-        {
-            let expected = encode_index_key(&Value::Text("x".to_string())).unwrap();
-            assert_eq!(bytes.as_slice(), expected.as_slice());
-        } else {
-            panic!("expected encoded key");
+        match prepared_btree_index_key(&index3, &[Value::Text("x".to_string())]).unwrap() {
+            RuntimeBtreeKey::Encoded(bytes) => {
+                let expected = encode_index_key(&Value::Text("x".to_string())).unwrap();
+                assert_eq!(bytes.as_slice(), expected.as_slice());
+            }
+            _ => {
+                panic!("expected encoded key");
+            }
         }
     }
 
@@ -12000,10 +12004,12 @@ mod tests {
             panic!("expected paged child row source");
         };
         assert!(manifest.tombstoned_row_ids.contains(&1));
-        assert!(manifest
-            .chunks
-            .iter()
-            .all(|chunk| chunk.overlay_payload.is_none()));
+        assert!(
+            manifest
+                .chunks
+                .iter()
+                .all(|chunk| chunk.overlay_payload.is_none())
+        );
         let remaining = runtime
             .table_row_source("child")
             .unwrap()
@@ -12066,10 +12072,11 @@ mod tests {
         let Some(RuntimeIndex::Btree { keys, .. }) = runtime.index("idx_child_tag") else {
             panic!("expected child tag btree index");
         };
-        assert!(keys
-            .row_ids_for_value(&Value::Text("drop".to_string()))
-            .unwrap()
-            .is_empty());
+        assert!(
+            keys.row_ids_for_value(&Value::Text("drop".to_string()))
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
             keys.row_ids_for_value(&Value::Text("keep".to_string()))
                 .unwrap(),
@@ -12256,8 +12263,8 @@ mod tests {
     }
 
     #[test]
-    fn apply_parent_delete_cascade_deletes_paged_child_with_composite_fk_index_without_resident_scan(
-    ) {
+    fn apply_parent_delete_cascade_deletes_paged_child_with_composite_fk_index_without_resident_scan()
+     {
         let mut runtime = EngineRuntime::empty(1);
 
         let parent = crate::catalog::TableSchema {
@@ -12534,10 +12541,12 @@ mod tests {
             .get(child_index_name)
             .expect("child index schema");
         assert_eq!(child_index_schema.columns.len(), 2);
-        assert!(child_index_schema.columns[0]
-            .column_name
-            .as_deref()
-            .is_some_and(|name| identifiers_equal(name, "movie_id")));
+        assert!(
+            child_index_schema.columns[0]
+                .column_name
+                .as_deref()
+                .is_some_and(|name| identifiers_equal(name, "movie_id"))
+        );
 
         runtime
             .execute_prepared_simple_delete(&prepared, &[Value::Int64(1)], 4096)
@@ -12643,9 +12652,11 @@ mod tests {
             .into(),
         );
 
-        assert!(runtime
-            .apply_parent_delete_actions("parent", &parent, &[Value::Int64(7)], &[], 4096)
-            .is_err());
+        assert!(
+            runtime
+                .apply_parent_delete_actions("parent", &parent, &[Value::Int64(7)], &[], 4096)
+                .is_err()
+        );
     }
 
     #[test]
@@ -13084,16 +13095,18 @@ mod tests {
             .into(),
         );
 
-        assert!(runtime
-            .apply_parent_update_actions(
-                "parent",
-                &parent,
-                &[Value::Int64(7)],
-                &[Value::Int64(8)],
-                &[],
-                4096,
-            )
-            .is_err());
+        assert!(
+            runtime
+                .apply_parent_update_actions(
+                    "parent",
+                    &parent,
+                    &[Value::Int64(7)],
+                    &[Value::Int64(8)],
+                    &[],
+                    4096,
+                )
+                .is_err()
+        );
     }
 }
 

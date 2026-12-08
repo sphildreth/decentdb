@@ -142,7 +142,7 @@ fn decode_delta_patch_header(payload: &[u8], cursor: usize) -> Result<(usize, us
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_page_delta, encode_page_delta, DELTA_FRAME_PAYLOAD_SIZE};
+    use super::{DELTA_FRAME_PAYLOAD_SIZE, apply_page_delta, encode_page_delta};
 
     #[test]
     fn encode_and_apply_page_delta_round_trip() {

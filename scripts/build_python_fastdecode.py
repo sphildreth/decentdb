@@ -11,10 +11,20 @@ from setuptools.command.build_ext import build_ext
 def main() -> None:
     root = Path(__file__).resolve().parents[1]
     package = root / "bindings" / "python" / "decentdb"
+    windows = sys.platform == "win32"
     extension = Extension(
         "_fastdecode",
         sources=[str(package / "_fastdecode.c")],
         include_dirs=[str(root / "include")],
+        libraries=(
+            [
+                "decentdb", "ws2_32", "synchronization", "ntdll",
+                "advapi32", "userenv", "bcrypt", "ole32", "shell32",
+            ]
+            if windows
+            else []
+        ),
+        library_dirs=[str(root / "target" / "release")] if windows else [],
     )
     distribution = Distribution({"name": "decentdb-fastdecode", "ext_modules": [extension]})
     command = build_ext(distribution)

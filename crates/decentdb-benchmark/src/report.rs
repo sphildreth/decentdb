@@ -2,12 +2,12 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 
 use crate::artifacts::RunSummary;
 use crate::cli::{ReportArgs, ReportAudience, ReportFormat};
 use crate::compare::{
-    read_compare_artifact, CompareArtifact, MetricComparison, MetricComparisonStatus,
+    CompareArtifact, MetricComparison, MetricComparisonStatus, read_compare_artifact,
 };
 use crate::types::ScenarioResult;
 

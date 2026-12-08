@@ -1959,7 +1959,10 @@ fn fk_cascade_update_propagates() {
         &db,
         "CREATE TABLE cu_parent (id INT PRIMARY KEY, name TEXT)",
     );
-    exec(&db, "CREATE TABLE cu_child (id INT PRIMARY KEY, parent_id INT REFERENCES cu_parent(id) ON UPDATE CASCADE)");
+    exec(
+        &db,
+        "CREATE TABLE cu_child (id INT PRIMARY KEY, parent_id INT REFERENCES cu_parent(id) ON UPDATE CASCADE)",
+    );
     exec(&db, "INSERT INTO cu_parent VALUES (1, 'old')");
     exec(&db, "INSERT INTO cu_child VALUES (100, 1)");
     exec(&db, "UPDATE cu_parent SET id = 2 WHERE id = 1");
@@ -1989,7 +1992,10 @@ fn fk_mixed_actions_on_multiple_children() {
         &db,
         "CREATE TABLE mc_cascade (id INT PRIMARY KEY, pid INT REFERENCES mp(id) ON DELETE CASCADE)",
     );
-    exec(&db, "CREATE TABLE mc_setnull (id INT PRIMARY KEY, pid INT REFERENCES mp(id) ON DELETE SET NULL)");
+    exec(
+        &db,
+        "CREATE TABLE mc_setnull (id INT PRIMARY KEY, pid INT REFERENCES mp(id) ON DELETE SET NULL)",
+    );
     exec(&db, "INSERT INTO mp VALUES (1)");
     exec(&db, "INSERT INTO mc_cascade VALUES (10, 1)");
     exec(&db, "INSERT INTO mc_setnull VALUES (20, 1)");

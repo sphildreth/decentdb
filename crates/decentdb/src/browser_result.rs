@@ -3,9 +3,9 @@
 //! The browser worker uses this compact row frame to avoid JSON row/object
 //! serialization across the wasm/worker boundary for query results.
 
+use crate::QueryResult;
 use crate::error::{DbError, Result};
 use crate::record::value::Value;
-use crate::QueryResult;
 
 const MAGIC: &[u8; 4] = b"DDBR";
 const VERSION: u16 = 1;

@@ -57,11 +57,12 @@ fn bun_generated_serial_defaults_and_bulk_returning_work() {
         "CREATE TABLE invalid (id SERIAL)",
         "CREATE TABLE invalid (id SERIAL, other INT, PRIMARY KEY(id, other))",
     ] {
-        assert!(db
-            .execute(sql)
-            .unwrap_err()
-            .to_string()
-            .contains("SERIAL requires"));
+        assert!(
+            db.execute(sql)
+                .unwrap_err()
+                .to_string()
+                .contains("SERIAL requires")
+        );
     }
 }
 
@@ -69,19 +70,40 @@ fn bun_generated_serial_defaults_and_bulk_returning_work() {
 fn defaults_are_column_contextual_and_null_is_explicit() {
     let db = db();
     db.execute("CREATE TABLE defaults (id SERIAL PRIMARY KEY, label TEXT DEFAULT 'from-default', required INT NOT NULL DEFAULT 42)").unwrap();
-    assert_eq!(values(&db, "INSERT INTO defaults VALUES (DEFAULT, DEFAULT, DEFAULT), (DEFAULT, NULL, 1) RETURNING *"), vec![
-        vec![Value::Int64(1), Value::Text("from-default".into()), Value::Int64(42)],
-        vec![Value::Int64(2), Value::Null, Value::Int64(1)],
-    ]);
-    assert_eq!(values(&db, "UPDATE defaults AS d SET label = DEFAULT, required = DEFAULT WHERE d.id = 2 RETURNING d.*"),
-        vec![vec![Value::Int64(2), Value::Text("from-default".into()), Value::Int64(42)]]);
+    assert_eq!(
+        values(
+            &db,
+            "INSERT INTO defaults VALUES (DEFAULT, DEFAULT, DEFAULT), (DEFAULT, NULL, 1) RETURNING *"
+        ),
+        vec![
+            vec![
+                Value::Int64(1),
+                Value::Text("from-default".into()),
+                Value::Int64(42)
+            ],
+            vec![Value::Int64(2), Value::Null, Value::Int64(1)],
+        ]
+    );
+    assert_eq!(
+        values(
+            &db,
+            "UPDATE defaults AS d SET label = DEFAULT, required = DEFAULT WHERE d.id = 2 RETURNING d.*"
+        ),
+        vec![vec![
+            Value::Int64(2),
+            Value::Text("from-default".into()),
+            Value::Int64(42)
+        ]]
+    );
     db.execute("CREATE TABLE bad_defaults(id INT PRIMARY KEY, payload JSONB DEFAULT CAST('invalid' AS JSONB))").unwrap();
-    assert!(db
-        .execute("INSERT INTO bad_defaults(id) VALUES(1)")
-        .is_err());
-    assert!(db
-        .execute("INSERT INTO bad_defaults VALUES(1, DEFAULT)")
-        .is_err());
+    assert!(
+        db.execute("INSERT INTO bad_defaults(id) VALUES(1)")
+            .is_err()
+    );
+    assert!(
+        db.execute("INSERT INTO bad_defaults VALUES(1, DEFAULT)")
+            .is_err()
+    );
     assert_eq!(
         values(&db, "SELECT COUNT(*) FROM bad_defaults"),
         vec![vec![Value::Int64(0)]]
@@ -99,18 +121,47 @@ fn dml_aliases_bind_correlations_and_respect_inner_shadowing() {
         .unwrap();
     db.execute("INSERT INTO other_balances VALUES(1, 100), (2, 200)")
         .unwrap();
-    assert_eq!(values(&db, "UPDATE balances AS target SET n = target.n + 1 WHERE target.id = 1 RETURNING target.id, target.n, 'target.n'"),
-        vec![vec![Value::Int64(1), Value::Int64(11), Value::Text("target.n".into())]]);
-    assert_eq!(values(&db, "UPDATE balances AS target SET n = (SELECT MAX(b.n) FROM other_balances AS b WHERE b.id = target.id) WHERE target.id = 1 RETURNING target.n"),
-        vec![vec![Value::Int64(100)]]);
-    assert_eq!(values(&db, "UPDATE balances AS target SET n = (SELECT target.n FROM other_balances AS target WHERE target.id = 2) WHERE target.id = 1 RETURNING target.n"),
-        vec![vec![Value::Int64(200)]]);
-    assert_eq!(values(&db, "INSERT INTO balances AS target VALUES(1, 999) ON CONFLICT(id) DO UPDATE SET n = target.n + 1 RETURNING target.*"),
-        vec![vec![Value::Int64(1), Value::Int64(201)]]);
+    assert_eq!(
+        values(
+            &db,
+            "UPDATE balances AS target SET n = target.n + 1 WHERE target.id = 1 RETURNING target.id, target.n, 'target.n'"
+        ),
+        vec![vec![
+            Value::Int64(1),
+            Value::Int64(11),
+            Value::Text("target.n".into())
+        ]]
+    );
+    assert_eq!(
+        values(
+            &db,
+            "UPDATE balances AS target SET n = (SELECT MAX(b.n) FROM other_balances AS b WHERE b.id = target.id) WHERE target.id = 1 RETURNING target.n"
+        ),
+        vec![vec![Value::Int64(100)]]
+    );
+    assert_eq!(
+        values(
+            &db,
+            "UPDATE balances AS target SET n = (SELECT target.n FROM other_balances AS target WHERE target.id = 2) WHERE target.id = 1 RETURNING target.n"
+        ),
+        vec![vec![Value::Int64(200)]]
+    );
+    assert_eq!(
+        values(
+            &db,
+            "INSERT INTO balances AS target VALUES(1, 999) ON CONFLICT(id) DO UPDATE SET n = target.n + 1 RETURNING target.*"
+        ),
+        vec![vec![Value::Int64(1), Value::Int64(201)]]
+    );
     // A local alias matching the physical target name must not capture a
     // correlated reference to the independently named DML target.
-    assert_eq!(values(&db, "UPDATE balances AS target SET n = (SELECT balances.n FROM other_balances AS balances WHERE balances.id = target.id) WHERE target.id = 1 RETURNING target.n"),
-        vec![vec![Value::Int64(100)]]);
+    assert_eq!(
+        values(
+            &db,
+            "UPDATE balances AS target SET n = (SELECT balances.n FROM other_balances AS balances WHERE balances.id = target.id) WHERE target.id = 1 RETURNING target.n"
+        ),
+        vec![vec![Value::Int64(100)]]
+    );
     assert_eq!(
         values(
             &db,
@@ -127,12 +178,14 @@ fn json_declarations_validate_insert_update_and_casts() {
         .unwrap();
     db.execute("INSERT INTO documents VALUES(1, '{\"n\":1}')")
         .unwrap();
-    assert!(db
-        .execute("INSERT INTO documents VALUES(2, 'invalid')")
-        .is_err());
-    assert!(db
-        .execute("UPDATE documents AS d SET body = 'invalid' WHERE d.id = 1")
-        .is_err());
+    assert!(
+        db.execute("INSERT INTO documents VALUES(2, 'invalid')")
+            .is_err()
+    );
+    assert!(
+        db.execute("UPDATE documents AS d SET body = 'invalid' WHERE d.id = 1")
+            .is_err()
+    );
     assert!(db.execute("SELECT CAST('invalid' AS JSONB)").is_err());
     assert_eq!(
         values(
@@ -176,7 +229,13 @@ fn decimal_orm_literals_are_exact_in_arithmetic_and_indexed_filters() {
             values(&db, "SELECT id FROM prices WHERE amount < '0.1'"),
             vec![vec![Value::Int64(1)]]
         );
-        assert_eq!(values(&db, "SELECT CAST('0.01' AS NUMERIC) < CAST('0.1' AS NUMERIC), CAST('0.1' AS NUMERIC) > '0.01'"), vec![vec![Value::Bool(true), Value::Bool(true)]]);
+        assert_eq!(
+            values(
+                &db,
+                "SELECT CAST('0.01' AS NUMERIC) < CAST('0.1' AS NUMERIC), CAST('0.1' AS NUMERIC) > '0.01'"
+            ),
+            vec![vec![Value::Bool(true), Value::Bool(true)]]
+        );
     }
     assert_eq!(
         values(
@@ -225,8 +284,19 @@ fn decimal_reports_preserve_exact_sum_average_and_distinct_scales() {
     ] {
         assert_eq!(values(&db, sql), expected, "{sql}");
     }
-    assert_eq!(values(&db, "SELECT SUM(amount), AVG(amount), TOTAL(amount), PG_TYPEOF(SUM(amount)), PG_TYPEOF(AVG(amount)) FROM reports WHERE group_id = 2"),
-        vec![vec![Value::Null, Value::Null, Value::Float64(0.0), Value::Text("numeric".into()), Value::Text("numeric".into())]]);
+    assert_eq!(
+        values(
+            &db,
+            "SELECT SUM(amount), AVG(amount), TOTAL(amount), PG_TYPEOF(SUM(amount)), PG_TYPEOF(AVG(amount)) FROM reports WHERE group_id = 2"
+        ),
+        vec![vec![
+            Value::Null,
+            Value::Null,
+            Value::Float64(0.0),
+            Value::Text("numeric".into()),
+            Value::Text("numeric".into())
+        ]]
+    );
     assert_eq!(
         values(
             &db,
@@ -263,11 +333,12 @@ fn decimal_reports_preserve_exact_sum_average_and_distinct_scales() {
             scale: 0
         }]]
     );
-    assert!(db
-        .execute("SELECT SUM(amount) FROM reports")
-        .unwrap_err()
-        .to_string()
-        .contains("overflow"));
+    assert!(
+        db.execute("SELECT SUM(amount) FROM reports")
+            .unwrap_err()
+            .to_string()
+            .contains("overflow")
+    );
     db.execute("DELETE FROM reports").unwrap();
     db.execute("INSERT INTO reports VALUES (1, 1, '-0.000001'), (2, 1, '0')")
         .unwrap();

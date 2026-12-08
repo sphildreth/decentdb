@@ -82,7 +82,7 @@ use chrono::{
     DateTime, Datelike, Duration as ChronoDuration, Months, NaiveDate, NaiveDateTime, TimeZone,
     Timelike, Utc,
 };
-use smallvec::{smallvec, SmallVec};
+use smallvec::{SmallVec, smallvec};
 
 use crate::btree::cursor::BtreeCursor;
 use crate::btree::read::{
@@ -92,32 +92,32 @@ use crate::btree::read::{
 use crate::btree::table::free_table_btree;
 use crate::btree::write::Btree;
 use crate::catalog::{
-    identifiers_equal, CatalogState, ColumnSchema, ColumnType, EnumLabel, EnumTypeInfo,
-    ForeignKeyAction, IndexKind, IndexSchema, IndexStats, SchemaInfo, TableSchema, TableStats,
-    TriggerEvent, TriggerKind, ViewSchema,
+    CatalogState, ColumnSchema, ColumnType, EnumLabel, EnumTypeInfo, ForeignKeyAction, IndexKind,
+    IndexSchema, IndexStats, SchemaInfo, TableSchema, TableStats, TriggerEvent, TriggerKind,
+    ViewSchema, identifiers_equal,
 };
 use crate::error::{DbError, Result};
-use crate::json::{parse_json, parse_json_path, JsonValue};
+use crate::json::{JsonValue, parse_json, parse_json_path};
 use crate::planner;
-use crate::record::compression::{CompressionMode, AUTO_MIN_PAYLOAD_BYTES};
-use crate::record::key::{encode_runtime_index_key, RuntimeEncodedKey};
+use crate::record::compression::{AUTO_MIN_PAYLOAD_BYTES, CompressionMode};
+use crate::record::key::{RuntimeEncodedKey, encode_runtime_index_key};
 use crate::record::overflow::{
+    OVERFLOW_HEADER_SIZE, OverflowBytePatch, OverflowChainCache, OverflowPointer, OverflowTailInfo,
     append_uncompressed_with_first_page_patch, build_overflow_chain_cache, free_overflow,
     read_overflow, read_overflow_into, read_uncompressed_overflow_tail, rewrite_overflow,
     rewrite_overflow_cached, rewrite_overflow_cached_with_dirty_byte_ranges,
-    rewrite_overflow_cached_with_sparse_byte_patches, write_overflow, OverflowBytePatch,
-    OverflowChainCache, OverflowPointer, OverflowTailInfo, OVERFLOW_HEADER_SIZE,
+    rewrite_overflow_cached_with_sparse_byte_patches, write_overflow,
 };
 use crate::record::row::Row;
 use crate::record::value::{
-    compare_cidr, compare_decimal, compare_interval, compare_ip_addr, compare_mac_addr,
+    Value, compare_cidr, compare_decimal, compare_interval, compare_ip_addr, compare_mac_addr,
     format_cidr, format_date_days, format_interval, format_ip_addr, format_mac_addr,
     format_time_micros, format_timestamp_tz_micros, parse_cidr, parse_date_days,
     parse_decimal_text, parse_interval, parse_ip_addr, parse_mac_addr, parse_time_micros,
-    parse_timestamp_tz_micros, Value,
+    parse_timestamp_tz_micros,
 };
 use crate::search::fulltext::{
-    AnalyzerConfig, FullTextIndex, FullTextIndexBuilder, FTS_SEMANTIC_ERROR_PREFIX,
+    AnalyzerConfig, FTS_SEMANTIC_ERROR_PREFIX, FullTextIndex, FullTextIndexBuilder,
 };
 use crate::search::{TrigramIndex, TrigramIndexBuilder, TrigramQueryResult};
 use crate::spatial::index::{SpatialEnvelope, SpatialIndexBackend, SpatialRuntimeIndex};
@@ -130,9 +130,9 @@ use crate::sql::ast::{
     Select, SelectItem, Statement, SubqueryQuantifier, TruncateIdentityMode, UnaryOp,
 };
 use crate::sql::parser::parse_sql_statement;
+use crate::storage::PagerHandle;
 use crate::storage::checksum::{crc32c_parts, crc32c_patch_bytes};
 use crate::storage::page::{self, PageId, PageStore};
-use crate::storage::PagerHandle;
 use crate::wal::WalHandle;
 
 use self::cte::*;
@@ -663,12 +663,11 @@ impl TablePageDirectory {
         chunk_index: usize,
         is_overlay: bool,
     ) -> Result<PreparedTablePageDirectoryAppend> {
-        if let Self::Dense(directory) = self {
-            if let Some(add_chunk) =
+        if let Self::Dense(directory) = self
+            && let Some(add_chunk) =
                 directory.try_prepare_append(row_id, chunk_index, is_overlay)?
-            {
-                return Ok(PreparedTablePageDirectoryAppend::Dense { add_chunk });
-            }
+        {
+            return Ok(PreparedTablePageDirectoryAppend::Dense { add_chunk });
         }
         let entries = self.sparse_mut()?;
         if entries.len() == entries.capacity() {
@@ -917,24 +916,24 @@ fn table_page_entries_for_chunk(
     } else {
         None
     };
-    if let Some(overlay_payload) = &chunk.overlay_payload {
-        if !overlay_payload.is_empty() {
-            let mut cursor = Cursor::new(overlay_payload.as_slice());
-            let magic = cursor.read_slice(TABLE_PAYLOAD_MAGIC.len())?;
-            if magic != TABLE_PAYLOAD_MAGIC {
-                return Err(DbError::corruption("table payload magic is invalid"));
+    if let Some(overlay_payload) = &chunk.overlay_payload
+        && !overlay_payload.is_empty()
+    {
+        let mut cursor = Cursor::new(overlay_payload.as_slice());
+        let magic = cursor.read_slice(TABLE_PAYLOAD_MAGIC.len())?;
+        if magic != TABLE_PAYLOAD_MAGIC {
+            return Err(DbError::corruption("table payload magic is invalid"));
+        }
+        let row_count = cursor.read_u32()? as usize;
+        for _ in 0..row_count {
+            let row_id = cursor.read_i64()?;
+            let (is_tombstone, row_bytes_len) = split_table_payload_row_len(cursor.read_u32()?);
+            cursor.read_slice(row_bytes_len)?;
+            if is_tombstone {
+                continue;
             }
-            let row_count = cursor.read_u32()? as usize;
-            for _ in 0..row_count {
-                let row_id = cursor.read_i64()?;
-                let (is_tombstone, row_bytes_len) = split_table_payload_row_len(cursor.read_u32()?);
-                cursor.read_slice(row_bytes_len)?;
-                if is_tombstone {
-                    continue;
-                }
-                if let Some(overlay_ids) = overlay_ids.as_mut() {
-                    overlay_ids.insert(row_id);
-                }
+            if let Some(overlay_ids) = overlay_ids.as_mut() {
+                overlay_ids.insert(row_id);
             }
         }
     }
@@ -960,10 +959,10 @@ fn table_page_entries_for_chunk(
             if has_tombstones && chunk.tombstoned_row_ids.contains(&row_id) {
                 continue;
             }
-            if let Some(ids) = overlay_ids {
-                if ids.contains(&row_id) {
-                    continue;
-                }
+            if let Some(ids) = overlay_ids
+                && ids.contains(&row_id)
+            {
+                continue;
             }
             entries.push(TablePageEntry {
                 row_id,
@@ -980,35 +979,35 @@ fn table_page_entries_for_chunk(
         }
     }
 
-    if let Some(overlay_payload) = &chunk.overlay_payload {
-        if !overlay_payload.is_empty() {
-            let mut cursor = Cursor::new(overlay_payload.as_slice());
-            let magic = cursor.read_slice(TABLE_PAYLOAD_MAGIC.len())?;
-            if magic != TABLE_PAYLOAD_MAGIC {
-                return Err(DbError::corruption("table payload magic is invalid"));
+    if let Some(overlay_payload) = &chunk.overlay_payload
+        && !overlay_payload.is_empty()
+    {
+        let mut cursor = Cursor::new(overlay_payload.as_slice());
+        let magic = cursor.read_slice(TABLE_PAYLOAD_MAGIC.len())?;
+        if magic != TABLE_PAYLOAD_MAGIC {
+            return Err(DbError::corruption("table payload magic is invalid"));
+        }
+        let row_count = cursor.read_u32()? as usize;
+        for _ in 0..row_count {
+            let row_id = cursor.read_i64()?;
+            let (is_tombstone, row_bytes_len) = split_table_payload_row_len(cursor.read_u32()?);
+            let row_bytes_offset = cursor.offset;
+            let _row_bytes = cursor.read_slice(row_bytes_len)?;
+            if is_tombstone {
+                continue;
             }
-            let row_count = cursor.read_u32()? as usize;
-            for _ in 0..row_count {
-                let row_id = cursor.read_i64()?;
-                let (is_tombstone, row_bytes_len) = split_table_payload_row_len(cursor.read_u32()?);
-                let row_bytes_offset = cursor.offset;
-                let _row_bytes = cursor.read_slice(row_bytes_len)?;
-                if is_tombstone {
-                    continue;
-                }
-                entries.push(TablePageEntry {
-                    row_id,
-                    chunk_index: u32::try_from(chunk_index)
-                        .map_err(|_| DbError::constraint("table chunk index exceeds u32"))?,
-                    is_overlay: true,
-                    locator: RowLocatorV1 {
-                        byte_offset: u32::try_from(row_bytes_offset)
-                            .map_err(|_| DbError::constraint("row locator offset exceeds u32"))?,
-                        byte_len: u32::try_from(row_bytes_len)
-                            .map_err(|_| DbError::constraint("row locator length exceeds u32"))?,
-                    },
-                });
-            }
+            entries.push(TablePageEntry {
+                row_id,
+                chunk_index: u32::try_from(chunk_index)
+                    .map_err(|_| DbError::constraint("table chunk index exceeds u32"))?,
+                is_overlay: true,
+                locator: RowLocatorV1 {
+                    byte_offset: u32::try_from(row_bytes_offset)
+                        .map_err(|_| DbError::constraint("row locator offset exceeds u32"))?,
+                    byte_len: u32::try_from(row_bytes_len)
+                        .map_err(|_| DbError::constraint("row locator length exceeds u32"))?,
+                },
+            });
         }
     }
 
@@ -1633,6 +1632,9 @@ pub(crate) struct EngineRuntime {
     root_state: Option<RootHeader>,
     pub(crate) index_state_epoch: u64,
     pub(crate) paged_row_storage: bool,
+    /// Test-only switch that forces query execution through the generic
+    /// evaluator instead of specialized fast paths.
+    pub(crate) fast_paths_disabled: bool,
     manifest_template: Option<ManifestTemplate>,
     overflow_chain_caches: BTreeMap<String, OverflowChainCache>,
     manifest_chain_cache: Option<OverflowChainCache>,
@@ -1824,6 +1826,7 @@ impl Clone for EngineRuntime {
             root_state: self.root_state,
             index_state_epoch: self.index_state_epoch,
             paged_row_storage: self.paged_row_storage,
+            fast_paths_disabled: self.fast_paths_disabled,
             // These caches are keyed by persisted overflow pointers and remain
             // valid across clone-and-replace write transactions until the
             // corresponding table is rewritten.
@@ -1960,6 +1963,7 @@ impl EngineRuntime {
             root_state: None,
             index_state_epoch: 0,
             paged_row_storage: config.paged_row_storage,
+            fast_paths_disabled: config.fast_paths_disabled(),
             manifest_template: None,
             overflow_chain_caches: BTreeMap::new(),
             manifest_chain_cache: None,
@@ -2370,40 +2374,36 @@ impl EngineRuntime {
                         && delta.deleted_rows.is_empty()
                         && manifest.tombstoned_row_ids.is_empty()
                         && !db.config().persistent_pk_index
-                    {
-                        if let Some((new_state, persisted_chunks)) =
+                        && let Some((new_state, persisted_chunks)) =
                             try_append_only_paged_table_from_manifest(
                                 &mut store,
                                 previous_state,
                                 manifest,
                             )?
-                        {
-                            self.persisted_tables_mut()
-                                .insert(canonical_table_name.clone(), new_state);
-                            let pk_index_root = self
-                                .refresh_paged_lookup_cache_and_pk_index_from_chunks(
-                                    db,
-                                    &canonical_table_name,
-                                    new_state,
-                                    &persisted_chunks,
-                                )?;
-                            replace_table_pk_index_root(
-                                self,
+                    {
+                        self.persisted_tables_mut()
+                            .insert(canonical_table_name.clone(), new_state);
+                        let pk_index_root = self
+                            .refresh_paged_lookup_cache_and_pk_index_from_chunks(
                                 db,
                                 &canonical_table_name,
-                                pk_index_root,
-                            )?;
-                            let persisted_manifest = table_page_manifest_with_persisted_chunks(
-                                manifest,
+                                new_state,
                                 &persisted_chunks,
-                            );
-                            self.replace_table_row_source(
-                                &canonical_table_name,
-                                TableRowSource::Paged(Arc::new(persisted_manifest)),
                             )?;
-                            self.cache_payload_remove(&canonical_table_name);
-                            continue;
-                        }
+                        replace_table_pk_index_root(
+                            self,
+                            db,
+                            &canonical_table_name,
+                            pk_index_root,
+                        )?;
+                        let persisted_manifest =
+                            table_page_manifest_with_persisted_chunks(manifest, &persisted_chunks);
+                        self.replace_table_row_source(
+                            &canonical_table_name,
+                            TableRowSource::Paged(Arc::new(persisted_manifest)),
+                        )?;
+                        self.cache_payload_remove(&canonical_table_name);
+                        continue;
                     }
                     let (new_state, persisted_chunks) =
                         rewrite_paged_table_from_manifest(&mut store, previous_state, manifest)?;
@@ -2756,121 +2756,113 @@ impl EngineRuntime {
                         && !db.config().persistent_pk_index
                         && previous_pointer.head_page_id != 0
                         && !previous_pointer.is_compressed()
-                    {
-                        if let (Some(cached), Some(locators)) = (
+                        && let (Some(cached), Some(locators)) = (
                             self.cached_payload_take(&canonical_table_name),
                             resident_tombstone_locators.as_deref(),
-                        ) {
-                            let mut payload = Arc::try_unwrap(cached)
-                                .unwrap_or_else(|arc| arc.as_slice().to_vec());
-                            if let Some((dirty_ranges, checksum)) =
-                                tombstone_deleted_rows_cached_payload_by_locator(
-                                    &mut payload,
-                                    &delta.deleted_rows,
-                                    locators,
-                                    previous_state.checksum,
-                                )?
-                            {
-                                let chain_cache =
-                                    match self.overflow_chain_caches.get(&canonical_table_name) {
-                                        Some(cache) => cache.clone(),
-                                        None => build_overflow_chain_cache(
-                                            &store,
-                                            previous_pointer.head_page_id,
-                                        )?,
-                                    };
-                                let (pointer, new_chain_cache, tail) =
-                                    rewrite_overflow_cached_with_dirty_byte_ranges(
-                                        &mut store,
-                                        previous_pointer,
-                                        &payload,
-                                        &chain_cache.page_ids,
-                                        0,
-                                        Some(dirty_ranges.as_slice()),
-                                    )?;
-                                self.overflow_chain_caches
-                                    .insert(canonical_table_name.clone(), new_chain_cache);
-                                self.persisted_tables_mut().insert(
-                                    canonical_table_name.clone(),
-                                    PersistedTableState {
-                                        pointer,
-                                        checksum,
-                                        row_count: data.row_count(),
-                                        tail,
-                                        pk_index_root: previous_state.pk_index_root,
-                                    },
-                                );
-                                replace_table_pk_index_root(self, db, &canonical_table_name, None)?;
-                                self.cache_payload_insert(
-                                    canonical_table_name.clone(),
-                                    Arc::new(payload),
-                                );
-                                continue;
-                            }
+                        )
+                    {
+                        let mut payload =
+                            Arc::try_unwrap(cached).unwrap_or_else(|arc| arc.as_slice().to_vec());
+                        if let Some((dirty_ranges, checksum)) =
+                            tombstone_deleted_rows_cached_payload_by_locator(
+                                &mut payload,
+                                &delta.deleted_rows,
+                                locators,
+                                previous_state.checksum,
+                            )?
+                        {
+                            let chain_cache =
+                                match self.overflow_chain_caches.get(&canonical_table_name) {
+                                    Some(cache) => cache.clone(),
+                                    None => build_overflow_chain_cache(
+                                        &store,
+                                        previous_pointer.head_page_id,
+                                    )?,
+                                };
+                            let (pointer, new_chain_cache, tail) =
+                                rewrite_overflow_cached_with_dirty_byte_ranges(
+                                    &mut store,
+                                    previous_pointer,
+                                    &payload,
+                                    &chain_cache.page_ids,
+                                    0,
+                                    Some(dirty_ranges.as_slice()),
+                                )?;
+                            self.overflow_chain_caches
+                                .insert(canonical_table_name.clone(), new_chain_cache);
+                            self.persisted_tables_mut().insert(
+                                canonical_table_name.clone(),
+                                PersistedTableState {
+                                    pointer,
+                                    checksum,
+                                    row_count: data.row_count(),
+                                    tail,
+                                    pk_index_root: previous_state.pk_index_root,
+                                },
+                            );
+                            replace_table_pk_index_root(self, db, &canonical_table_name, None)?;
                             self.cache_payload_insert(
                                 canonical_table_name.clone(),
                                 Arc::new(payload),
                             );
+                            continue;
                         }
+                        self.cache_payload_insert(canonical_table_name.clone(), Arc::new(payload));
                     }
 
                     if !db.config().paged_row_storage
                         && !db.config().persistent_pk_index
                         && previous_pointer.head_page_id != 0
                         && !previous_pointer.is_compressed()
+                        && let Some(cached) = self.cached_payload_take(&canonical_table_name)
                     {
-                        if let Some(cached) = self.cached_payload_take(&canonical_table_name) {
-                            let mut payload = Arc::try_unwrap(cached)
-                                .unwrap_or_else(|arc| arc.as_slice().to_vec());
-                            if let Some(dirty_ranges) = truncate_tail_deleted_rows_payload(
-                                &mut payload,
-                                &delta.deleted_rows,
-                                data.row_count(),
-                            )? {
-                                let checksum = crc32c_parts(&[payload.as_slice()]);
-                                let chain_cache =
-                                    match self.overflow_chain_caches.get(&canonical_table_name) {
-                                        Some(cache) => cache.clone(),
-                                        None => build_overflow_chain_cache(
-                                            &store,
-                                            previous_pointer.head_page_id,
-                                        )?,
-                                    };
-                                let (pointer, new_chain_cache, tail) =
-                                    rewrite_overflow_cached_with_dirty_byte_ranges(
-                                        &mut store,
-                                        previous_pointer,
-                                        &payload,
-                                        &chain_cache.page_ids,
-                                        0,
-                                        Some(dirty_ranges.as_slice()),
-                                    )?;
-                                self.overflow_chain_caches
-                                    .insert(canonical_table_name.clone(), new_chain_cache);
-                                self.persisted_tables_mut().insert(
-                                    canonical_table_name.clone(),
-                                    PersistedTableState {
-                                        pointer,
-                                        checksum,
-                                        row_count: data.row_count(),
-                                        tail,
-                                        pk_index_root: previous_state.pk_index_root,
-                                    },
-                                );
-                                replace_table_pk_index_root(self, db, &canonical_table_name, None)?;
-                                self.resident_tombstone_locators_mut()
-                                    .remove(&canonical_table_name);
-                                self.cache_payload_insert(
-                                    canonical_table_name.clone(),
-                                    Arc::new(payload),
-                                );
-                                continue;
-                            }
+                        let mut payload =
+                            Arc::try_unwrap(cached).unwrap_or_else(|arc| arc.as_slice().to_vec());
+                        if let Some(dirty_ranges) = truncate_tail_deleted_rows_payload(
+                            &mut payload,
+                            &delta.deleted_rows,
+                            data.row_count(),
+                        )? {
+                            let checksum = crc32c_parts(&[payload.as_slice()]);
+                            let chain_cache =
+                                match self.overflow_chain_caches.get(&canonical_table_name) {
+                                    Some(cache) => cache.clone(),
+                                    None => build_overflow_chain_cache(
+                                        &store,
+                                        previous_pointer.head_page_id,
+                                    )?,
+                                };
+                            let (pointer, new_chain_cache, tail) =
+                                rewrite_overflow_cached_with_dirty_byte_ranges(
+                                    &mut store,
+                                    previous_pointer,
+                                    &payload,
+                                    &chain_cache.page_ids,
+                                    0,
+                                    Some(dirty_ranges.as_slice()),
+                                )?;
+                            self.overflow_chain_caches
+                                .insert(canonical_table_name.clone(), new_chain_cache);
+                            self.persisted_tables_mut().insert(
+                                canonical_table_name.clone(),
+                                PersistedTableState {
+                                    pointer,
+                                    checksum,
+                                    row_count: data.row_count(),
+                                    tail,
+                                    pk_index_root: previous_state.pk_index_root,
+                                },
+                            );
+                            replace_table_pk_index_root(self, db, &canonical_table_name, None)?;
+                            self.resident_tombstone_locators_mut()
+                                .remove(&canonical_table_name);
                             self.cache_payload_insert(
                                 canonical_table_name.clone(),
                                 Arc::new(payload),
                             );
+                            continue;
                         }
+                        self.cache_payload_insert(canonical_table_name.clone(), Arc::new(payload));
                     }
 
                     if !db.config().paged_row_storage
@@ -3990,7 +3982,7 @@ impl EngineRuntime {
         self.clear_fts_eval_context()?;
         match statement {
             Statement::Query(query) => {
-                if self.security_rules_active()? {
+                if self.fast_paths_disabled || self.security_rules_active()? {
                     return self
                         .evaluate_query(query, params, &BTreeMap::new())
                         .map(dataset_to_result);
@@ -4200,7 +4192,7 @@ impl EngineRuntime {
                                 other => {
                                     return Err(DbError::sql(format!(
                                         "EXPLAIN ANALYZE is not supported for {other:?}"
-                                    )))
+                                    )));
                                 }
                             };
                             lines.push(format!("Actual Rows: {actual_rows}"));
@@ -4543,14 +4535,14 @@ impl EngineRuntime {
             }
             _ => self.evaluate_query_body(&query.body, params, &ctes)?,
         };
-        if let QueryBody::Select(select) = &query.body {
-            if select.distinct {
-                if !query.order_by.is_empty() && !sorted_during_select {
-                    self.sort_dataset(&mut dataset, &query.order_by, params, &ctes)?;
-                    sorted_during_select = true;
-                }
-                dataset = self.apply_select_distinct(select, dataset, params, &ctes)?;
+        if let QueryBody::Select(select) = &query.body
+            && select.distinct
+        {
+            if !query.order_by.is_empty() && !sorted_during_select {
+                self.sort_dataset(&mut dataset, &query.order_by, params, &ctes)?;
+                sorted_during_select = true;
             }
+            dataset = self.apply_select_distinct(select, dataset, params, &ctes)?;
         }
         if !query.order_by.is_empty() && !sorted_during_select {
             self.sort_dataset(&mut dataset, &query.order_by, params, &ctes)?;
@@ -4816,14 +4808,14 @@ impl EngineRuntime {
                 outer_row,
             )?,
         };
-        if let QueryBody::Select(select) = &query.body {
-            if select.distinct {
-                if !query.order_by.is_empty() && !sorted_during_select {
-                    self.sort_dataset(&mut dataset, &query.order_by, params, &ctes)?;
-                    sorted_during_select = true;
-                }
-                dataset = self.apply_select_distinct(select, dataset, params, &ctes)?;
+        if let QueryBody::Select(select) = &query.body
+            && select.distinct
+        {
+            if !query.order_by.is_empty() && !sorted_during_select {
+                self.sort_dataset(&mut dataset, &query.order_by, params, &ctes)?;
+                sorted_during_select = true;
             }
+            dataset = self.apply_select_distinct(select, dataset, params, &ctes)?;
         }
         if !query.order_by.is_empty() && !sorted_during_select {
             self.sort_dataset(&mut dataset, &query.order_by, params, &ctes)?;
@@ -5423,62 +5415,62 @@ impl IndexedJoinAggregateState {
                     *count = count.saturating_add(1);
                 }
                 IndexedJoinAccumulator::CountNonNull { col, count } => {
-                    if let Some(value) = child_values.get(*col) {
-                        if !matches!(value, Value::Null) {
-                            *count = count.saturating_add(1);
-                        }
+                    if let Some(value) = child_values.get(*col)
+                        && !matches!(value, Value::Null)
+                    {
+                        *count = count.saturating_add(1);
                     }
                 }
                 IndexedJoinAccumulator::CountDistinct { col, seen } => {
-                    if let Some(value) = child_values.get(*col) {
-                        if !matches!(value, Value::Null) {
-                            seen.insert(row_identity(std::slice::from_ref(value))?);
-                        }
+                    if let Some(value) = child_values.get(*col)
+                        && !matches!(value, Value::Null)
+                    {
+                        seen.insert(row_identity(std::slice::from_ref(value))?);
                     }
                 }
                 IndexedJoinAccumulator::Sum { col, sum, count } => {
-                    if let Some(value) = child_values.get(*col) {
-                        if let Some(f) = indexed_join_aggregate_as_f64(value) {
-                            *sum += f;
-                            *count = count.saturating_add(1);
-                        }
+                    if let Some(value) = child_values.get(*col)
+                        && let Some(f) = indexed_join_aggregate_as_f64(value)
+                    {
+                        *sum += f;
+                        *count = count.saturating_add(1);
                     }
                 }
                 IndexedJoinAccumulator::Avg { col, sum, count } => {
-                    if let Some(value) = child_values.get(*col) {
-                        if let Some(f) = indexed_join_aggregate_as_f64(value) {
-                            *sum += f;
-                            *count = count.saturating_add(1);
-                        }
+                    if let Some(value) = child_values.get(*col)
+                        && let Some(f) = indexed_join_aggregate_as_f64(value)
+                    {
+                        *sum += f;
+                        *count = count.saturating_add(1);
                     }
                 }
                 IndexedJoinAccumulator::Min { col, value } => {
-                    if let Some(v) = child_values.get(*col) {
-                        if !matches!(v, Value::Null) {
-                            match value {
-                                None => *value = Some(v.clone()),
-                                Some(curr) => {
-                                    if compare_values_no_error(v, curr)
-                                        == Some(std::cmp::Ordering::Less)
-                                    {
-                                        *value = Some(v.clone());
-                                    }
+                    if let Some(v) = child_values.get(*col)
+                        && !matches!(v, Value::Null)
+                    {
+                        match value {
+                            None => *value = Some(v.clone()),
+                            Some(curr) => {
+                                if compare_values_no_error(v, curr)
+                                    == Some(std::cmp::Ordering::Less)
+                                {
+                                    *value = Some(v.clone());
                                 }
                             }
                         }
                     }
                 }
                 IndexedJoinAccumulator::Max { col, value } => {
-                    if let Some(v) = child_values.get(*col) {
-                        if !matches!(v, Value::Null) {
-                            match value {
-                                None => *value = Some(v.clone()),
-                                Some(curr) => {
-                                    if compare_values_no_error(v, curr)
-                                        == Some(std::cmp::Ordering::Greater)
-                                    {
-                                        *value = Some(v.clone());
-                                    }
+                    if let Some(v) = child_values.get(*col)
+                        && !matches!(v, Value::Null)
+                    {
+                        match value {
+                            None => *value = Some(v.clone()),
+                            Some(curr) => {
+                                if compare_values_no_error(v, curr)
+                                    == Some(std::cmp::Ordering::Greater)
+                                {
+                                    *value = Some(v.clone());
                                 }
                             }
                         }
@@ -5701,13 +5693,20 @@ fn compare_window_sorted_rows(
         .iter()
         .zip(left.order_keys.iter().zip(right.order_keys.iter()))
     {
-        let ordering = compare_values(left_value, right_value).unwrap_or(std::cmp::Ordering::Equal);
+        // Window sorting is synchronous and has no runtime for extension
+        // collations; keep the pre-existing binary comparison for values and
+        // layer NULL placement on top.
+        let ordering = compare_order_values(
+            None,
+            left_value,
+            right_value,
+            None,
+            order.descending,
+            order.nulls_first,
+        )
+        .unwrap_or(std::cmp::Ordering::Equal);
         if ordering != std::cmp::Ordering::Equal {
-            return if order.descending {
-                ordering.reverse()
-            } else {
-                ordering
-            };
+            return ordering;
         }
     }
     left.row_index.cmp(&right.row_index)
@@ -8206,10 +8205,10 @@ fn projection_has_runtime_extension_aggregate_items(
     items: &[SelectItem],
 ) -> Result<bool> {
     for item in items {
-        if let SelectItem::Expr { expr, .. } = item {
-            if expr_contains_runtime_extension_aggregate(runtime, expr)? {
-                return Ok(true);
-            }
+        if let SelectItem::Expr { expr, .. } = item
+            && expr_contains_runtime_extension_aggregate(runtime, expr)?
+        {
+            return Ok(true);
         }
     }
     Ok(false)
@@ -8355,7 +8354,7 @@ impl SimpleGroupedVarianceState {
             other => {
                 return Err(DbError::sql(format!(
                     "variance aggregate does not support {other:?}"
-                )))
+                )));
             }
         };
         self.count += 1;
@@ -8428,7 +8427,7 @@ impl SimpleGroupedBoolState {
             other => {
                 return Err(DbError::sql(format!(
                     "boolean aggregate does not support {other:?}"
-                )))
+                )));
             }
         };
         self.saw_non_null = true;
@@ -8657,8 +8656,8 @@ fn render_simple_grouped_numeric_aggregate_groups(
         for group in groups {
             let mut raw_values = group.group_values.clone();
             raw_values.extend(group.aggregate_values(&plan.aggregate_bindings)?);
-            if let Some(having) = plan.having.as_ref() {
-                if !matches!(
+            if let Some(having) = plan.having.as_ref()
+                && !matches!(
                     runtime.eval_expr(
                         having,
                         &raw_dataset,
@@ -8668,9 +8667,9 @@ fn render_simple_grouped_numeric_aggregate_groups(
                         None,
                     )?,
                     Value::Bool(true)
-                ) {
-                    continue;
-                }
+                )
+            {
+                continue;
             }
             let output = projection_exprs
                 .iter()
@@ -8728,8 +8727,8 @@ fn render_simple_grouped_count_groups(
         for group in groups {
             let mut raw_values = group.group_values.clone();
             raw_values.extend(group.aggregate_values());
-            if let Some(having) = plan.having.as_ref() {
-                if !matches!(
+            if let Some(having) = plan.having.as_ref()
+                && !matches!(
                     runtime.eval_expr(
                         having,
                         &raw_dataset,
@@ -8739,9 +8738,9 @@ fn render_simple_grouped_count_groups(
                         None,
                     )?,
                     Value::Bool(true)
-                ) {
-                    continue;
-                }
+                )
+            {
+                continue;
             }
             let output = projection_exprs
                 .iter()
@@ -9054,6 +9053,7 @@ impl BenchmarkReportAggregate {
 pub(crate) struct SimpleOrderByPlan {
     projection_index: usize,
     descending: bool,
+    nulls_first: Option<bool>,
     collation: Option<Collation>,
 }
 
@@ -9269,25 +9269,25 @@ impl<'a> DeferredViewTableRowReader<'a> {
                 schema,
                 paged_locator_cache,
             } => {
-                if !projection_indexes.is_empty() && state.pointer.is_table_paged_manifest() {
-                    if let Some(cache) =
+                if !projection_indexes.is_empty()
+                    && state.pointer.is_table_paged_manifest()
+                    && let Some(cache) =
                         paged_locator_cache.filter(|cache| cache.matches_state(state))
-                    {
-                        return cache
-                            .locators
-                            .get(row_id)
-                            .map(|cached| {
-                                read_deferred_projected_values_by_cached_paged_locator_with_query_cache(
-                                    store,
-                                    cached,
-                                    cache.verified_payload_arc(cached.pointer, cached.checksum),
-                                    chunk_payload_cache,
-                                    projection_indexes,
-                                )
-                            })
-                            .transpose()
-                            .map(|values| values.map(|values| StoredRow { row_id, values }));
-                    }
+                {
+                    return cache
+                        .locators
+                        .get(row_id)
+                        .map(|cached| {
+                            read_deferred_projected_values_by_cached_paged_locator_with_query_cache(
+                                store,
+                                cached,
+                                cache.verified_payload_arc(cached.pointer, cached.checksum),
+                                chunk_payload_cache,
+                                projection_indexes,
+                            )
+                        })
+                        .transpose()
+                        .map(|values| values.map(|values| StoredRow { row_id, values }));
                 }
                 read_deferred_projected_values_by_id(
                     store,
@@ -9467,77 +9467,86 @@ fn collect_deferred_view_query_row_from_linear_tail(
     context: &str,
     row2_can_move: bool,
 ) -> Result<QueryRow> {
-    if row2_can_move && projection_indexes.len() == 4 {
-        if let [DeferredViewProjectionSource::RowId { table_index: 0 }, DeferredViewProjectionSource::Projected {
-            table_index: 0,
-            projected_index: 0,
-        }, DeferredViewProjectionSource::Projected {
-            table_index: 1,
-            projected_index: 0,
-        }, DeferredViewProjectionSource::Projected {
-            table_index: 2,
-            projected_index: 0,
-        }] = projection_indexes
-        {
-            let Some(root_value) = root_row.values.first() else {
-                return Err(DbError::internal(format!(
-                    "{context} projection row is shorter than planned schema",
-                )));
-            };
-            let Some(row1_value) = row1.values.first() else {
-                return Err(DbError::internal(format!(
-                    "{context} projection row is shorter than planned schema",
-                )));
-            };
-            let mut row2_values = row2.values.into_iter();
-            let Some(row2_value) = row2_values.next() else {
-                return Err(DbError::internal(format!(
-                    "{context} projection row is shorter than planned schema",
-                )));
-            };
-            return Ok(QueryRow::from_small_values(smallvec![
-                Value::Int64(root_row.row_id),
-                root_value.clone(),
-                row1_value.clone(),
-                row2_value,
-            ]));
-        }
+    if row2_can_move
+        && projection_indexes.len() == 4
+        && let [
+            DeferredViewProjectionSource::RowId { table_index: 0 },
+            DeferredViewProjectionSource::Projected {
+                table_index: 0,
+                projected_index: 0,
+            },
+            DeferredViewProjectionSource::Projected {
+                table_index: 1,
+                projected_index: 0,
+            },
+            DeferredViewProjectionSource::Projected {
+                table_index: 2,
+                projected_index: 0,
+            },
+        ] = projection_indexes
+    {
+        let Some(root_value) = root_row.values.first() else {
+            return Err(DbError::internal(format!(
+                "{context} projection row is shorter than planned schema",
+            )));
+        };
+        let Some(row1_value) = row1.values.first() else {
+            return Err(DbError::internal(format!(
+                "{context} projection row is shorter than planned schema",
+            )));
+        };
+        let mut row2_values = row2.values.into_iter();
+        let Some(row2_value) = row2_values.next() else {
+            return Err(DbError::internal(format!(
+                "{context} projection row is shorter than planned schema",
+            )));
+        };
+        return Ok(QueryRow::from_small_values(smallvec![
+            Value::Int64(root_row.row_id),
+            root_value.clone(),
+            row1_value.clone(),
+            row2_value,
+        ]));
     }
 
-    if row2_can_move && projection_indexes.len() == 3 {
-        if let [DeferredViewProjectionSource::Projected {
-            table_index: 1,
-            projected_index: 0,
-        }, DeferredViewProjectionSource::Projected {
-            table_index: 2,
-            projected_index: 0,
-        }, DeferredViewProjectionSource::Projected {
-            table_index: 2,
-            projected_index: 1,
-        }] = projection_indexes
-        {
-            let Some(row1_value) = row1.values.first() else {
-                return Err(DbError::internal(format!(
-                    "{context} projection row is shorter than planned schema",
-                )));
-            };
-            let mut row2_values = row2.values.into_iter();
-            let Some(row2_first) = row2_values.next() else {
-                return Err(DbError::internal(format!(
-                    "{context} projection row is shorter than planned schema",
-                )));
-            };
-            let Some(row2_second) = row2_values.next() else {
-                return Err(DbError::internal(format!(
-                    "{context} projection row is shorter than planned schema",
-                )));
-            };
-            return Ok(QueryRow::from_small_values(smallvec![
-                row1_value.clone(),
-                row2_first,
-                row2_second,
-            ]));
-        }
+    if row2_can_move
+        && projection_indexes.len() == 3
+        && let [
+            DeferredViewProjectionSource::Projected {
+                table_index: 1,
+                projected_index: 0,
+            },
+            DeferredViewProjectionSource::Projected {
+                table_index: 2,
+                projected_index: 0,
+            },
+            DeferredViewProjectionSource::Projected {
+                table_index: 2,
+                projected_index: 1,
+            },
+        ] = projection_indexes
+    {
+        let Some(row1_value) = row1.values.first() else {
+            return Err(DbError::internal(format!(
+                "{context} projection row is shorter than planned schema",
+            )));
+        };
+        let mut row2_values = row2.values.into_iter();
+        let Some(row2_first) = row2_values.next() else {
+            return Err(DbError::internal(format!(
+                "{context} projection row is shorter than planned schema",
+            )));
+        };
+        let Some(row2_second) = row2_values.next() else {
+            return Err(DbError::internal(format!(
+                "{context} projection row is shorter than planned schema",
+            )));
+        };
+        return Ok(QueryRow::from_small_values(smallvec![
+            row1_value.clone(),
+            row2_first,
+            row2_second,
+        ]));
     }
 
     collect_deferred_view_projection_values_from_linear_tail(
@@ -9559,73 +9568,82 @@ fn collect_deferred_view_projection_values_from_linear_tail(
     context: &str,
     row2_can_move: bool,
 ) -> Result<Vec<Value>> {
-    if row2_can_move && projection_indexes.len() == 4 {
-        if let [DeferredViewProjectionSource::RowId { table_index: 0 }, DeferredViewProjectionSource::Projected {
-            table_index: 0,
-            projected_index: 0,
-        }, DeferredViewProjectionSource::Projected {
-            table_index: 1,
-            projected_index: 0,
-        }, DeferredViewProjectionSource::Projected {
-            table_index: 2,
-            projected_index: 0,
-        }] = projection_indexes
-        {
-            let Some(root_value) = root_row.values.first() else {
-                return Err(DbError::internal(format!(
-                    "{context} projection row is shorter than planned schema",
-                )));
-            };
-            let Some(row1_value) = row1.values.first() else {
-                return Err(DbError::internal(format!(
-                    "{context} projection row is shorter than planned schema",
-                )));
-            };
-            let mut row2_values = row2.values.into_iter();
-            let Some(row2_value) = row2_values.next() else {
-                return Err(DbError::internal(format!(
-                    "{context} projection row is shorter than planned schema",
-                )));
-            };
-            return Ok(vec![
-                Value::Int64(root_row.row_id),
-                root_value.clone(),
-                row1_value.clone(),
-                row2_value,
-            ]);
-        }
+    if row2_can_move
+        && projection_indexes.len() == 4
+        && let [
+            DeferredViewProjectionSource::RowId { table_index: 0 },
+            DeferredViewProjectionSource::Projected {
+                table_index: 0,
+                projected_index: 0,
+            },
+            DeferredViewProjectionSource::Projected {
+                table_index: 1,
+                projected_index: 0,
+            },
+            DeferredViewProjectionSource::Projected {
+                table_index: 2,
+                projected_index: 0,
+            },
+        ] = projection_indexes
+    {
+        let Some(root_value) = root_row.values.first() else {
+            return Err(DbError::internal(format!(
+                "{context} projection row is shorter than planned schema",
+            )));
+        };
+        let Some(row1_value) = row1.values.first() else {
+            return Err(DbError::internal(format!(
+                "{context} projection row is shorter than planned schema",
+            )));
+        };
+        let mut row2_values = row2.values.into_iter();
+        let Some(row2_value) = row2_values.next() else {
+            return Err(DbError::internal(format!(
+                "{context} projection row is shorter than planned schema",
+            )));
+        };
+        return Ok(vec![
+            Value::Int64(root_row.row_id),
+            root_value.clone(),
+            row1_value.clone(),
+            row2_value,
+        ]);
     }
 
-    if row2_can_move && projection_indexes.len() == 3 {
-        if let [DeferredViewProjectionSource::Projected {
-            table_index: 1,
-            projected_index: 0,
-        }, DeferredViewProjectionSource::Projected {
-            table_index: 2,
-            projected_index: 0,
-        }, DeferredViewProjectionSource::Projected {
-            table_index: 2,
-            projected_index: 1,
-        }] = projection_indexes
-        {
-            let Some(row1_value) = row1.values.first() else {
-                return Err(DbError::internal(format!(
-                    "{context} projection row is shorter than planned schema",
-                )));
-            };
-            let mut row2_values = row2.values.into_iter();
-            let Some(row2_first) = row2_values.next() else {
-                return Err(DbError::internal(format!(
-                    "{context} projection row is shorter than planned schema",
-                )));
-            };
-            let Some(row2_second) = row2_values.next() else {
-                return Err(DbError::internal(format!(
-                    "{context} projection row is shorter than planned schema",
-                )));
-            };
-            return Ok(vec![row1_value.clone(), row2_first, row2_second]);
-        }
+    if row2_can_move
+        && projection_indexes.len() == 3
+        && let [
+            DeferredViewProjectionSource::Projected {
+                table_index: 1,
+                projected_index: 0,
+            },
+            DeferredViewProjectionSource::Projected {
+                table_index: 2,
+                projected_index: 0,
+            },
+            DeferredViewProjectionSource::Projected {
+                table_index: 2,
+                projected_index: 1,
+            },
+        ] = projection_indexes
+    {
+        let Some(row1_value) = row1.values.first() else {
+            return Err(DbError::internal(format!(
+                "{context} projection row is shorter than planned schema",
+            )));
+        };
+        let mut row2_values = row2.values.into_iter();
+        let Some(row2_first) = row2_values.next() else {
+            return Err(DbError::internal(format!(
+                "{context} projection row is shorter than planned schema",
+            )));
+        };
+        let Some(row2_second) = row2_values.next() else {
+            return Err(DbError::internal(format!(
+                "{context} projection row is shorter than planned schema",
+            )));
+        };
+        return Ok(vec![row1_value.clone(), row2_first, row2_second]);
     }
 
     let row2_row_id = row2.row_id;
@@ -10589,20 +10607,18 @@ fn compare_query_row_order_values(
     order_by: &[crate::sql::ast::OrderBy],
 ) -> Result<std::cmp::Ordering> {
     for (index, order) in order_by.iter().enumerate() {
-        let ordering = compare_values_with_runtime_collation(
+        let ordering = compare_order_values(
             runtime,
             &left_order[index],
             &right_order[index],
             order.collation.clone(),
+            order.descending,
+            order.nulls_first,
         )?;
         if ordering == std::cmp::Ordering::Equal {
             continue;
         }
-        return Ok(if order.descending {
-            ordering.reverse()
-        } else {
-            ordering
-        });
+        return Ok(ordering);
     }
     Ok(std::cmp::Ordering::Equal)
 }
@@ -10668,21 +10684,17 @@ pub(crate) fn sort_query_rows_by_projection_order(
     let mut sort_error = None;
     rows.sort_by(|left, right| {
         for order in order_by {
-            let ordering = compare_values_with_runtime_collation(
+            let ordering = compare_order_values(
                 runtime,
                 &left.values()[order.projection_index],
                 &right.values()[order.projection_index],
                 order.collation.clone(),
+                order.descending,
+                order.nulls_first,
             );
             match ordering {
                 Ok(std::cmp::Ordering::Equal) => continue,
-                Ok(ordering) => {
-                    return if order.descending {
-                        ordering.reverse()
-                    } else {
-                        ordering
-                    };
-                }
+                Ok(ordering) => return ordering,
                 Err(error) => {
                     if sort_error.is_none() {
                         sort_error = Some(error);
@@ -10706,20 +10718,18 @@ fn compare_query_rows_by_projection_order(
     order_by: &[SimpleOrderByPlan],
 ) -> Result<std::cmp::Ordering> {
     for order in order_by {
-        let ordering = compare_values_with_runtime_collation(
+        let ordering = compare_order_values(
             runtime,
             &left.values()[order.projection_index],
             &right.values()[order.projection_index],
             order.collation.clone(),
+            order.descending,
+            order.nulls_first,
         )?;
         if ordering == std::cmp::Ordering::Equal {
             continue;
         }
-        return Ok(if order.descending {
-            ordering.reverse()
-        } else {
-            ordering
-        });
+        return Ok(ordering);
     }
     Ok(std::cmp::Ordering::Equal)
 }
@@ -11132,10 +11142,10 @@ fn cache_deferred_runtime_btree_index(
         .lock()
         .map_err(|_| DbError::internal("deferred runtime index cache lock poisoned"))?;
     if !cache.entries.contains_key(&key) {
-        if cache.entries.len() >= DEFERRED_RUNTIME_BTREE_INDEX_CACHE_LIMIT {
-            if let Some(evicted) = cache.insertion_order.pop_front() {
-                cache.entries.remove(&evicted);
-            }
+        if cache.entries.len() >= DEFERRED_RUNTIME_BTREE_INDEX_CACHE_LIMIT
+            && let Some(evicted) = cache.insertion_order.pop_front()
+        {
+            cache.entries.remove(&evicted);
         }
         cache.insertion_order.push_back(key.clone());
     }
@@ -11182,10 +11192,10 @@ fn read_deferred_compressed_table_lookup_entry<S: PageStore>(
     if let Some(existing) = cache.entries.get(&cache_key) {
         return Ok(existing.clone());
     }
-    if cache.entries.len() >= DEFERRED_COMPRESSED_LOOKUP_CACHE_LIMIT {
-        if let Some(evicted) = cache.insertion_order.pop_front() {
-            cache.entries.remove(&evicted);
-        }
+    if cache.entries.len() >= DEFERRED_COMPRESSED_LOOKUP_CACHE_LIMIT
+        && let Some(evicted) = cache.insertion_order.pop_front()
+    {
+        cache.entries.remove(&evicted);
     }
     cache.insertion_order.push_back(cache_key);
     cache.entries.insert(cache_key, entry.clone());
@@ -11646,18 +11656,16 @@ fn read_deferred_projected_values_by_id<S: PageStore>(
                 return Ok(Some(Vec::new()));
             }
         }
-        if use_persistent_pk_index {
-            if let Some(pk_index_root) = table_schema.pk_index_root {
-                if btree_find_exact(
-                    store,
-                    Some(pk_index_root),
-                    encode_row_id_locator_key(row_id),
-                )?
-                .is_some()
-                {
-                    return Ok(Some(Vec::new()));
-                }
-            }
+        if use_persistent_pk_index
+            && let Some(pk_index_root) = table_schema.pk_index_root
+            && btree_find_exact(
+                store,
+                Some(pk_index_root),
+                encode_row_id_locator_key(row_id),
+            )?
+            .is_some()
+        {
+            return Ok(Some(Vec::new()));
         }
         if state.pointer.is_table_paged_manifest()
             && paged_locator_cache
@@ -11679,21 +11687,21 @@ fn read_deferred_projected_values_by_id<S: PageStore>(
         .map(|row| row.map(|_| Vec::new()));
     }
 
-    if state.pointer.is_table_paged_manifest() {
-        if let Some(cache) = paged_locator_cache.filter(|cache| cache.matches_state(state)) {
-            return cache
-                .locators
-                .get(row_id)
-                .map(|cached| {
-                    read_deferred_projected_values_by_cached_paged_locator(
-                        store,
-                        cached,
-                        cache.verified_payload(cached.pointer, cached.checksum),
-                        projection_indexes,
-                    )
-                })
-                .transpose();
-        }
+    if state.pointer.is_table_paged_manifest()
+        && let Some(cache) = paged_locator_cache.filter(|cache| cache.matches_state(state))
+    {
+        return cache
+            .locators
+            .get(row_id)
+            .map(|cached| {
+                read_deferred_projected_values_by_cached_paged_locator(
+                    store,
+                    cached,
+                    cache.verified_payload(cached.pointer, cached.checksum),
+                    projection_indexes,
+                )
+            })
+            .transpose();
     }
 
     read_deferred_stored_row_by_id(
@@ -11933,11 +11941,7 @@ fn compare_membership_values(
                     return Ok(Some(false));
                 }
             }
-            if saw_null {
-                Ok(None)
-            } else {
-                Ok(Some(true))
-            }
+            if saw_null { Ok(None) } else { Ok(Some(true)) }
         }
         (MembershipValue::Scalar(_), MembershipValue::Row(right))
         | (MembershipValue::Row(right), MembershipValue::Scalar(_)) => Err(DbError::sql(format!(
@@ -12063,19 +12067,18 @@ fn accumulate_genre_popularity_movie(
         return Ok(());
     }
 
-    if movie_id_is_rowid_alias {
-        if let Some(row_id) = value_as_int64(movie_id_value) {
-            if let Some(movie_row) = movie_source.row_by_id(row_id)? {
-                accumulate_genre_popularity_rating(
-                    movie_row.values(),
-                    movie_rating_index,
-                    movie_count,
-                    rating_sum,
-                    rating_count,
-                );
-                return Ok(());
-            }
-        }
+    if movie_id_is_rowid_alias
+        && let Some(row_id) = value_as_int64(movie_id_value)
+        && let Some(movie_row) = movie_source.row_by_id(row_id)?
+    {
+        accumulate_genre_popularity_rating(
+            movie_row.values(),
+            movie_rating_index,
+            movie_count,
+            rating_sum,
+            rating_count,
+        );
+        return Ok(());
     }
 
     let Some(keys) = movie_index_keys else {
@@ -12145,11 +12148,11 @@ fn accumulate_genre_popularity_rating(
     rating_count: &mut i64,
 ) {
     *movie_count = movie_count.saturating_add(1);
-    if let Some(value) = movie_values.get(movie_rating_index) {
-        if let Some(rating) = indexed_join_aggregate_as_f64(value) {
-            *rating_sum += rating;
-            *rating_count = rating_count.saturating_add(1);
-        }
+    if let Some(value) = movie_values.get(movie_rating_index)
+        && let Some(rating) = indexed_join_aggregate_as_f64(value)
+    {
+        *rating_sum += rating;
+        *rating_count = rating_count.saturating_add(1);
     }
 }
 
@@ -12171,19 +12174,18 @@ fn push_movie_tag_search_movie_rows(
         return Ok(());
     }
 
-    if movie_id_is_rowid_alias {
-        if let Some(row_id) = value_as_int64(movie_id_value) {
-            if let Some(movie_row) = movie_source.row_by_id(row_id)? {
-                push_movie_tag_search_projected_row(
-                    runtime,
-                    movie_row.values(),
-                    projection_indexes,
-                    bounded_order,
-                    rows,
-                )?;
-                return Ok(());
-            }
-        }
+    if movie_id_is_rowid_alias
+        && let Some(row_id) = value_as_int64(movie_id_value)
+        && let Some(movie_row) = movie_source.row_by_id(row_id)?
+    {
+        push_movie_tag_search_projected_row(
+            runtime,
+            movie_row.values(),
+            projection_indexes,
+            bounded_order,
+            rows,
+        )?;
+        return Ok(());
     }
 
     let Some(keys) = movie_index_keys else {
@@ -12275,22 +12277,21 @@ fn insert_movie_watchlist_group_rows(
     review_score_index: usize,
     groups: &mut BTreeMap<Vec<u8>, QueryRow>,
 ) -> Result<()> {
-    if movie_id_is_rowid_alias {
-        if let Some(row_id) = value_as_int64(movie_id_value) {
-            if let Some(movie_row) = movie_source.row_by_id(row_id)? {
-                insert_movie_watchlist_group_row(
-                    movie_row.values(),
-                    priority,
-                    review_source,
-                    review_movie_keys,
-                    movie_id_index,
-                    movie_title_index,
-                    review_score_index,
-                    groups,
-                )?;
-                return Ok(());
-            }
-        }
+    if movie_id_is_rowid_alias
+        && let Some(row_id) = value_as_int64(movie_id_value)
+        && let Some(movie_row) = movie_source.row_by_id(row_id)?
+    {
+        insert_movie_watchlist_group_row(
+            movie_row.values(),
+            priority,
+            review_source,
+            review_movie_keys,
+            movie_id_index,
+            movie_title_index,
+            review_score_index,
+            groups,
+        )?;
+        return Ok(());
     }
 
     let Some(keys) = movie_index_keys else {
@@ -12468,18 +12469,16 @@ fn push_movie_busiest_people_row(
     projection_indexes: &[usize],
     rows: &mut Vec<QueryRow>,
 ) -> Result<()> {
-    if people_id_is_rowid_alias {
-        if let RuntimeBtreeKey::Int64(row_id) = &candidate.person_key {
-            if let Some(people_row) = people_source.row_by_id(*row_id)? {
-                push_movie_busiest_people_projected_row(
-                    people_row.values(),
-                    candidate.role_count,
-                    projection_indexes,
-                    rows,
-                );
-            }
-            return Ok(());
+    if people_id_is_rowid_alias && let RuntimeBtreeKey::Int64(row_id) = &candidate.person_key {
+        if let Some(people_row) = people_source.row_by_id(*row_id)? {
+            push_movie_busiest_people_projected_row(
+                people_row.values(),
+                candidate.role_count,
+                projection_indexes,
+                rows,
+            );
         }
+        return Ok(());
     }
 
     let Some(keys) = people_index_keys else {
@@ -12558,13 +12557,12 @@ fn accumulate_directors_cte_movie(
     movie_rating_index: usize,
     accumulator: &mut DirectorsCteAccumulator,
 ) -> Result<()> {
-    if movie_id_is_rowid_alias {
-        if let Some(row_id) = value_as_int64(movie_id_value) {
-            if let Some(movie_row) = movie_source.row_by_id(row_id)? {
-                accumulator.add_movie(movie_row.values(), movie_title_index, movie_rating_index);
-                return Ok(());
-            }
-        }
+    if movie_id_is_rowid_alias
+        && let Some(row_id) = value_as_int64(movie_id_value)
+        && let Some(movie_row) = movie_source.row_by_id(row_id)?
+    {
+        accumulator.add_movie(movie_row.values(), movie_title_index, movie_rating_index);
+        return Ok(());
     }
 
     let Some(keys) = movie_index_keys else {
@@ -12776,15 +12774,14 @@ fn resolved_child_column_index(
     let Expr::Column { table, column } = expr else {
         return None;
     };
-    if let Some(table_ref) = table {
-        if !identifiers_equal(table_ref, binding.name)
-            && !binding
-                .alias
-                .as_ref()
-                .is_some_and(|alias| identifiers_equal(table_ref, alias))
-        {
-            return None;
-        }
+    if let Some(table_ref) = table
+        && !identifiers_equal(table_ref, binding.name)
+        && !binding
+            .alias
+            .as_ref()
+            .is_some_and(|alias| identifiers_equal(table_ref, alias))
+    {
+        return None;
     }
     schema
         .columns
@@ -12808,16 +12805,14 @@ fn order_by_matches_alias_or_projection(
     if order_by.descending != descending {
         return false;
     }
-    if let Some(alias) = alias {
-        if let Expr::Column {
+    if let Some(alias) = alias
+        && let Expr::Column {
             table: None,
             column,
         } = &order_by.expr
-        {
-            if identifiers_equal(column.as_str(), alias) {
-                return true;
-            }
-        }
+        && identifiers_equal(column.as_str(), alias)
+    {
+        return true;
     }
     &order_by.expr == projection_expr
 }
@@ -12835,6 +12830,7 @@ fn projection_order_by_plan(
             order_by_projection_index(entry, projection).map(|projection_index| SimpleOrderByPlan {
                 projection_index,
                 descending: entry.descending,
+                nulls_first: entry.nulls_first,
                 collation: entry.collation.clone(),
             })
         })
@@ -12923,12 +12919,11 @@ fn matching_simple_grouped_aggregate_binding<'a>(
                     let Expr::Column { table, column } = &args[0] else {
                         return false;
                     };
-                    if let Some(table) = table.as_deref() {
-                        if !identifiers_equal(table, table_name)
-                            && !identifiers_equal(table, binding_name)
-                        {
-                            return false;
-                        }
+                    if let Some(table) = table.as_deref()
+                        && !identifiers_equal(table, table_name)
+                        && !identifiers_equal(table, binding_name)
+                    {
+                        return false;
                     }
                     binding
                         .source_column_name
@@ -12947,12 +12942,11 @@ fn matching_simple_grouped_aggregate_binding<'a>(
                     let Expr::Column { table, column } = &args[0] else {
                         return false;
                     };
-                    if let Some(table) = table.as_deref() {
-                        if !identifiers_equal(table, table_name)
-                            && !identifiers_equal(table, binding_name)
-                        {
-                            return false;
-                        }
+                    if let Some(table) = table.as_deref()
+                        && !identifiers_equal(table, table_name)
+                        && !identifiers_equal(table, binding_name)
+                    {
+                        return false;
                     }
                     binding
                         .source_column_name
@@ -12993,12 +12987,11 @@ fn matching_simple_grouped_aggregate_binding<'a>(
                     let Expr::Column { table, column } = &args[0] else {
                         return false;
                     };
-                    if let Some(table) = table.as_deref() {
-                        if !identifiers_equal(table, table_name)
-                            && !identifiers_equal(table, binding_name)
-                        {
-                            return false;
-                        }
+                    if let Some(table) = table.as_deref()
+                        && !identifiers_equal(table, table_name)
+                        && !identifiers_equal(table, binding_name)
+                    {
+                        return false;
                     }
                     binding
                         .source_column_name
@@ -13088,7 +13081,7 @@ fn try_project_simple_select_items(
             SelectItem::QualifiedWildcard(table) => {
                 let mut matched = false;
                 for (source_index, binding) in dataset.columns.iter().enumerate() {
-                    if binding.hidden || binding.table.as_deref() != Some(table.as_str()) {
+                    if !binding.visible_in_qualified_wildcard(table.as_str()) {
                         continue;
                     }
                     projection_plan.push(source_index);

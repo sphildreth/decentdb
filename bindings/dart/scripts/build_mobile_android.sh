@@ -223,7 +223,7 @@ build_target() {
     )
     if [[ -n "$sysroot" ]]; then
       env_args+=(
-        "BINDGEN_EXTRA_CLANG_ARGS=${existing_bindgen_args:+$existing_bindgen_args }--target=${target} --sysroot=${sysroot} -I${sysroot}/usr/include -I${sysroot}/usr/include/${target}"
+        "BINDGEN_EXTRA_CLANG_ARGS=${existing_bindgen_args:+$existing_bindgen_args }--target=${target}${API_LEVEL} --sysroot=${sysroot} -I${sysroot}/usr/include -I${sysroot}/usr/include/${target}"
       )
     fi
     ar="$(find_android_tool llvm-ar || true)"

@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 
 use crate::cli::{BaselineArgs, BaselineCommand, BaselineSetArgs};
 use crate::compare::{
-    baseline_file_path, baseline_snapshot_from_input, load_comparable_run, BaselineSnapshot,
+    BaselineSnapshot, baseline_file_path, baseline_snapshot_from_input, load_comparable_run,
 };
 
 pub(crate) fn run_baseline_command(args: BaselineArgs) -> Result<()> {

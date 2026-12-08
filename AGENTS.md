@@ -121,8 +121,11 @@ python scripts/make_readme_chart.py                # render PNGs
   2. `cargo check -p <crate>`
   3. `cargo lint`
   4. targeted tests (`cargo t -p decentdb -- <filter>`)
+  5. `python scripts/do-pre-commit-checks.py --mode fast` for a quick staged pass
+- **A change is not complete until `python scripts/do-pre-commit-checks.py` (the full paranoid suite) passes.** This is a required quality gate, not an optional release-only step. Run it after the targeted checks and before reporting completion.
+- An intentional `--skip CHECK` makes the validation incomplete and is **not** a passing quality gate. Do not report a change as done when the runner reports incomplete or failed checks.
 - Add binding or crash/recovery validation when the change touches those surfaces.
-- A change is done only when `cargo clippy` is clean, tests pass, binding validation passes for impacted surfaces, and docs/ADRs stay aligned.
+- A change is done only when the full pre-commit runner passes, `cargo clippy` is clean, tests pass, binding validation passes for impacted surfaces, and docs/ADRs stay aligned.
 
 ## 8. ADR-required decisions
 

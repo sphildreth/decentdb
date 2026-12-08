@@ -73,10 +73,10 @@ pub(crate) fn compact_paged_table_state_for_checkpoint<S: PageStore>(
         if chunk.pointer.head_page_id != 0 {
             freed_pointers.push(chunk.pointer);
         }
-        if let Some(overlay_pointer) = chunk.overlay_pointer {
-            if overlay_pointer.head_page_id != 0 {
-                freed_pointers.push(overlay_pointer);
-            }
+        if let Some(overlay_pointer) = chunk.overlay_pointer
+            && overlay_pointer.head_page_id != 0
+        {
+            freed_pointers.push(overlay_pointer);
         }
         chunk.pointer = new_pointer;
         chunk.checksum = new_checksum;
@@ -263,6 +263,7 @@ impl EngineRuntime {
         if !config.defer_table_materialization || runtime.deferred_tables.is_empty() {
             runtime.rebuild_indexes(pager.page_size())?;
         }
+        runtime.fast_paths_disabled = config.fast_paths_disabled();
         Ok(runtime)
     }
     /// Returns `true` when one or more tables still have their row data
@@ -922,13 +923,12 @@ impl EngineRuntime {
                 .persisted_tables
                 .get(&table_name)
                 .is_some_and(|state| state.pointer.is_table_paged_manifest())
+                && let Some(row_source) = self.tables_mut().remove(&table_name)
             {
-                if let Some(row_source) = self.tables_mut().remove(&table_name) {
-                    freed_bytes = freed_bytes.saturating_add(row_source.approximate_heap_bytes());
-                    self.deferred_tables_mut().insert(table_name.clone());
-                    self.dirty_tables_mut().remove(&table_name);
-                    self.paged_mutations.remove(&table_name);
-                }
+                freed_bytes = freed_bytes.saturating_add(row_source.approximate_heap_bytes());
+                self.deferred_tables_mut().insert(table_name.clone());
+                self.dirty_tables_mut().remove(&table_name);
+                self.paged_mutations.remove(&table_name);
             }
         }
         freed_bytes

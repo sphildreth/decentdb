@@ -3,14 +3,14 @@
 #[cfg(test)]
 mod tests {
     use crate::exec::{
-        append_table_payload, decode_table_payload, encode_table_payload,
-        generated_columns_are_stored, map_get_ci, map_get_ci_mut, splice_deleted_rows_payload,
-        splice_deleted_rows_payload_in_place, splice_updated_rows_payload,
-        splice_updated_rows_payload_in_place, split_table_payload_row_len,
-        tombstone_deleted_rows_payload_in_place, EngineRuntime, Int64IdentityHasher, Int64Map,
-        PendingIndexInsert, PersistedTableState, RuntimeBtreeKey, RuntimeBtreeKeys,
-        RuntimeEncodedPostings, RuntimeEncodedRowIds, RuntimeIndex, RuntimeInt64RowIds,
-        RuntimeRowIdSet, StoredRow, TableData, TABLE_PAYLOAD_ROW_TOMBSTONE_FLAG,
+        EngineRuntime, Int64IdentityHasher, Int64Map, PendingIndexInsert, PersistedTableState,
+        RuntimeBtreeKey, RuntimeBtreeKeys, RuntimeEncodedPostings, RuntimeEncodedRowIds,
+        RuntimeIndex, RuntimeInt64RowIds, RuntimeRowIdSet, StoredRow,
+        TABLE_PAYLOAD_ROW_TOMBSTONE_FLAG, TableData, append_table_payload, decode_table_payload,
+        encode_table_payload, generated_columns_are_stored, map_get_ci, map_get_ci_mut,
+        splice_deleted_rows_payload, splice_deleted_rows_payload_in_place,
+        splice_updated_rows_payload, splice_updated_rows_payload_in_place,
+        split_table_payload_row_len, tombstone_deleted_rows_payload_in_place,
     };
     use std::collections::{BTreeMap, BTreeSet};
     use std::hash::Hasher;
@@ -123,12 +123,16 @@ mod tests {
 
         // insert duplicate into unique should error
         let mut keys2 = RuntimeBtreeKeys::UniqueEncoded(Arc::new(BTreeMap::new()), BTreeSet::new());
-        assert!(keys2
-            .insert_row_id(RuntimeBtreeKey::Encoded(vec![9, 9].into()), 1)
-            .is_ok());
-        assert!(keys2
-            .insert_row_id(RuntimeBtreeKey::Encoded(vec![9, 9].into()), 2)
-            .is_err());
+        assert!(
+            keys2
+                .insert_row_id(RuntimeBtreeKey::Encoded(vec![9, 9].into()), 1)
+                .is_ok()
+        );
+        assert!(
+            keys2
+                .insert_row_id(RuntimeBtreeKey::Encoded(vec![9, 9].into()), 2)
+                .is_err()
+        );
 
         // NonUniqueEncoded
         let mut ne = BTreeMap::<RuntimeEncodedKey, RuntimeEncodedRowIds>::new();
@@ -164,9 +168,11 @@ mod tests {
         // mismatch type errors
         let mut keys6 = RuntimeBtreeKeys::UniqueEncoded(Arc::new(BTreeMap::new()), BTreeSet::new());
         assert!(keys6.insert_row_id(RuntimeBtreeKey::Int64(10), 10).is_err());
-        assert!(keys6
-            .remove_row_id(&RuntimeBtreeKey::Int64(10), 10)
-            .is_err());
+        assert!(
+            keys6
+                .remove_row_id(&RuntimeBtreeKey::Int64(10), 10)
+                .is_err()
+        );
     }
 
     #[test]
@@ -617,12 +623,14 @@ mod tests {
             .tables_mut()
             .insert("y".to_string(), TableData::default().into());
         runtime2.mark_table_row_deleted("y", 5);
-        assert!(runtime2
-            .paged_mutations
-            .get("y")
-            .unwrap()
-            .deleted_rows
-            .contains(&5));
+        assert!(
+            runtime2
+                .paged_mutations
+                .get("y")
+                .unwrap()
+                .deleted_rows
+                .contains(&5)
+        );
 
         // mark_all_tables_dirty
         let mut runtime3 = EngineRuntime::empty(1);
@@ -1238,29 +1246,35 @@ mod tests {
         assert!(runtime.paged_mutations.contains_key("v"));
 
         runtime.mark_table_row_deleted("v", 9);
-        assert!(runtime
-            .paged_mutations
-            .get("v")
-            .unwrap()
-            .deleted_rows
-            .contains(&9));
+        assert!(
+            runtime
+                .paged_mutations
+                .get("v")
+                .unwrap()
+                .deleted_rows
+                .contains(&9)
+        );
         runtime.mark_table_row_appended("v");
-        assert!(runtime
-            .paged_mutations
-            .get("v")
-            .unwrap()
-            .deleted_rows
-            .contains(&9));
+        assert!(
+            runtime
+                .paged_mutations
+                .get("v")
+                .unwrap()
+                .deleted_rows
+                .contains(&9)
+        );
 
         runtime.mark_table_row_deleted("u", 9);
         assert!(!runtime.paged_mutations.contains_key("u"));
         runtime.mark_table_row_deleted("t", 9);
-        assert!(runtime
-            .paged_mutations
-            .get("t")
-            .unwrap()
-            .deleted_rows
-            .contains(&9));
+        assert!(
+            runtime
+                .paged_mutations
+                .get("t")
+                .unwrap()
+                .deleted_rows
+                .contains(&9)
+        );
     }
 
     #[test]

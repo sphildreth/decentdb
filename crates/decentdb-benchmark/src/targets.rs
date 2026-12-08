@@ -240,26 +240,26 @@ pub(crate) fn assess_run(
             continue;
         };
 
-        if let Some(expected_cache_mode) = &target.cache_mode {
-            if result.cache_mode != *expected_cache_mode {
-                warnings.push(format!(
-                    "target {} expected cache_mode={}, run has {}",
-                    target.id, expected_cache_mode, result.cache_mode
-                ));
-                assessments.push(missing_assessment(target, "cache_mode_mismatch"));
-                continue;
-            }
+        if let Some(expected_cache_mode) = &target.cache_mode
+            && result.cache_mode != *expected_cache_mode
+        {
+            warnings.push(format!(
+                "target {} expected cache_mode={}, run has {}",
+                target.id, expected_cache_mode, result.cache_mode
+            ));
+            assessments.push(missing_assessment(target, "cache_mode_mismatch"));
+            continue;
         }
 
-        if let Some(expected_durability_mode) = &target.durability_mode {
-            if result.durability_mode != *expected_durability_mode {
-                warnings.push(format!(
-                    "target {} expected durability_mode={}, run has {}",
-                    target.id, expected_durability_mode, result.durability_mode
-                ));
-                assessments.push(missing_assessment(target, "durability_mode_mismatch"));
-                continue;
-            }
+        if let Some(expected_durability_mode) = &target.durability_mode
+            && result.durability_mode != *expected_durability_mode
+        {
+            warnings.push(format!(
+                "target {} expected durability_mode={}, run has {}",
+                target.id, expected_durability_mode, result.durability_mode
+            ));
+            assessments.push(missing_assessment(target, "durability_mode_mismatch"));
+            continue;
         }
 
         let Some(raw_value) = result.metrics.get(&target.metric) else {

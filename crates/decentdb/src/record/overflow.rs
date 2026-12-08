@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::error::{DbError, Result};
-use crate::record::compression::{decompress, maybe_compress, CompressionMode};
+use crate::record::compression::{CompressionMode, decompress, maybe_compress};
 use crate::storage::checksum::{crc32c_extend, crc32c_patch_bytes};
 use crate::storage::page::{PageId, PageStore};
 
@@ -303,11 +303,11 @@ pub(crate) fn rewrite_overflow_cached_with_dirty_byte_ranges<S: PageStore>(
             page_ranges.sort_by_key(|range| range.start);
             let mut merged: Vec<Range<usize>> = Vec::with_capacity(page_ranges.len());
             for range in page_ranges {
-                if let Some(last) = merged.last_mut() {
-                    if range.start <= last.end {
-                        last.end = last.end.max(range.end);
-                        continue;
-                    }
+                if let Some(last) = merged.last_mut()
+                    && range.start <= last.end
+                {
+                    last.end = last.end.max(range.end);
+                    continue;
                 }
                 merged.push(range);
             }
@@ -629,12 +629,11 @@ fn write_cached_overflow_page<S: PageStore>(
 
     // Lazy comparison: read the existing page from the page cache
     // (vectorized memcmp is ~4x faster than byte-by-byte CRC-32C).
-    if index < cached_page_ids.len() {
-        if let Ok(existing) = store.read_page(page_id) {
-            if *existing == *page_buf {
-                return Ok(());
-            }
-        }
+    if index < cached_page_ids.len()
+        && let Ok(existing) = store.read_page(page_id)
+        && *existing == *page_buf
+    {
+        return Ok(());
     }
 
     store.write_page(page_id, page_buf)
@@ -1274,10 +1273,10 @@ mod tests {
     use crate::storage::page::{InMemoryPageStore, PageStore};
 
     use super::{
-        append_uncompressed_with_first_page_patch, build_overflow_chain_cache, free_overflow,
-        read_overflow, read_overflow_into, read_overflow_prefix, rewrite_overflow,
+        OverflowBytePatch, append_uncompressed_with_first_page_patch, build_overflow_chain_cache,
+        free_overflow, read_overflow, read_overflow_into, read_overflow_prefix, rewrite_overflow,
         rewrite_overflow_cached_with_dirty_byte_range,
-        rewrite_overflow_cached_with_sparse_byte_patches, write_overflow, OverflowBytePatch,
+        rewrite_overflow_cached_with_sparse_byte_patches, write_overflow,
     };
 
     #[test]
@@ -1517,14 +1516,16 @@ mod tests {
             offset: payload.len(),
             bytes: &[1],
         };
-        assert!(rewrite_overflow_cached_with_sparse_byte_patches(
-            &mut store,
-            pointer,
-            crc32c_parts(&[payload.as_slice()]),
-            &cache.page_ids,
-            &[patch]
-        )
-        .is_err());
+        assert!(
+            rewrite_overflow_cached_with_sparse_byte_patches(
+                &mut store,
+                pointer,
+                crc32c_parts(&[payload.as_slice()]),
+                &cache.page_ids,
+                &[patch]
+            )
+            .is_err()
+        );
     }
 
     // ── Compression mode tests ──────────────────────────────────────
@@ -1582,14 +1583,16 @@ mod tests {
             logical_len: 100,
             flags: 0,
         };
-        assert!(read_overflow_prefix(&store, pointer, 10)
-            .expect("ok")
-            .is_none());
+        assert!(
+            read_overflow_prefix(&store, pointer, 10)
+                .expect("ok")
+                .is_none()
+        );
     }
 
     #[test]
     fn read_prefix_compressed_returns_none() {
-        use super::{OverflowPointer, FLAG_COMPRESSED};
+        use super::{FLAG_COMPRESSED, OverflowPointer};
         // Simulate a compressed pointer (can't actually write one without Always mode)
         let store = InMemoryPageStore::default();
         let pointer = OverflowPointer {
@@ -1597,9 +1600,11 @@ mod tests {
             logical_len: 100,
             flags: FLAG_COMPRESSED,
         };
-        assert!(read_overflow_prefix(&store, pointer, 10)
-            .expect("ok")
-            .is_none());
+        assert!(
+            read_overflow_prefix(&store, pointer, 10)
+                .expect("ok")
+                .is_none()
+        );
     }
 
     #[test]
@@ -1611,9 +1616,11 @@ mod tests {
             logical_len: 100,
             flags: 0,
         };
-        assert!(read_overflow_prefix(&store, pointer, 0)
-            .expect("ok")
-            .is_none());
+        assert!(
+            read_overflow_prefix(&store, pointer, 0)
+                .expect("ok")
+                .is_none()
+        );
     }
 
     // ── Tail reading ────────────────────────────────────────────────
@@ -1633,30 +1640,34 @@ mod tests {
 
     #[test]
     fn read_tail_compressed_returns_none() {
-        use super::{read_uncompressed_overflow_tail, OverflowPointer, FLAG_COMPRESSED};
+        use super::{FLAG_COMPRESSED, OverflowPointer, read_uncompressed_overflow_tail};
         let store = InMemoryPageStore::default();
         let pointer = OverflowPointer {
             head_page_id: 1,
             logical_len: 100,
             flags: FLAG_COMPRESSED,
         };
-        assert!(read_uncompressed_overflow_tail(&store, pointer)
-            .expect("ok")
-            .is_none());
+        assert!(
+            read_uncompressed_overflow_tail(&store, pointer)
+                .expect("ok")
+                .is_none()
+        );
     }
 
     #[test]
     fn read_tail_zero_head_returns_none() {
-        use super::{read_uncompressed_overflow_tail, OverflowPointer};
+        use super::{OverflowPointer, read_uncompressed_overflow_tail};
         let store = InMemoryPageStore::default();
         let pointer = OverflowPointer {
             head_page_id: 0,
             logical_len: 0,
             flags: 0,
         };
-        assert!(read_uncompressed_overflow_tail(&store, pointer)
-            .expect("ok")
-            .is_none());
+        assert!(
+            read_uncompressed_overflow_tail(&store, pointer)
+                .expect("ok")
+                .is_none()
+        );
     }
 
     // ── Append with tail ────────────────────────────────────────────
@@ -1712,7 +1723,7 @@ mod tests {
 
     #[test]
     fn overflow_pointer_is_compressed_flag() {
-        use super::{OverflowPointer, FLAG_COMPRESSED};
+        use super::{FLAG_COMPRESSED, OverflowPointer};
         let uncompressed = OverflowPointer {
             head_page_id: 1,
             logical_len: 100,

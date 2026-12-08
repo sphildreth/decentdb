@@ -1406,7 +1406,7 @@ fn trigram_index_like_search() {
         .unwrap();
     let v = rows(&r);
     assert!(v.len() >= 2 || v.is_empty()); // The index may or may not filter here
-                                           // At minimum verify the index was created and queries don't error
+    // At minimum verify the index was created and queries don't error
     let r2 = db.execute("SELECT COUNT(*) FROM docs").unwrap();
     assert_eq!(rows(&r2)[0][0], Value::Int64(3));
 }
@@ -1892,5 +1892,53 @@ fn total_aggregate_uses_float_semantics_and_zero_for_empty_inputs() {
     assert_eq!(
         empty.rows()[0].values(),
         &[Value::Float64(0.0), Value::Null]
+    );
+}
+
+#[test]
+fn prepared_aggregate_cache_metrics_track_hits_and_distinct_parameters() {
+    if std::env::var_os("DDB_DISABLE_FAST_PATHS").is_some() {
+        return;
+    }
+    let db = mem_db();
+    exec(
+        &db,
+        "CREATE TABLE orders (id INT64 PRIMARY KEY, user_id INT64, amount FLOAT64)",
+    );
+    exec(
+        &db,
+        "INSERT INTO orders VALUES (1, 1, 10.0), (2, 1, 5.0), (3, 2, 7.0)",
+    );
+    let stmt = db
+        .prepare("SELECT COUNT(*), SUM(amount) FROM orders WHERE user_id = $1")
+        .unwrap();
+    assert!(
+        stmt.aggregate_cache_metrics().is_some(),
+        "prepared aggregate fast path was not selected"
+    );
+
+    exec(&db, "SELECT 1"); // sanity: unrelated statement does not disturb the cache
+    stmt.execute(&[Value::Int64(1)]).unwrap();
+    let metrics = stmt.aggregate_cache_metrics().unwrap();
+    assert_eq!((metrics.hits, metrics.misses), (0, 1));
+    assert_eq!(metrics.hit_rate(), 0.0);
+
+    stmt.execute(&[Value::Int64(1)]).unwrap();
+    let metrics = stmt.aggregate_cache_metrics().unwrap();
+    assert_eq!((metrics.hits, metrics.misses), (1, 1));
+
+    stmt.execute(&[Value::Int64(2)]).unwrap();
+    let metrics = stmt.aggregate_cache_metrics().unwrap();
+    assert_eq!((metrics.hits, metrics.misses), (1, 2));
+
+    for i in 0..100 {
+        stmt.execute(&[Value::Int64(1_000 + i)]).unwrap();
+    }
+    let metrics = stmt.aggregate_cache_metrics().unwrap();
+    assert_eq!(metrics.hits, 1);
+    assert_eq!(metrics.misses, 102);
+    assert!(
+        metrics.hit_rate() < 0.01,
+        "distinct parameters must keep the hit rate below the 1% guard"
     );
 }

@@ -41,11 +41,13 @@ fn public_checkpoint_changeset_applies_and_replays_idempotently() {
         .unwrap();
     assert_eq!(changeset.changeset_version, 1);
     assert_eq!(changeset.records.len(), 2);
-    assert!(changeset
-        .integrity_hash
-        .as_deref()
-        .unwrap()
-        .starts_with("sha256:"));
+    assert!(
+        changeset
+            .integrity_hash
+            .as_deref()
+            .unwrap()
+            .starts_with("sha256:")
+    );
 
     let inspection = target
         .sync_inspect_changeset(
@@ -165,8 +167,10 @@ fn relay_shapes_snapshot_ack_and_retention_diagnostics_are_durable() {
     let shape_clients = db.execute("SELECT * FROM sys.sync_shape_clients").unwrap();
     assert_eq!(shape_clients.rows().len(), 1);
     let retention = db.sync_retention_report().unwrap();
-    assert!(retention
-        .blocked_by
-        .iter()
-        .any(|entry| entry.contains("shape:tenant_42_tasks_v1:client:web-1")));
+    assert!(
+        retention
+            .blocked_by
+            .iter()
+            .any(|entry| entry.contains("shape:tenant_42_tasks_v1:client:web-1"))
+    );
 }

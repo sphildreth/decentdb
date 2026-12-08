@@ -238,22 +238,22 @@ impl TablePageManifest {
             .iter()
             .map(|c| {
                 let mut set = BTreeSet::new();
-                if let Some(overlay_payload) = &c.overlay_payload {
-                    if !overlay_payload.is_empty() {
-                        let mut cursor = Cursor::new(overlay_payload.as_slice());
-                        let magic = cursor
-                            .read_slice(TABLE_PAYLOAD_MAGIC.len())
-                            .unwrap_or_default();
-                        if magic == *TABLE_PAYLOAD_MAGIC {
-                            let row_count = cursor.read_u32().unwrap_or(0) as usize;
-                            for _ in 0..row_count {
-                                let row_id = cursor.read_i64().unwrap_or(0);
-                                let row_bytes_len = cursor.read_u32().unwrap_or(0) as usize;
-                                if cursor.read_slice(row_bytes_len).is_err() {
-                                    break;
-                                }
-                                set.insert(row_id);
+                if let Some(overlay_payload) = &c.overlay_payload
+                    && !overlay_payload.is_empty()
+                {
+                    let mut cursor = Cursor::new(overlay_payload.as_slice());
+                    let magic = cursor
+                        .read_slice(TABLE_PAYLOAD_MAGIC.len())
+                        .unwrap_or_default();
+                    if magic == *TABLE_PAYLOAD_MAGIC {
+                        let row_count = cursor.read_u32().unwrap_or(0) as usize;
+                        for _ in 0..row_count {
+                            let row_id = cursor.read_i64().unwrap_or(0);
+                            let row_bytes_len = cursor.read_u32().unwrap_or(0) as usize;
+                            if cursor.read_slice(row_bytes_len).is_err() {
+                                break;
                             }
+                            set.insert(row_id);
                         }
                     }
                 }
@@ -323,48 +323,47 @@ impl TablePageManifest {
                 }
             }
 
-            if let Some(overlay_payload) = &chunk.overlay_payload {
-                if !overlay_payload.is_empty() {
-                    let mut cursor = Cursor::new(overlay_payload.as_slice());
-                    let magic = cursor.read_slice(TABLE_PAYLOAD_MAGIC.len())?;
-                    if magic != TABLE_PAYLOAD_MAGIC {
-                        return Err(DbError::corruption("table payload magic is invalid"));
+            if let Some(overlay_payload) = &chunk.overlay_payload
+                && !overlay_payload.is_empty()
+            {
+                let mut cursor = Cursor::new(overlay_payload.as_slice());
+                let magic = cursor.read_slice(TABLE_PAYLOAD_MAGIC.len())?;
+                if magic != TABLE_PAYLOAD_MAGIC {
+                    return Err(DbError::corruption("table payload magic is invalid"));
+                }
+                let row_count = cursor.read_u32()? as usize;
+                for _ in 0..row_count {
+                    let row_id = cursor.read_i64()?;
+                    let (is_tombstone, row_bytes_len) =
+                        split_table_payload_row_len(cursor.read_u32()?);
+                    let row_bytes_offset = cursor.offset;
+                    if is_tombstone {
+                        cursor.read_slice(row_bytes_len)?;
+                        continue;
                     }
-                    let row_count = cursor.read_u32()? as usize;
-                    for _ in 0..row_count {
-                        let row_id = cursor.read_i64()?;
-                        let (is_tombstone, row_bytes_len) =
-                            split_table_payload_row_len(cursor.read_u32()?);
-                        let row_bytes_offset = cursor.offset;
-                        if is_tombstone {
-                            cursor.read_slice(row_bytes_len)?;
-                            continue;
-                        }
-                        #[cfg(debug_assertions)]
-                        {
-                            let row_bytes = cursor.read_slice(row_bytes_len)?;
-                            Row::decode(row_bytes)?;
-                        }
-                        #[cfg(not(debug_assertions))]
-                        {
-                            cursor.read_slice(row_bytes_len)?;
-                        }
-                        overlay_row_entries.push(TablePageEntry {
-                            row_id,
-                            chunk_index: u32::try_from(chunk_index).map_err(|_| {
-                                DbError::constraint("table chunk index exceeds u32")
+                    #[cfg(debug_assertions)]
+                    {
+                        let row_bytes = cursor.read_slice(row_bytes_len)?;
+                        Row::decode(row_bytes)?;
+                    }
+                    #[cfg(not(debug_assertions))]
+                    {
+                        cursor.read_slice(row_bytes_len)?;
+                    }
+                    overlay_row_entries.push(TablePageEntry {
+                        row_id,
+                        chunk_index: u32::try_from(chunk_index)
+                            .map_err(|_| DbError::constraint("table chunk index exceeds u32"))?,
+                        is_overlay: true,
+                        locator: RowLocatorV1 {
+                            byte_offset: u32::try_from(row_bytes_offset).map_err(|_| {
+                                DbError::constraint("row locator offset exceeds u32")
                             })?,
-                            is_overlay: true,
-                            locator: RowLocatorV1 {
-                                byte_offset: u32::try_from(row_bytes_offset).map_err(|_| {
-                                    DbError::constraint("row locator offset exceeds u32")
-                                })?,
-                                byte_len: u32::try_from(row_bytes_len).map_err(|_| {
-                                    DbError::constraint("row locator length exceeds u32")
-                                })?,
-                            },
-                        });
-                    }
+                            byte_len: u32::try_from(row_bytes_len).map_err(|_| {
+                                DbError::constraint("row locator length exceeds u32")
+                            })?,
+                        },
+                    });
                 }
             }
 

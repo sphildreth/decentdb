@@ -279,7 +279,7 @@ impl<'a> Cursor<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_fts_query, FtsQueryTerm, FtsQueryTermKind, FTS_QUERY_ERROR_PREFIX};
+    use super::{FTS_QUERY_ERROR_PREFIX, FtsQueryTerm, FtsQueryTermKind, parse_fts_query};
 
     fn assert_query_error(query: &str) {
         let error = parse_fts_query(query).expect_err("query should fail");

@@ -133,15 +133,15 @@ impl TargetAlias<'_> {
     }
 
     fn query(&self, query: &mut Query) {
-        if let QueryBody::Select(select) = &mut query.body {
-            if let Some(local_alias) = self.protect_target_binding(select) {
-                let local_binding = TargetAlias {
-                    alias: self.table,
-                    table: &local_alias,
-                };
-                for order in &mut query.order_by {
-                    local_binding.expr(&mut order.expr);
-                }
+        if let QueryBody::Select(select) = &mut query.body
+            && let Some(local_alias) = self.protect_target_binding(select)
+        {
+            let local_binding = TargetAlias {
+                alias: self.table,
+                table: &local_alias,
+            };
+            for order in &mut query.order_by {
+                local_binding.expr(&mut order.expr);
             }
         }
         // Each subquery introduces its own table bindings. A local alias hides

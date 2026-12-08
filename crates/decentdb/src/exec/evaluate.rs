@@ -944,7 +944,7 @@ impl EngineRuntime {
                         return Err(DbError::sql(format!(
                             "policy {} did not evaluate to BOOL: {other:?}",
                             policy.name
-                        )))
+                        )));
                     }
                 }
             }

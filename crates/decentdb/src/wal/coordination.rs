@@ -15,10 +15,10 @@ use sha2::{Digest, Sha256};
 
 use crate::config::ProcessCoordinationMode;
 use crate::error::{DbError, Result};
-use crate::storage::checksum;
 use crate::storage::DatabaseHeader;
+use crate::storage::checksum;
 use crate::vfs::{
-    lock_range_with_timeout, read_exact_at, write_all_at, VfsFile, VfsFileLock, VfsHandle,
+    VfsFile, VfsFileLock, VfsHandle, lock_range_with_timeout, read_exact_at, write_all_at,
 };
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -1263,10 +1263,10 @@ impl ProcessCoordinator {
         elapsed: std::time::Duration,
         status: &str,
     ) {
-        if let Ok(callback) = self.inner.lock_wait_callback.lock() {
-            if let Some(ref cb) = *callback {
-                cb(checkpoint, elapsed, status);
-            }
+        if let Ok(callback) = self.inner.lock_wait_callback.lock()
+            && let Some(ref cb) = *callback
+        {
+            cb(checkpoint, elapsed, status);
         }
     }
 
@@ -1300,10 +1300,10 @@ impl ProcessCoordinator {
 
     #[cfg(test)]
     fn notify_before_reader_slot_probe(&self, slot: u16) {
-        if let Ok(callback) = self.inner.stale_probe_callback.lock() {
-            if let Some(callback) = callback.as_ref() {
-                callback(slot);
-            }
+        if let Ok(callback) = self.inner.stale_probe_callback.lock()
+            && let Some(callback) = callback.as_ref()
+        {
+            callback(slot);
         }
     }
 
@@ -1705,11 +1705,7 @@ fn random_process_token() -> u64 {
 }
 
 fn nonzero_u64(value: u64) -> Option<u64> {
-    if value == 0 {
-        None
-    } else {
-        Some(value)
-    }
+    if value == 0 { None } else { Some(value) }
 }
 
 fn read_array<const N: usize>(bytes: &[u8], offset: usize) -> [u8; N] {
@@ -2173,12 +2169,16 @@ mod tests {
             .begin_reader(2, 200)
             .expect("register second reader");
         assert_ne!(first.slot, second.slot);
-        assert!(first_coordinator
-            .is_local_active_slot(first.slot)
-            .expect("first local reservation"));
-        assert!(first_coordinator
-            .is_local_active_slot(second.slot)
-            .expect("second local reservation"));
+        assert!(
+            first_coordinator
+                .is_local_active_slot(first.slot)
+                .expect("first local reservation")
+        );
+        assert!(
+            first_coordinator
+                .is_local_active_slot(second.slot)
+                .expect("second local reservation")
+        );
 
         let mut child = Command::new(std::env::current_exe().expect("current test executable"))
             .arg("--exact")
@@ -2199,9 +2199,11 @@ mod tests {
             .expect("parse external reader slot");
         assert_ne!(external_slot, first.slot);
         assert_ne!(external_slot, second.slot);
-        assert!(first_coordinator
-            .is_local_active_slot(first.slot)
-            .expect("first local reservation after child"));
+        assert!(
+            first_coordinator
+                .is_local_active_slot(first.slot)
+                .expect("first local reservation after child")
+        );
         let retention = first_coordinator
             .scan_reader_retention()
             .expect("scan local and external readers");
@@ -2952,9 +2954,11 @@ mod tests {
             .scan_reader_retention()
             .expect_err("stale reader clear must fail");
         assert!(matches!(error, DbError::Io { .. }));
-        assert!(!coordinator
-            .is_local_active_slot(0)
-            .expect("probe reservation released"));
+        assert!(
+            !coordinator
+                .is_local_active_slot(0)
+                .expect("probe reservation released")
+        );
 
         crate::vfs::faulty::clear_failpoints().expect("clear stale clear failpoint");
         let reader = coordinator
@@ -3247,19 +3251,23 @@ mod tests {
         coordinator
             .publish_recovered_wal(0, 0)
             .expect("unchanged publication should not attempt a write");
-        assert!(crate::vfs::faulty::failpoint_logs()
-            .expect("read failpoint log")
-            .iter()
-            .all(|entry| entry.label != "coord.write"));
+        assert!(
+            crate::vfs::faulty::failpoint_logs()
+                .expect("read failpoint log")
+                .iter()
+                .all(|entry| entry.label != "coord.write")
+        );
 
         let error = coordinator
             .publish_recovered_wal(512, 0)
             .expect_err("changed publication must attempt the header write");
         assert!(matches!(error, DbError::Io { .. }));
-        assert!(crate::vfs::faulty::failpoint_logs()
-            .expect("read failpoint log")
-            .iter()
-            .any(|entry| entry.label == "coord.write" && entry.outcome == "error"));
+        assert!(
+            crate::vfs::faulty::failpoint_logs()
+                .expect("read failpoint log")
+                .iter()
+                .any(|entry| entry.label == "coord.write" && entry.outcome == "error")
+        );
 
         crate::vfs::faulty::clear_failpoints().expect("clear failpoints");
     }

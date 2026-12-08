@@ -77,29 +77,30 @@ pub use crate::config::{
     DbConfig, DbEncryptionConfig, EncryptionKey, ProcessCoordinationMode, WalSyncMode,
 };
 pub use crate::db::{
-    evict_shared_wal, Db, PreparedStatement, PreparedStatementBatch, SqlTransaction,
+    Db, PreparedAggregateCacheMetrics, PreparedStatement, PreparedStatementBatch, SqlTransaction,
+    evict_shared_wal,
 };
 pub use crate::doctor::{
-    render_markdown, run_doctor, sort_findings, DoctorCategory, DoctorCheckSelection,
-    DoctorCollectedFacts, DoctorDatabaseSummary, DoctorEvidence, DoctorEvidenceValue,
-    DoctorFinding, DoctorFix, DoctorFixStatus, DoctorHighestSeverity, DoctorIndexVerification,
-    DoctorMode, DoctorOptions, DoctorPathMode, DoctorRecommendation, DoctorReport, DoctorSeverity,
-    DoctorStatus, DoctorSummary,
+    DoctorCategory, DoctorCheckSelection, DoctorCollectedFacts, DoctorDatabaseSummary,
+    DoctorEvidence, DoctorEvidenceValue, DoctorFinding, DoctorFix, DoctorFixStatus,
+    DoctorHighestSeverity, DoctorIndexVerification, DoctorMode, DoctorOptions, DoctorPathMode,
+    DoctorRecommendation, DoctorReport, DoctorSeverity, DoctorStatus, DoctorSummary,
+    render_markdown, run_doctor, sort_findings,
 };
 pub use crate::error::{
-    DbDiagnostic, DbDiagnosticAuditContext, DbDiagnosticContext, DbDiagnosticOpenOptions,
-    DbDiagnosticParameter, DbDiagnosticPath, DbDiagnosticPathKind, DbDiagnosticRedaction,
-    DbDiagnosticSyncToken, DbDoctorHandoff, DbDoctorHandoffKind, DbError, DbErrorCode, Result,
-    DIAGNOSTIC_VERSION,
+    DIAGNOSTIC_VERSION, DbDiagnostic, DbDiagnosticAuditContext, DbDiagnosticContext,
+    DbDiagnosticOpenOptions, DbDiagnosticParameter, DbDiagnosticPath, DbDiagnosticPathKind,
+    DbDiagnosticRedaction, DbDiagnosticSyncToken, DbDoctorHandoff, DbDoctorHandoffKind, DbError,
+    DbErrorCode, Result,
 };
 pub use crate::exec::{BulkLoadOptions, QueryResult, QueryRow};
 pub use crate::extensions::{
-    validate_extension_package, Ed25519SignatureVerifier, ExtensionDependencyRecord,
-    ExtensionFunctionManifest, ExtensionManager, ExtensionManifest, ExtensionNullHandling,
-    ExtensionPackageDependency, ExtensionPackageFile, ExtensionPermissions, ExtensionRuntimeLimits,
-    ExtensionSignature, ExtensionSignatureVerifier, ExtensionSqlType, ExtensionTrustAnchor,
-    ExtensionValidationOptions, ExtensionValidationReport, InstalledExtensionPackage,
-    SUPPORTED_EXTENSION_API_VERSION,
+    Ed25519SignatureVerifier, ExtensionDependencyRecord, ExtensionFunctionManifest,
+    ExtensionManager, ExtensionManifest, ExtensionNullHandling, ExtensionPackageDependency,
+    ExtensionPackageFile, ExtensionPermissions, ExtensionRuntimeLimits, ExtensionSignature,
+    ExtensionSignatureVerifier, ExtensionSqlType, ExtensionTrustAnchor, ExtensionValidationOptions,
+    ExtensionValidationReport, InstalledExtensionPackage, SUPPORTED_EXTENSION_API_VERSION,
+    validate_extension_package,
 };
 pub use crate::metadata::{
     CheckConstraintInfo, ColumnInfo, ForeignKeyInfo, HeaderInfo, IndexInfo, IndexVerification,
@@ -119,8 +120,9 @@ pub use crate::record::value::Value;
 pub use crate::storage::DB_FORMAT_VERSION;
 pub use crate::sync::{
     ApplyChangesetOptions, CreateChangesetOptions, CreateShapeOptions, InspectChangesetOptions,
-    InvertChangesetOptions, ShapeAckOptions, SyncChangeBatch, SyncChangeset,
-    SyncChangesetApplyResult, SyncChangesetCapabilities, SyncChangesetCheckpoint,
+    InvertChangesetOptions, SYNC_CHANGESET_VERSION, SYNC_CONTRACT_VERSION,
+    SYNC_RELAY_PROTOCOL_VERSION, SYNC_SHAPE_STREAM_VERSION, ShapeAckOptions, SyncChangeBatch,
+    SyncChangeset, SyncChangesetApplyResult, SyncChangesetCapabilities, SyncChangesetCheckpoint,
     SyncChangesetCompatibility, SyncChangesetHistory, SyncChangesetInspection, SyncChangesetLimits,
     SyncChangesetRecord, SyncChangesetSource, SyncChangesetSourceKind, SyncCompatibilityMode,
     SyncConflict, SyncConflictPolicy, SyncConflictPolicyConfig, SyncDoctorSeverity, SyncHandshake,
@@ -128,8 +130,7 @@ pub use crate::sync::{
     SyncOperationalDoctorReport, SyncPeer, SyncPeerLag, SyncPeerScopeBinding, SyncPrincipal,
     SyncPruneSummary, SyncRelayHello, SyncRelaySession, SyncRelayStatus, SyncRetentionReport,
     SyncRunDirection, SyncRunSummary, SyncScope, SyncSession, SyncShape, SyncShapeCheckpoint,
-    SyncShapeClient, SyncShapeDelivery, SyncStatus, SyncSubjectKind, SYNC_CHANGESET_VERSION,
-    SYNC_CONTRACT_VERSION, SYNC_RELAY_PROTOCOL_VERSION, SYNC_SHAPE_STREAM_VERSION,
+    SyncShapeClient, SyncShapeDelivery, SyncStatus, SyncSubjectKind,
 };
 pub use crate::tracing::config::SqlTextMode;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]

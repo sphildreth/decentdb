@@ -2,11 +2,11 @@
 
 use crate::error::{DbError, Result};
 use crate::record::compression::CompressionMode;
-use crate::record::overflow::{read_overflow, write_overflow, OverflowPointer};
+use crate::record::overflow::{OverflowPointer, read_overflow, write_overflow};
 use crate::record::value::{
-    cidr_payload_len, decode_cidr_payload, decode_ip_addr_payload, decode_mac_addr_payload,
+    Value, cidr_payload_len, decode_cidr_payload, decode_ip_addr_payload, decode_mac_addr_payload,
     encode_cidr_payload, encode_ip_addr_payload, encode_mac_addr_payload, ip_addr_payload_len,
-    mac_addr_payload_len, Value,
+    mac_addr_payload_len,
 };
 use crate::record::{
     decode_varint_u64, encode_varint_u64_into, zigzag_decode_u64, zigzag_encode_i64,
@@ -1328,24 +1328,28 @@ mod tests {
         let encoded = row.encode().expect("encode");
 
         assert!(Row::encoded_prefix_matches(&encoded, &[Value::Uuid(uuid)]).expect("prefix"));
-        assert!(Row::encoded_prefix_matches(
-            &encoded,
-            &[Value::Uuid(uuid), Value::Text("tail".to_string())]
-        )
-        .expect("prefix"));
+        assert!(
+            Row::encoded_prefix_matches(
+                &encoded,
+                &[Value::Uuid(uuid), Value::Text("tail".to_string())]
+            )
+            .expect("prefix")
+        );
         assert!(
             !Row::encoded_prefix_matches(&encoded, &[Value::Uuid([8_u8; 16])]).expect("prefix")
         );
-        assert!(!Row::encoded_prefix_matches(
-            &encoded,
-            &[
-                Value::Uuid(uuid),
-                Value::Text("tail".to_string()),
-                Value::Int64(9),
-                Value::Null,
-            ]
-        )
-        .expect("prefix"));
+        assert!(
+            !Row::encoded_prefix_matches(
+                &encoded,
+                &[
+                    Value::Uuid(uuid),
+                    Value::Text("tail".to_string()),
+                    Value::Int64(9),
+                    Value::Null,
+                ]
+            )
+            .expect("prefix")
+        );
     }
 
     #[test]

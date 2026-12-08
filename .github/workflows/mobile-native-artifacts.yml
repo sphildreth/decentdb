@@ -21,7 +21,7 @@ jobs:
         uses: subosito/flutter-action@v2.23.0
         with:
           channel: stable
-          flutter-version: "3.47.7"
+          flutter-version: "3.50.2"
 
       - name: Analyze Dart package
         run: |
@@ -63,15 +63,18 @@ jobs:
         uses: subosito/flutter-action@v2.23.0
         with:
           channel: stable
-          flutter-version: "3.47.7"
+          flutter-version: "3.50.2"
 
       - name: Prepare Android targets
         run: |
           rustup target add aarch64-linux-android x86_64-linux-android
 
+      - name: Set up Android SDK command-line tools
+        uses: android-actions/setup-android@v4.0.4
+
       - name: Install Android NDK r30 LTS and platform SDK
         run: |
-          sdkmanager "ndk;30.0.16248370" "platforms;android-37"
+          sdkmanager "ndk;30.0.16248370" "platforms;android-36"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/30.0.16248370" >> "$GITHUB_ENV"
 
       - name: Build Android artifacts
@@ -95,6 +98,7 @@ jobs:
           bash bindings/dart/scripts/install_mobile_artifacts.sh --android-root "$MOBILE_ARTIFACT_ROOT"
           cd bindings/dart/flutter/example
           flutter create --platforms=android --project-name decentdb_flutter_example --no-pub .
+          sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 26/' android/app/build.gradle.kts
           flutter build apk --debug --target-platform android-arm64,android-x64
 
       - name: Record Android guardrails
@@ -151,7 +155,7 @@ jobs:
         uses: subosito/flutter-action@v2.23.0
         with:
           channel: stable
-          flutter-version: "3.47.7"
+          flutter-version: "3.50.2"
 
       - name: Prepare iOS targets
         run: |

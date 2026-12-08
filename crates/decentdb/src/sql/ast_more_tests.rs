@@ -145,6 +145,7 @@ mod tests {
                     column: "o".to_string(),
                 },
                 descending: true,
+                nulls_first: None,
                 collation: None,
             }],
             frame: Some(WindowFrame {
@@ -197,6 +198,7 @@ mod tests {
         let ob = OrderBy {
             expr: Expr::Literal(Value::Int64(1)),
             descending: true,
+            nulls_first: None,
             collation: None,
         };
         assert_eq!(ob.to_sql(), "1 DESC");

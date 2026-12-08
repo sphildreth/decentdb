@@ -545,21 +545,21 @@ pub(super) fn prepared_scalar_filter_param(
     else {
         return None;
     };
-    if let crate::sql::ast::Expr::Column { table, .. } = left.as_ref() {
-        if prepared_scalar_column_matches_table(table.as_deref(), table_name, alias) {
-            let crate::sql::ast::Expr::Parameter(param_index) = right.as_ref() else {
-                return None;
-            };
-            return param_index.checked_sub(1);
-        }
+    if let crate::sql::ast::Expr::Column { table, .. } = left.as_ref()
+        && prepared_scalar_column_matches_table(table.as_deref(), table_name, alias)
+    {
+        let crate::sql::ast::Expr::Parameter(param_index) = right.as_ref() else {
+            return None;
+        };
+        return param_index.checked_sub(1);
     }
-    if let crate::sql::ast::Expr::Column { table, .. } = right.as_ref() {
-        if prepared_scalar_column_matches_table(table.as_deref(), table_name, alias) {
-            let crate::sql::ast::Expr::Parameter(param_index) = left.as_ref() else {
-                return None;
-            };
-            return param_index.checked_sub(1);
-        }
+    if let crate::sql::ast::Expr::Column { table, .. } = right.as_ref()
+        && prepared_scalar_column_matches_table(table.as_deref(), table_name, alias)
+    {
+        let crate::sql::ast::Expr::Parameter(param_index) = left.as_ref() else {
+            return None;
+        };
+        return param_index.checked_sub(1);
     }
     None
 }

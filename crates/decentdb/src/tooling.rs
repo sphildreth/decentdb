@@ -2,15 +2,15 @@
 
 use std::collections::BTreeMap;
 
-use serde_json::{json, Value as JsonValue};
+use serde_json::{Value as JsonValue, json};
 use sha2::{Digest, Sha256};
 
 use crate::catalog::{
-    identifiers_equal, ColumnSchema, ColumnType, SpatialDimensions, SpatialSubtype,
-    SpatialTypeInfo, TableSchema,
+    ColumnSchema, ColumnType, SpatialDimensions, SpatialSubtype, SpatialTypeInfo, TableSchema,
+    identifiers_equal,
 };
 use crate::error::{DbError, Result};
-use crate::exec::{statement_is_read_only, EngineRuntime};
+use crate::exec::{EngineRuntime, statement_is_read_only};
 use crate::metadata::{
     QueryContract, QueryParameterInfo, QueryResultColumnInfo, SchemaIndexInfo, SchemaSnapshot,
     SchemaTableInfo, SchemaViewInfo, ToolingCapabilities, ToolingColumnTypeMetadata,

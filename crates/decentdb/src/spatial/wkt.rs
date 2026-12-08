@@ -350,11 +350,7 @@ fn trim_float(value: f64) -> String {
     if s.ends_with('.') {
         s.pop();
     }
-    if s.is_empty() {
-        "0".to_string()
-    } else {
-        s
-    }
+    if s.is_empty() { "0".to_string() } else { s }
 }
 
 fn kind_name(kind: SpatialKind) -> &'static str {

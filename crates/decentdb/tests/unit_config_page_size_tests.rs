@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use decentdb::{Db, DbConfig, WalSyncMode, DB_FORMAT_VERSION};
+use decentdb::{DB_FORMAT_VERSION, Db, DbConfig, WalSyncMode};
 
 static NEXT_PATH_ID: AtomicU64 = AtomicU64::new(0);
 

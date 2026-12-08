@@ -1,7 +1,7 @@
 //! Stable C ABI for DecentDB.
 
 use std::cell::RefCell;
-use std::ffi::{c_char, CStr, CString};
+use std::ffi::{CStr, CString, c_char};
 use std::panic::{self, AssertUnwindSafe};
 use std::ptr;
 use std::str::FromStr;
@@ -10,9 +10,9 @@ use std::time::Duration;
 use crate::db::PreparedStatement;
 use crate::error::{DbDiagnostic, DbError, DbErrorCode, Result};
 use crate::{
-    evict_shared_wal, ChangeStreamOptions, Db, DbConfig, DbEncryptionConfig,
-    ProcessCoordinationMode, QueryResult, QueryWatchOptions, QueuedWriteOptions, RangeWatchOptions,
-    TableWatchOptions, Value, WalSyncMode,
+    ChangeStreamOptions, Db, DbConfig, DbEncryptionConfig, ProcessCoordinationMode, QueryResult,
+    QueryWatchOptions, QueuedWriteOptions, RangeWatchOptions, TableWatchOptions, Value,
+    WalSyncMode, evict_shared_wal,
 };
 
 const DDB_OK: u32 = 0;
@@ -1191,18 +1191,18 @@ fn sync_to_value<T: serde::Serialize>(value: T) -> Result<serde_json::Value> {
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_abi_version() -> u32 {
     DDB_ABI_VERSION
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_version() -> *const c_char {
     static VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\0");
     ffi_cstr_boundary(|| VERSION.as_ptr().cast())
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_last_error_message() -> *const c_char {
     ffi_cstr_boundary(|| {
         LAST_ERROR.with(|slot| {
@@ -1213,7 +1213,7 @@ pub extern "C" fn ddb_last_error_message() -> *const c_char {
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_last_error_json(out_json: *mut *mut c_char) -> u32 {
     match panic::catch_unwind(AssertUnwindSafe(|| {
         if out_json.is_null() {
@@ -1266,7 +1266,7 @@ pub extern "C" fn ddb_last_error_json(out_json: *mut *mut c_char) -> u32 {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_value_init(value: *mut DdbValue) -> u32 {
     ffi_boundary(|| {
         *out_ptr(value, "value")? = DdbValue::default();
@@ -1274,7 +1274,7 @@ pub extern "C" fn ddb_value_init(value: *mut DdbValue) -> u32 {
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_value_dispose(value: *mut DdbValue) -> u32 {
     ffi_boundary(|| {
         let value = out_ptr(value, "value")?;
@@ -1286,7 +1286,7 @@ pub extern "C" fn ddb_value_dispose(value: *mut DdbValue) -> u32 {
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 /// Frees a string previously returned by this API.
 ///
 /// Call `ddb_string_free` exactly once for each successful string-returning
@@ -1308,7 +1308,7 @@ pub extern "C" fn ddb_string_free(value: *mut *mut c_char) -> u32 {
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 /// Creates a database and transfers ownership of the returned handle to the
 /// caller.
 ///
@@ -1453,14 +1453,12 @@ fn parse_extension_trust_anchor_option(
     let parts = rest.split('@').collect::<Vec<_>>();
     match parts.as_slice() {
         [hash] => Ok(crate::extensions::ExtensionTrustAnchor::new(name, *hash)),
-        [hash, key_id, public_key] => Ok(
-            crate::extensions::ExtensionTrustAnchor::with_public_key(
-                name,
-                *hash,
-                *key_id,
-                *public_key,
-            ),
-        ),
+        [hash, key_id, public_key] => Ok(crate::extensions::ExtensionTrustAnchor::with_public_key(
+            name,
+            *hash,
+            *key_id,
+            *public_key,
+        )),
         _ => Err(DbError::sql(
             "allow_extension option must be name@sha256:<hash> or name@sha256:<hash>@key_id@public_key",
         )),
@@ -1609,7 +1607,7 @@ fn options_arg(options: *const c_char) -> Result<Option<String>> {
     Ok(Some(utf8_arg(options, "options")?.to_string()))
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 /// Creates a database with open-time configuration options.
 ///
 /// Options are a UTF-8 string of `key=value` pairs separated by whitespace,
@@ -1635,7 +1633,7 @@ pub extern "C" fn ddb_db_create_with_options(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 /// Opens a database and transfers ownership of the returned handle to the
 /// caller.
 ///
@@ -1654,7 +1652,7 @@ pub extern "C" fn ddb_db_open(path: *const c_char, out_db: *mut *mut DbHandle) -
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 /// Opens a database with open-time configuration options.
 pub extern "C" fn ddb_db_open_with_options(
     path: *const c_char,
@@ -1673,7 +1671,7 @@ pub extern "C" fn ddb_db_open_with_options(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 /// Opens or creates a database and transfers ownership of the returned handle
 /// to the caller.
 ///
@@ -1693,7 +1691,7 @@ pub extern "C" fn ddb_db_open_or_create(path: *const c_char, out_db: *mut *mut D
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 /// Opens or creates a database with open-time configuration options.
 pub extern "C" fn ddb_db_open_or_create_with_options(
     path: *const c_char,
@@ -1712,7 +1710,7 @@ pub extern "C" fn ddb_db_open_or_create_with_options(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_db_sync_execute_json(
     db: *mut DbHandle,
     request_json: *const c_char,
@@ -2035,7 +2033,7 @@ pub extern "C" fn ddb_db_sync_execute_json(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_sync_changeset_create_json(
     db: *mut DbHandle,
     request_json: *const c_char,
@@ -2055,7 +2053,7 @@ pub extern "C" fn ddb_sync_changeset_create_json(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_sync_changeset_apply_json(
     db: *mut DbHandle,
     request_json: *const c_char,
@@ -2082,7 +2080,7 @@ pub extern "C" fn ddb_sync_changeset_apply_json(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_sync_changeset_inspect_json(
     db: *mut DbHandle,
     request_json: *const c_char,
@@ -2109,7 +2107,7 @@ pub extern "C" fn ddb_sync_changeset_inspect_json(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_sync_changeset_invert_json(
     db: *mut DbHandle,
     request_json: *const c_char,
@@ -2160,7 +2158,7 @@ fn extension_validation_options_from_request(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_extension_validate_json(
     request_json: *const c_char,
     out_json: *mut *mut c_char,
@@ -2178,7 +2176,7 @@ pub extern "C" fn ddb_extension_validate_json(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_extension_install_json(
     db: *mut DbHandle,
     request_json: *const c_char,
@@ -2197,7 +2195,7 @@ pub extern "C" fn ddb_extension_install_json(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_extension_enable_json(
     db: *mut DbHandle,
     request_json: *const c_char,
@@ -2216,7 +2214,7 @@ pub extern "C" fn ddb_extension_enable_json(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_extension_disable_json(
     db: *mut DbHandle,
     request_json: *const c_char,
@@ -2235,7 +2233,7 @@ pub extern "C" fn ddb_extension_disable_json(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_extension_list_json(
     db: *mut DbHandle,
     request_json: *const c_char,
@@ -2252,7 +2250,7 @@ pub extern "C" fn ddb_extension_list_json(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_extension_dependencies_json(
     db: *mut DbHandle,
     request_json: *const c_char,
@@ -2269,7 +2267,7 @@ pub extern "C" fn ddb_extension_dependencies_json(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_extension_rebuild_json(
     db: *mut DbHandle,
     request_json: *const c_char,
@@ -2287,7 +2285,7 @@ pub extern "C" fn ddb_extension_rebuild_json(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_extension_purge_json(
     db: *mut DbHandle,
     request_json: *const c_char,
@@ -2310,7 +2308,7 @@ pub extern "C" fn ddb_extension_purge_json(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_db_branch_execute_json(
     db: *mut DbHandle,
     request_json: *const c_char,
@@ -2394,7 +2392,7 @@ pub extern "C" fn ddb_db_branch_execute_json(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 /// Frees a database handle returned by `ddb_db_create`, `ddb_db_open`, or
 /// `ddb_db_open_or_create`.
 ///
@@ -2417,7 +2415,7 @@ pub extern "C" fn ddb_db_free(db: *mut *mut DbHandle) -> u32 {
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 /// Sets a text audit-context value on this database handle.
 pub extern "C" fn ddb_db_set_audit_context_text(
     db: *mut DbHandle,
@@ -2436,7 +2434,7 @@ pub extern "C" fn ddb_db_set_audit_context_text(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 /// Clears one audit-context value from this database handle.
 pub extern "C" fn ddb_db_clear_audit_context(db: *mut DbHandle, key: *const c_char) -> u32 {
     ffi_boundary(|| {
@@ -2462,7 +2460,7 @@ pub struct DdbPlanCacheSummary {
 
 const PLAN_CACHE_SCOPE_CONNECTION: &[u8; 11] = b"connection\0";
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 /// Returns a snapshot of the connection-local plan cache summary.
 pub extern "C" fn ddb_plan_cache_summary(
     db: *mut DbHandle,
@@ -2488,7 +2486,7 @@ pub extern "C" fn ddb_plan_cache_summary(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 /// Flushes the connection-local plan cache and resets its counters.
 pub extern "C" fn ddb_plan_cache_flush(db: *mut DbHandle) -> u32 {
     ffi_boundary(|| {
@@ -2497,7 +2495,7 @@ pub extern "C" fn ddb_plan_cache_flush(db: *mut DbHandle) -> u32 {
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 /// Executes SQL and transfers ownership of the returned result handle to the
 /// caller.
 ///
@@ -2525,7 +2523,7 @@ pub extern "C" fn ddb_db_execute(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 /// Executes SQL against a branch, including `main`, with positional parameters.
 ///
 /// On success, ownership of the returned result handle transfers to the caller.
@@ -2562,7 +2560,7 @@ pub extern "C" fn ddb_db_execute_on_branch(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 /// Executes SQL through the engine-owned write queue.
 ///
 /// Pass `UINT64_MAX` for `timeout_ms` to use the database's configured
@@ -2609,7 +2607,7 @@ pub extern "C" fn ddb_db_execute_queued(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_db_write_queue_metrics(
     db: *mut DbHandle,
     out_metrics: *mut DdbWriteQueueMetrics,
@@ -2637,7 +2635,7 @@ pub extern "C" fn ddb_db_write_queue_metrics(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_db_watch_table_json(
     db: *mut DbHandle,
     request_json: *const c_char,
@@ -2656,7 +2654,7 @@ pub extern "C" fn ddb_db_watch_table_json(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_db_watch_range_json(
     db: *mut DbHandle,
     request_json: *const c_char,
@@ -2679,7 +2677,7 @@ pub extern "C" fn ddb_db_watch_range_json(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_db_watch_query_json(
     db: *mut DbHandle,
     request_json: *const c_char,
@@ -2703,7 +2701,7 @@ pub extern "C" fn ddb_db_watch_query_json(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_db_change_stream_json(
     db: *mut DbHandle,
     request_json: *const c_char,
@@ -2722,7 +2720,7 @@ pub extern "C" fn ddb_db_change_stream_json(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_watch_next_json(
     watch: *mut WatchHandle,
     timeout_ms: u32,
@@ -2739,7 +2737,7 @@ pub extern "C" fn ddb_watch_next_json(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_watch_close(watch: *mut *mut WatchHandle) -> u32 {
     ffi_boundary(|| {
         let watch = out_ptr(watch, "watch")?;
@@ -2755,17 +2753,17 @@ pub extern "C" fn ddb_watch_close(watch: *mut *mut WatchHandle) -> u32 {
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_db_checkpoint(db: *mut DbHandle) -> u32 {
     ffi_boundary(|| handle_ref(db, "db")?.db.checkpoint())
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_db_begin_transaction(db: *mut DbHandle) -> u32 {
     ffi_boundary(|| handle_ref(db, "db")?.db.begin_transaction())
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_db_commit_transaction(db: *mut DbHandle, out_lsn: *mut u64) -> u32 {
     ffi_boundary(|| {
         let lsn = handle_ref(db, "db")?.db.commit_transaction()?;
@@ -2774,12 +2772,12 @@ pub extern "C" fn ddb_db_commit_transaction(db: *mut DbHandle, out_lsn: *mut u64
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_db_rollback_transaction(db: *mut DbHandle) -> u32 {
     ffi_boundary(|| handle_ref(db, "db")?.db.rollback_transaction())
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_db_in_transaction(db: *mut DbHandle, out_flag: *mut u8) -> u32 {
     ffi_boundary(|| {
         *out_ptr(out_flag, "out_flag")? = u8::from(handle_ref(db, "db")?.db.in_transaction()?);
@@ -2787,7 +2785,7 @@ pub extern "C" fn ddb_db_in_transaction(db: *mut DbHandle, out_flag: *mut u8) ->
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_db_save_as(db: *mut DbHandle, dest_path: *const c_char) -> u32 {
     ffi_boundary(|| {
         let dest = utf8_arg(dest_path, "dest_path")?;
@@ -2795,7 +2793,7 @@ pub extern "C" fn ddb_db_save_as(db: *mut DbHandle, dest_path: *const c_char) ->
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 /// Prepares SQL and transfers ownership of the returned statement handle to
 /// the caller.
 ///
@@ -2828,7 +2826,7 @@ pub extern "C" fn ddb_db_prepare(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 /// Frees a statement handle returned by `ddb_db_prepare`.
 ///
 /// Call `ddb_stmt_free` exactly once for each successful `ddb_db_prepare`
@@ -2849,7 +2847,7 @@ pub extern "C" fn ddb_stmt_free(stmt: *mut *mut StmtHandle) -> u32 {
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_stmt_reset(stmt: *mut StmtHandle) -> u32 {
     ffi_boundary(|| {
         invalidate_stmt_result(handle_mut(stmt, "stmt")?);
@@ -2857,7 +2855,7 @@ pub extern "C" fn ddb_stmt_reset(stmt: *mut StmtHandle) -> u32 {
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_stmt_clear_bindings(stmt: *mut StmtHandle) -> u32 {
     ffi_boundary(|| {
         let stmt = handle_mut(stmt, "stmt")?;
@@ -2867,7 +2865,7 @@ pub extern "C" fn ddb_stmt_clear_bindings(stmt: *mut StmtHandle) -> u32 {
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_stmt_bind_null(stmt: *mut StmtHandle, index_1_based: usize) -> u32 {
     ffi_boundary(|| {
         let stmt = handle_mut(stmt, "stmt")?;
@@ -2878,7 +2876,7 @@ pub extern "C" fn ddb_stmt_bind_null(stmt: *mut StmtHandle, index_1_based: usize
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_stmt_bind_int64(
     stmt: *mut StmtHandle,
     index_1_based: usize,
@@ -2893,7 +2891,7 @@ pub extern "C" fn ddb_stmt_bind_int64(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_stmt_bind_int64_step_row_view(
     stmt: *mut StmtHandle,
     index_1_based: usize,
@@ -2938,7 +2936,7 @@ pub extern "C" fn ddb_stmt_bind_int64_step_row_view(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_stmt_bind_text_step_row_view(
     stmt: *mut StmtHandle,
     index_1_based: usize,
@@ -2987,7 +2985,7 @@ pub extern "C" fn ddb_stmt_bind_text_step_row_view(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_stmt_bind_int64_step_i64_text_f64(
     stmt: *mut StmtHandle,
     index_1_based: usize,
@@ -3041,7 +3039,7 @@ pub extern "C" fn ddb_stmt_bind_int64_step_i64_text_f64(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_stmt_bind_float64(
     stmt: *mut StmtHandle,
     index_1_based: usize,
@@ -3056,7 +3054,7 @@ pub extern "C" fn ddb_stmt_bind_float64(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_stmt_bind_bool(
     stmt: *mut StmtHandle,
     index_1_based: usize,
@@ -3071,7 +3069,7 @@ pub extern "C" fn ddb_stmt_bind_bool(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_stmt_bind_text(
     stmt: *mut StmtHandle,
     index_1_based: usize,
@@ -3090,7 +3088,7 @@ pub extern "C" fn ddb_stmt_bind_text(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_stmt_bind_blob(
     stmt: *mut StmtHandle,
     index_1_based: usize,
@@ -3107,7 +3105,7 @@ pub extern "C" fn ddb_stmt_bind_blob(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_stmt_bind_geometry_wkb(
     stmt: *mut StmtHandle,
     index_1_based: usize,
@@ -3124,7 +3122,7 @@ pub extern "C" fn ddb_stmt_bind_geometry_wkb(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_stmt_bind_geography_wkb(
     stmt: *mut StmtHandle,
     index_1_based: usize,
@@ -3141,7 +3139,7 @@ pub extern "C" fn ddb_stmt_bind_geography_wkb(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_stmt_bind_uuid(
     stmt: *mut StmtHandle,
     index_1_based: usize,
@@ -3159,7 +3157,7 @@ pub extern "C" fn ddb_stmt_bind_uuid(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_stmt_bind_decimal(
     stmt: *mut StmtHandle,
     index_1_based: usize,
@@ -3175,7 +3173,7 @@ pub extern "C" fn ddb_stmt_bind_decimal(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_stmt_bind_timestamp_micros(
     stmt: *mut StmtHandle,
     index_1_based: usize,
@@ -3190,7 +3188,7 @@ pub extern "C" fn ddb_stmt_bind_timestamp_micros(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_stmt_execute_batch_i64(
     stmt: *mut StmtHandle,
     row_count: usize,
@@ -3216,7 +3214,7 @@ pub extern "C" fn ddb_stmt_execute_batch_i64(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_stmt_execute_batch_i64_text_f64(
     stmt: *mut StmtHandle,
     row_count: usize,
@@ -3272,7 +3270,7 @@ pub extern "C" fn ddb_stmt_execute_batch_i64_text_f64(
 ///
 /// The caller must ensure that every array has exactly
 /// `row_count * (count of that type character in signature)` elements.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_stmt_execute_batch_typed(
     stmt: *mut StmtHandle,
     row_count: usize,
@@ -3390,7 +3388,7 @@ pub extern "C" fn ddb_stmt_execute_batch_typed(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_stmt_step(stmt: *mut StmtHandle, out_has_row: *mut u8) -> u32 {
     ffi_boundary(|| {
         let stmt = handle_mut(stmt, "stmt")?;
@@ -3411,7 +3409,7 @@ pub extern "C" fn ddb_stmt_step(stmt: *mut StmtHandle, out_has_row: *mut u8) -> 
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_stmt_column_count(stmt: *mut StmtHandle, out_columns: *mut usize) -> u32 {
     ffi_boundary(|| {
         let stmt = handle_mut(stmt, "stmt")?;
@@ -3424,7 +3422,7 @@ pub extern "C" fn ddb_stmt_column_count(stmt: *mut StmtHandle, out_columns: *mut
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_stmt_column_name_copy(
     stmt: *mut StmtHandle,
     column_index: usize,
@@ -3448,7 +3446,7 @@ pub extern "C" fn ddb_stmt_column_name_copy(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_stmt_affected_rows(stmt: *mut StmtHandle, out_rows: *mut u64) -> u32 {
     ffi_boundary(|| {
         let stmt = handle_mut(stmt, "stmt")?;
@@ -3461,7 +3459,7 @@ pub extern "C" fn ddb_stmt_affected_rows(stmt: *mut StmtHandle, out_rows: *mut u
 
 /// Combined reset+bind(int64)+execute+affected_rows in a single FFI boundary
 /// crossing, eliminating per-call overhead of catch_unwind and TLS access.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_stmt_rebind_int64_execute(
     stmt: *mut StmtHandle,
     value: i64,
@@ -3488,7 +3486,7 @@ pub extern "C" fn ddb_stmt_rebind_int64_execute(
 
 /// Combined reset+bind(text,int64)+execute+affected_rows in a single FFI
 /// boundary crossing.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_stmt_rebind_text_int64_execute(
     stmt: *mut StmtHandle,
     text_value: *const c_char,
@@ -3531,7 +3529,7 @@ pub extern "C" fn ddb_stmt_rebind_text_int64_execute(
 
 /// Combined reset+bind(int64,text)+execute+affected_rows in a single FFI
 /// boundary crossing.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_stmt_rebind_int64_text_execute(
     stmt: *mut StmtHandle,
     int_value: i64,
@@ -3572,7 +3570,7 @@ pub extern "C" fn ddb_stmt_rebind_int64_text_execute(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_stmt_value_copy(
     stmt: *mut StmtHandle,
     column_index: usize,
@@ -3587,7 +3585,7 @@ pub extern "C" fn ddb_stmt_value_copy(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_stmt_row_view(
     stmt: *mut StmtHandle,
     out_values: *mut *const DdbValueView,
@@ -3608,7 +3606,7 @@ pub extern "C" fn ddb_stmt_row_view(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_stmt_step_row_view(
     stmt: *mut StmtHandle,
     out_values: *mut *const DdbValueView,
@@ -3648,7 +3646,7 @@ pub extern "C" fn ddb_stmt_step_row_view(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_stmt_fetch_row_views(
     stmt: *mut StmtHandle,
     include_current_row: u8,
@@ -3714,7 +3712,7 @@ pub extern "C" fn ddb_stmt_fetch_row_views(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_stmt_fetch_rows_i64_text_f64(
     stmt: *mut StmtHandle,
     include_current_row: u8,
@@ -3767,7 +3765,7 @@ pub extern "C" fn ddb_stmt_fetch_rows_i64_text_f64(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_db_list_tables_json(db: *mut DbHandle, out_json: *mut *mut c_char) -> u32 {
     ffi_boundary(|| {
         let tables = handle_ref(db, "db")?.db.list_tables()?;
@@ -3776,7 +3774,7 @@ pub extern "C" fn ddb_db_list_tables_json(db: *mut DbHandle, out_json: *mut *mut
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_db_describe_table_json(
     db: *mut DbHandle,
     name: *const c_char,
@@ -3791,7 +3789,7 @@ pub extern "C" fn ddb_db_describe_table_json(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_db_get_table_ddl(
     db: *mut DbHandle,
     name: *const c_char,
@@ -3806,7 +3804,7 @@ pub extern "C" fn ddb_db_get_table_ddl(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_db_list_indexes_json(db: *mut DbHandle, out_json: *mut *mut c_char) -> u32 {
     ffi_boundary(|| {
         let indexes = handle_ref(db, "db")?.db.list_indexes()?;
@@ -3815,7 +3813,7 @@ pub extern "C" fn ddb_db_list_indexes_json(db: *mut DbHandle, out_json: *mut *mu
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_db_list_views_json(db: *mut DbHandle, out_json: *mut *mut c_char) -> u32 {
     ffi_boundary(|| {
         let views = handle_ref(db, "db")?.db.list_views()?;
@@ -3824,7 +3822,7 @@ pub extern "C" fn ddb_db_list_views_json(db: *mut DbHandle, out_json: *mut *mut 
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_db_get_view_ddl(
     db: *mut DbHandle,
     name: *const c_char,
@@ -3838,7 +3836,7 @@ pub extern "C" fn ddb_db_get_view_ddl(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_db_list_triggers_json(db: *mut DbHandle, out_json: *mut *mut c_char) -> u32 {
     ffi_boundary(|| {
         let triggers = handle_ref(db, "db")?.db.list_triggers()?;
@@ -3847,7 +3845,7 @@ pub extern "C" fn ddb_db_list_triggers_json(db: *mut DbHandle, out_json: *mut *m
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_db_get_schema_snapshot_json(
     db: *mut DbHandle,
     out_json: *mut *mut c_char,
@@ -3859,7 +3857,7 @@ pub extern "C" fn ddb_db_get_schema_snapshot_json(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_db_get_tooling_metadata_json(
     db: *mut DbHandle,
     out_json: *mut *mut c_char,
@@ -3871,7 +3869,7 @@ pub extern "C" fn ddb_db_get_tooling_metadata_json(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_db_describe_query_json(
     db: *mut DbHandle,
     sql: *const c_char,
@@ -3885,7 +3883,7 @@ pub extern "C" fn ddb_db_describe_query_json(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_db_inspect_storage_state_json(
     db: *mut DbHandle,
     out_json: *mut *mut c_char,
@@ -3897,7 +3895,7 @@ pub extern "C" fn ddb_db_inspect_storage_state_json(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_evict_shared_wal(path: *const c_char) -> u32 {
     ffi_boundary(|| {
         let path = utf8_arg(path, "path")?;
@@ -3905,7 +3903,7 @@ pub extern "C" fn ddb_evict_shared_wal(path: *const c_char) -> u32 {
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 /// Frees a result handle returned by `ddb_db_execute`.
 ///
 /// Call `ddb_result_free` exactly once for each successful `ddb_db_execute`
@@ -3927,7 +3925,7 @@ pub extern "C" fn ddb_result_free(result: *mut *mut ResultHandle) -> u32 {
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_result_row_count(result: *mut ResultHandle, out_rows: *mut usize) -> u32 {
     ffi_boundary(|| {
         *out_ptr(out_rows, "out_rows")? = handle_ref(result, "result")?.result.rows().len();
@@ -3935,7 +3933,7 @@ pub extern "C" fn ddb_result_row_count(result: *mut ResultHandle, out_rows: *mut
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_result_column_count(
     result: *mut ResultHandle,
     out_columns: *mut usize,
@@ -3947,7 +3945,7 @@ pub extern "C" fn ddb_result_column_count(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_result_affected_rows(result: *mut ResultHandle, out_rows: *mut u64) -> u32 {
     ffi_boundary(|| {
         *out_ptr(out_rows, "out_rows")? = handle_ref(result, "result")?.result.affected_rows();
@@ -3955,7 +3953,7 @@ pub extern "C" fn ddb_result_affected_rows(result: *mut ResultHandle, out_rows: 
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_result_column_name_copy(
     result: *mut ResultHandle,
     column_index: usize,
@@ -3974,7 +3972,7 @@ pub extern "C" fn ddb_result_column_name_copy(
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_result_value_copy(
     result: *mut ResultHandle,
     row_index: usize,
@@ -4009,7 +4007,7 @@ pub extern "C" fn ddb_result_value_copy(
 ///
 /// On success, `out_json` receives an owned JSON string.
 /// The caller must free it with `ddb_string_free`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_runtime_tracing_snapshot(
     db: *mut DbHandle,
     kind: *const c_char,
@@ -4068,7 +4066,7 @@ pub extern "C" fn ddb_runtime_tracing_snapshot(
 /// Reset a specific runtime trace ring buffer.
 ///
 /// `kind` may be "slow_queries", "lock_waits", or "index_usage".
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_runtime_tracing_reset(db: *mut DbHandle, kind: *const c_char) -> u32 {
     ffi_boundary(|| {
         let db = handle_ref(db, "db")?;
@@ -4282,9 +4280,10 @@ mod tests {
     #[test]
     fn db_config_options_reject_unknown_profile() {
         let err = db_config_from_options(Some("profile=fastest")).expect_err("unknown profile");
-        assert!(err
-            .to_string()
-            .contains("unknown database profile 'fastest'"));
+        assert!(
+            err.to_string()
+                .contains("unknown database profile 'fastest'")
+        );
     }
 
     #[test]
@@ -4347,10 +4346,12 @@ mod tests {
             JsonValue::from(DbErrorCode::Panic.as_u32())
         );
         assert_eq!(diagnostic["subcode"], "internal.panic_captured");
-        assert!(diagnostic["message"]
-            .as_str()
-            .expect("panic message")
-            .contains("boom"));
+        assert!(
+            diagnostic["message"]
+                .as_str()
+                .expect("panic message")
+                .contains("boom")
+        );
     }
 
     #[test]
@@ -4727,10 +4728,12 @@ mod tests {
             &mut result,
         );
         assert_eq!(missing_param_status, DDB_ERR_SQL);
-        assert!(unsafe { CStr::from_ptr(ddb_last_error_message()) }
-            .to_str()
-            .expect("utf8")
-            .contains("parameter $1 was not provided"));
+        assert!(
+            unsafe { CStr::from_ptr(ddb_last_error_message()) }
+                .to_str()
+                .expect("utf8")
+                .contains("parameter $1 was not provided")
+        );
 
         assert_eq!(ddb_db_free(&mut db), DDB_OK);
     }
@@ -4955,7 +4958,10 @@ mod tests {
             "INSERT INTO child VALUES (1, 1)",
         ] {
             let sql = CString::new(sql).expect("sql");
-            assert_eq!(ddb_db_execute(db, sql.as_ptr(), ptr::null(), 0, &mut result), DDB_OK);
+            assert_eq!(
+                ddb_db_execute(db, sql.as_ptr(), ptr::null(), 0, &mut result),
+                DDB_OK
+            );
             assert_eq!(ddb_result_free(&mut result), DDB_OK);
         }
 
@@ -5159,10 +5165,12 @@ mod tests {
             .iter()
             .find(|view| view["name"] == "child_ids")
             .expect("child_ids view in schema snapshot");
-        assert!(snapshot_child_view["ddl"]
-            .as_str()
-            .expect("snapshot view ddl string")
-            .contains("CREATE VIEW"));
+        assert!(
+            snapshot_child_view["ddl"]
+                .as_str()
+                .expect("snapshot view ddl string")
+                .contains("CREATE VIEW")
+        );
 
         let snapshot_indexes = schema_snapshot["indexes"]
             .as_array()
@@ -5843,9 +5851,11 @@ mod tests {
             }),
         );
         assert_eq!(policy["default_policy"], "record");
-        assert!(policy["origin_priority"]
-            .as_array()
-            .is_some_and(|items| items.is_empty()));
+        assert!(
+            policy["origin_priority"]
+                .as_array()
+                .is_some_and(|items| items.is_empty())
+        );
 
         assert_eq!(ddb_db_free(&mut db), DDB_OK);
     }

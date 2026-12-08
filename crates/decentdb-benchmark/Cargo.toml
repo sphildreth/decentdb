@@ -12,8 +12,8 @@ clap.workspace = true
 decentdb = { path = "../decentdb", features = ["bench-internals"] }
 hdrhistogram = "7.6.0"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-toml = "1.1.8"
+serde_json = "1.0.157"
+toml = "1.2.3"
 
 [dev-dependencies]
 tempfile = "3.27.0"

@@ -1,11 +1,11 @@
 use std::hint::black_box;
 
-use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput};
+use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use decentdb::benchmark::{
-    append_wal_page_frame, copy_page_bytes, crc32c_parts, decode_row, decode_wal_frame_payload_len,
-    default_page_size, encode_index_key, encode_row, encode_wal_frame_page,
-    intersect_sorted_postings, reset_wal_delta_materialize_counters,
-    take_wal_delta_materialize_counters, trigram_tokens, BtreeFixture, WalDeltaMaterializeFixture,
+    BtreeFixture, WalDeltaMaterializeFixture, append_wal_page_frame, copy_page_bytes, crc32c_parts,
+    decode_row, decode_wal_frame_payload_len, default_page_size, encode_index_key, encode_row,
+    encode_wal_frame_page, intersect_sorted_postings, reset_wal_delta_materialize_counters,
+    take_wal_delta_materialize_counters, trigram_tokens,
 };
 use decentdb::{Db, DbConfig, Value};
 

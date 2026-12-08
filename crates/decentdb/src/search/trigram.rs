@@ -148,8 +148,8 @@ pub(crate) fn pack_trigram(bytes: [u8; 3]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        decide_guardrails, like_required_char_len, like_required_tokens, normalize, pack_trigram,
-        pattern_char_len, unique_tokens, GuardrailDecision,
+        GuardrailDecision, decide_guardrails, like_required_char_len, like_required_tokens,
+        normalize, pack_trigram, pattern_char_len, unique_tokens,
     };
 
     #[test]

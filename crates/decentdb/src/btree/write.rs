@@ -273,12 +273,12 @@ fn group_children_for_internal_pages(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use crate::Result;
     use crate::btree::write::Btree;
     use crate::storage::page::{InMemoryPageStore, PageId, PageStore};
-    use crate::Result;
 
     #[derive(Clone, Debug)]
     struct AdvisoryPageStore {

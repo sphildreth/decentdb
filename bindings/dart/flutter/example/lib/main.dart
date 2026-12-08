@@ -1,7 +1,7 @@
 import 'dart:typed_data';
 
 import 'package:decentdb_flutter/decentdb_flutter.dart';
-import 'package:flutter/material.dart' hide Row;
+import 'package:material_ui/material_ui.dart' hide Row;
 import 'package:path_provider/path_provider.dart';
 
 void main() {

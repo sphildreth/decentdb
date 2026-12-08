@@ -56,8 +56,12 @@ jobs:
         uses: actions/checkout@v7.0.1
 
       - name: Install Rust (MSRV)
-        # Keep in sync with rust-version in the workspace Cargo.toml.
-        uses: dtolnay/rust-toolchain@1.99.1
+        # Keep in sync with rust-version in the workspace Cargo.toml. The
+        # action's version tags can lag a Rust release, so select the
+        # toolchain through the input rather than the action ref.
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2.9.2
@@ -108,7 +112,9 @@ jobs:
         uses: Swatinem/rust-cache@v2.9.2
 
       - name: Engine & CLI Tests
-        run: cargo test --workspace
+        # WAL failpoint tests share process-global failpoint state; serial
+        # execution avoids cross-test poisoning flakes.
+        run: cargo test --workspace -- --test-threads=1
 
   web-wasm-smoke:
     if: github.event_name != 'push' || !endsWith(github.actor, '[bot]')
@@ -134,12 +140,12 @@ jobs:
       - name: Install Node
         uses: actions/setup-node@v7.1.0
         with:
-          node-version: "24.22.0"
+          node-version: "24.23.0"
           cache: npm
           cache-dependency-path: bindings/web/package-lock.json
 
       - name: Install wasm-bindgen CLI
-        run: bash scripts/install_wasm_bindgen.sh 0.2.129
+        run: bash scripts/install_wasm_bindgen.sh 0.2.130
 
       - name: Build web package
         working-directory: bindings/web
