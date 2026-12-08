@@ -1,7 +1,7 @@
 # ADR 0208: Cross-Process Reader Admission And Checkpoint Gate
 
 **Date:** 2026-08-01
-**Status:** Accepted
+**Status:** Accepted; lock-byte placement superseded by ADR 0220
 
 ## Context
 
