@@ -114,8 +114,8 @@ package version entries (`scripts/bump_version.sh` handles both).
 
 - `benchmarks/rust-baseline/Cargo.lock`
 - `fuzz/Cargo.lock`
-  Update only the local workspace path package versions for `decentdb` and
-  `libpg_query_sys`; leave third-party crate versions untouched.
+  Update only the local workspace path package version for `decentdb`; leave
+  third-party crate versions untouched.
 
 ### Release automation
 

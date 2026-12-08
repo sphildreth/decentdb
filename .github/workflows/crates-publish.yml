@@ -1,0 +1,97 @@
+name: Publish to crates.io
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run packaging and upload validation without publishing"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: crates-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CI: "true"
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout release ref
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event_name == 'release' && github.event.release.tag_name || github.ref }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2.9.2
+
+      - name: Resolve crate version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(cargo metadata --no-deps --format-version 1 \
+            | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "decentdb"))')"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Publishing decentdb $VERSION"
+
+      - name: Check whether version already exists
+        id: exists
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.version.outputs.version }}"
+          if cargo info "decentdb@$VERSION" >/dev/null 2>&1; then
+            echo "decentdb $VERSION is already published; skipping upload." >> "$GITHUB_STEP_SUMMARY"
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Package and dry-run upload
+        if: steps.exists.outputs.published != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo package -p decentdb --locked
+          cargo publish --dry-run -p decentdb --locked
+
+      - name: Check crate size budget
+        if: steps.exists.outputs.published != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          CRATE="$(find target/package -maxdepth 1 -name 'decentdb-*.crate' -print -quit)"
+          test -n "$CRATE"
+          SIZE="$(stat -c '%s' "$CRATE")"
+          echo "crate: $CRATE ($SIZE bytes)" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$SIZE" -gt 16000000 ]; then
+            echo "::error::crate exceeds the 16 MB size budget"
+            exit 1
+          fi
+
+      - name: Publish
+        if: steps.exists.outputs.published != 'true' && (github.event_name == 'release' || inputs.dry_run == false)
+        shell: bash
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
+            echo "::error::CARGO_REGISTRY_TOKEN is not configured"
+            exit 1
+          fi
+          cargo publish -p decentdb --locked
+          echo "Published decentdb ${{ steps.version.outputs.version }}" >> "$GITHUB_STEP_SUMMARY"

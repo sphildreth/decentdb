@@ -5,6 +5,18 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
+description = "Durable, embeddable, Rust-native relational database with a stable C ABI"
+keywords = ["database", "embedded", "sql", "wal", "storage"]
+categories = ["database", "database-implementations", "embedded"]
+readme = "README.md"
+homepage = "https://decentdb.org"
+documentation = "https://docs.rs/decentdb"
+repository.workspace = true
+include = ["src/**", "tests/**", "benches/**", "build.rs", "Cargo.toml", "README.md", "LICENSE"]
+
+[package.metadata.docs.rs]
+features = ["lua-extensions"]
+targets = ["x86_64-unknown-linux-gnu"]
 
 [features]
 default = ["lua-extensions"]
@@ -31,7 +43,7 @@ zeroize = "1.9.2"
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 getrandom = "0.4.3"
 libc = "0.2.191"
-libpg_query_sys = { path = "../libpg_query_sys" }
+pg_query = "=18.1.0"
 mlua = { version = "0.12.3", optional = true, features = ["lua54", "vendored", "send"] }
 
 [target.'cfg(windows)'.dependencies]

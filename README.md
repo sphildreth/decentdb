@@ -9,6 +9,9 @@
     <a href="LICENSE">
         <img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License: Apache-2.0" />
     </a>
+    <a href="https://crates.io/crates/decentdb">
+        <img src="https://img.shields.io/crates/v/decentdb.svg" alt="crates.io" />
+    </a>
     <a href="https://github.com/sphildreth/decentdb/actions/workflows/ci.yml">
         <img src="https://github.com/sphildreth/decentdb/actions/workflows/ci.yml/badge.svg" alt="Build Tests" />
     </a>
@@ -150,6 +153,26 @@ cargo run --release -- --engine sqlite --benchmark --out-dir ../../.tmp/rust-bas
 ```
 
 ## Quick Start
+
+### Rust crate
+
+```bash
+cargo add decentdb
+```
+
+```rust
+use decentdb::{Db, DbConfig};
+
+let db = Db::create("example.ddb", DbConfig::default())?;
+db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")?;
+db.execute("INSERT INTO items (id, name) VALUES (1, 'first')")?;
+let rows = db.execute("SELECT id, name FROM items")?;
+```
+
+The crate requires Rust 1.100.1 or newer. See the
+[crate README](crates/decentdb/README.md) for features and `no-default-features`
+usage.
+
 
 ### Prerequisites
 

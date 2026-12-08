@@ -54,7 +54,7 @@ pub(crate) fn parse_plain_sql_batch_single_dispatch(
         sql.push(';');
     }
 
-    let parsed = libpg_query_sys::parse_statements(&sql)
+    let parsed = super::pg_query_support::parse_statements(&sql)
         .map_err(|error| DbError::sql(error.message().to_string()))?;
     if parsed.stmts.len() != statement_sqls.len() {
         return Err(DbError::sql(format!(
@@ -108,7 +108,7 @@ pub(crate) fn parse_sql_batch(sql: &str) -> Result<Vec<Statement>> {
     }
     // Pre-rewrite: make CREATE VIEW IF NOT EXISTS parsable by pg_query.
     let sql_for_split = super::normalize::detect_and_rewrite_create_view_if_not_exists(&compat_sql);
-    let statements = libpg_query_sys::split_statements(sql_for_split.as_str())
+    let statements = super::pg_query_support::split_statements(sql_for_split.as_str())
         .map_err(|error| DbError::sql(error.message().to_string()))?;
     if statements.is_empty() {
         return Err(DbError::sql("no SQL statements found"));

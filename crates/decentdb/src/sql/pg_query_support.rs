@@ -1,4 +1,8 @@
-//! Pinned internal wrapper around the PostgreSQL-compatible SQL parser.
+//! Pinned PostgreSQL-compatible parser support.
+//!
+//! The engine depends on `pg_query` directly so the published crate graph does
+//! not include an unpublished path-only wrapper. This module keeps the small
+//! amount of DecentDB-specific parser error and helper logic local.
 
 pub use pg_query::protobuf;
 pub use pg_query::protobuf::node::Node as NodeEnum;

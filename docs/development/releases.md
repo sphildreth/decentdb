@@ -52,6 +52,24 @@ If you want manual recovery runs kept in a separate workflow list, the optional
 `.github/workflows/nuget-manual.yml` workflow provides the same manual path in a
 dedicated workflow entry.
 
+## crates.io publication
+
+The `decentdb` engine crate is published to crates.io. The CLI, migration,
+benchmark, and former parser wrapper crates are unpublished internals.
+
+Publishing is automated by `.github/workflows/crates-publish.yml`:
+
+- Publishing a GitHub Release runs the package/dry-run checks and then
+  `cargo publish -p decentdb --locked`.
+- `workflow_dispatch` defaults to a dry run; set `dry_run` to `false` to publish.
+- The workflow skips the upload when the crate version already exists.
+- `CARGO_REGISTRY_TOKEN` must be a repository or environment secret with
+  `publish-new` and `publish-update` scopes.
+
+After publishing, run the `Fresh crates.io install smoke` workflow with the
+published version. It executes `cargo add decentdb@<version>` and a
+create/insert/select smoke test on Linux, macOS, and Windows.
+
 ## CI lanes
 
 - `CI`: `.github/workflows/ci.yml`

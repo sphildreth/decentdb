@@ -407,11 +407,10 @@ def validate(root: Path) -> int:
                     "decentdb-benchmark",
                     "decentdb-cli",
                     "decentdb-migrate",
-                    "libpg_query_sys",
                 ),
             ),
-            ("benchmarks/rust-baseline/Cargo.lock", ("decentdb", "libpg_query_sys")),
-            ("fuzz/Cargo.lock", ("decentdb", "libpg_query_sys")),
+            ("benchmarks/rust-baseline/Cargo.lock", ("decentdb",)),
+            ("fuzz/Cargo.lock", ("decentdb",)),
         ):
             expect_cargo_lock_path_versions(
                 root,

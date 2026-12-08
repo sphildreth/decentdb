@@ -1,0 +1,58 @@
+name: Fresh crates.io install smoke
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Published decentdb version to install (for example 3.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: cargo add decentdb@${{ inputs.version }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install native parser build prerequisites
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev
+
+      - name: Create fresh crate and install from crates.io
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORKDIR="${RUNNER_TEMP:-/tmp}/decentdb-crates-smoke"
+          rm -rf "$WORKDIR"
+          mkdir -p "$WORKDIR"
+          cd "$WORKDIR"
+          cargo new --bin smoke
+          cd smoke
+          cargo add "decentdb@${{ inputs.version }}"
+          cat > src/main.rs <<'RS'
+          use decentdb::{Db, DbConfig};
+
+          fn main() -> decentdb::Result<()> {
+              let db = Db::create("smoke.ddb", DbConfig::default())?;
+              db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);")?;
+              db.execute("INSERT INTO t (id, v) VALUES (1, 'ok');")?;
+              let rows = db.execute("SELECT v FROM t WHERE id = 1;")?;
+              assert_eq!(rows.rows().len(), 1);
+              println!("crates.io smoke ok");
+              Ok(())
+          }
+          RS
+          cargo run --release
