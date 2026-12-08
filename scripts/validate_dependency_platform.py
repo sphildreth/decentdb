@@ -112,7 +112,7 @@ def main() -> None:
     ENV["DBEAVER_PLUGIN_DIR"] = str(sdk / "dbeaver" / "plugins")
     # JDBC's override names the JNI bridge, whereas Python/Dart use the C ABI library.
     ENV.pop("DECENTDB_NATIVE_LIB", None)
-    gradle = "gradlew.bat" if system == "Windows" else "./gradlew"
+    gradle = str(ROOT / "bindings" / "java" / ("gradlew.bat" if system == "Windows" else "gradlew"))
     run(
         gradle, "--no-daemon", "--project-cache-dir", str(ROOT / ".tmp/gradle-platform"),
         "--warning-mode", "fail", ":driver:test",
