@@ -401,6 +401,13 @@ def build_checks() -> list[Check]:
             env={}, modes=("fast", "paranoid"),
         ),
         Check(
+            key="benchmark-schema-guard",
+            title="No benchmark-schema executor branches",
+            cwd=REPO_ROOT,
+            command=f"{python_exec} scripts/check_no_benchmark_schema_paths.py",
+            env={}, modes=("fast", "paranoid"),
+        ),
+        Check(
             key="python-tooling-tests", title="Repository Python automation tests",
             cwd=REPO_ROOT,
             command=f"{python_exec} -W error -m unittest discover -s scripts/tests -p 'test_*.py'",

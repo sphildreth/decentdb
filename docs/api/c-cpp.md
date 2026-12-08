@@ -539,8 +539,7 @@ check(ddb_stmt_free(&stmt), "free stmt");
 Borrowed row-view pointers are valid until the next DecentDB call that mutates
 or advances the same statement.
 
-The ABI also includes specialized fast paths for common benchmark and binding
-shapes:
+The ABI also includes specialized fast paths for common binding workloads:
 
 - `ddb_stmt_bind_int64_step_row_view`
 - `ddb_stmt_bind_int64_step_i64_text_f64`

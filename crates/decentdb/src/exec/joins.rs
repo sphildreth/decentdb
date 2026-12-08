@@ -43,29 +43,6 @@ pub(crate) fn join_constraint_matches_columns(
             && identifiers_equal(left_ref.column, right_column))
 }
 
-pub(crate) fn join_constraints_match_columns(
-    constraints: &[&Expr],
-    left_binding: TableBindingRef<'_>,
-    left_column: &str,
-    right_binding: TableBindingRef<'_>,
-    right_column: &str,
-) -> bool {
-    constraints.iter().any(|constraint| {
-        simple_join_equalities(constraint).is_some_and(|equalities| {
-            equalities.iter().any(|(left_ref, right_ref)| {
-                (matches_table_binding(left_binding, left_ref.table)
-                    && identifiers_equal(left_ref.column, left_column)
-                    && matches_table_binding(right_binding, right_ref.table)
-                    && identifiers_equal(right_ref.column, right_column))
-                    || (matches_table_binding(left_binding, right_ref.table)
-                        && identifiers_equal(right_ref.column, left_column)
-                        && matches_table_binding(right_binding, left_ref.table)
-                        && identifiers_equal(left_ref.column, right_column))
-            })
-        })
-    })
-}
-
 pub(crate) fn join_output_columns(
     left: &Dataset,
     right: &Dataset,

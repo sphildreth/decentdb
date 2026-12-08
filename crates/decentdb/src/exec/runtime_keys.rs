@@ -1221,65 +1221,6 @@ impl RuntimeBtreeKeys {
         Ok(row_ids)
     }
 
-    pub(crate) fn distinct_key_counts(&self) -> Vec<(RuntimeBtreeKey, usize)> {
-        match self {
-            Self::UniqueEncoded(keys, deleted) => keys
-                .iter()
-                .filter(|(_, row_id)| !deleted.contains(row_id))
-                .map(|(key, _)| (RuntimeBtreeKey::Encoded(key.clone()), 1))
-                .collect(),
-            Self::NonUniqueEncoded(keys, deleted) => keys
-                .iter()
-                .map(|(key, row_ids)| {
-                    (
-                        RuntimeBtreeKey::Encoded(key.clone()),
-                        row_ids
-                            .iter()
-                            .filter(|row_id| !deleted.contains(row_id))
-                            .count(),
-                    )
-                })
-                .filter(|(_, count)| *count > 0)
-                .collect(),
-            Self::UniqueInt64(keys, deleted) => keys
-                .iter()
-                .filter(|(_, row_id)| !deleted.contains(row_id))
-                .map(|(key, _)| (RuntimeBtreeKey::Int64(key), 1))
-                .collect(),
-            Self::NonUniqueInt64(keys, deleted) => keys
-                .iter()
-                .map(|(key, row_ids)| {
-                    (
-                        RuntimeBtreeKey::Int64(key),
-                        row_ids
-                            .iter()
-                            .filter(|row_id| !deleted.contains(row_id))
-                            .count(),
-                    )
-                })
-                .filter(|(_, count)| *count > 0)
-                .collect(),
-            Self::UniqueUuid(keys, deleted) => keys
-                .iter()
-                .filter(|(_, row_id)| !deleted.contains(row_id))
-                .map(|(key, _)| (RuntimeBtreeKey::Uuid(*key), 1))
-                .collect(),
-            Self::NonUniqueUuid(keys, deleted) => keys
-                .iter()
-                .map(|(key, row_ids)| {
-                    (
-                        RuntimeBtreeKey::Uuid(*key),
-                        row_ids
-                            .iter()
-                            .filter(|row_id| !deleted.contains(row_id))
-                            .count(),
-                    )
-                })
-                .filter(|(_, count)| *count > 0)
-                .collect(),
-        }
-    }
-
     #[cfg(test)]
     pub(super) fn contains_any(&self, key: &RuntimeBtreeKey) -> bool {
         match (self, key) {

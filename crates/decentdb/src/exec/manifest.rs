@@ -796,30 +796,6 @@ impl TablePageManifest {
         Ok(())
     }
 
-    pub(crate) fn visit_float64_column_values<F>(
-        &self,
-        column_index: usize,
-        mut visitor: F,
-    ) -> Result<()>
-    where
-        F: FnMut(i64, Option<f64>) -> Result<()>,
-    {
-        for entry in self.rows.iter() {
-            let entry = entry?;
-            let chunk = self.chunks.get(entry.chunk_index as usize).ok_or_else(|| {
-                DbError::corruption("paged table chunk index exceeded chunk list length")
-            })?;
-            let Some(row_bytes) = self.row_bytes_for_entry(entry, chunk)? else {
-                continue;
-            };
-            visitor(
-                entry.row_id,
-                Row::decode_float64_at(row_bytes, column_index)?,
-            )?;
-        }
-        Ok(())
-    }
-
     pub(crate) fn rows(&self) -> TablePageRowIter<'_> {
         TablePageRowIter {
             manifest: self,

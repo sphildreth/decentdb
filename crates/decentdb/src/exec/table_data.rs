@@ -283,17 +283,6 @@ impl TableData {
         Ok(())
     }
 
-    fn visit_float64_column_values<F>(&self, column_index: usize, mut visitor: F) -> Result<()>
-    where
-        F: FnMut(i64, Option<f64>) -> Result<()>,
-    {
-        for row in self.visible_rows() {
-            let value = float64_column_value(row.values.get(column_index))?;
-            visitor(row.row_id, value)?;
-        }
-        Ok(())
-    }
-
     /// Approximate heap residency of this table's row vector. Includes
     /// `Vec<StoredRow>` capacity plus each row's `Vec<Value>` capacity plus
     /// each `Value`'s heap allocations. Excludes the `TableData` struct
@@ -702,20 +691,6 @@ impl<'a> VisibleTableRowSource<'a> {
             Self::Base(source) => source.visit_int64_column_values(column_index, visitor),
         }
     }
-
-    pub(crate) fn visit_float64_column_values<F>(
-        &self,
-        column_index: usize,
-        visitor: F,
-    ) -> Result<()>
-    where
-        F: FnMut(i64, Option<f64>) -> Result<()>,
-    {
-        match self {
-            Self::Temp(data) => data.visit_float64_column_values(column_index, visitor),
-            Self::Base(source) => source.visit_float64_column_values(column_index, visitor),
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -846,16 +821,6 @@ impl TableRowSource {
         match self {
             Self::Resident(data) => data.visit_int64_column_values(column_index, visitor),
             Self::Paged(manifest) => manifest.visit_int64_column_values(column_index, visitor),
-        }
-    }
-
-    fn visit_float64_column_values<F>(&self, column_index: usize, visitor: F) -> Result<()>
-    where
-        F: FnMut(i64, Option<f64>) -> Result<()>,
-    {
-        match self {
-            Self::Resident(data) => data.visit_float64_column_values(column_index, visitor),
-            Self::Paged(manifest) => manifest.visit_float64_column_values(column_index, visitor),
         }
     }
 
