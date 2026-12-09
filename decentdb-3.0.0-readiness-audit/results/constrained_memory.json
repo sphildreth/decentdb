@@ -1,0 +1,24 @@
+{
+  "method": "bash -c 'ulimit -v <limit>; exec audit-harness ingest ...' on an otherwise idle host",
+  "probes": [
+    {
+      "schema": "wide",
+      "rows": 1000000,
+      "source_mb": 805,
+      "address_space_limit_mb": 1024,
+      "result": "failed",
+      "exit_code": 101,
+      "error": "batch insert: Internal { message: \"failed to reserve 1 entries for dense chunk ranges: memory allocation failed because the memory allocator returned an error\" }"
+    },
+    {
+      "schema": "wide",
+      "rows": 3500000,
+      "source_mb": 2950,
+      "address_space_limit_mb": 3072,
+      "result": "aborted",
+      "exit_code": 134,
+      "error": "memory allocation of 65536 bytes failed"
+    }
+  ],
+  "conclusion": "The engine cannot process a dataset of roughly its own size under a memory limit of that size; peak RSS is ~2x source bytes."
+}

@@ -693,6 +693,7 @@ class Statement {
 
 module.exports = {
   Database,
+  ...require('./observability'),
   /**
    * Create a TIMESTAMP_MICROS binding value.
    * - Pass a BigInt for microseconds since Unix epoch (already µs).

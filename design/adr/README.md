@@ -2,6 +2,7 @@
 
 This directory contains the historical and active ADRs for DecentDB.
 
+- **0232-tde-key-rotation.md**: Accepted staged/resumable TDE key rotation, plaintext/encrypted migration, key-store recipes, redaction, and no page-format change.
 - **0231-online-schema-tiers.md**: Accepted metadata-only, online-reader, and exclusive schema tiers, CLI/migration guards, and resumable staged drop-column rewrites for simple tables.
 - **0230-vector-hybrid-search.md**: Accepted VECTOR type, flat exact payload index, distance functions, hybrid ranking/RRF, diagnostics, and vector planning; ANN segments remain future work.
 - **0229-jsonb-binary-storage.md**: Accepted JSONB binary encoding, typed functions, path/expression indexes, format bump, and migration.

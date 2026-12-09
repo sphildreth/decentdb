@@ -1,0 +1,22 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 1K of event 'cycles:u'
+# Event count (approx.): 11595549360
+#
+# Overhead  Symbol                                                                                                                    IPC   [IPC Coverage]
+# ........  ........................................................................................................................  ....................
+#
+    46.80%  [.] decentdb::exec::expressions::coerce_comparison_pair                                                                   -      -            
+    18.16%  [.] decentdb::exec::expressions::compare_values_with_runtime_collation                                                    -      -            
+    14.64%  [.] decentdb::exec::compare_query_rows_by_projection_order                                                                -      -            
+     8.38%  [.] decentdb::exec::push_bounded_projection_ordered_query_row                                                             -      -            
+     5.64%  [.] <decentdb::record::value::Value as core::clone::Clone>::clone                                                         -      -            
+     4.40%  [.] decentdb::exec::expressions::compare_values                                                                           -      -            
+
+
+#
+# (Tip: To show inline functions in call traces add --inline to perf report)
+#

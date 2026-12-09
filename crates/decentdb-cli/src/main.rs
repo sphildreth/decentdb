@@ -1,7 +1,9 @@
 mod commands;
 mod compat;
+mod observability;
 mod online_schema;
 mod output;
+mod rekey;
 mod repl;
 mod serve;
 mod staged_schema;

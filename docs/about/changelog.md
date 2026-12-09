@@ -21,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **JSONB binary storage** (ADR 0229): canonical binary encoding, JSONB
   columns/casts/functions, expression path indexes, dump/reopen, and
   `jsonb_*` aliases.
+- **TDE key management** (ADR 0232): staged/resumable `decentdb rekey` for
+  plaintext↔encrypted migration and key rotation, key-file inputs, platform
+  key-store recipes, crash recovery, and redaction guidance.
 - **Vector and hybrid search** (ADR 0230): `VECTOR(dim)`, L2/cosine/dot,
   `RRF`, hybrid FTS/vector/scalar CTE queries, `VectorSearch` planning,
   `USING vector` payload indexes, and `sys.vector_indexes`. ANN remains future

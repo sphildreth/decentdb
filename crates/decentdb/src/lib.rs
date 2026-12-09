@@ -332,6 +332,7 @@ pub use crate::sync::{
     SyncRunDirection, SyncRunSummary, SyncScope, SyncSession, SyncShape, SyncShapeCheckpoint,
     SyncShapeClient, SyncShapeDelivery, SyncStatus, SyncSubjectKind,
 };
+pub use crate::tracing::RuntimeTracingConfig;
 pub use crate::tracing::config::SqlTextMode;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub use crate::wasm::WebDb;

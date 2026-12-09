@@ -838,6 +838,13 @@ decentdb sync doctor --db=app.ddb --format=table
 decentdb sync prune --db=app.ddb --through=42 --dry-run --format=table
 ```
 
+### rekey
+
+`decentdb rekey --db PATH (--new-key-file FILE | --new-key-hex HEX | --new-passphrase PASS | --to-plaintext) [--old-key-file FILE | --old-key-hex HEX | --old-passphrase PASS]`
+
+Writes/verifies a staged re-encrypted copy and swaps it in. Key files avoid
+key material in process arguments. See [TDE Key Management](../user-guide/key-management.md).
+
 ### schema
 
 `decentdb schema classify --sql "..." [--require-online] [--format json]`

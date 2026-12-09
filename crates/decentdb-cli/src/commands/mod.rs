@@ -8,7 +8,7 @@ use std::str::FromStr;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use decentdb::{
     BranchDiffReport, BranchInfo, BranchLogEntry, BranchMergeOperation, BranchMergeReport,
@@ -62,6 +62,8 @@ pub enum Commands {
     Checkpoint(DbCommand),
     /// Export the database to a new on-disk file (snapshot backup)
     SaveAs(SaveAsCommand),
+    /// Rotate or add/remove TDE encryption with a staged, resumable copy
+    Rekey(RekeyCommand),
     /// Manage named time-travel snapshots
     #[command(subcommand)]
     Snapshot(SnapshotCommand),
@@ -101,6 +103,9 @@ pub enum Commands {
     /// Plan cache diagnostics and management
     #[command(subcommand)]
     PlanCache(PlanCacheCommand),
+    /// Export runtime traces/metrics as OTLP JSON
+    #[command(subcommand)]
+    Observability(ObservabilityCommand),
     /// Run `decentdb doctor` to diagnose database health
     Doctor(DoctorCommand),
     /// Migrate a legacy database format to the current version
@@ -545,6 +550,35 @@ pub struct BulkLoadCommand {
     pub disable_indexes: bool,
     #[arg(long = "noCheckpoint", default_value_t = false)]
     pub no_checkpoint: bool,
+}
+
+#[derive(Clone, Debug, Parser)]
+pub struct RekeyCommand {
+    #[arg(long)]
+    pub db: PathBuf,
+    /// Existing raw TDE key in hex (omit for a plaintext source)
+    #[arg(long)]
+    pub old_key_hex: Option<String>,
+    /// Existing TDE passphrase (omit for a plaintext source)
+    #[arg(long)]
+    pub old_passphrase: Option<String>,
+    /// New raw TDE key in hex
+    #[arg(long)]
+    pub new_key_hex: Option<String>,
+    /// File containing the existing raw TDE key as hex
+    #[arg(long)]
+    pub old_key_file: Option<PathBuf>,
+    /// File containing the new raw TDE key as hex
+    #[arg(long)]
+    pub new_key_file: Option<PathBuf>,
+    /// New TDE passphrase
+    #[arg(long)]
+    pub new_passphrase: Option<String>,
+    /// Decrypt to a plaintext database
+    #[arg(long)]
+    pub to_plaintext: bool,
+    #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
+    pub format: OutputFormat,
 }
 
 #[derive(Clone, Debug, Parser)]
@@ -1604,6 +1638,27 @@ fn parse_path_mode(raw: &str) -> Result<DoctorPathMode, String> {
     }
 }
 
+#[derive(Clone, Debug, Subcommand)]
+pub enum ObservabilityCommand {
+    /// Write an OTLP JSON document from the current trace snapshots
+    Export(ObservabilityExportCommand),
+}
+
+#[derive(Clone, Debug, Parser)]
+pub struct ObservabilityExportCommand {
+    #[arg(long)]
+    pub db: String,
+    /// Output file (stdout when omitted)
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+    /// Enable runtime tracing for this handle while exporting
+    #[arg(long)]
+    pub enable_tracing: bool,
+    /// Optional query to execute under tracing before exporting
+    #[arg(long)]
+    pub sql: Option<String>,
+}
+
 #[derive(Clone, Debug, Parser)]
 pub struct TracingCommand {
     #[arg(long)]
@@ -1705,7 +1760,7 @@ pub fn run(cli: Cli) -> i32 {
     match dispatch(cli) {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("{error}");
+            eprintln!("{error:#}");
             1
         }
     }
@@ -1751,6 +1806,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 .save_as(&command.output)?;
             println!("{}", command.output.display());
         }
+        Commands::Rekey(command) => run_rekey(command)?,
         Commands::Snapshot(command) => run_snapshot(command)?,
         Commands::Branch(command) => run_branch(command)?,
         Commands::Info(command) => run_info(command)?,
@@ -1783,6 +1839,59 @@ fn dispatch(cli: Cli) -> Result<()> {
         Commands::Doctor(_) => unreachable!("Doctor is handled in run()"),
         Commands::Tracing(command) => run_tracing(command)?,
         Commands::PlanCache(command) => run_plan_cache(command)?,
+        Commands::Observability(command) => run_observability(command)?,
+    }
+    Ok(())
+}
+
+fn key_material(hex: Option<&str>, file: Option<&Path>) -> Result<Option<String>> {
+    if hex.is_some() && file.is_some() {
+        return Err(anyhow!("supply either --key-hex or --key-file, not both"));
+    }
+    if let Some(file) = file {
+        let value = std::fs::read_to_string(file)
+            .with_context(|| format!("reading key file {}", file.display()))?;
+        return Ok(Some(value.trim().to_string()));
+    }
+    Ok(hex.map(str::to_string))
+}
+
+fn run_rekey(command: RekeyCommand) -> Result<()> {
+    let report = crate::rekey::rekey(crate::rekey::RekeyOptions {
+        db: &command.db,
+        old_key_hex: key_material(
+            command.old_key_hex.as_deref(),
+            command.old_key_file.as_deref(),
+        )?
+        .as_deref(),
+        old_passphrase: command.old_passphrase.as_deref(),
+        new_key_hex: key_material(
+            command.new_key_hex.as_deref(),
+            command.new_key_file.as_deref(),
+        )?
+        .as_deref(),
+        new_passphrase: command.new_passphrase.as_deref(),
+        to_plaintext: command.to_plaintext,
+    })?;
+    if command.format == OutputFormat::Json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "database": command.db,
+                "resumed": report.resumed,
+                "old_encrypted": report.old_encrypted,
+                "new_encrypted": report.new_encrypted,
+            })
+        );
+    } else {
+        println!(
+            "rekeyed {} (resumed={}, encrypted {} -> {})",
+            command.db.display(),
+            report.resumed,
+            report.old_encrypted,
+            report.new_encrypted
+        );
     }
     Ok(())
 }
@@ -7065,6 +7174,35 @@ fn run_tracing(command: TracingCommand) -> Result<()> {
 // ----------------------------------------------------------------------
 // Plan cache command
 // ----------------------------------------------------------------------
+
+#[allow(clippy::field_reassign_with_default)]
+fn run_observability(command: ObservabilityCommand) -> Result<()> {
+    match command {
+        ObservabilityCommand::Export(cmd) => {
+            let db = if cmd.enable_tracing {
+                let mut tracing = decentdb::RuntimeTracingConfig::default();
+                tracing.enabled = true;
+                tracing.slow_query.enabled = true;
+                tracing.slow_query.threshold_us = 1;
+                tracing.lock_wait.enabled = true;
+                tracing.lock_wait.threshold_us = 1;
+                tracing.sessions.enabled = true;
+                let config = DbConfig {
+                    tracing,
+                    ..DbConfig::default()
+                };
+                Db::open(&cmd.db, config)?
+            } else {
+                open_db(&cmd.db, false, 0, 0)?
+            };
+            if let Some(sql) = &cmd.sql {
+                db.execute_batch(sql)?;
+            }
+            crate::observability::export_otlp(&db, cmd.out.as_deref())?;
+        }
+    }
+    Ok(())
+}
 
 fn run_plan_cache(command: PlanCacheCommand) -> Result<()> {
     match command {

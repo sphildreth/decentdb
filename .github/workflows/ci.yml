@@ -48,6 +48,9 @@ jobs:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --locked --workspace --no-deps
 
+      - name: ORM Certification Matrix
+        run: python3 scripts/validate_orm_certification.py
+
       - name: Workflow Syntax Check
         uses: docker://rhysd/actionlint:1.7.7
         with:

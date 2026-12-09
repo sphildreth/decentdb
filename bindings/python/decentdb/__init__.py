@@ -4544,3 +4544,5 @@ def evict_shared_wal(path):
     code = lib.ddb_evict_shared_wal(raw)
     if code != ERR_OK:
         _raise_error(code)
+
+from .observability import child_traceparent, create_traceparent, parse_traceparent

@@ -31,6 +31,7 @@ nav:
     - Transactions: user-guide/transactions.md
     - Write Concurrency: user-guide/write-concurrency.md
     - Local Data Security: user-guide/security.md
+    - TDE Key Management: user-guide/key-management.md
     - Lua Extensions: user-guide/lua-extensions.md
     - Local-first sync:
       - Overview: user-guide/sync/index.md
@@ -64,6 +65,8 @@ nav:
     - DecentDB vs sled: user-guide/decentdb-vs-sled.md
     - Tools:
       - Doctor: user-guide/doctor.md
+      - Runtime Tracing: user-guide/runtime-tracing.md
+      - OpenTelemetry Export: development/observability-export.md
       - Error Diagnostics: user-guide/error-diagnostics.md
       - Web Console: user-guide/web-console.md
       - DBeaver Integration: user-guide/dbeaver.md
@@ -95,6 +98,9 @@ nav:
     - Testing: development/testing.md
     - Online-Safe Schema Changes: development/online-schema.md
     - Release process: development/releases.md
+    - Releases: development/releases.md
+    - Release Artifact Matrix: development/release-matrix.md
+    - ORM and Framework Certification: development/orm-certification.md
     - GitHub Releases: https://github.com/sphildreth/decentdb/releases
     - Import Tools: development/import-tools.md
     - SQLite Import Notes: development/sqlite-import-notes.md

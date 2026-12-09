@@ -1043,6 +1043,7 @@ dependencies = [
  "rustyline",
  "serde",
  "serde_json",
+ "tempfile",
  "ureq",
 ]
 

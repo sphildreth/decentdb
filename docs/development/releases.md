@@ -3,6 +3,14 @@
 Release readiness is gated through the Phase 4 workflows, benchmark binary, and
 binding matrix.
 
+## Artifact matrix, budgets, and provenance
+
+The supported package/platform matrix, package-size budgets, checksum manifest,
+and required release-note sections live in
+[Release Artifact and Support Matrix](release-matrix.md). Release artifacts are
+published with `SHA256SUMS`, `release-manifest.json`, and GitHub build
+provenance.
+
 ## Capability validation
 
 Before tagging a release, run the executable SQL capability gate:

@@ -1973,7 +1973,26 @@ impl Db {
 
     /// Writes a checkpointed snapshot of the database into a new destination file.
     pub fn save_as(&self, dest: impl AsRef<Path>) -> Result<()> {
+        self.save_as_with_config(dest, &self.inner.config)
+    }
+
+    /// Materialize a consistent copy with a different encryption configuration.
+    ///
+    /// The source is checkpointed first, then pages are read through the source
+    /// VFS (decrypting when needed) and written through the destination VFS
+    /// (encrypting when needed). This is the primitive used by key rotation and
+    /// plaintext-to-encrypted migration; it does not mutate the source.
+    pub fn save_as_with_config(
+        &self,
+        dest: impl AsRef<Path>,
+        target_config: &DbConfig,
+    ) -> Result<()> {
         let dest = dest.as_ref();
+        if target_config.page_size != self.inner.config.page_size {
+            return Err(DbError::transaction(
+                "save_as target page size must match the source page size",
+            ));
+        }
         if is_memory_path(dest) {
             return Err(DbError::transaction(
                 "save_as destination must be an on-disk path",
@@ -1996,17 +2015,21 @@ impl Db {
         }
         if latest_snapshot != 0 {
             self.checkpoint_wal()?;
-            latest_snapshot = self.inner.wal.latest_snapshot();
         }
 
-        let vfs = VfsHandle::for_path(dest).with_config(&self.inner.config);
+        let vfs = VfsHandle::for_path(dest).with_config(target_config);
         if vfs.file_exists(dest)? {
             return Err(DbError::io(
                 format!("destination {} already exists", dest.display()),
                 std::io::Error::new(std::io::ErrorKind::AlreadyExists, "destination exists"),
             ));
         }
-        if latest_snapshot == 0 && self.try_save_as_checkpointed_file_copy(dest, &vfs)? {
+
+        if self.inner.config.encryption.is_none()
+            && target_config.encryption.is_none()
+            && latest_snapshot == 0
+            && self.try_save_as_checkpointed_file_copy(dest, &vfs)?
+        {
             return Ok(());
         }
 
