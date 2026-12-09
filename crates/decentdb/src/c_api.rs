@@ -1517,6 +1517,9 @@ fn db_config_from_options(options: Option<&str>) -> Result<DbConfig> {
             "cache_size" | "cache_size_mb" => {
                 config.cache_size_mb = parse_cache_size_mb_option(&value, config.page_size)?;
             }
+            "read_only" => {
+                config.read_only = parse_bool_option(&value, key.as_str())?;
+            }
             "retain_paged_row_sources_after_commit" => {
                 config.retain_paged_row_sources_after_commit =
                     parse_bool_option(&value, key.as_str())?;

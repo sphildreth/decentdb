@@ -204,7 +204,7 @@ Frame types:
 
 ### Sort Buffers
 
-- External merge sort for large ORDER BY
+- Bounded in-memory sort for ORDER BY (no external spill)
 - Spills to disk when memory limit exceeded
 - Default: 16MB buffer, 64 spill files max
 

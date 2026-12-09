@@ -2691,7 +2691,7 @@ impl EngineRuntime {
                     self,
                     &mut staged_table,
                     &statement.columns,
-                    source_row,
+                    &source_row,
                     params,
                 )?;
                 if temporary {
@@ -4713,7 +4713,7 @@ impl EngineRuntime {
                 self,
                 &mut staged_table,
                 &statement.columns,
-                source_row,
+                &source_row,
                 params,
             )?
         };
@@ -5789,7 +5789,7 @@ impl EngineRuntime {
             self,
             &mut staged_table,
             &statement.columns,
-            source_row,
+            &source_row,
             params,
         )?;
         self.validate_row(&table_name, &candidate, None, params)?;
@@ -6099,7 +6099,7 @@ pub(super) fn build_insert_row_values(
     runtime: &EngineRuntime,
     table: &mut crate::catalog::TableSchema,
     provided_columns: &[String],
-    source_row: Vec<Value>,
+    source_row: &[Value],
     params: &[Value],
 ) -> Result<Vec<Value>> {
     let target_columns = if provided_columns.is_empty() {
@@ -6121,7 +6121,7 @@ pub(super) fn build_insert_row_values(
         )));
     }
     let mut values = vec![None; table.columns.len()];
-    for (column_name, value) in target_columns.into_iter().zip(source_row) {
+    for (column_name, value) in target_columns.into_iter().zip(source_row.iter()) {
         let column_index = table
             .columns
             .iter()
@@ -6139,7 +6139,7 @@ pub(super) fn build_insert_row_values(
                 column_name
             )));
         }
-        values[column_index] = Some(value);
+        values[column_index] = Some(value.clone());
     }
 
     let mut resolved = Vec::with_capacity(table.columns.len());

@@ -68,13 +68,23 @@ def main() -> None:
     ):
         run("dotnet", "build", project, "-c", "Release", "-warnaserror")
     if system == "Windows":
-        # Go's cgo toolchain on Windows is MinGW, but this validation builds
-        # the native library with MSVC. Track cross-toolchain support in DDB-57.
-        print("SKIP: Go cgo on Windows requires a MinGW-built native library (DDB-57).")
-    else:
-        for module in ("bindings/go/decentdb-go", "bindings/go/examples/bun"):
-            run("go", "test", "-count=1", "./...", cwd=module)
-            run("go", "vet", "./...", cwd=module)
+        # Go's cgo toolchain on Windows is MinGW; build a GNU-target DLL and
+        # link Go against it rather than the MSVC static library.
+        gnu_release = ROOT / "target" / "x86_64-pc-windows-gnu" / "release"
+        mingw = r"C:\msys64\ucrt64\bin"
+        ENV["PATH"] = f"{mingw}{os.pathsep}{gnu_release}{os.pathsep}{ENV['PATH']}"
+        ENV["LIBCLANG_PATH"] = mingw
+        ENV["CGO_ENABLED"] = "1"
+        ENV["CC"] = "gcc"
+        ENV["CGO_LDFLAGS"] = f"-L{gnu_release}"
+        run("rustup", "target", "add", "x86_64-pc-windows-gnu")
+        run(
+            "cargo", "build", "--release", "-p", "decentdb",
+            "--target", "x86_64-pc-windows-gnu",
+        )
+    for module in ("bindings/go/decentdb-go", "bindings/go/examples/bun"):
+        run("go", "test", "-count=1", "./...", cwd=module)
+        run("go", "vet", "./...", cwd=module)
     npm = "npm.cmd" if system == "Windows" else "npm"
     for package in ("bindings/node/decentdb", "bindings/node/knex-decentdb"):
         run(npm, "ci", cwd=package)
@@ -82,7 +92,12 @@ def main() -> None:
     run(npm, "ci", cwd="bindings/web")
     run(npm, "run", "typecheck", cwd="bindings/web")
     run(npm, "run", "build", cwd="bindings/web")
-    dart = shutil.which("dart") or shutil.which("dart.bat") or "dart"
+    dart = (
+        shutil.which("dart.exe")
+        or shutil.which("dart")
+        or shutil.which("dart.bat")
+        or "dart"
+    )
     for package in (
         "bindings/dart/dart",
         "bindings/dart/examples/console",
@@ -92,13 +107,8 @@ def main() -> None:
     ):
         run(dart, "pub", "get", cwd=package)
         run(dart, "analyze", "--fatal-infos", cwd=package)
-    if system == "Windows":
-        # Dart 3.14 native-assets hooks mis-handle the SDK's uppercase
-        # dart.EXE path (DDB-58). Analysis above still runs.
-        print("SKIP: Windows Dart tests blocked by native-assets SDK path bug (DDB-58).")
-    else:
-        run(dart, "test", cwd="bindings/dart/dart")
-        run(dart, "run", "smoke.dart", cwd="tests/bindings/dart")
+    run(dart, "test", cwd="bindings/dart/dart")
+    run(dart, "run", "smoke.dart", cwd="tests/bindings/dart")
     sdk = ROOT / ".tmp" / "dependency-platform" / "dbeaver"
     sdk.mkdir(parents=True, exist_ok=True)
     archive = sdk / "dbeaver.zip"

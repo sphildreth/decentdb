@@ -635,6 +635,50 @@ impl TablePageDirectory {
         }
     }
 
+    fn row_ids_window(&self, offset: usize, take: usize, descending: bool) -> Vec<i64> {
+        if take == 0 {
+            return Vec::new();
+        }
+        match self {
+            Self::Dense(directory) => {
+                let len = directory.len();
+                let start = offset.min(len);
+                let end = start.saturating_add(take).min(len);
+                if start >= end {
+                    return Vec::new();
+                }
+                if descending {
+                    (start..end)
+                        .rev()
+                        .filter_map(|position| directory.row_id_at(len - 1 - position))
+                        .collect()
+                } else {
+                    (start..end)
+                        .filter_map(|position| directory.row_id_at(position))
+                        .collect()
+                }
+            }
+            Self::Sparse(entries) => {
+                if descending {
+                    entries
+                        .iter()
+                        .rev()
+                        .skip(offset)
+                        .take(take)
+                        .map(|entry| entry.row_id)
+                        .collect()
+                } else {
+                    entries
+                        .iter()
+                        .skip(offset)
+                        .take(take)
+                        .map(|entry| entry.row_id)
+                        .collect()
+                }
+            }
+        }
+    }
+
     fn sparse_mut(&mut self) -> Result<&mut Vec<TablePageEntry>> {
         if let Self::Dense(directory) = self {
             *self = Self::Sparse(directory.to_sparse()?);
@@ -1551,6 +1595,31 @@ pub(crate) enum RuntimeIndex {
 }
 
 impl RuntimeIndex {
+    pub(crate) fn content_signature(&self) -> u64 {
+        match self {
+            Self::Btree { keys, covering } => {
+                let mut hash = keys.content_signature();
+                if let Some(covering) = covering {
+                    for column in &covering.columns {
+                        for byte in column.as_bytes() {
+                            hash = (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
+                        }
+                    }
+                    for (row_id, values) in &covering.rows {
+                        hash = (hash ^ (*row_id as u64)).wrapping_mul(0x100000001b3);
+                        for value in values {
+                            for byte in format!("{value:?}").as_bytes() {
+                                hash = (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
+                            }
+                        }
+                    }
+                }
+                hash
+            }
+            Self::Trigram { .. } | Self::Spatial { .. } | Self::FullText { .. } => 0,
+        }
+    }
+
     fn shrink_to_fit_if_unique(&mut self) -> usize {
         match self {
             Self::Btree { keys, covering } => keys.shrink_to_fit_if_unique().saturating_add(
@@ -1816,18 +1885,12 @@ pub(crate) struct PagedMutationDelta {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BulkLoadOptions {
-    pub batch_size: usize,
-    pub sync_interval: usize,
-    pub disable_indexes: bool,
     pub checkpoint_on_complete: bool,
 }
 
 impl Default for BulkLoadOptions {
     fn default() -> Self {
         Self {
-            batch_size: 1_000,
-            sync_interval: 1_000,
-            disable_indexes: false,
             checkpoint_on_complete: true,
         }
     }
@@ -3969,7 +4032,7 @@ impl EngineRuntime {
                     self,
                     &mut staged_table,
                     &target_columns,
-                    source_row,
+                    &source_row,
                     params,
                 )?;
                 if temporary {
@@ -10491,17 +10554,9 @@ fn apply_simple_projection_postprocessing_with_order(
             if bounded_row_count == 0 {
                 return Ok(QueryResult::with_rows(column_names, Vec::new()));
             }
-            let mut bounded_rows = Vec::with_capacity(rows.len().min(bounded_row_count));
-            for row in rows {
-                push_bounded_projection_ordered_query_row(
-                    runtime,
-                    &mut bounded_rows,
-                    row,
-                    order_by,
-                    bounded_row_count,
-                )?;
-            }
+            let mut bounded_rows = rows;
             sort_query_rows_by_projection_order(runtime, &mut bounded_rows, order_by)?;
+            bounded_rows.truncate(bounded_row_count);
             let rows = bounded_rows.into_iter().skip(offset).take(limit).collect();
             return Ok(QueryResult::with_rows(column_names, rows));
         }

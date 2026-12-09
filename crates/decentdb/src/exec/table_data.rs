@@ -173,6 +173,35 @@ impl TableData {
         self.rows.iter().position(|row| row.row_id == row_id)
     }
 
+    pub(crate) fn row_ids_window(&self, offset: usize, take: usize, descending: bool) -> Vec<i64> {
+        if take == 0 {
+            return Vec::new();
+        }
+        if self.rows_sorted_by_id && self.tombstoned_row_ids.is_empty() {
+            let rows = self.rows.as_ref();
+            if descending {
+                return rows
+                    .iter()
+                    .rev()
+                    .skip(offset)
+                    .take(take)
+                    .map(|row| row.row_id)
+                    .collect();
+            }
+            return rows
+                .iter()
+                .skip(offset)
+                .take(take)
+                .map(|row| row.row_id)
+                .collect();
+        }
+        let mut ids = self.row_ids_in_range(i64::MIN, i64::MAX);
+        if descending {
+            ids.reverse();
+        }
+        ids.into_iter().skip(offset).take(take).collect()
+    }
+
     pub(crate) fn row_ids_in_range(&self, low: i64, high: i64) -> Vec<i64> {
         if low > high {
             return Vec::new();
@@ -597,6 +626,13 @@ impl<'a> VisibleTableRowSource<'a> {
         }
     }
 
+    pub(crate) fn row_ids_window(&self, offset: usize, take: usize, descending: bool) -> Vec<i64> {
+        match self {
+            Self::Temp(data) => data.row_ids_window(offset, take, descending),
+            Self::Base(source) => source.row_ids_window(offset, take, descending),
+        }
+    }
+
     pub(crate) fn row_ids_in_range(&self, low: i64, high: i64) -> Vec<i64> {
         if low > high {
             return Vec::new();
@@ -741,6 +777,13 @@ impl TableRowSource {
         match self {
             Self::Resident(data) => Ok(data.row_by_id(row_id).map(TableRowRef::Resident)),
             Self::Paged(manifest) => manifest.row_by_id(row_id),
+        }
+    }
+
+    pub(crate) fn row_ids_window(&self, offset: usize, take: usize, descending: bool) -> Vec<i64> {
+        match self {
+            Self::Resident(data) => data.row_ids_window(offset, take, descending),
+            Self::Paged(manifest) => manifest.row_ids_window(offset, take, descending),
         }
     }
 

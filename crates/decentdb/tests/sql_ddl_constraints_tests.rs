@@ -3996,3 +3996,28 @@ fn generated_column_arithmetic_covers_integer_decimal_null_and_zero_division() {
     assert_eq!(result[1][2], Value::Null);
     assert_eq!(result[1][3], Value::Null);
 }
+
+#[test]
+fn alter_table_add_unique_constraint_rejects_existing_duplicates() {
+    let db = mem_db();
+    exec(
+        &db,
+        "CREATE TABLE ac_dup_existing (id INT PRIMARY KEY, code TEXT)",
+    );
+    exec(
+        &db,
+        "INSERT INTO ac_dup_existing VALUES (1, 'dup'), (2, 'dup'), (3, 'other')",
+    );
+    let err = exec_err(
+        &db,
+        "ALTER TABLE ac_dup_existing ADD CONSTRAINT uq_dup_existing UNIQUE (code)",
+    );
+    assert!(err.contains("unique constraint"), "got: {err}");
+    let check = db.execute("PRAGMA integrity_check").unwrap();
+    assert!(
+        format!("{:?}", check.rows()[0].values()[0])
+            .to_lowercase()
+            .contains("ok")
+    );
+    exec(&db, "INSERT INTO ac_dup_existing VALUES (4, 'new')");
+}

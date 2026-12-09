@@ -268,20 +268,31 @@ use decentdb::{BulkLoadOptions, Db, DbConfig, Value};
 let db = Db::open_or_create("bulk.ddb", DbConfig::default())?;
 let rows = vec![vec![Value::Int64(1), Value::Text("Ada".to_string())]];
 let options = BulkLoadOptions {
-    batch_size: 10_000,
-    sync_interval: 10,
-    disable_indexes: false,
     checkpoint_on_complete: true,
 };
 db.bulk_load_rows("users", &["id", "name"], &rows, options)?;
 # Ok::<(), decentdb::DbError>(())
 ```
 
-The CLI exposes the same option names as camel-case flags:
+`BulkLoadOptions` currently exposes only `checkpoint_on_complete`. The loader
+updates indexes incrementally and commits once per call; the CLI exposes only
+`--noCheckpoint`.
 
 ```bash
-decentdb bulk-load --db=bulk.ddb --table=users --input=users.csv \
-  --batchSize=10000 --syncInterval=10 --noCheckpoint
+decentdb bulk-load --db=bulk.ddb --table=users --input=users.csv --noCheckpoint
+```
+
+## Read-Only Handles
+
+`DbConfig::read_only = true` (or C open option `read_only=true`, Python
+`read_only=True`) allows queries, metadata reads, and snapshot reads while
+rejecting INSERT/UPDATE/DELETE/DDL, bulk loads, and checkpoints with
+`database is read-only`. A read-only handle can coexist with a writer; writes
+made by the writer remain visible to snapshots opened after commit.
+
+```rust
+let config = DbConfig { read_only: true, ..DbConfig::default() };
+let db = Db::open("app.ddb", config)?;
 ```
 
 ## Page Size
@@ -415,9 +426,6 @@ decentdb exec --db=my.ddb --sql="SELECT * FROM large_table" --cacheMb=256
 
 ```rust
 let options = BulkLoadOptions {
-    batch_size: 50_000,
-    sync_interval: 10,
-    disable_indexes: false,
     checkpoint_on_complete: true,
 };
 ```
@@ -491,9 +499,6 @@ let mut config = DbConfig::default();
 config.cache_size_mb = 32;
 
 let options = BulkLoadOptions {
-    batch_size: 50_000,
-    sync_interval: 5,
-    disable_indexes: false,
     checkpoint_on_complete: true,
 };
 ```

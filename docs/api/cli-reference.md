@@ -131,7 +131,7 @@ guide and HTTP API routes.
 Import CSV data into a table using the bulk-load path.
 
 ```bash
-decentdb import --db=<path> --table=<name> --input=<file.csv> [--batchSize=<n>]
+decentdb import --db=<path> --table=<name> --input=<file.csv> [--delimiter=<char>] [--progress-every=<n>]
 ```
 
 Current Rust CLI scope: CSV import only.
@@ -153,9 +153,6 @@ decentdb bulk-load --db=<path> --table=<name> --input=<file.csv> [options]
 ```
 
 Supported options:
-- `--batchSize=<n>`
-- `--syncInterval=<n>`
-- `--disableIndexes`
 - `--noCheckpoint`
 
 ### checkpoint

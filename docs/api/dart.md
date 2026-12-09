@@ -39,6 +39,9 @@ bundle it directly.
 API in the pure Dart `decentdb` package and adds mobile packaging, path,
 key-provider, sidecar, lifecycle, and diagnostics helpers.
 
+Windows x64 desktop tests run in the dependency-platform Windows lane with
+Dart 3.14.2 and `DECENTDB_NATIVE_LIB` pointing at the built `decentdb.dll`.
+
 Initial mobile support tiers:
 
 | Platform | Target | Tier |

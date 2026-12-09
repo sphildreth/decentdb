@@ -334,6 +334,7 @@ pub use crate::sync::{
 };
 pub use crate::tracing::RuntimeTracingConfig;
 pub use crate::tracing::config::SqlTextMode;
+pub use crate::wal::checkpoint::CheckpointOutcome;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub use crate::wasm::WebDb;
 pub use crate::write_queue::{QueuedWriteOptions, WriteQueueMetricsSnapshot};

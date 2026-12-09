@@ -357,6 +357,14 @@ impl WalHandle {
     }
 
     pub(crate) fn checkpoint(&self, pager: &PagerHandle, timeout_sec: u64) -> Result<()> {
+        self.checkpoint_with_outcome(pager, timeout_sec).map(|_| ())
+    }
+
+    pub(crate) fn checkpoint_with_outcome(
+        &self,
+        pager: &PagerHandle,
+        timeout_sec: u64,
+    ) -> Result<checkpoint::CheckpointOutcome> {
         checkpoint::checkpoint(self, pager, timeout_sec)
     }
 

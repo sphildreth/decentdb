@@ -627,6 +627,14 @@ impl TablePageManifest {
         self.rows.row_ids_in_range(low, high)
     }
 
+    pub(crate) fn row_ids_window(&self, offset: usize, take: usize, descending: bool) -> Vec<i64> {
+        let mut row_ids = self.rows.row_ids_window(offset, take, descending);
+        if !self.tombstoned_row_ids.is_empty() {
+            row_ids.retain(|row_id| !self.tombstoned_row_ids.contains(row_id));
+        }
+        row_ids
+    }
+
     /// Returns the chunk index owning `row_id`, if present. Used by the bulk
     /// delete manifest rebuild to avoid decoding base payloads.
     pub(crate) fn chunk_index_for_row_id(&self, row_id: i64) -> Option<usize> {

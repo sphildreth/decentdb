@@ -199,5 +199,5 @@ fn run_checkpoint_if_needed(wal: &WalHandle, pager: &PagerHandle) -> Result<()> 
     if wal.inner.reader_registry.active_reader_count()? > 0 {
         return Ok(());
     }
-    super::checkpoint::checkpoint(wal, pager, cfg.checkpoint_timeout_sec)
+    super::checkpoint::checkpoint(wal, pager, cfg.checkpoint_timeout_sec).map(|_| ())
 }

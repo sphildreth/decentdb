@@ -362,8 +362,8 @@ post-load checkpoint options.
    - Indicates reader or checkpoint issue
 
 5. **Use bulk load intentionally**
-   - `--batchSize` controls application-level batch sizing
-   - `--disableIndexes` can reduce index-maintenance cost during load
+   - `--noCheckpoint` defers the post-load checkpoint; batch/index flags are not
+     exposed because the loader commits and rebuilds indexes once
    - `--noCheckpoint` defers post-load checkpoint work until your maintenance
      window
 
@@ -422,3 +422,13 @@ decentdb verify-index --db=my.ddb --index=idx_users_name
 - [Storage Engine](storage.md) - Page format
 - [Configuration](../api/configuration.md) - WAL settings
 - [Transactions](../user-guide/transactions.md) - ACID details
+
+## Checkpoint outcome and reader retention
+
+`Db::checkpoint_wal_with_outcome()` and `decentdb checkpoint` report whether
+reclamation ran. When a held snapshot, named snapshot, or process reader pins a
+WAL version, the checkpoint is skipped with a reason (`active_reader`,
+`named_snapshot`, or `process_reader`) and the active reader LSN. The WAL keeps
+growing until the reader drains or is released; there is no silent discard of
+pinned versions. Applications that need a hard WAL cap must bound snapshot
+lifetime or checkpoint after readers finish.

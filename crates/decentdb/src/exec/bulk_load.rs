@@ -12,14 +12,9 @@ impl EngineRuntime {
         table_name: &str,
         columns: &[&str],
         rows: &[Vec<Value>],
-        options: BulkLoadOptions,
+        _options: BulkLoadOptions,
         page_size: u32,
     ) -> Result<u64> {
-        if options.batch_size == 0 || options.sync_interval == 0 {
-            return Err(DbError::sql(
-                "bulk-load batch_size and sync_interval must be greater than zero",
-            ));
-        }
         if self.catalog.view(table_name).is_some() {
             return Err(DbError::sql("bulk load targets must be base tables"));
         }
@@ -28,29 +23,26 @@ impl EngineRuntime {
             .iter()
             .map(|column| (*column).to_string())
             .collect::<Vec<_>>();
+        let mut staged_table = self
+            .catalog
+            .tables
+            .get(table_name)
+            .cloned()
+            .ok_or_else(|| DbError::sql(format!("unknown table {}", table_name)))?;
         let mut affected_rows = 0_u64;
         for source_row in rows {
-            let candidate = {
-                let mut staged_table = self
-                    .catalog
-                    .tables
-                    .get(table_name)
-                    .cloned()
-                    .ok_or_else(|| DbError::sql(format!("unknown table {}", table_name)))?;
-                let candidate = super::dml::build_insert_row_values(
-                    self,
-                    &mut staged_table,
-                    &column_names,
-                    source_row.clone(),
-                    &[],
-                )?;
-                self.catalog_mut()
-                    .tables
-                    .get_mut(table_name)
-                    .ok_or_else(|| DbError::sql(format!("unknown table {}", table_name)))?
-                    .next_row_id = staged_table.next_row_id;
-                candidate
-            };
+            let candidate = super::dml::build_insert_row_values(
+                self,
+                &mut staged_table,
+                &column_names,
+                source_row,
+                &[],
+            )?;
+            self.catalog_mut()
+                .tables
+                .get_mut(table_name)
+                .ok_or_else(|| DbError::sql(format!("unknown table {}", table_name)))?
+                .next_row_id = staged_table.next_row_id;
             self.validate_row(table_name, &candidate, None, &[])?;
             let row_id = super::dml::primary_row_id(
                 self.catalog
@@ -60,15 +52,23 @@ impl EngineRuntime {
                 &candidate,
             )
             .unwrap_or_else(|| super::dml::next_row_id(self, table_name));
+            staged_table.next_row_id = self
+                .catalog
+                .tables
+                .get(table_name)
+                .ok_or_else(|| DbError::sql(format!("unknown table {}", table_name)))?
+                .next_row_id;
             let stored_row = StoredRow {
                 row_id,
                 values: candidate,
             };
+            let index_updates =
+                self.prepare_insert_index_updates(table_name, &stored_row, page_size)?;
             self.append_stored_row_to_table_row_source(table_name, &stored_row, page_size)?;
+            self.apply_insert_index_updates(index_updates)?;
             self.mark_table_row_appended(table_name);
             affected_rows += 1;
         }
-        self.rebuild_indexes(page_size)?;
         self.execute_after_triggers(
             table_name,
             TriggerEvent::Insert,

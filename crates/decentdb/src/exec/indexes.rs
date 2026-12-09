@@ -505,13 +505,17 @@ impl EngineRuntime {
         self.catalog
             .index(name)
             .ok_or_else(|| DbError::sql(format!("unknown index {name}")))?;
-        let existing = self.index(name).map_or(0, runtime_index_entry_count);
+        let existing_count = self.index(name).map_or(0, runtime_index_entry_count);
+        let existing_signature = self.index(name).map_or(0, RuntimeIndex::content_signature);
         let mut rebuilt = self.clone();
         rebuilt.rebuild_index(name, page_size)?;
-        let actual = rebuilt.index(name).map_or(0, runtime_index_entry_count);
-        if existing != actual {
+        let actual_count = rebuilt.index(name).map_or(0, runtime_index_entry_count);
+        let actual_signature = rebuilt
+            .index(name)
+            .map_or(0, RuntimeIndex::content_signature);
+        if existing_count != actual_count || existing_signature != actual_signature {
             return Err(DbError::corruption(format!(
-                "index {name} verification failed: expected {existing} entries, rebuilt {actual}"
+                "index {name} verification failed: expected {existing_count} entries/signature {existing_signature:016x}, rebuilt {actual_count}/{actual_signature:016x}"
             )));
         }
         Ok(())

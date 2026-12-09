@@ -63,6 +63,23 @@ impl UniqueInt64Keys {
         }
     }
 
+    pub(crate) fn iter_desc(&self) -> UniqueInt64KeysIterDesc {
+        match self {
+            Self::DenseIdentity { start, len } => UniqueInt64KeysIterDesc::Dense {
+                start: *start,
+                remaining: *len,
+            },
+            Self::Sparse(keys) => {
+                let mut entries = keys
+                    .iter()
+                    .map(|(key, row_id)| (*key, *row_id))
+                    .collect::<Vec<_>>();
+                entries.sort_unstable_by_key(|(key, _)| std::cmp::Reverse(*key));
+                UniqueInt64KeysIterDesc::Sparse(entries.into_iter())
+            }
+        }
+    }
+
     fn materialize_sparse(&mut self) {
         let Self::DenseIdentity { start, len } = self else {
             return;
@@ -192,6 +209,30 @@ impl Iterator for UniqueInt64KeysIter<'_> {
 }
 
 impl ExactSizeIterator for UniqueInt64KeysIter<'_> {}
+
+pub(crate) enum UniqueInt64KeysIterDesc {
+    Dense { start: i64, remaining: usize },
+    Sparse(std::vec::IntoIter<(i64, i64)>),
+}
+
+impl Iterator for UniqueInt64KeysIterDesc {
+    type Item = (i64, i64);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Dense { start, remaining } => {
+                if *remaining == 0 {
+                    return None;
+                }
+                *remaining -= 1;
+                let offset = i128::try_from(*remaining).ok()?;
+                let value = i64::try_from(i128::from(*start) + offset).ok()?;
+                Some((value, value))
+            }
+            Self::Sparse(iter) => iter.next(),
+        }
+    }
+}
 
 pub(crate) enum RuntimeInt64RowIdsIter<'a> {
     One(Option<i64>),
@@ -814,6 +855,79 @@ impl std::ops::Deref for RuntimeEncodedRowIds {
 }
 
 impl RuntimeBtreeKeys {
+    pub(crate) fn content_signature(&self) -> u64 {
+        let mut hash = 0xcbf29ce484222325_u64;
+        let mut mix = |bytes: &[u8]| {
+            for byte in bytes {
+                hash = (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
+            }
+            hash = (hash ^ 0xff).wrapping_mul(0x100000001b3);
+        };
+        match self {
+            Self::UniqueInt64(entries, deleted) => {
+                for (key, row_id) in entries.iter() {
+                    mix(&key.to_le_bytes());
+                    mix(&row_id.to_le_bytes());
+                }
+                for deleted in deleted {
+                    mix(&deleted.to_le_bytes());
+                }
+            }
+            Self::NonUniqueInt64(entries, deleted) => {
+                for (key, row_ids) in entries.iter() {
+                    mix(&key.to_le_bytes());
+                    for row_id in row_ids {
+                        mix(&row_id.to_le_bytes());
+                    }
+                }
+                for deleted in deleted {
+                    mix(&deleted.to_le_bytes());
+                }
+            }
+            Self::UniqueUuid(entries, deleted) => {
+                for (key, row_id) in entries.iter() {
+                    mix(key);
+                    mix(&row_id.to_le_bytes());
+                }
+                for deleted in deleted {
+                    mix(&deleted.to_le_bytes());
+                }
+            }
+            Self::NonUniqueUuid(entries, deleted) => {
+                for (key, row_ids) in entries.iter() {
+                    mix(key);
+                    for row_id in row_ids {
+                        mix(&row_id.to_le_bytes());
+                    }
+                }
+                for deleted in deleted {
+                    mix(&deleted.to_le_bytes());
+                }
+            }
+            Self::UniqueEncoded(entries, deleted) => {
+                for (key, row_id) in entries.iter() {
+                    mix(key);
+                    mix(&row_id.to_le_bytes());
+                }
+                for deleted in deleted {
+                    mix(&deleted.to_le_bytes());
+                }
+            }
+            Self::NonUniqueEncoded(entries, deleted) => {
+                for (key, row_ids) in entries.iter() {
+                    mix(key);
+                    for row_id in row_ids {
+                        mix(&row_id.to_le_bytes());
+                    }
+                }
+                for deleted in deleted {
+                    mix(&deleted.to_le_bytes());
+                }
+            }
+        }
+        hash
+    }
+
     fn shrink_row_id_vecs<'a>(row_ids: impl Iterator<Item = &'a mut Vec<i64>>) -> usize {
         let mut freed = 0usize;
         for row_ids in row_ids {

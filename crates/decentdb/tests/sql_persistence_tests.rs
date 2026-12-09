@@ -87,7 +87,6 @@ fn bulk_load_large() {
         .collect();
     let opts = BulkLoadOptions {
         checkpoint_on_complete: true,
-        ..Default::default()
     };
     db.bulk_load_rows("t", cols, &data, opts).unwrap();
     let r = db.execute("SELECT COUNT(*) FROM t").unwrap();
@@ -105,7 +104,6 @@ fn bulk_load_no_checkpoint() {
     let data: Vec<Vec<Value>> = (0..10).map(|i| vec![Value::Int64(i)]).collect();
     let opts = BulkLoadOptions {
         checkpoint_on_complete: false,
-        ..Default::default()
     };
     db.bulk_load_rows("t", cols, &data, opts).unwrap();
     let r = db.execute("SELECT COUNT(*) FROM t").unwrap();

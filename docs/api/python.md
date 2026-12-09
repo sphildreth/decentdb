@@ -314,3 +314,9 @@ DECENTDB_NATIVE_LIB=/path/to/libdecentdb.so python3 tests/bindings/python/test_f
 
 See `bindings/python/README.md` for higher-level usage examples with DB-API and
 SQLAlchemy.
+
+### Read-only connections
+
+`decentdb.connect(path, read_only=True)` opens a read-only handle. Queries and
+metadata reads work; write SQL fails with a `ProgrammingError` containing
+`database is read-only`.

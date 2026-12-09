@@ -220,6 +220,12 @@ pub struct DbConfig {
     /// Default: `None`.
     pub encryption: Option<DbEncryptionConfig>,
 
+    /// Open the handle for reads only. Write statements, bulk loads, and
+    /// checkpoints fail with `database is read-only`.
+    ///
+    /// Default: `false`.
+    pub read_only: bool,
+
     /// Optional maximum SQL text length accepted for a statement.
     ///
     /// This bounds planner/parser work before execution. `None` disables it.
@@ -604,6 +610,7 @@ impl Default for DbConfig {
             trigram_postings_threshold: 100_000,
             temp_dir: default_temp_dir(),
             encryption: None,
+            read_only: false,
             wal_checkpoint_threshold_pages: 4096,
             wal_checkpoint_threshold_bytes: 64 * 1024 * 1024,
             release_freed_memory_after_checkpoint: cfg!(all(

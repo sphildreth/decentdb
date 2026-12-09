@@ -111,8 +111,7 @@ a bounded post-crash durability window for lower write latency. That is a
 deployment choice, not a SQL `PRAGMA` runtime downgrade.
 
 For bulk ingestion, prefer `bulk-load` or one explicit transaction instead of
-per-row autocommit. The bulk-load command accepts `--batchSize`,
-`--syncInterval`, `--disableIndexes`, and `--noCheckpoint`; WAL sync durability
+per-row autocommit. The bulk-load command accepts `--noCheckpoint`; WAL sync durability
 still follows the database handle's open-time `WalSyncMode`.
 
 ## Savepoints

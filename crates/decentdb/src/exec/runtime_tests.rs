@@ -1633,4 +1633,20 @@ mod tests {
             Some(&Value::Text("p1".to_string()))
         );
     }
+    #[test]
+    fn index_content_signature_detects_count_equal_key_changes() {
+        let mut entries = BTreeMap::new();
+        entries.insert(smallvec::smallvec![1_u8], 7_i64);
+        let first = RuntimeIndex::Btree {
+            keys: RuntimeBtreeKeys::UniqueEncoded(Arc::new(entries.clone()), BTreeSet::new()),
+            covering: None,
+        };
+        entries.clear();
+        entries.insert(smallvec::smallvec![2_u8], 7_i64);
+        let second = RuntimeIndex::Btree {
+            keys: RuntimeBtreeKeys::UniqueEncoded(Arc::new(entries), BTreeSet::new()),
+            covering: None,
+        };
+        assert_ne!(first.content_signature(), second.content_signature());
+    }
 }

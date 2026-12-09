@@ -518,8 +518,12 @@ pub struct ImportCommand {
     pub input: PathBuf,
     #[arg(long, value_enum, default_value_t = DataFormat::Csv)]
     pub format: DataFormat,
-    #[arg(long = "batchSize", default_value_t = 10_000)]
-    pub batch_size: usize,
+    /// CSV delimiter (default comma)
+    #[arg(long, default_value_t = ',')]
+    pub delimiter: char,
+    /// Emit a JSON progress record every N rows (0 disables)
+    #[arg(long, default_value_t = 0)]
+    pub progress_every: usize,
 }
 
 #[derive(Clone, Debug, Parser)]
@@ -542,14 +546,14 @@ pub struct BulkLoadCommand {
     pub table: String,
     #[arg(long)]
     pub input: PathBuf,
-    #[arg(long = "batchSize", default_value_t = 10_000)]
-    pub batch_size: usize,
-    #[arg(long = "syncInterval", default_value_t = 10)]
-    pub sync_interval: usize,
-    #[arg(long = "disableIndexes", default_value_t = false)]
-    pub disable_indexes: bool,
     #[arg(long = "noCheckpoint", default_value_t = false)]
     pub no_checkpoint: bool,
+    /// CSV delimiter (default comma)
+    #[arg(long, default_value_t = ',')]
+    pub delimiter: char,
+    /// Emit a JSON progress record every N rows (0 disables)
+    #[arg(long, default_value_t = 0)]
+    pub progress_every: usize,
 }
 
 #[derive(Clone, Debug, Parser)]
@@ -1798,8 +1802,16 @@ fn dispatch(cli: Cli) -> Result<()> {
         Commands::Export(command) => run_export(command)?,
         Commands::BulkLoad(command) => run_bulk_load(command)?,
         Commands::Checkpoint(command) => {
-            open_db(&command.db, false, 0, 0)?.checkpoint_wal()?;
-            println!("checkpoint complete");
+            let outcome = open_db(&command.db, false, 0, 0)?.checkpoint_wal_with_outcome()?;
+            if outcome.skipped {
+                println!(
+                    "checkpoint skipped ({}) active_reader_lsn={:?}",
+                    outcome.reason.unwrap_or("unknown"),
+                    outcome.active_reader_lsn
+                );
+            } else {
+                println!("checkpoint complete (lsn {})", outcome.checkpoint_lsn);
+            }
         }
         Commands::SaveAs(command) => {
             open_backup_source(&command.db, command.key_hex.as_deref())?
@@ -2537,18 +2549,15 @@ fn run_import(command: ImportCommand) -> Result<()> {
         return Err(anyhow!("JSON import is not supported by the Rust CLI yet"));
     }
     let db = open_db(&command.db, true, 0, 0)?;
-    let (columns, rows) = parse_csv_file(&command.input)?;
-    let column_refs = columns.iter().map(String::as_str).collect::<Vec<_>>();
-    db.bulk_load_rows(
+    let inserted = stream_csv_into_table(
+        &db,
         &command.table,
-        &column_refs,
-        &rows,
-        BulkLoadOptions {
-            batch_size: command.batch_size,
-            ..BulkLoadOptions::default()
-        },
+        &command.input,
+        command.delimiter,
+        command.progress_every,
+        true,
     )?;
-    println!("{}", rows.len());
+    println!("{inserted}");
     Ok(())
 }
 
@@ -2566,21 +2575,73 @@ fn run_export(command: ExportCommand) -> Result<()> {
 
 fn run_bulk_load(command: BulkLoadCommand) -> Result<()> {
     let db = open_db(&command.db, true, 0, 0)?;
-    let (columns, rows) = parse_csv_file(&command.input)?;
-    let column_refs = columns.iter().map(String::as_str).collect::<Vec<_>>();
-    let inserted = db.bulk_load_rows(
+    let inserted = stream_csv_into_table(
+        &db,
         &command.table,
-        &column_refs,
-        &rows,
-        BulkLoadOptions {
-            batch_size: command.batch_size,
-            sync_interval: command.sync_interval,
-            disable_indexes: command.disable_indexes,
-            checkpoint_on_complete: !command.no_checkpoint,
-        },
+        &command.input,
+        command.delimiter,
+        command.progress_every,
+        !command.no_checkpoint,
     )?;
     println!("{inserted}");
     Ok(())
+}
+
+fn stream_csv_into_table(
+    db: &Db,
+    table: &str,
+    path: &Path,
+    delimiter: char,
+    progress_every: usize,
+    checkpoint: bool,
+) -> Result<u64> {
+    let file = fs::File::open(path)?;
+    let reader = BufReader::new(file);
+    let mut batch: Vec<Vec<Value>> = Vec::new();
+    let mut inserted = 0_u64;
+    let batch_size = 10_000usize;
+    let delimiter = u8::try_from(delimiter).map_err(|_| anyhow!("CSV delimiter must be ASCII"))?;
+    let header = crate::csv_stream::read_csv(reader, delimiter, |header, record| {
+        if record.len() != header.len() {
+            return Err(anyhow!(
+                "CSV record has {} fields, expected {}",
+                record.len(),
+                header.len()
+            ));
+        }
+        batch.push(record.iter().map(|value| infer_value(value)).collect());
+        if batch.len() >= batch_size {
+            let refs = header.iter().map(String::as_str).collect::<Vec<_>>();
+            inserted += db.bulk_load_rows(
+                table,
+                &refs,
+                &batch,
+                BulkLoadOptions {
+                    checkpoint_on_complete: false,
+                },
+            )?;
+            batch.clear();
+            if progress_every > 0 && inserted as usize % progress_every < batch_size {
+                eprintln!("{}", serde_json::json!({"table": table, "rows": inserted}));
+            }
+        }
+        Ok(())
+    })?;
+    if !batch.is_empty() {
+        let refs = header.iter().map(String::as_str).collect::<Vec<_>>();
+        inserted += db.bulk_load_rows(
+            table,
+            &refs,
+            &batch,
+            BulkLoadOptions {
+                checkpoint_on_complete: false,
+            },
+        )?;
+    }
+    if checkpoint {
+        db.checkpoint_wal()?;
+    }
+    Ok(inserted)
 }
 
 fn run_info(command: InfoCommand) -> Result<()> {
@@ -6996,49 +7057,6 @@ fn parse_param(raw: &str) -> Result<Value> {
         "blob" => Ok(Value::Blob(hex_to_bytes(value)?)),
         _ => Err(anyhow!("unsupported parameter kind {kind}")),
     }
-}
-
-fn parse_csv_file(path: &Path) -> Result<(Vec<String>, Vec<Vec<Value>>)> {
-    let input = fs::read_to_string(path)?;
-    let mut lines = input.lines();
-    let header = lines.next().ok_or_else(|| anyhow!("CSV input is empty"))?;
-    let columns = split_csv_line(header);
-    let rows = lines
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| {
-            split_csv_line(line)
-                .into_iter()
-                .map(|value| infer_value(&value))
-                .collect()
-        })
-        .collect::<Vec<Vec<Value>>>();
-    Ok((columns, rows))
-}
-
-fn split_csv_line(line: &str) -> Vec<String> {
-    let mut values = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-    let mut chars = line.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => {
-                if in_quotes && matches!(chars.peek(), Some('"')) {
-                    current.push('"');
-                    let _ = chars.next();
-                } else {
-                    in_quotes = !in_quotes;
-                }
-            }
-            ',' if !in_quotes => {
-                values.push(current.trim().to_string());
-                current.clear();
-            }
-            _ => current.push(ch),
-        }
-    }
-    values.push(current.trim().to_string());
-    values
 }
 
 fn infer_value(raw: &str) -> Value {

@@ -234,9 +234,8 @@ Dedicated API for high-throughput data loading with deferred durability.
 See ADR-0017 for detailed design.
 
 **Configuration:**
-- `batch_size`: Rows per batch (default: 10000)
-- `sync_interval`: Batches between fsync (default: 10)
-- `disable_indexes`: Skip index updates during load (default: true, rebuild after)
+- `checkpoint_on_complete`: Checkpoint after the load (default: true).
+  Batch/sync/index flags were removed; indexes update incrementally.
 - `checkpoint_on_complete`: Checkpoint after load finishes (default: true)
 
 ### 4.5 Crash recovery

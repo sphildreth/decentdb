@@ -31,7 +31,21 @@ pub(super) fn force_io_worker_spawn_failure_for_current_thread(force: bool) {
     FORCE_IO_WORKER_SPAWN_FAILURE.with(|state| state.set(force));
 }
 
-pub(crate) fn checkpoint(wal: &WalHandle, pager: &PagerHandle, timeout_sec: u64) -> Result<()> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CheckpointOutcome {
+    pub skipped: bool,
+    pub reason: Option<&'static str>,
+    pub checkpoint_lsn: u64,
+    pub active_reader_lsn: Option<u64>,
+    pub retained_snapshot_lsn: Option<u64>,
+    pub process_readers: u64,
+}
+
+pub(crate) fn checkpoint(
+    wal: &WalHandle,
+    pager: &PagerHandle,
+    timeout_sec: u64,
+) -> Result<CheckpointOutcome> {
     struct PendingReset<'a>(&'a WalHandle);
 
     impl Drop for PendingReset<'_> {
@@ -84,7 +98,21 @@ pub(crate) fn checkpoint(wal: &WalHandle, pager: &PagerHandle, timeout_sec: u64)
             .inner
             .reader_registry
             .capture_long_reader_warnings(timeout_sec)?;
-        return Ok(());
+        let reason = if active_reader_lsn.is_some() {
+            "active_reader"
+        } else if named_snapshot_retained {
+            "named_snapshot"
+        } else {
+            "process_reader"
+        };
+        return Ok(CheckpointOutcome {
+            skipped: true,
+            reason: Some(reason),
+            checkpoint_lsn: current_lsn,
+            active_reader_lsn,
+            retained_snapshot_lsn,
+            process_readers: process_retention.map_or(0, |retention| retention.active_count as u64),
+        });
     }
     let safe_lsn = current_lsn;
     // `AsyncCommit` may have acknowledged WAL frames that are still only in the
@@ -282,7 +310,14 @@ pub(crate) fn checkpoint(wal: &WalHandle, pager: &PagerHandle, timeout_sec: u64)
         return Err(error);
     }
 
-    Ok(())
+    Ok(CheckpointOutcome {
+        skipped: false,
+        reason: None,
+        checkpoint_lsn: safe_lsn,
+        active_reader_lsn: None,
+        retained_snapshot_lsn: None,
+        process_readers: 0,
+    })
 }
 
 fn copyback_latest_versions(

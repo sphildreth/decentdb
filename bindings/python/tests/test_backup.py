@@ -65,3 +65,17 @@ def test_vector_binding_round_trip(tmp_path):
     ).fetchone()
     assert row == (1.0,)
     db.close()
+
+
+def test_read_only_connection_rejects_writes(tmp_path):
+    import pytest
+    path = tmp_path / "ro.ddb"
+    writer = decentdb.connect(str(path))
+    writer.execute("CREATE TABLE t(id INT64 PRIMARY KEY, v TEXT)")
+    writer.execute("INSERT INTO t VALUES (1, 'a')")
+    writer.close()
+    db = decentdb.connect(str(path), read_only=True)
+    assert db.execute("SELECT v FROM t").fetchone() == ("a",)
+    with pytest.raises(decentdb.ProgrammingError, match="read-only"):
+        db.execute("INSERT INTO t VALUES (2, 'b')")
+    db.close()

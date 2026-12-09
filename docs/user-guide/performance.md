@@ -345,7 +345,8 @@ Limit result sets:
 SELECT * FROM logs ORDER BY created_at DESC LIMIT 100;
 ```
 
-Avoid sorting large datasets without an index. External merge sort can spill to
+Avoid sorting large datasets without an index. Sorting is in-memory and bounded
+by `max_temp_rows` (no external spill); it errors rather than spilling to
 disk. Prefer an index that matches the `ORDER BY`, filter before sorting, and
 apply `LIMIT` when the application only needs the first page.
 
@@ -369,15 +370,17 @@ policy each time.
 decentdb bulk-load --db=my.ddb --table=users --input=users.csv
 ```
 
+Bulk load/import now streams the CSV and inserts bounded batches; only the
+current batch is held in memory. `--progress-every` emits JSON progress.
+
 Bulk load options:
 
-- `--disableIndexes` skips index updates during load. Rebuild indexes after the
-  import.
-- `--batchSize=10000` controls rows per batch.
-- `--syncInterval=10` is accepted by the bulk-load API and must be greater than
-  zero.
 - `--noCheckpoint` skips the post-load checkpoint; use it only when you have a
   later checkpoint plan.
+
+`BulkLoadOptions` currently exposes only `checkpoint_on_complete`; the loader
+updates indexes incrementally and commits once per call. Batch/sync/index flags
+are not part of the API or CLI.
 
 For normal application writes:
 
@@ -567,3 +570,21 @@ Long-running readers can keep old WAL versions alive and delay truncation.
    checkpoints can advance.
 9. **No checkpoint plan**: disabling auto-checkpointing requires manual
    checkpoints at controlled boundaries.
+
+## Verified behavior
+
+Current behavior is checked by the engine test/benchmark lanes:
+
+- Ordered `LIMIT` queries use the bounded ordered-projection or index-order
+  paths; the indexed-seek tests cover planning and execution.
+- Sorting is in-memory and bounded by `max_temp_rows`; there is no external
+  merge/spill path.
+- `bulk-load` exposes `--noCheckpoint` only; batch/sync/index flags are not
+  advertised because the loader commits and rebuilds indexes once.
+- Run `cargo test -p decentdb --test sql_indexed_seek_large_table_perf_tests` and
+  `cargo bench -p decentdb-benches --bench release_metrics` for the current
+  local evidence.
+
+The historical 3.0.0 audit that identified the remaining performance gaps is
+the basis for DDB-81/82/84/86/89; treat older throughput claims as targets, not
+current guarantees.

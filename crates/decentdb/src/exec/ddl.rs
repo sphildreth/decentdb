@@ -1272,23 +1272,15 @@ impl EngineRuntime {
                     fresh: false,
                 };
                 self.insert_index_schema(index)?;
-                let validation = self
-                    .tables
-                    .get(&table_name)
-                    .ok_or_else(|| {
-                        DbError::internal(format!("table data for {table_name} is missing"))
-                    })?
-                    .resident_data()
-                    .rows
-                    .iter()
-                    .try_for_each(|row| {
-                        self.validate_row(&table_name, &row.values, Some(row.row_id), &[])
-                    });
-                if let Err(error) = validation {
+                if let Err(error) = self.rebuild_index(&index_name, page_size) {
                     self.catalog_mut().indexes.remove(&index_name);
+                    if error.to_string().contains("contains duplicate keys") {
+                        return Err(DbError::constraint(format!(
+                            "unique constraint {index_name} on {table_name} was violated"
+                        )));
+                    }
                     return Err(error);
                 }
-                self.rebuild_index(&index_name, page_size)?;
                 self.bump_schema_cookie();
                 Ok(())
             }

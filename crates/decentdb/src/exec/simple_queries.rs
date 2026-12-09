@@ -6305,17 +6305,10 @@ impl EngineRuntime {
                 }
                 return Ok(Some(QueryResult::with_rows(column_names, rows)));
             }
-            let mut ordered_row_ids = Vec::with_capacity(row_source.row_count());
-            for stored_row in row_source.rows() {
-                ordered_row_ids.push(stored_row?.row_id());
-            }
-            ordered_row_ids.sort_unstable();
-            if descending {
-                ordered_row_ids.reverse();
-            }
             let take = limit.unwrap_or(usize::MAX);
-            let mut rows = Vec::with_capacity(take.min(ordered_row_ids.len()));
-            for row_id in ordered_row_ids.into_iter().skip(offset).take(take) {
+            let ordered_row_ids = row_source.row_ids_window(offset, take, descending);
+            let mut rows = Vec::with_capacity(ordered_row_ids.len());
+            for row_id in ordered_row_ids {
                 if let Some(row) =
                     row_source.projected_query_row_by_id(row_id, &projection_indexes)?
                 {
@@ -12364,38 +12357,34 @@ impl EngineRuntime {
         }
         match keys {
             RuntimeBtreeKeys::UniqueInt64(entries, deleted) => {
-                let mut ordered = entries
-                    .iter()
-                    .filter(|(_, row_id)| !deleted.contains(row_id))
-                    .collect::<Vec<_>>();
-                let window = offset.saturating_add(take).min(ordered.len());
-                if window == 0 {
-                    return Ok(Some(Vec::new()));
-                }
-                if window < ordered.len() {
-                    if descending {
-                        ordered
-                            .select_nth_unstable_by(window - 1, |left, right| right.0.cmp(&left.0));
-                        ordered.truncate(window);
-                        ordered.sort_unstable_by_key(|(key, _)| std::cmp::Reverse(*key));
-                    } else {
-                        ordered.select_nth_unstable_by_key(window - 1, |(key, _)| *key);
-                        ordered.truncate(window);
-                        ordered.sort_unstable_by_key(|(key, _)| *key);
+                let mut row_ids =
+                    Vec::with_capacity(offset.saturating_add(take).min(entries.len()));
+                let mut skipped = 0usize;
+                let mut push = |row_id: i64| {
+                    if deleted.contains(&row_id) {
+                        return false;
                     }
-                } else if descending {
-                    ordered.sort_unstable_by_key(|(key, _)| std::cmp::Reverse(*key));
+                    if skipped < offset {
+                        skipped += 1;
+                        return false;
+                    }
+                    row_ids.push(row_id);
+                    row_ids.len() == take
+                };
+                if descending {
+                    for (_, row_id) in entries.iter_desc() {
+                        if push(row_id) {
+                            break;
+                        }
+                    }
                 } else {
-                    ordered.sort_unstable_by_key(|(key, _)| *key);
+                    for (_, row_id) in entries.iter() {
+                        if push(row_id) {
+                            break;
+                        }
+                    }
                 }
-                Ok(Some(
-                    ordered
-                        .into_iter()
-                        .skip(offset)
-                        .take(take)
-                        .map(|(_, row_id)| row_id)
-                        .collect(),
-                ))
+                Ok(Some(row_ids))
             }
             RuntimeBtreeKeys::NonUniqueInt64(entries, deleted) => {
                 let mut ordered = entries

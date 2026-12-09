@@ -218,7 +218,7 @@ mod tests {
             .catalog_mut()
             .tables
             .insert(table.name.clone(), table.clone());
-        let res = build_insert_row_values(&runtime, &mut table, &[], vec![Value::Int64(1)], &[]);
+        let res = build_insert_row_values(&runtime, &mut table, &[], &[Value::Int64(1)], &[]);
         assert!(res.is_err());
     }
 
@@ -274,7 +274,7 @@ mod tests {
             &runtime,
             &mut table,
             &["g".to_string()],
-            vec![Value::Int64(1)],
+            &[Value::Int64(1)],
             &[],
         );
         assert!(res.is_err());
@@ -315,7 +315,7 @@ mod tests {
             &runtime,
             &mut table,
             &["a".to_string(), "a".to_string()],
-            vec![Value::Int64(1), Value::Int64(2)],
+            &[Value::Int64(1), Value::Int64(2)],
             &[],
         );
         assert!(res.is_err());

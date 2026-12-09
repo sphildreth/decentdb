@@ -136,3 +136,23 @@ Supported options:
 - `--point-seed`
 - `--db-prefix` (DecentDB writes `.ddb`, SQLite writes `.db`)
 - `--keep-db`
+
+## Windows
+
+Go's cgo toolchain on Windows uses MinGW-w64, while the release native library
+is MSVC-built. Build the GNU-target DLL and link Go against it:
+
+```powershell
+rustup target add x86_64-pc-windows-gnu
+# Requires MinGW-w64 gcc/clang on PATH (for example MSYS2 UCRT64).
+$env:LIBCLANG_PATH = "C:\msys64\ucrt64\bin"
+cargo build --release -p decentdb --target x86_64-pc-windows-gnu
+$env:CGO_ENABLED = "1"
+$env:CC = "gcc"
+$env:CGO_LDFLAGS = "-LC:/path/to/decentdb/target/x86_64-pc-windows-gnu/release"
+$env:PATH = "C:\msys64\ucrt64\bin;C:\path\to\target\x86_64-pc-windows-gnu\release;$env:PATH"
+go test ./...
+```
+
+`file:C:\path\to\db.ddb` DSNs are supported directly; the driver does not
+treat the drive letter as a URL scheme.

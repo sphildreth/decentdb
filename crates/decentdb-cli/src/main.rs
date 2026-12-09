@@ -1,5 +1,6 @@
 mod commands;
 mod compat;
+mod csv_stream;
 mod observability;
 mod online_schema;
 mod output;

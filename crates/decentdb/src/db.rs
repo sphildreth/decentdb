@@ -2485,10 +2485,17 @@ impl Db {
     /// Flushes committed WAL frames into the database file without running the
     /// optional pre-checkpoint payload compaction pass.
     pub fn checkpoint_wal(&self) -> Result<()> {
+        self.checkpoint_wal_with_outcome().map(|_| ())
+    }
+
+    /// Checkpoints the WAL and reports whether reclamation was skipped and why.
+    pub fn checkpoint_wal_with_outcome(&self) -> Result<crate::wal::checkpoint::CheckpointOutcome> {
+        self.ensure_writable()?;
         let checkpoint_epoch_before = self.inner.wal.checkpoint_epoch();
-        self.inner
+        let outcome = self
+            .inner
             .wal
-            .checkpoint(&self.inner.pager, self.inner.config.checkpoint_timeout_sec)?;
+            .checkpoint_with_outcome(&self.inner.pager, self.inner.config.checkpoint_timeout_sec)?;
         let checkpoint_epoch_after = self.inner.wal.checkpoint_epoch();
         if checkpoint_epoch_after != checkpoint_epoch_before {
             self.inner
@@ -2496,7 +2503,7 @@ impl Db {
                 .store(checkpoint_epoch_after, Ordering::Release);
             self.try_mark_runtime_current_after_explicit_checkpoint(checkpoint_epoch_after)?;
         }
-        Ok(())
+        Ok(outcome)
     }
 
     #[cfg(test)]
@@ -3880,6 +3887,7 @@ impl Db {
         rows: &[Vec<Value>],
         options: BulkLoadOptions,
     ) -> Result<u64> {
+        self.ensure_writable()?;
         let lw_start = if self.inner.tracing.config.lock_wait.enabled {
             Some(std::time::Instant::now())
         } else {
@@ -3897,7 +3905,17 @@ impl Db {
             self.refresh_engine_from_snapshot(snapshot_lsn)?;
             let mut working = self.engine_snapshot()?;
             let deferred_table_names = working.deferred_table_names().cloned().collect::<Vec<_>>();
-            self.load_all_runtime_row_sources_at_snapshot(&mut working, snapshot_lsn)?;
+            if let Some(table) = working.catalog.table(table_name) {
+                if table.foreign_keys.is_empty() {
+                    self.load_runtime_table_row_sources_at_snapshot(
+                        &mut working,
+                        &[table_name],
+                        snapshot_lsn,
+                    )?;
+                } else {
+                    self.load_all_runtime_row_sources_at_snapshot(&mut working, snapshot_lsn)?;
+                }
+            }
             drop(reader);
             let inserted = working.bulk_load_rows(
                 table_name,
@@ -5800,6 +5818,7 @@ impl Db {
         prepared: &PreparedStatement,
         params: &[Value],
     ) -> Result<QueryResult> {
+        self.ensure_writable()?;
         if self.inner.sql_txn_active.load(Ordering::Acquire) {
             let mut txn = self
                 .inner
@@ -5913,6 +5932,7 @@ impl Db {
         prepared: &PreparedStatement,
         params: &mut [Value],
     ) -> Result<QueryResult> {
+        self.ensure_writable()?;
         if self.inner.sql_txn_active.load(Ordering::Acquire) {
             let mut txn = self
                 .inner
@@ -5954,12 +5974,20 @@ impl Db {
         self.execute_prepared_write_statement(prepared, params)
     }
 
+    fn ensure_writable(&self) -> Result<()> {
+        if self.inner.config.read_only {
+            return Err(DbError::sql("database is read-only"));
+        }
+        Ok(())
+    }
+
     fn execute_write_statement(
         &self,
         sql: &str,
         statement: &crate::sql::ast::Statement,
         params: &[Value],
     ) -> Result<QueryResult> {
+        self.ensure_writable()?;
         if let Some(result) =
             self.try_execute_write_statement_in_active_sql_txn(sql, statement, params)?
         {

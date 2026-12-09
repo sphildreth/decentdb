@@ -587,9 +587,7 @@ fn bulk_load_checkpoint_flushes_wal_without_compacting_payloads() {
             &["id", "body"],
             &rows,
             BulkLoadOptions {
-                batch_size: 16,
                 checkpoint_on_complete: true,
-                ..BulkLoadOptions::default()
             },
         )
         .expect("bulk load rows");

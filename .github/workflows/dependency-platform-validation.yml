@@ -49,6 +49,20 @@ jobs:
       - name: Set up MSVC
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1.13.0
+      - name: Set up MSYS2 MinGW for Go cgo
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-clang
+          path-type: inherit
+      - name: Expose MinGW UCRT64 toolchain
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          "C:\msys64\ucrt64\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          "LIBCLANG_PATH=C:\msys64\ucrt64\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
       - name: Install native compiler dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y clang libclang-dev pkg-config

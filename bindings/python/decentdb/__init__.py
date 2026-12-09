@@ -4513,6 +4513,10 @@ def connect(dsn, **kwargs):
         value = kwargs.pop(budget, None)
         if value is not None:
             options = f"{options};{budget}={int(value)}" if options else f"{budget}={int(value)}"
+    read_only = kwargs.pop("read_only", None)
+    if read_only is not None:
+        flag = "true" if read_only else "false"
+        options = f"{options};read_only={flag}" if options else f"read_only={flag}"
     process_coordination = kwargs.pop("process_coordination", None)
     process_coordination_timeout_ms = kwargs.pop("process_coordination_timeout_ms", None)
     write_queue_enabled = kwargs.pop("write_queue_enabled", None)

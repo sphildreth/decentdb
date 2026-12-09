@@ -13,7 +13,7 @@ coverage is manual or inherited from a parent package.
 | Linux aarch64 | Built | Not separately tested | Not separately tested | Not separately tested | Not separately tested | Built | Built | Built | N/A |
 | macOS x86_64 | Built | Tested | Tested | Tested | Tested | Built | Tested | Tested | Tested (Node) |
 | macOS arm64 | Built | Tested | Tested | Tested | Tested | Built | Tested | Tested | Tested (Node) |
-| Windows x86_64 | Built | Not separately tested | Not separately tested | **Untested** (DDB-57) | Tested | Built | **Untested** (DDB-58) | Built | Tested (Node) |
+| Windows x86_64 | Built | Not separately tested | Not separately tested | Tested (GNU cgo) | Tested | Built | Tested (Dart 3.14.2) | Built | Tested (Node) |
 | Android | Mobile artifacts | N/A | N/A | N/A | N/A | N/A | Native assets | N/A | N/A |
 | iOS | Mobile artifacts | N/A | N/A | N/A | N/A | N/A | Native assets | N/A | N/A |
 
