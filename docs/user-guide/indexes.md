@@ -156,6 +156,39 @@ matching `prefix` policy. Multiple non-`OR` terms are an implicit AND.
 - `ALTER INDEX index_name VERIFY` validates the derived runtime index, and
   `ALTER INDEX index_name REBUILD` rebuilds it from base table rows.
 
+### Runtime index lifecycle
+
+Full-text and trigram indexes are derived runtime structures. They are built
+from base-table rows when a handle opens (or when a deferred table is first
+materialized) and updated incrementally by INSERT/UPDATE/DELETE. They are not a
+separate persisted file, so each connection owns its own copy.
+
+Applications can request a deterministic warm-up instead of issuing
+`ALTER INDEX ... REBUILD` per index:
+
+```rust
+let report = db.warm_search_indexes()?;
+// report.rebuilt, report.already_loaded, report.elapsed_micros
+```
+
+`Db::warm_search_indexes` rebuilds only missing or stale full-text/trigram
+runtime indexes and leaves fresh ones alone. It is safe to call after opening a
+handle, after a bulk load, or after a checkpoint. Call it once per handle that
+performs search; handles opened later warm independently.
+
+Index state is queryable through `sys_indexes`:
+
+```sql
+SELECT index_name, table_name, kind, state, fresh, entry_count, memory_estimate_bytes
+FROM sys_indexes
+WHERE kind IN ('fulltext', 'trigram');
+```
+
+`state` is `loaded`, `stale`, or `missing`; `entry_count` is the number of
+indexed rows and `memory_estimate_bytes` is an estimate (not an allocator
+measurement). A write that cannot update an index incrementally marks it
+stale, and it is rebuilt on next access or by the next warm-up call.
+
 ## Spatial Indexes
 
 Spatial indexes accelerate native `GEOMETRY` and `GEOGRAPHY` columns. They store spatial envelopes in a native grid index and refine matches with exact `ST_*` predicate evaluation.

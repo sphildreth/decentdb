@@ -3902,3 +3902,97 @@ fn create_index_build_fast_path_produces_correct_single_column_and_partial_index
         vec![vec![Value::Int64(2)], vec![Value::Int64(3)]]
     );
 }
+
+#[test]
+fn generated_column_float_division_round_trips_float_literals() {
+    let tempdir = TempDir::new().unwrap();
+    let path = tempdir.path().join("generated-float-division.ddb");
+
+    {
+        let db = Db::open_or_create(&path, DbConfig::default()).unwrap();
+        exec(
+            &db,
+            "CREATE TABLE products (
+                id INT64 PRIMARY KEY,
+                price_cents INT64 NOT NULL,
+                margin FLOAT64 GENERATED ALWAYS AS ((price_cents - 100) * 1.0 / price_cents) STORED,
+                ratio_virtual FLOAT64 GENERATED ALWAYS AS (price_cents * 1.0 / 100000) VIRTUAL
+            )",
+        );
+        exec(
+            &db,
+            "INSERT INTO products (id, price_cents) VALUES (1, 19999), (2, 8999)",
+        );
+
+        let result = rows(&exec(
+            &db,
+            "SELECT id, margin, ratio_virtual FROM products ORDER BY id",
+        ));
+        assert_float_close(&result[0][1], 19899.0 / 19999.0);
+        assert_float_close(&result[1][1], 8899.0 / 8999.0);
+        assert_float_close(&result[0][2], 19999.0 / 100000.0);
+        assert_float_close(&result[1][2], 8999.0 / 100000.0);
+
+        let ddl = db.table_ddl("products").unwrap();
+        assert!(
+            ddl.contains("1.0"),
+            "generated expression lost its float literal: {ddl}"
+        );
+        let dump = db.dump_sql().unwrap();
+        assert!(
+            dump.contains("1.0"),
+            "dump lost the generated expression's float literal: {dump}"
+        );
+
+        let updated = rows(&exec(
+            &db,
+            "UPDATE products SET price_cents = 500 WHERE id = 1 RETURNING margin, ratio_virtual",
+        ));
+        assert_float_close(&updated[0][0], 400.0 / 500.0);
+        assert_float_close(&updated[0][1], 500.0 / 100000.0);
+    }
+
+    let reopened = Db::open_or_create(&path, DbConfig::default()).unwrap();
+    let persisted = rows(&exec(
+        &reopened,
+        "SELECT margin, ratio_virtual FROM products WHERE id = 2",
+    ));
+    assert_float_close(&persisted[0][0], 8899.0 / 8999.0);
+    assert_float_close(&persisted[0][1], 8999.0 / 100000.0);
+}
+
+#[test]
+fn generated_column_arithmetic_covers_integer_decimal_null_and_zero_division() {
+    let db = mem_db();
+    exec(
+        &db,
+        "CREATE TABLE g (
+            id INT64 PRIMARY KEY,
+            a INT64,
+            b INT64,
+            di INT64 GENERATED ALWAYS AS (a / b) STORED,
+            df FLOAT64 GENERATED ALWAYS AS (a * 1.0 / b) STORED,
+            dd DECIMAL(10,2) GENERATED ALWAYS AS (CAST(a AS DECIMAL(10,2)) / CAST(b AS DECIMAL(10,2))) STORED,
+            dn FLOAT64 GENERATED ALWAYS AS (a * 1.0 / NULL) STORED
+        )",
+    );
+    exec(&db, "INSERT INTO g (id, a, b) VALUES (1, 5, 2), (2, 1, 0)");
+
+    let result = rows(&exec(&db, "SELECT di, df, dd, dn FROM g ORDER BY id"));
+    // Integer division retains SQL integer semantics.
+    assert_eq!(result[0][0], Value::Int64(2));
+    assert_float_close(&result[0][1], 2.5);
+    assert_eq!(
+        result[0][2],
+        Value::Decimal {
+            scaled: 25,
+            scale: 1
+        }
+    );
+    assert_eq!(result[0][3], Value::Null);
+    // Division by zero yields NULL rather than a partial/wrong value.
+    assert_eq!(result[1][0], Value::Null);
+    assert_eq!(result[1][1], Value::Null);
+    assert_eq!(result[1][2], Value::Null);
+    assert_eq!(result[1][3], Value::Null);
+}

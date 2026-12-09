@@ -58,7 +58,7 @@ It preserves a **one writer** and **many concurrent readers** concurrency model 
 - 🔍 **Full-Text Search** - Native `USING fulltext` indexes with phrase/prefix
   queries and BM25 ranking through `fulltext_match` and `bm25`
 - 🗺️ **Native Geospatial** - `GEOMETRY` / `GEOGRAPHY` values, `ST_*` functions, and `USING spatial` indexes
-- 🧪 **Comprehensive Testing** - Unit tests, property tests, crash injection, and differential testing
+- 🧪 **Comprehensive Testing** - Unit tests, property tests, crash injection, and a seeded DecentDB-vs-SQLite differential corpus
 - 🔄 **Foreign Key Constraints** - Automatic indexing and referential integrity enforcement
 - 📊 **Rich Query Support** - Aggregates (including DISTINCT), subqueries (FROM, EXISTS, scalar), UPSERT, set operations, generated columns, and scalar functions (string, math, UUID, JSON)
 - ⚡ **Triggers** - AFTER and INSTEAD OF triggers for complex logic
@@ -102,7 +102,7 @@ It preserves a **one writer** and **many concurrent readers** concurrency model 
 
 **How this chart is produced**
 
-- The native benchmark summary is generated with `cargo bench -p decentdb --bench embedded_compare`.
+- The native benchmark summary is generated with `cargo bench -p decentdb-benches --bench embedded_compare`.
 - Optional Python-harness engines (for example `H2` and `HSQLDB`) are merged into the README summary with `python scripts/aggregate_benchmarks.py`.
 - The README chart assets are rendered from `data/bench_summary.json` by `python scripts/make_readme_chart.py` and `python scripts/visualize_alternative.py`.
 - Checked-in chart assets use the accepted release benchmark snapshot. Local diagnostic benchmark runs should not replace `data/bench_summary.json` unless they were collected in the release benchmark lane.
@@ -131,13 +131,13 @@ It preserves a **one writer** and **many concurrent readers** concurrency model 
   - `read_p95_ms`, `join_p95_ms`, `range_scan_p95_ms`, `aggregate_p95_ms`, `concurrent_read_p95_ms`, `commit_p95_ms`, `insert_rows_per_sec`.
 - For "lower is better" latency metrics, inversion is applied so **higher bars mean better**.
 - For missing per-metric coverage, chart scripts render explicit N/A markers and keep H2/HSQLDB out of the all-axis radar panel rather than forcing zero scores.
-- Full methodology, per-metric SQL, and native-vs-Python reconciliation live in [Benchmark Methodology](docs/user-guide/benchmark-methodology.md); profile metadata is in `crates/decentdb/benches/embedded_compare.rs`, and the generated summary is `data/bench_summary.json`.
+- Full methodology, per-metric SQL, and native-vs-Python reconciliation live in [Benchmark Methodology](docs/user-guide/benchmark-methodology.md); profile metadata is in `crates/decentdb-benches/benches/embedded_compare.rs`, and the generated summary is `data/bench_summary.json`.
 
 **Regenerate**
 
 ```bash
 # Build the native benchmark summary
-cargo bench -p decentdb --bench embedded_compare
+cargo bench -p decentdb-benches --bench embedded_compare
 
 # After running benchmarks/python_embedded_compare, merge its extra engines
 python scripts/aggregate_benchmarks.py \
@@ -363,7 +363,7 @@ cargo test
 cargo test -p decentdb
 
 # Run benchmarks
-cargo bench
+cargo bench -p decentdb-benches
 
 # Lint code
 cargo clippy

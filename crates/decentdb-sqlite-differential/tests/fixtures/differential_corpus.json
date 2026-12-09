@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "seed": 20261208,
+  "description": "Deterministic DecentDB vs SQLite corpus for supported SQL subset",
+  "seed_sql": [
+    "CREATE TABLE users (id INT64 PRIMARY KEY, name TEXT, team_id INT64)",
+    "CREATE TABLE teams (id INT64 PRIMARY KEY, name TEXT)",
+    "CREATE TABLE events (id INT64 PRIMARY KEY, user_id INT64, amount FLOAT64, status TEXT, created_at INT64)",
+    "INSERT INTO teams VALUES (1,'alpha'),(2,'beta'),(3,'gamma')",
+    "INSERT INTO users VALUES (1,'Ada',1),(2,'Grace',2),(3,'Linus',1),(4,'Margaret',NULL),(5,'Barbara',3)",
+    "INSERT INTO events VALUES (1,1,10.5,'open',100),(2,1,20.25,'done',110),(3,2,5.0,'open',120),(4,3,NULL,'done',130),(5,4,7.75,'new',140),(6,5,1.5,'open',150)",
+    "CREATE INDEX idx_events_user ON events(user_id)",
+    "CREATE INDEX idx_events_status ON events(status)"
+  ],
+  "queries": [
+    "SELECT id, name FROM users ORDER BY id",
+    "SELECT COUNT(*) FROM events",
+    "SELECT COUNT(amount), SUM(amount), MIN(amount), MAX(amount) FROM events",
+    "SELECT user_id, COUNT(*) AS n, SUM(amount) AS total FROM events GROUP BY user_id ORDER BY user_id",
+    "SELECT status, COUNT(*) AS n FROM events GROUP BY status ORDER BY status IS NULL DESC, status",
+    "SELECT u.name, e.amount FROM users u JOIN events e ON e.user_id = u.id ORDER BY u.id, e.id",
+    "SELECT t.name, COUNT(e.id) AS n FROM teams t LEFT JOIN users u ON u.team_id = t.id LEFT JOIN events e ON e.user_id = u.id GROUP BY t.name ORDER BY t.name",
+    "SELECT id FROM users WHERE id IN (SELECT user_id FROM events WHERE status = 'open') ORDER BY id",
+    "SELECT name, CASE WHEN team_id IS NULL THEN 'unassigned' ELSE 'assigned' END AS bucket FROM users ORDER BY id",
+    "SELECT COALESCE(status, 'missing') AS s, COUNT(*) FROM events GROUP BY COALESCE(status, 'missing') ORDER BY s",
+    "WITH totals AS (SELECT user_id, SUM(amount) AS total FROM events GROUP BY user_id) SELECT user_id, total FROM totals WHERE total > 5 ORDER BY user_id",
+    "SELECT id, ROUND(amount * 2, 2) AS doubled FROM events WHERE amount IS NOT NULL ORDER BY id",
+    "SELECT id, amount FROM events ORDER BY amount DESC NULLS LAST, id",
+    "SELECT name FROM users WHERE name LIKE 'A%' OR name LIKE 'G%' ORDER BY name",
+    "SELECT COUNT(DISTINCT status) FROM events"
+  ]
+}

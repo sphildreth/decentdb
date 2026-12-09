@@ -63,7 +63,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Build native DecentDB
-        run: cargo build --release -p decentdb
+        run: cargo build --locked --release -p decentdb
 
       - name: Run smoke benchmark
         run: |
@@ -120,7 +120,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Build native DecentDB
-        run: cargo build --release -p decentdb
+        run: cargo build --locked --release -p decentdb
 
       - name: Run nightly matrix benchmark
         run: |
@@ -164,7 +164,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Build native DecentDB
-        run: cargo build --release -p decentdb
+        run: cargo build --locked --release -p decentdb
 
       - name: Run release matrix benchmark
         id: run
@@ -172,13 +172,17 @@ jobs:
           set -euo pipefail
           OUT_ROOT=".tmp/dotnet-crm-release"
           PRIMARY_RUN_ID="release-${GITHUB_RUN_ID}-$SIZE"
+          NATIVE_ARGS=()
+          if [[ "$INCLUDE_NATIVE" == "true" ]]; then
+            NATIVE_ARGS=(--native-on)
+          fi
           bash bindings/dotnet/benchmarks/DecentDB.CrmComparison/run-crm-benchmark-matrix.sh \
             --size "$SIZE" \
             --iterations "$ITERATIONS" \
             --warmup "$WARMUP" \
             --out-dir "$OUT_ROOT" \
             --run-id "$PRIMARY_RUN_ID" \
-            $(if [[ "$INCLUDE_NATIVE" == "true" ]]; then echo "--native-on"; fi)
+            "${NATIVE_ARGS[@]}"
 
           if [[ -n "${EXTRA_SIZE:-}" ]]; then
             EXTRA_RUN_ID="release-${GITHUB_RUN_ID}-${EXTRA_SIZE}"
@@ -188,7 +192,7 @@ jobs:
               --warmup "$WARMUP" \
               --out-dir "$OUT_ROOT" \
               --run-id "$EXTRA_RUN_ID" \
-              $(if [[ "$INCLUDE_NATIVE" == "true" ]]; then echo "--native-on"; fi)
+              "${NATIVE_ARGS[@]}"
           fi
 
           echo "primary_release_dir=$OUT_ROOT/$PRIMARY_RUN_ID" >> "$GITHUB_OUTPUT"

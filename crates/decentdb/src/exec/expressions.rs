@@ -2400,6 +2400,10 @@ pub(super) fn eval_regexp_replace(
 }
 
 pub(super) fn next_random_u64() -> u64 {
+    #[cfg(feature = "test-internals")]
+    if let Some(value) = crate::testing::deterministic_u64() {
+        return value;
+    }
     let mut observed = RANDOM_STATE.load(Ordering::Relaxed);
     loop {
         let current = if observed == 0 {
@@ -2980,6 +2984,14 @@ pub(super) fn eval_uuid_to_string(values: Vec<Value>) -> Result<Value> {
 }
 
 pub(super) fn current_utc_datetime() -> DateTime<Utc> {
+    #[cfg(feature = "test-internals")]
+    if let Some(micros) = crate::testing::deterministic_now_micros() {
+        let seconds = micros.div_euclid(1_000_000);
+        let nanos = micros.rem_euclid(1_000_000) as u32 * 1_000;
+        if let Some(datetime) = DateTime::from_timestamp(seconds, nanos) {
+            return datetime;
+        }
+    }
     Utc::now()
 }
 
@@ -4823,6 +4835,73 @@ pub(super) fn truthy(value: &Value) -> Option<bool> {
     }
 }
 
+/// Coerces a text literal to the typed value on the other side of a
+/// comparison. Generic execution receives raw literals (for example a TEXT
+/// timestamp bound) while table columns carry native TIMESTAMP/DATE/TIME
+/// values; without this, indexed and generic plans disagree on the same SQL.
+pub(super) fn coerce_comparison_pair(left: &Value, right: &Value) -> (Value, Value) {
+    match (left, right) {
+        (Value::TimestampMicros(_), Value::Text(text)) => {
+            if let Ok(value) = parse_datetime_text("timestamp comparison", text) {
+                return (
+                    left.clone(),
+                    Value::TimestampMicros(value.timestamp_micros()),
+                );
+            }
+        }
+        (Value::Text(text), Value::TimestampMicros(_)) => {
+            if let Ok(value) = parse_datetime_text("timestamp comparison", text) {
+                return (
+                    Value::TimestampMicros(value.timestamp_micros()),
+                    right.clone(),
+                );
+            }
+        }
+        (Value::TimestampTzMicros(_), Value::Text(text)) => {
+            if let Ok(value) = parse_timestamp_tz_micros(text) {
+                return (left.clone(), Value::TimestampTzMicros(value));
+            }
+        }
+        (Value::Text(text), Value::TimestampTzMicros(_)) => {
+            if let Ok(value) = parse_timestamp_tz_micros(text) {
+                return (Value::TimestampTzMicros(value), right.clone());
+            }
+        }
+        (Value::DateDays(_), Value::Text(text)) => {
+            if let Ok(value) = parse_date_days(text) {
+                return (left.clone(), Value::DateDays(value));
+            }
+        }
+        (Value::Text(text), Value::DateDays(_)) => {
+            if let Ok(value) = parse_date_days(text) {
+                return (Value::DateDays(value), right.clone());
+            }
+        }
+        (Value::TimeMicros(_), Value::Text(text)) => {
+            if let Ok(value) = parse_time_micros(text) {
+                return (left.clone(), Value::TimeMicros(value));
+            }
+        }
+        (Value::Text(text), Value::TimeMicros(_)) => {
+            if let Ok(value) = parse_time_micros(text) {
+                return (Value::TimeMicros(value), right.clone());
+            }
+        }
+        (Value::Uuid(_), Value::Text(text)) => {
+            if let Ok(value) = parse_uuid_text(text) {
+                return (left.clone(), Value::Uuid(value));
+            }
+        }
+        (Value::Text(text), Value::Uuid(_)) => {
+            if let Ok(value) = parse_uuid_text(text) {
+                return (Value::Uuid(value), right.clone());
+            }
+        }
+        _ => {}
+    }
+    (left.clone(), right.clone())
+}
+
 pub(super) fn eval_binary(op: &BinaryOp, left: Value, right: Value) -> Result<Value> {
     match op {
         BinaryOp::And => Ok(match (truthy(&left), truthy(&right)) {
@@ -4856,16 +4935,23 @@ pub(super) fn eval_binary(op: &BinaryOp, left: Value, right: Value) -> Result<Va
         BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
             arithmetic(op, left, right)
         }
-        BinaryOp::IsDistinctFrom => Ok(Value::Bool(
-            compare_values(&left, &right)? != std::cmp::Ordering::Equal,
-        )),
-        BinaryOp::IsNotDistinctFrom => Ok(Value::Bool(
-            compare_values(&left, &right)? == std::cmp::Ordering::Equal,
-        )),
+        BinaryOp::IsDistinctFrom => {
+            let (left, right) = coerce_comparison_pair(&left, &right);
+            Ok(Value::Bool(
+                compare_values(&left, &right)? != std::cmp::Ordering::Equal,
+            ))
+        }
+        BinaryOp::IsNotDistinctFrom => {
+            let (left, right) = coerce_comparison_pair(&left, &right);
+            Ok(Value::Bool(
+                compare_values(&left, &right)? == std::cmp::Ordering::Equal,
+            ))
+        }
         _ => {
             if matches!(left, Value::Null) || matches!(right, Value::Null) {
                 return Ok(Value::Null);
             }
+            let (left, right) = coerce_comparison_pair(&left, &right);
             let ordering = compare_values(&left, &right)?;
             Ok(Value::Bool(match op {
                 BinaryOp::Eq => ordering == std::cmp::Ordering::Equal,
@@ -4890,6 +4976,8 @@ pub(super) fn compare_values_with_runtime_collation(
     right: &Value,
     collation: Option<Collation>,
 ) -> Result<std::cmp::Ordering> {
+    let (coerced_left, coerced_right) = coerce_comparison_pair(left, right);
+    let (left, right) = (&coerced_left, &coerced_right);
     match (&collation, left, right) {
         (Some(Collation::Extension(name)), Value::Text(left), Value::Text(right)) => {
             let Some(runtime) = runtime else {

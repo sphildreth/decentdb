@@ -123,7 +123,8 @@ DecentDB's current baseline includes:
 - Compatibility catalog views: `sqlite_schema` / `sqlite_master`, temp schema aliases, and minimal `information_schema.schemata`, `information_schema.tables`, and `information_schema.columns`
 - Query-time compatibility syntax: `main.` / `temp.` qualified names for local objects, and `COLLATE BINARY|NOCASE|RTRIM` for ordering and comparisons
 - Generated columns: `GENERATED ALWAYS AS (expr)` in `STORED` and `VIRTUAL` modes
-- Other functions: `COALESCE`, `NULLIF`, `CAST`, `CASE`, `GEN_RANDOM_UUID`, `UUID_PARSE`, `UUID_TO_STRING`, `PRINTF`, `current_database()`, `current_schema()`, `database()`, `schema()`, `version()`
+- Other functions: `COALESCE`, `NULLIF`, `CAST`, `CASE`, `GEN_RANDOM_UUID`, `UUID_PARSE`, `UUID_TO_STRING`, `current_database()`, `current_schema()`, `database()`, `schema()`, `version()`
+- Not implemented: `PRINTF()` (returns `unsupported scalar function printf`)
 - SQLite-style PRAGMAs for safe configuration probes and schema introspection, including `foreign_keys`, `journal_mode`, `synchronous`, `wal_checkpoint`, `user_version`, `application_id`, `table_xinfo`, `table_list`, `index_list`, `index_info`, `index_xinfo`, and `foreign_key_list`
 - Operators: `+`, `-`, `*`, `/`, `%` (modulo), `||` (string concatenation)
 - Transaction control: `BEGIN`, `BEGIN IMMEDIATE`/`BEGIN EXCLUSIVE` (treated as `BEGIN`), `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE SAVEPOINT`, `ROLLBACK TO SAVEPOINT`

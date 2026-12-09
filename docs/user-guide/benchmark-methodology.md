@@ -179,7 +179,7 @@ column names reappear in production executor sources.
 
 ```bash
 # Native summary (5 runs per engine/profile)
-cargo bench -p decentdb --bench embedded_compare
+cargo bench -p decentdb-benches --bench embedded_compare
 
 # Optional Python harness
 cd benchmarks/python_embedded_compare

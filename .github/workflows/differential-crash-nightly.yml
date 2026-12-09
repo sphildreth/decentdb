@@ -1,0 +1,61 @@
+name: Differential and Crash Nightly
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: differential-crash-nightly
+  cancel-in-progress: false
+
+jobs:
+  differential:
+    runs-on: ubuntu-latest
+    env:
+      CI: "true"
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2.9.2
+      - name: Differential SQL corpus (DecentDB vs SQLite)
+        run: |
+          mkdir -p .tmp/differential-artifacts
+          cargo test --locked -p decentdb-sqlite-differential --test differential_sqlite_tests -- --nocapture \
+            | tee .tmp/differential-artifacts/differential.log
+      - name: Upload differential artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: differential-sqlite-failure
+          path: .tmp/differential-artifacts
+
+  crash-scenarios:
+    runs-on: ubuntu-latest
+    env:
+      CI: "true"
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario:
+          - short_crash
+          - grouped_commit_all_commit
+          - grouped_commit_crash_after_sync
+          - grouped_commit_fail_during_second_commit
+          - grouped_commit_fail_sync_before_flush
+          - soak_storage
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2.9.2
+      - name: Run crash scenario
+        run: |
+          python tests/harness/runner.py \
+            tests/harness/scenarios/${{ matrix.scenario }}.json \
+            --artifacts-dir .tmp/crash-artifacts
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: crash-${{ matrix.scenario }}-failure
+          path: .tmp/crash-artifacts

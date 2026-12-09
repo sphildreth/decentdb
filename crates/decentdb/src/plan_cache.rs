@@ -11,6 +11,11 @@
 //! Audit-context writes deliberately do **not** invalidate the cache. Per
 //! ADR 0192, the audit context is a *diagnostic observable* that does not
 //! affect plan shape and must not evict cached plans.
+//!
+//! ADR 0223 records the DDB-46 decision to keep the cache connection-local
+//! with eager invalidation. Process-global sharing and object-level
+//! invalidation are deferred until a measured production need appears; the
+//! checked-in scope measurement fixture is the re-evaluation input.
 
 // The module exposes a public API surface that is consumed through
 // `DbConfig::with_plan_cache`, `Db::plan_cache_summary`, and the C ABI

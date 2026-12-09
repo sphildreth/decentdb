@@ -60,6 +60,44 @@ assert_eq!(result.rows().len(), 1);
 
 `Db::execute_batch` and `Db::execute_batch_with_params` accept semicolon-delimited batches.
 
+## Statement cancellation and deadlines
+
+`CancellationToken` is cloneable and may be signalled from another thread while a
+statement runs. Long scans, joins, sorts, aggregates, and subqueries check the
+active token cooperatively and return `DbError::Canceled` instead of running to
+completion.
+
+```rust
+use std::time::Duration;
+use decentdb::{CancellationToken, Db, DbConfig};
+
+let db = Db::open(":memory:", DbConfig::default())?;
+let token = CancellationToken::with_deadline(Duration::from_secs(5));
+let result = db.execute_cancellable("SELECT * FROM large_table", &token);
+// Err(DbError::Canceled { .. }) when the deadline passes.
+# Ok::<(), decentdb::DbError>(())
+```
+
+A token can also be cancelled explicitly:
+
+```rust
+let token = CancellationToken::new();
+let from_other_thread = token.clone();
+std::thread::spawn(move || from_other_thread.cancel());
+let _ = db.execute_cancellable("SELECT * FROM large_table", &token);
+```
+
+Available forms are `Db::execute_cancellable`,
+`Db::execute_with_params_cancellable`, `Db::execute_batch_cancellable`, and
+`PreparedStatement::execute_cancellable`. Tokens are cheap `Arc` clones; the
+lifetime is caller-managed and a token may be reused after
+`CancellationToken::reset`. Cancellation is cooperative and never leaves a
+partial transaction committed: the normal statement savepoint rolls the
+statement back before `DbError::Canceled` is returned.
+
+The C ABI does not yet expose a statement-cancellation handle; embedders that
+need it should use the Rust API or serialize statements through the write queue.
+
 ## Local data security
 
 TDE is configured through `DbConfig::encryption`:

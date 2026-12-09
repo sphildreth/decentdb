@@ -1942,3 +1942,107 @@ fn prepared_aggregate_cache_metrics_track_hits_and_distinct_parameters() {
         "distinct parameters must keep the hit rate below the 1% guard"
     );
 }
+
+#[test]
+fn agg_group_by_ordinal_and_qualified_keys_resolve_consistently() {
+    let db = mem_db();
+    exec(
+        &db,
+        "CREATE TABLE products (id INT64 PRIMARY KEY, category TEXT NOT NULL)",
+    );
+    exec(
+        &db,
+        "CREATE TABLE order_items (id INT64 PRIMARY KEY, product_id INT64 NOT NULL, line_total_cents INT64 NOT NULL)",
+    );
+    exec(
+        &db,
+        "INSERT INTO products (id, category) VALUES (1,'A'),(2,'B'),(3,'A')",
+    );
+    exec(
+        &db,
+        "INSERT INTO order_items (id, product_id, line_total_cents) VALUES (1,1,100),(2,2,200),(3,3,300),(4,1,400)",
+    );
+
+    let unqualified = rows(&exec(
+        &db,
+        "SELECT category, SUM(line_total_cents) AS revenue \
+         FROM order_items JOIN products ON products.id = order_items.product_id \
+         GROUP BY category ORDER BY revenue DESC",
+    ));
+    let qualified = rows(&exec(
+        &db,
+        "SELECT p.category, SUM(oi.line_total_cents) AS revenue \
+         FROM order_items oi JOIN products p ON p.id = oi.product_id \
+         GROUP BY p.category ORDER BY revenue DESC",
+    ));
+    let alias_qualified = rows(&exec(
+        &db,
+        "SELECT products.category, SUM(line_total_cents) AS revenue \
+         FROM order_items JOIN products ON products.id = order_items.product_id \
+         GROUP BY products.category ORDER BY revenue DESC",
+    ));
+    let ordinal = rows(&exec(
+        &db,
+        "SELECT p.category, SUM(oi.line_total_cents) AS revenue \
+         FROM order_items AS oi JOIN products AS p ON p.id = oi.product_id \
+         GROUP BY 1 ORDER BY 2 DESC",
+    ));
+
+    assert_eq!(unqualified.len(), 2);
+    assert_eq!(unqualified, qualified);
+    assert_eq!(unqualified, alias_qualified);
+    assert_eq!(unqualified, ordinal);
+    assert_eq!(unqualified[0][0], Value::Text("A".to_string()));
+    assert_eq!(unqualified[0][1], Value::Int64(800));
+    assert_eq!(unqualified[1][0], Value::Text("B".to_string()));
+    assert_eq!(unqualified[1][1], Value::Int64(200));
+
+    let cte = rows(&exec(
+        &db,
+        "WITH totals AS ( \
+           SELECT p.category AS cat, SUM(oi.line_total_cents) AS revenue \
+           FROM order_items oi JOIN products p ON p.id = oi.product_id \
+           GROUP BY 1 \
+         ) \
+         SELECT cat, revenue FROM totals ORDER BY 2 DESC",
+    ));
+    assert_eq!(cte, unqualified);
+}
+
+#[test]
+fn agg_group_by_ordinal_composes_with_having_and_order_by() {
+    let db = mem_db();
+    exec(&db, "CREATE TABLE items (category TEXT, amount INT64)");
+    exec(
+        &db,
+        "INSERT INTO items VALUES ('A',10),('A',20),('B',5),('C',50)",
+    );
+
+    let result = rows(&exec(
+        &db,
+        "SELECT category, SUM(amount) AS total FROM items \
+         GROUP BY 1 HAVING SUM(amount) > 10 ORDER BY 2 DESC",
+    ));
+    assert_eq!(
+        result,
+        vec![
+            vec![Value::Text("C".to_string()), Value::Int64(50)],
+            vec![Value::Text("A".to_string()), Value::Int64(30)],
+        ]
+    );
+}
+
+#[test]
+fn agg_group_by_ordinal_out_of_range_is_rejected() {
+    let db = mem_db();
+    exec(&db, "CREATE TABLE t(x INT64)");
+    let error = db
+        .execute("SELECT x, COUNT(*) FROM t GROUP BY 3")
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("GROUP BY position 3 is not in select list"),
+        "unexpected error: {error}"
+    );
+}

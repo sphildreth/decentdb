@@ -41,7 +41,17 @@ jobs:
           fi
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+      - name: Rustdoc Warnings And Links
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --locked --workspace --no-deps
+
+      - name: Workflow Syntax Check
+        uses: docker://rhysd/actionlint:1.7.7
+        with:
+          args: -color
 
       - name: Vendored Header Drift Check
         run: python3 scripts/check_vendored_headers.py
@@ -73,8 +83,8 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2.9.2
 
-      - name: MSRV Check
-        run: cargo check --workspace --all-targets
+      - name: Toolchain Contract Check
+        run: cargo check --locked --workspace --all-targets
 
   supply-chain:
     if: github.event_name != 'push' || !endsWith(github.actor, '[bot]')
@@ -90,16 +100,16 @@ jobs:
         with:
           tool: cargo-deny
 
-      - name: cargo deny check
+      - name: cargo deny --locked check
         run: |
-          cargo deny check
-          cargo deny --manifest-path benchmarks/rust-baseline/Cargo.toml check
-          cargo deny --manifest-path fuzz/Cargo.toml check
+          cargo deny --locked check
+          cargo deny --locked --manifest-path benchmarks/rust-baseline/Cargo.toml check
+          cargo deny --locked --manifest-path fuzz/Cargo.toml check
 
       - name: Check independent Rust workspaces
         run: |
-          cargo clippy --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
-          cargo clippy --manifest-path benchmarks/rust-baseline/Cargo.toml --all-targets --all-features -- -D warnings
+          cargo clippy --locked --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path benchmarks/rust-baseline/Cargo.toml --all-targets --all-features -- -D warnings
 
   test:
     if: github.event_name != 'push' || !endsWith(github.actor, '[bot]')
@@ -121,7 +131,7 @@ jobs:
       - name: Engine & CLI Tests
         # WAL failpoint tests share process-global failpoint state; serial
         # execution avoids cross-test poisoning flakes.
-        run: cargo test --workspace -- --test-threads=1
+        run: cargo test --locked --workspace --all-features -- --test-threads=1
 
   web-wasm-smoke:
     if: github.event_name != 'push' || !endsWith(github.actor, '[bot]')
@@ -162,7 +172,7 @@ jobs:
 
       - name: Build wasm package artifact
         run: |
-          cargo build -p decentdb --target wasm32-unknown-unknown --release
+          cargo build --locked -p decentdb --target wasm32-unknown-unknown --release
           wasm-bindgen target/wasm32-unknown-unknown/release/decentdb.wasm \
             --target web \
             --out-dir bindings/web/dist \

@@ -71,7 +71,8 @@ pub(crate) use table_data::*;
 use expressions::*;
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::{Bound, Range};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1596,6 +1597,38 @@ pub(super) enum PendingIndexInsert {
     },
 }
 
+thread_local! {
+    static LAST_EXECUTION_PATH: RefCell<Option<String>> = const { RefCell::new(None) };
+    static CAPTURE_EXECUTION_PATH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn record_execution_path(path: &str) {
+    if !CAPTURE_EXECUTION_PATH.with(std::cell::Cell::get) {
+        return;
+    }
+    LAST_EXECUTION_PATH.with(|slot| {
+        *slot.borrow_mut() = Some(path.to_string());
+    });
+}
+
+pub(crate) fn begin_execution_path_capture() {
+    CAPTURE_EXECUTION_PATH.with(|capture| capture.set(true));
+}
+
+pub(crate) fn end_execution_path_capture() {
+    CAPTURE_EXECUTION_PATH.with(|capture| capture.set(false));
+}
+
+pub(crate) fn reset_execution_path() {
+    LAST_EXECUTION_PATH.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
+pub(crate) fn take_execution_path() -> Option<String> {
+    LAST_EXECUTION_PATH.with(|slot| slot.borrow_mut().take())
+}
+
 #[derive(Debug)]
 pub(crate) struct EngineRuntime {
     pub(crate) catalog: Arc<CatalogState>,
@@ -1636,11 +1669,24 @@ pub(crate) struct EngineRuntime {
     pub(crate) audit_context: Arc<Mutex<crate::security::AuditContext>>,
     pub(crate) tracing: Option<Arc<crate::tracing::RuntimeTraceState>>,
     fts_eval_context: Arc<Mutex<FtsEvalContext>>,
+    in_subquery_cache: Arc<Mutex<InSubqueryCache>>,
 }
 
 #[derive(Clone, Debug, Default)]
 struct FtsEvalContext {
     scores: BTreeMap<(String, i64), f64>,
+}
+
+#[derive(Debug, Default)]
+struct InSubqueryCache {
+    entries: HashMap<usize, Arc<InSubqueryResult>>,
+}
+
+#[derive(Debug)]
+struct InSubqueryResult {
+    width: usize,
+    keys: HashSet<Vec<u8>>,
+    has_null: bool,
 }
 
 #[derive(Debug)]
@@ -1831,6 +1877,7 @@ impl Clone for EngineRuntime {
             audit_context: Arc::clone(&self.audit_context),
             tracing: self.tracing.as_ref().map(Arc::clone),
             fts_eval_context: Arc::clone(&self.fts_eval_context),
+            in_subquery_cache: Arc::clone(&self.in_subquery_cache),
         }
     }
 }
@@ -1965,6 +2012,7 @@ impl EngineRuntime {
             audit_context: Arc::new(Mutex::new(crate::security::AuditContext::default())),
             tracing: None,
             fts_eval_context: Arc::new(Mutex::new(FtsEvalContext::default())),
+            in_subquery_cache: Arc::new(Mutex::new(InSubqueryCache::default())),
         }
     }
 
@@ -3688,6 +3736,7 @@ impl EngineRuntime {
         params: &[Value],
         page_size: u32,
     ) -> Result<QueryResult> {
+        crate::cancel::check_statement_cancelled()?;
         match statement {
             Statement::Query(_) | Statement::Explain(_) => {
                 self.execute_read_statement(statement, params, page_size)
@@ -3962,112 +4011,139 @@ impl EngineRuntime {
         Ok(QueryResult::with_affected_rows(affected_rows))
     }
 
+    #[allow(clippy::only_used_in_recursion)]
     pub(crate) fn execute_read_statement(
         &self,
         statement: &Statement,
         params: &[Value],
-        _page_size: u32,
+        page_size: u32,
     ) -> Result<QueryResult> {
+        reset_execution_path();
         self.clear_fts_eval_context()?;
         match statement {
             Statement::Query(query) => {
                 if self.fast_paths_disabled || self.security_rules_active()? {
+                    record_execution_path("generic (fast paths disabled)");
                     return self
                         .evaluate_query(query, params, &BTreeMap::new())
                         .map(dataset_to_result);
                 }
-                if let Some(result) = Self::try_execute_simple_integer_series_query(query) {
-                    return Ok(result);
+                // Full-text predicates need the hidden row-id bindings added
+                // by the general FROM/join path. Specialized join and
+                // aggregate fast paths do not carry those bindings, so route
+                // every query that mentions fulltext_match/bm25 through the
+                // general evaluator.
+                if query_select_contains_fulltext_function(query) {
+                    record_execution_path("generic (full-text index scan)");
+                    return self
+                        .evaluate_query(query, params, &BTreeMap::new())
+                        .map(dataset_to_result);
                 }
-                if let Some(result) = self.try_execute_simple_count_query(query, params)? {
-                    return Ok(result);
+                macro_rules! dispatch_fast_path {
+                    ($label:literal, $result:expr) => {
+                        if let Some(result) = $result {
+                            record_execution_path(concat!("fast-path ", $label));
+                            return Ok(result);
+                        }
+                    };
                 }
-                if let Some(result) = self.try_execute_simple_min_max_query(query)? {
-                    return Ok(result);
-                }
-                if let Some(result) =
+                dispatch_fast_path!(
+                    "simple_integer_series",
+                    Self::try_execute_simple_integer_series_query(query)
+                );
+                dispatch_fast_path!(
+                    "simple_count",
+                    self.try_execute_simple_count_query(query, params)?
+                );
+                dispatch_fast_path!(
+                    "simple_min_max",
+                    self.try_execute_simple_min_max_query(query)?
+                );
+                dispatch_fast_path!(
+                    "simple_indexed_projection",
                     self.try_execute_simple_indexed_projection_query(query, params)?
-                {
-                    return Ok(result);
-                }
-                if let Some(result) =
+                );
+                dispatch_fast_path!(
+                    "simple_distinct_filtered_projection",
                     self.try_execute_simple_distinct_filtered_projection_query(query, params)?
-                {
-                    return Ok(result);
-                }
-                if let Some(result) =
+                );
+                dispatch_fast_path!(
+                    "simple_distinct_projection",
                     self.try_execute_simple_distinct_projection_query(query, params)?
-                {
-                    return Ok(result);
-                }
-                if let Some(result) =
+                );
+                dispatch_fast_path!(
+                    "simple_filtered_projection",
                     self.try_execute_simple_filtered_projection_query(query, params)?
-                {
-                    return Ok(result);
-                }
-                if let Some(result) =
+                );
+                dispatch_fast_path!(
+                    "simple_expression_projection",
                     self.try_execute_simple_expression_projection_query(query, params)?
-                {
-                    return Ok(result);
-                }
-                if let Some(result) =
+                );
+                dispatch_fast_path!(
+                    "simple_table_projection",
                     self.try_execute_simple_table_projection_query(query, params)?
-                {
-                    return Ok(result);
-                }
-                if let Some(result) =
+                );
+                dispatch_fast_path!(
+                    "left_join_status_aggregate",
                     self.try_execute_left_join_status_aggregate_query(query, params)?
-                {
-                    return Ok(result);
-                }
-                if let Some(result) = self.try_execute_left_join_aggregate_query(query, params)? {
-                    return Ok(result);
-                }
-                if let Some(result) = self.try_execute_simple_grouped_count_query(query, params)? {
-                    return Ok(result);
-                }
-                if let Some(result) =
+                );
+                dispatch_fast_path!(
+                    "left_join_aggregate",
+                    self.try_execute_left_join_aggregate_query(query, params)?
+                );
+                dispatch_fast_path!(
+                    "simple_range_aggregate",
+                    self.try_execute_simple_range_aggregate_query(query, params)?
+                );
+                dispatch_fast_path!(
+                    "simple_grouped_count",
+                    self.try_execute_simple_grouped_count_query(query, params)?
+                );
+                dispatch_fast_path!(
+                    "simple_grouped_numeric_aggregate",
                     self.try_execute_simple_grouped_numeric_aggregate_query(query, params)?
-                {
-                    return Ok(result);
-                }
-                if let Some(result) = self.try_execute_general_grouped_query(query, params)? {
-                    return Ok(result);
-                }
-                if let Some(result) =
+                );
+                dispatch_fast_path!(
+                    "general_grouped",
+                    self.try_execute_general_grouped_query(query, params)?
+                );
+                dispatch_fast_path!(
+                    "indexed_join_grouped_count",
                     self.try_execute_indexed_join_grouped_count_query(query, params)?
-                {
-                    return Ok(result);
-                }
-                if let Some(result) =
+                );
+                dispatch_fast_path!(
+                    "simple_view_projection_limit",
                     self.try_execute_simple_view_projection_limit_query(query, params)?
-                {
-                    return Ok(result);
-                }
-                if let Some(result) =
+                );
+                dispatch_fast_path!(
+                    "indexed_join_limit_projection",
                     self.try_execute_indexed_join_limit_projection_query(query, params)?
-                {
-                    return Ok(result);
-                }
-                if let Some(result) = self.try_execute_order_payment_history_query(query, params)? {
-                    return Ok(result);
-                }
-                if let Some(result) = self.try_execute_order_item_report_query(query, params)? {
-                    return Ok(result);
-                }
-                if let Some(result) =
+                );
+                dispatch_fast_path!(
+                    "order_payment_history",
+                    self.try_execute_order_payment_history_query(query, params)?
+                );
+                dispatch_fast_path!(
+                    "order_item_report",
+                    self.try_execute_order_item_report_query(query, params)?
+                );
+                dispatch_fast_path!(
+                    "ordered_join_limit_projection",
+                    self.try_execute_ordered_join_limit_projection_query(query, params)?
+                );
+                dispatch_fast_path!(
+                    "simple_indexed_join_projection",
                     self.try_execute_simple_indexed_join_projection_query(query, params)?
-                {
-                    return Ok(result);
-                }
-                if let Some(result) =
+                );
+                dispatch_fast_path!(
+                    "three_table_indexed_join_projection",
                     self.try_execute_three_table_indexed_join_projection_query(query, params)?
-                {
-                    return Ok(result);
-                }
-                if let Some(result) = self.try_execute_base_table_join(query, params)? {
-                    return Ok(result);
-                }
+                );
+                dispatch_fast_path!(
+                    "base_table_join",
+                    self.try_execute_base_table_join(query, params)?
+                );
+                record_execution_path("generic");
                 self.evaluate_query(query, params, &BTreeMap::new())
                     .map(dataset_to_result)
             }
@@ -4142,23 +4218,41 @@ impl EngineRuntime {
                         .render();
                         if explain.analyze {
                             lines.insert(0, "ANALYZE true".to_string());
+                            if !matches!(explain.statement.as_ref(), Statement::Query(_)) {
+                                return Err(DbError::sql(format!(
+                                    "EXPLAIN ANALYZE is not supported for {:?}",
+                                    explain.statement
+                                )));
+                            }
                             let started = Instant::now();
-                            let actual_rows = match explain.statement.as_ref() {
-                                Statement::Query(query) => self
-                                    .evaluate_query(query, params, &BTreeMap::new())?
-                                    .rows
-                                    .len(),
-                                other => {
-                                    return Err(DbError::sql(format!(
-                                        "EXPLAIN ANALYZE is not supported for {other:?}"
-                                    )));
-                                }
-                            };
+                            // Execute through the normal read dispatcher so the
+                            // measured path is exactly the production path,
+                            // including specialized fast paths. Path capture is
+                            // disabled for ordinary statements, so they pay only
+                            // a thread-local boolean check per dispatch.
+                            begin_execution_path_capture();
+                            let result = self.execute_read_statement(
+                                explain.statement.as_ref(),
+                                params,
+                                page_size,
+                            );
+                            end_execution_path_capture();
+                            let result = result?;
+                            let elapsed = started.elapsed();
+                            let actual_rows = result.rows().len();
+                            let path = take_execution_path()
+                                .unwrap_or_else(|| "generic (unreported)".to_string());
+                            lines.push(format!("Execution Path: {path}"));
                             lines.push(format!("Actual Rows: {actual_rows}"));
                             lines.push(format!(
                                 "Actual Time: {:.3} ms",
-                                started.elapsed().as_secs_f64() * 1_000.0
+                                elapsed.as_secs_f64() * 1_000.0
                             ));
+                        } else {
+                            lines.push(
+                                "Execution: planner (not executed; use EXPLAIN ANALYZE for the dispatch path)"
+                                    .to_string(),
+                            );
                         }
                         Ok(QueryResult::with_explain(lines))
                     }
@@ -7942,7 +8036,65 @@ fn dataset_to_result(dataset: Dataset) -> QueryResult {
     )
 }
 
-pub(crate) fn projection_has_aggregate_items(items: &[SelectItem]) -> bool {
+pub(crate) fn query_select_contains_fulltext_function(query: &Query) -> bool {
+    match &query.body {
+        QueryBody::Select(select) => {
+            select
+                .filter
+                .as_ref()
+                .is_some_and(expr_contains_fulltext_function)
+                || select
+                    .projection
+                    .iter()
+                    .any(select_item_contains_fulltext_function)
+                || select
+                    .having
+                    .as_ref()
+                    .is_some_and(expr_contains_fulltext_function)
+                || select.group_by.iter().any(expr_contains_fulltext_function)
+                || select
+                    .distinct_on
+                    .iter()
+                    .any(expr_contains_fulltext_function)
+                || query
+                    .order_by
+                    .iter()
+                    .any(|order| expr_contains_fulltext_function(&order.expr))
+        }
+        QueryBody::Values(rows) => rows.iter().flatten().any(expr_contains_fulltext_function),
+        QueryBody::SetOperation { left, right, .. } => {
+            query_body_contains_fulltext_function(left)
+                || query_body_contains_fulltext_function(right)
+        }
+    }
+}
+
+fn query_body_contains_fulltext_function(body: &QueryBody) -> bool {
+    match body {
+        QueryBody::Select(select) => {
+            select
+                .filter
+                .as_ref()
+                .is_some_and(expr_contains_fulltext_function)
+                || select
+                    .projection
+                    .iter()
+                    .any(select_item_contains_fulltext_function)
+                || select
+                    .having
+                    .as_ref()
+                    .is_some_and(expr_contains_fulltext_function)
+                || select.group_by.iter().any(expr_contains_fulltext_function)
+        }
+        QueryBody::Values(rows) => rows.iter().flatten().any(expr_contains_fulltext_function),
+        QueryBody::SetOperation { left, right, .. } => {
+            query_body_contains_fulltext_function(left)
+                || query_body_contains_fulltext_function(right)
+        }
+    }
+}
+
+fn projection_has_aggregate_items(items: &[SelectItem]) -> bool {
     items.iter().any(|item| match item {
         SelectItem::Expr { expr, .. } => expr_contains_aggregate(expr),
         SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => false,
@@ -10452,6 +10604,7 @@ pub(crate) fn sort_query_rows_by_projection_order(
     rows: &mut [QueryRow],
     order_by: &[SimpleOrderByPlan],
 ) -> Result<()> {
+    crate::cancel::check_statement_cancelled()?;
     let mut sort_error = None;
     rows.sort_by(|left, right| {
         for order in order_by {
@@ -10479,6 +10632,7 @@ pub(crate) fn sort_query_rows_by_projection_order(
     if let Some(error) = sort_error {
         return Err(error);
     }
+    crate::cancel::check_statement_cancelled()?;
     Ok(())
 }
 
@@ -12148,16 +12302,21 @@ fn try_project_simple_select_items(
         }
     }
 
+    let all_visible_columns_selected_in_order = projection_plan.len() == dataset.columns.len()
+        && projection_plan
+            .iter()
+            .enumerate()
+            .all(|(index, source_index)| index == *source_index)
+        && dataset.columns.iter().all(|binding| !binding.hidden);
+    if all_visible_columns_selected_in_order {
+        // Identity projection: share the row buffer instead of cloning every
+        // value into a new matrix (scan/projection row-view adoption).
+        return Ok(Some(dataset.share_rows(output_columns)));
+    }
+
     let mut output_rows = Vec::with_capacity(dataset.rows.len());
-    for row in dataset.rows.iter() {
-        let mut output_row = Vec::with_capacity(projection_plan.len());
-        for source_index in &projection_plan {
-            let value = row
-                .get(*source_index)
-                .ok_or_else(|| DbError::internal("projection source index exceeds row width"))?;
-            output_row.push(value.clone());
-        }
-        output_rows.push(output_row);
+    for row in dataset.row_views() {
+        output_rows.push(row.project(&projection_plan)?);
     }
     Ok(Some(Dataset::with_rows(output_columns, output_rows)))
 }
@@ -12559,6 +12718,11 @@ fn resolve_join_using_columns(
             Ok(pairs)
         }
         JoinConstraint::Natural => {
+            eprintln!(
+                "NATURAL RESOLVE left={:?} right={:?}",
+                visible_column_names(left),
+                visible_column_names(right)
+            );
             let mut pairs = Vec::new();
             for column in visible_column_names(left) {
                 if !visible_column_exists(right, &column) {
@@ -12595,13 +12759,13 @@ fn resolve_join_using_columns_for_schemas(
             for name in names {
                 let left_idx = left_columns
                     .iter()
-                    .position(|c| identifiers_equal(&c.name, name))
+                    .position(|c| !c.hidden && identifiers_equal(&c.name, name))
                     .ok_or_else(|| {
                         DbError::sql(format!("column \"{name}\" not found in left table"))
                     })?;
                 let right_idx = right_columns
                     .iter()
-                    .position(|c| identifiers_equal(&c.name, name))
+                    .position(|c| !c.hidden && identifiers_equal(&c.name, name))
                     .ok_or_else(|| {
                         DbError::sql(format!("column \"{name}\" not found in right table"))
                     })?;
@@ -12618,14 +12782,14 @@ fn resolve_join_using_columns_for_schemas(
         }
         JoinConstraint::Natural => {
             let mut result = Vec::new();
-            for lc in left_columns.iter() {
+            for lc in left_columns.iter().filter(|column| !column.hidden) {
                 if let Some(right_idx) = right_columns
                     .iter()
-                    .position(|rc| identifiers_equal(&rc.name, &lc.name))
+                    .position(|rc| !rc.hidden && identifiers_equal(&rc.name, &lc.name))
                 {
                     let left_idx = left_columns
                         .iter()
-                        .position(|c| identifiers_equal(&c.name, &lc.name))
+                        .position(|c| !c.hidden && identifiers_equal(&c.name, &lc.name))
                         .ok_or_else(|| {
                             DbError::internal(
                                 "internal: NATURAL join column is missing on left table",
@@ -12681,6 +12845,22 @@ mod runtime_tests;
 #[cfg(test)]
 mod exec_mod_private_tests {
     use super::*;
+
+    #[test]
+    fn execution_path_recording_only_runs_while_capturing() {
+        reset_execution_path();
+        end_execution_path_capture();
+        record_execution_path("fast-path ignored");
+        assert!(take_execution_path().is_none());
+
+        begin_execution_path_capture();
+        record_execution_path("fast-path simple_count");
+        end_execution_path_capture();
+        assert_eq!(
+            take_execution_path().as_deref(),
+            Some("fast-path simple_count")
+        );
+    }
 
     #[test]
     fn map_get_ci_and_mut_basic() {

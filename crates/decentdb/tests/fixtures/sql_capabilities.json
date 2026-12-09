@@ -1,0 +1,222 @@
+{
+  "engine_version": "3.0.0",
+  "features": [
+    {
+      "id": "window.row_number_partition",
+      "category": "window",
+      "status": "supported",
+      "docs": "docs/user-guide/sql-reference.md#window-functions",
+      "setup": [
+        "CREATE TABLE w (id INT64, grp TEXT, val INT64)",
+        "INSERT INTO w VALUES (1,'a',10),(2,'a',20),(3,'b',5)"
+      ],
+      "example": "SELECT id, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY val DESC) AS rn FROM w ORDER BY id"
+    },
+    {
+      "id": "window.lag_lead",
+      "category": "window",
+      "status": "supported",
+      "docs": "docs/user-guide/sql-reference.md#window-functions",
+      "setup": [
+        "CREATE TABLE w (id INT64, val INT64)",
+        "INSERT INTO w VALUES (1,10),(2,20),(3,30)"
+      ],
+      "example": "SELECT id, LAG(val) OVER (ORDER BY id) AS prev, LEAD(val) OVER (ORDER BY id) AS next FROM w ORDER BY id"
+    },
+    {
+      "id": "window.first_last_nth",
+      "category": "window",
+      "status": "supported",
+      "docs": "docs/user-guide/sql-reference.md#window-functions",
+      "setup": [
+        "CREATE TABLE w (id INT64, val INT64)",
+        "INSERT INTO w VALUES (1,10),(2,20),(3,30)"
+      ],
+      "example": "SELECT id, FIRST_VALUE(val) OVER (ORDER BY id) AS f, LAST_VALUE(val) OVER (ORDER BY id) AS l, NTH_VALUE(val,2) OVER (ORDER BY id) AS n FROM w ORDER BY id"
+    },
+    {
+      "id": "window.rows_frame",
+      "category": "window",
+      "status": "supported",
+      "docs": "docs/user-guide/sql-reference.md#window-functions",
+      "setup": [
+        "CREATE TABLE w (id INT64, val INT64)",
+        "INSERT INTO w VALUES (1,10),(2,20),(3,30)"
+      ],
+      "example": "SELECT id, SUM(val) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running FROM w ORDER BY id"
+    },
+    {
+      "id": "window.unsupported_name",
+      "category": "window",
+      "status": "unsupported",
+      "docs": "docs/user-guide/sql-reference.md#window-functions",
+      "setup": [
+        "CREATE TABLE w (id INT64, val INT64)",
+        "INSERT INTO w VALUES (1,10)"
+      ],
+      "example": "SELECT NOT_A_REAL_WINDOW(val) OVER (ORDER BY id) FROM w",
+      "expected_error_contains": "unsupported window function NOT_A_REAL_WINDOW"
+    },
+    {
+      "id": "cte.non_recursive",
+      "category": "cte",
+      "status": "supported",
+      "docs": "docs/user-guide/sql-reference.md#common-table-expressions-cte",
+      "setup": [
+        "CREATE TABLE t (id INT64, val INT64)",
+        "INSERT INTO t VALUES (1,10),(2,20)"
+      ],
+      "example": "WITH doubled AS (SELECT id, val * 2 AS v FROM t) SELECT id, v FROM doubled ORDER BY id"
+    },
+    {
+      "id": "cte.recursive",
+      "category": "cte",
+      "status": "supported",
+      "docs": "docs/user-guide/sql-reference.md#common-table-expressions-cte",
+      "setup": [],
+      "example": "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 4) SELECT x FROM n ORDER BY x"
+    },
+    {
+      "id": "set_ops.union_intersect_except",
+      "category": "set_operation",
+      "status": "supported",
+      "docs": "docs/user-guide/sql-reference.md",
+      "setup": [
+        "CREATE TABLE a (x INT64)",
+        "CREATE TABLE b (x INT64)",
+        "INSERT INTO a VALUES (1),(2),(3)",
+        "INSERT INTO b VALUES (2),(3),(4)"
+      ],
+      "example": "SELECT x FROM a UNION SELECT x FROM b ORDER BY x"
+    },
+    {
+      "id": "scalar.string_functions",
+      "category": "scalar_function",
+      "status": "supported",
+      "docs": "docs/user-guide/sql-reference.md#scalar-functions",
+      "setup": [],
+      "example": "SELECT LOWER('ABC'), UPPER('abc'), LENGTH('hello'), SUBSTR('hello',2,3)"
+    },
+    {
+      "id": "scalar.conditional_functions",
+      "category": "scalar_function",
+      "status": "supported",
+      "docs": "docs/user-guide/sql-reference.md#scalar-functions",
+      "setup": [],
+      "example": "SELECT COALESCE(NULL, 'fallback'), NULLIF(1,1), CASE WHEN 2 > 1 THEN 'yes' ELSE 'no' END"
+    },
+    {
+      "id": "scalar.printf",
+      "category": "scalar_function",
+      "status": "unsupported",
+      "docs": "docs/user-guide/sql-reference.md#scalar-functions",
+      "setup": [],
+      "example": "SELECT PRINTF('%s', 'x')",
+      "expected_error_contains": "unsupported scalar function printf"
+    },
+    {
+      "id": "index.btree_order_limit",
+      "category": "index_type",
+      "status": "supported",
+      "docs": "docs/user-guide/sql-reference.md#query-features",
+      "setup": [
+        "CREATE TABLE orders (id INT64 PRIMARY KEY, order_date TIMESTAMP NOT NULL)",
+        "CREATE INDEX idx_orders_date ON orders(order_date)",
+        "INSERT INTO orders VALUES (1,'2026-01-01 00:00:00'),(2,'2026-02-01 00:00:00')"
+      ],
+      "example": "SELECT id FROM orders ORDER BY order_date DESC LIMIT 1"
+    },
+    {
+      "id": "index.fulltext",
+      "category": "index_type",
+      "status": "supported",
+      "docs": "docs/user-guide/indexes.md#full-text-indexes",
+      "setup": [
+        "CREATE TABLE docs (id INT64 PRIMARY KEY, title TEXT, body TEXT)",
+        "CREATE INDEX idx_docs_fts ON docs USING fulltext(title, body) WITH (prefix = '2,3', stopwords = 'none')",
+        "INSERT INTO docs VALUES (1,'Battery','durable battery'),(2,'Sound','balanced sound')"
+      ],
+      "example": "SELECT id, bm25('idx_docs_fts') AS rank FROM docs WHERE fulltext_match('idx_docs_fts', 'battery') ORDER BY rank DESC"
+    },
+    {
+      "id": "index.trigram",
+      "category": "index_type",
+      "status": "supported",
+      "docs": "docs/user-guide/indexes.md#trigram-indexes",
+      "setup": [
+        "CREATE TABLE docs (id INT64 PRIMARY KEY, title TEXT)",
+        "CREATE INDEX idx_docs_title_trgm ON docs USING trigram(title)",
+        "INSERT INTO docs VALUES (1,'battery'),(2,'sound')"
+      ],
+      "example": "SELECT id FROM docs WHERE title LIKE '%att%' ORDER BY id"
+    },
+    {
+      "id": "generated.stored_and_virtual",
+      "category": "statement",
+      "status": "supported",
+      "docs": "docs/user-guide/sql-reference.md#generated-columns",
+      "setup": [
+        "CREATE TABLE g (id INT64 PRIMARY KEY, a INT64, stored INT64 GENERATED ALWAYS AS (a * 2) STORED, virt INT64 GENERATED ALWAYS AS (a + 1) VIRTUAL)",
+        "INSERT INTO g (id,a) VALUES (1,10)"
+      ],
+      "example": "SELECT stored, virt FROM g WHERE id = 1"
+    },
+    {
+      "id": "statement.group_by_ordinal",
+      "category": "statement",
+      "status": "supported",
+      "docs": "docs/user-guide/sql-reference.md#aggregate-functions",
+      "setup": [
+        "CREATE TABLE t (cat TEXT, amount INT64)",
+        "INSERT INTO t VALUES ('a',10),('a',20),('b',5)"
+      ],
+      "example": "SELECT cat, SUM(amount) FROM t GROUP BY 1 ORDER BY 1"
+    },
+    {
+      "id": "statement.insert_returning",
+      "category": "statement",
+      "status": "supported",
+      "docs": "docs/user-guide/sql-reference.md",
+      "setup": [
+        "CREATE TABLE t (id INT64 PRIMARY KEY, val TEXT)"
+      ],
+      "example": "INSERT INTO t VALUES (1, 'x') RETURNING id, val"
+    },
+    {
+      "id": "statement.delete_returning",
+      "category": "statement",
+      "status": "supported",
+      "docs": "docs/user-guide/sql-reference.md",
+      "setup": [
+        "CREATE TABLE t (id INT64 PRIMARY KEY, val TEXT)",
+        "INSERT INTO t VALUES (1, 'x')"
+      ],
+      "example": "DELETE FROM t WHERE id = 1 RETURNING id"
+    },
+    {
+      "id": "predicate.in_subquery",
+      "category": "statement",
+      "status": "supported",
+      "docs": "docs/user-guide/sql-reference.md",
+      "setup": [
+        "CREATE TABLE t (id INT64)",
+        "CREATE TABLE u (id INT64)",
+        "INSERT INTO t VALUES (1),(2),(3)",
+        "INSERT INTO u VALUES (2),(3)"
+      ],
+      "example": "SELECT id FROM t WHERE id IN (SELECT id FROM u) ORDER BY id"
+    },
+    {
+      "id": "predicate.explain_index_range",
+      "category": "statement",
+      "status": "supported",
+      "docs": "docs/user-guide/sql-reference.md#query-features",
+      "setup": [
+        "CREATE TABLE t (id INT64 PRIMARY KEY, ts TIMESTAMP NOT NULL)",
+        "CREATE INDEX idx_t_ts ON t(ts)",
+        "INSERT INTO t VALUES (1,'2026-01-01 00:00:00')"
+      ],
+      "example": "EXPLAIN SELECT COUNT(*) FROM t WHERE ts >= '2026-01-01 00:00:00'"
+    }
+  ]
+}

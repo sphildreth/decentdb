@@ -527,6 +527,7 @@ FROM orders;
 | QUOTE_LITERAL() | ✅ | ❌ | ✅ | ✅ |
 | MD5() | ✅ | ❌ | ✅ | ✅ |
 | SHA256() | ✅ | ❌ | ✅ | ✅ |
+| PRINTF() | ❌ (not implemented) | ✅ | ❌ | ✅ |
 
 ### Date/Time Functions
 

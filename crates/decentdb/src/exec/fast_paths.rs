@@ -1170,6 +1170,136 @@ impl EngineRuntime {
             offset,
         )
     }
+    /// Executes `... FROM <join tree> ORDER BY <root indexed column> LIMIT n`
+    /// by walking the root table's B-tree in order and probing the join, so
+    /// only the rows needed for the limit are materialized.
+    pub(crate) fn try_execute_ordered_join_limit_projection_query(
+        &self,
+        query: &Query,
+        params: &[Value],
+    ) -> Result<Option<QueryResult>> {
+        if query_select_contains_fulltext_function(query) {
+            return Ok(None);
+        }
+        if query.recursive || !query.ctes.is_empty() || query.order_by.len() != 1 {
+            return Ok(None);
+        }
+        let Some(order_by) = query.order_by.first() else {
+            return Ok(None);
+        };
+        if order_by.collation.is_some() {
+            return Ok(None);
+        }
+        let Some(limit_expr) = query.limit.as_ref() else {
+            return Ok(None);
+        };
+        let ctes = BTreeMap::new();
+        let limit = usize::try_from(self.eval_constant_i64(limit_expr, params, &ctes)?.max(0))
+            .unwrap_or(usize::MAX);
+        let offset = query
+            .offset
+            .as_ref()
+            .map(|expr| self.eval_constant_i64(expr, params, &ctes))
+            .transpose()?
+            .map(|value| usize::try_from(value.max(0)).unwrap_or(usize::MAX))
+            .unwrap_or(0);
+        let QueryBody::Select(select) = &query.body else {
+            return Ok(None);
+        };
+        if select.distinct
+            || !select.distinct_on.is_empty()
+            || !select.group_by.is_empty()
+            || select.having.is_some()
+            || projection_has_aggregate_items(&select.projection)
+            || select.from.len() != 1
+        {
+            return Ok(None);
+        }
+
+        let Expr::Column {
+            table: order_table,
+            column: order_column,
+        } = &order_by.expr
+        else {
+            return Ok(None);
+        };
+
+        let mut join_select = select.clone();
+        join_select.filter = None;
+        let Some(plan) = self.analyze_indexed_join_limit_projection_select(
+            &join_select,
+            &select.projection,
+            limit,
+            offset,
+        )?
+        else {
+            return Ok(None);
+        };
+        let Some(root_table) = plan.tables.first() else {
+            return Ok(None);
+        };
+        let root_binding = root_table.alias.as_deref().unwrap_or(root_table.name);
+        if order_table.as_deref().is_some_and(|qualifier| {
+            !identifiers_equal(qualifier, root_table.name)
+                && !identifiers_equal(qualifier, root_binding)
+        }) {
+            return Ok(None);
+        }
+        let Some(root_schema) = self.table_schema(root_table.name) else {
+            return Ok(None);
+        };
+        let Some(order_column_schema) = root_schema
+            .columns
+            .iter()
+            .find(|column| identifiers_equal(&column.name, order_column))
+        else {
+            return Ok(None);
+        };
+        if !index_order_satisfies_nulls(
+            order_by.descending,
+            order_by.nulls_first,
+            order_column_schema.nullable,
+        ) {
+            return Ok(None);
+        }
+
+        let root_binding_ref = TableBindingRef {
+            name: root_table.name,
+            alias: root_table.alias,
+        };
+        let root_filter_columns = if let Some(filter) = select.filter.as_ref() {
+            if !expr_references_only_binding(filter, root_binding_ref) {
+                return Ok(None);
+            }
+            let Some(root_columns) = indexed_join_table_eval_columns(&plan.tables[..1], self)
+            else {
+                return Ok(None);
+            };
+            Some(root_columns)
+        } else {
+            None
+        };
+
+        let Some(index) = self.ordered_view_root_btree_index(
+            root_table.name,
+            &order_column_schema.name,
+            select.filter.as_ref(),
+            root_binding,
+        )?
+        else {
+            return Ok(None);
+        };
+
+        self.execute_ordered_indexed_join_limit_projection_plan(
+            &plan,
+            select.filter.as_ref(),
+            root_filter_columns,
+            &index.name,
+            order_by.descending,
+            params,
+        )
+        .map(Some)
+    }
     pub(crate) fn try_execute_indexed_join_limit_projection_select(
         &self,
         select: &Select,

@@ -858,12 +858,8 @@ dependencies = [
  "base64 0.23.1",
  "chacha20",
  "chrono",
- "criterion",
- "duckdb",
  "ed25519-dalek",
  "getrandom 0.4.3",
- "gungraun",
- "hdrhistogram",
  "insta",
  "js-sys",
  "libc",
@@ -874,7 +870,6 @@ dependencies = [
  "proptest",
  "rand",
  "regex",
- "rusqlite",
  "serde",
  "serde_json",
  "sha2",
@@ -885,6 +880,22 @@ dependencies = [
  "wasm-bindgen",
  "windows-sys 0.101.0",
  "zeroize",
+]
+
+[[package]]
+name = "decentdb-benches"
+version = "3.0.0"
+dependencies = [
+ "criterion",
+ "decentdb",
+ "duckdb",
+ "gungraun",
+ "hdrhistogram",
+ "rand",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -924,6 +935,16 @@ dependencies = [
  "decentdb",
  "flate2",
  "getrandom 0.4.3",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "decentdb-sqlite-differential"
+version = "3.0.0"
+dependencies = [
+ "decentdb",
+ "rusqlite",
  "serde_json",
  "tempfile",
 ]

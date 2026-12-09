@@ -23,7 +23,7 @@ To achieve this, we maintain a native Rust benchmarking harness that compiles SQ
 
 ### Architecture
 
-The native tier lives entirely within `crates/decentdb/benches/embedded_compare.rs`.
+The native tier lives entirely within `crates/decentdb-benches/benches/embedded_compare.rs`.
 
 It defines a `DatabaseBenchmarker` trait that each engine implements. This trait enforces a standard lifecycle:
 1. `setup()`: Creates a fresh database in an isolated temporary directory.

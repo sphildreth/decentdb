@@ -206,9 +206,11 @@ mod tests {
 
     #[test]
     fn literal_timestamp_and_uuid_rendering() {
+        // Timestamps render as ISO text literals so dump/generated-column SQL
+        // round-trips with the TIMESTAMP type instead of re-parsing as an int.
         assert_eq!(
             Expr::Literal(Value::TimestampMicros(12345)).to_sql(),
-            "12345"
+            "'1970-01-01T00:00:00.012345'"
         );
         let uuid = Expr::Literal(Value::Uuid([0u8; 16]));
         let s = uuid.to_sql();

@@ -66,7 +66,7 @@ engine core.
 
 For the current cross-benchmark performance plan, see
 `../../docs/user-guide/performance.md`. The public README charts are
-driven by `cargo bench -p decentdb --bench embedded_compare` and
+driven by `cargo bench -p decentdb-benches --bench embedded_compare` and
 `data/bench_summary.json`; this rust-baseline runner is the larger diagnostic
 surface for music-library totals, point lookups, joins, views, and grouped
 aggregates.

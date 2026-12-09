@@ -661,6 +661,39 @@ pub(crate) fn collect_simple_range_projection_terms<'a>(
             collect_simple_range_projection_terms(right, state)?;
             Some(())
         }
+        Expr::Between {
+            expr,
+            low,
+            high,
+            negated: false,
+        } => {
+            let Expr::Column { table, column } = &**expr else {
+                return None;
+            };
+            if state
+                .column
+                .is_some_and(|existing| !identifiers_equal(existing, column))
+            {
+                return None;
+            }
+            if let Some(existing_table) = state.table {
+                if Some(existing_table) != table.as_deref() {
+                    return None;
+                }
+            } else {
+                state.table = table.as_deref();
+            }
+            state.column = Some(column);
+            state.lower = Some(SimpleRangeBound {
+                inclusive: true,
+                value_expr: low,
+            });
+            state.upper = Some(SimpleRangeBound {
+                inclusive: true,
+                value_expr: high,
+            });
+            Some(())
+        }
         Expr::Binary { left, op, right } => {
             let bound = simple_range_projection_bound(left, *op, right)
                 .or_else(|| simple_range_projection_bound(right, reverse_binary_op(*op)?, left));
@@ -2368,19 +2401,21 @@ pub(crate) fn project_simple_join_row(
     right_width: usize,
     params: &[Value],
 ) -> Result<Vec<Value>> {
+    let left_view = left_values.map(super::row::RowView::borrow);
+    let right_view = right_values.map(super::row::RowView::borrow);
     let mut projected = Vec::with_capacity(projection_plan.len());
     let mut joined_values = None::<Vec<Value>>;
     for slot in projection_plan {
         match slot {
             SimpleJoinProjectionSource::Left(index) => {
-                let value = left_values
+                let value = left_view
                     .and_then(|row| row.get(*index))
                     .cloned()
                     .unwrap_or(Value::Null);
                 projected.push(value);
             }
             SimpleJoinProjectionSource::Right(index) => {
-                let value = right_values
+                let value = right_view
                     .and_then(|row| row.get(*index))
                     .cloned()
                     .unwrap_or(Value::Null);
@@ -2935,6 +2970,203 @@ impl EngineRuntime {
         Ok(Some(self.simple_min_max_result_from_persisted_state(
             &store, state, &plan,
         )?))
+    }
+    /// Executes an aggregate-only query over a simple range predicate using a
+    /// single-column B-tree range scan instead of a full table scan.
+    pub(crate) fn try_execute_simple_range_aggregate_query(
+        &self,
+        query: &Query,
+        params: &[Value],
+    ) -> Result<Option<QueryResult>> {
+        if !query.ctes.is_empty()
+            || !query.order_by.is_empty()
+            || query.limit.is_some()
+            || query.offset.is_some()
+        {
+            return Ok(None);
+        }
+        let QueryBody::Select(select) = &query.body else {
+            return Ok(None);
+        };
+        if select.distinct
+            || !select.distinct_on.is_empty()
+            || !select.group_by.is_empty()
+            || select.having.is_some()
+            || select.from.len() != 1
+            || select.projection.is_empty()
+            || !projection_has_aggregate_items(&select.projection)
+        {
+            return Ok(None);
+        }
+        let FromItem::Table { name, alias } = &select.from[0] else {
+            return Ok(None);
+        };
+        if self
+            .visible_view(name, NameResolutionScope::Session)
+            .is_some()
+            || self.visible_table_is_temporary(name)
+        {
+            return Ok(None);
+        }
+        let Some(table_schema) = self.table_schema(name) else {
+            return Ok(None);
+        };
+        if !generated_columns_are_stored(table_schema) {
+            return Ok(None);
+        }
+        let Some(row_source) = self.visible_table_row_source(name) else {
+            return Ok(None);
+        };
+        let Some(filter) = select.filter.as_ref() else {
+            return Ok(None);
+        };
+        let Some(range_filter) = simple_range_projection_filter(filter) else {
+            return Ok(None);
+        };
+        if !range_filter.residual.is_empty() {
+            return Ok(None);
+        }
+        if let Some(table_name) = range_filter.table
+            && !identifiers_equal(table_name, name)
+            && !identifiers_equal(table_name, alias.as_deref().unwrap_or(name))
+        {
+            return Ok(None);
+        }
+        let Some(filter_column) = table_schema
+            .columns
+            .iter()
+            .find(|column| identifiers_equal(&column.name, range_filter.column))
+        else {
+            return Ok(None);
+        };
+        let evaluate_bound =
+            |bound: Option<&SimpleRangeBound>| -> Result<Option<SimpleRangeBoundValue>> {
+                bound
+                    .map(|bound| {
+                        let value = self.eval_expr(
+                            bound.value_expr,
+                            &Dataset::empty(),
+                            &[],
+                            params,
+                            &BTreeMap::new(),
+                            None,
+                        )?;
+                        let coerced = coerce_lookup_literal(
+                            table_schema,
+                            &filter_column.name,
+                            bound.value_expr,
+                            value,
+                        )?;
+                        Ok(SimpleRangeBoundValue {
+                            inclusive: bound.inclusive,
+                            value: coerced,
+                        })
+                    })
+                    .transpose()
+            };
+        let lower_bound = evaluate_bound(range_filter.lower.as_ref())?;
+        let upper_bound = evaluate_bound(range_filter.upper.as_ref())?;
+        if !simple_range_bounds_match_column_type(
+            filter_column.column_type,
+            lower_bound.as_ref(),
+            upper_bound.as_ref(),
+        ) {
+            return Ok(None);
+        }
+        let Some(index) = self.single_column_btree_index(name, &filter_column.name) else {
+            return Ok(None);
+        };
+        let Some(RuntimeIndex::Btree { keys, .. }) = self.index(&index.name) else {
+            return Ok(None);
+        };
+        let lower_key = lower_bound
+            .as_ref()
+            .map(|bound| encode_runtime_index_key(&bound.value).map(|key| (key, bound.inclusive)))
+            .transpose()?;
+        let upper_key = upper_bound
+            .as_ref()
+            .map(|bound| encode_runtime_index_key(&bound.value).map(|key| (key, bound.inclusive)))
+            .transpose()?;
+        let lower_range: Bound<&[u8]> = match lower_key.as_ref() {
+            Some((key, true)) => Bound::Included(key.as_slice()),
+            Some((key, false)) => Bound::Excluded(key.as_slice()),
+            None => Bound::Unbounded,
+        };
+        let upper_range: Bound<&[u8]> = match upper_key.as_ref() {
+            Some((key, true)) => Bound::Included(key.as_slice()),
+            Some((key, false)) => Bound::Excluded(key.as_slice()),
+            None => Bound::Unbounded,
+        };
+        let mut candidate_row_ids = Vec::new();
+        match keys {
+            RuntimeBtreeKeys::UniqueEncoded(entries, deleted) => {
+                candidate_row_ids.extend(
+                    entries
+                        .range::<[u8], _>((lower_range, upper_range))
+                        .filter_map(|(_, row_id)| (!deleted.contains(row_id)).then_some(*row_id)),
+                );
+            }
+            RuntimeBtreeKeys::NonUniqueEncoded(entries, deleted) => {
+                for row_ids in entries
+                    .range::<[u8], _>((lower_range, upper_range))
+                    .map(|(_, row_ids)| row_ids)
+                {
+                    candidate_row_ids.extend(
+                        row_ids
+                            .iter()
+                            .copied()
+                            .filter(|row_id| !deleted.contains(row_id)),
+                    );
+                }
+            }
+            RuntimeBtreeKeys::UniqueInt64(..)
+            | RuntimeBtreeKeys::NonUniqueInt64(..)
+            | RuntimeBtreeKeys::UniqueUuid(..)
+            | RuntimeBtreeKeys::NonUniqueUuid(..) => {
+                return Ok(None);
+            }
+        }
+        candidate_row_ids.sort_unstable();
+        candidate_row_ids.dedup();
+        let binding_name = alias.as_deref().unwrap_or(name);
+        let columns = table_schema
+            .columns
+            .iter()
+            .map(|column| {
+                ColumnBinding::visible_source(
+                    Some(binding_name.to_string()),
+                    Some(table_schema.name.clone()),
+                    column.name.clone(),
+                )
+                .with_type(column.column_type)
+            })
+            .collect::<Vec<_>>();
+        let mut rows = Vec::with_capacity(candidate_row_ids.len());
+        for row_id in candidate_row_ids {
+            let Some(stored_row) = row_source.row_by_id(row_id)? else {
+                continue;
+            };
+            let values = stored_row.values();
+            let candidate = values
+                .get(
+                    table_schema
+                        .columns
+                        .iter()
+                        .position(|column| identifiers_equal(&column.name, &filter_column.name))
+                        .unwrap_or(0),
+                )
+                .unwrap_or(&Value::Null);
+            if !simple_range_bound_matches(candidate, lower_bound.as_ref(), upper_bound.as_ref())? {
+                continue;
+            }
+            rows.push(values.to_vec());
+        }
+        let mut aggregate_select = select.clone();
+        aggregate_select.filter = None;
+        let dataset = Dataset::with_rows(columns, rows);
+        let result =
+            self.evaluate_grouped_select(&aggregate_select, dataset, params, &BTreeMap::new())?;
+        Ok(Some(super::dataset_to_result(result)))
     }
     pub(crate) fn try_execute_simple_grouped_count_query(
         &self,
@@ -5013,6 +5245,9 @@ impl EngineRuntime {
         query: &Query,
         params: &[Value],
     ) -> Result<Option<QueryResult>> {
+        if query_select_contains_fulltext_function(query) {
+            return Ok(None);
+        }
         if !query.ctes.is_empty() {
             return Ok(None);
         }
@@ -5175,6 +5410,11 @@ impl EngineRuntime {
             right_alias,
             right_schema,
         )?;
+        if !query.order_by.is_empty() && order_by.is_none() {
+            // The plan could not express the requested ORDER BY. Falling
+            // through would silently return unsorted rows.
+            return Ok(None);
+        }
 
         let (
             source_table,
@@ -6246,30 +6486,42 @@ impl EngineRuntime {
 
         let lower_bound = lower_bound
             .map(|bound| {
+                let value = self.eval_expr(
+                    bound.value_expr,
+                    &Dataset::empty(),
+                    &[],
+                    params,
+                    &BTreeMap::new(),
+                    None,
+                )?;
                 Ok(SimpleRangeBoundValue {
                     inclusive: bound.inclusive,
-                    value: self.eval_expr(
+                    value: coerce_lookup_literal(
+                        table_schema,
+                        filter_column,
                         bound.value_expr,
-                        &Dataset::empty(),
-                        &[],
-                        params,
-                        &BTreeMap::new(),
-                        None,
+                        value,
                     )?,
                 })
             })
             .transpose()?;
         let upper_bound = upper_bound
             .map(|bound| {
+                let value = self.eval_expr(
+                    bound.value_expr,
+                    &Dataset::empty(),
+                    &[],
+                    params,
+                    &BTreeMap::new(),
+                    None,
+                )?;
                 Ok(SimpleRangeBoundValue {
                     inclusive: bound.inclusive,
-                    value: self.eval_expr(
+                    value: coerce_lookup_literal(
+                        table_schema,
+                        filter_column,
                         bound.value_expr,
-                        &Dataset::empty(),
-                        &[],
-                        params,
-                        &BTreeMap::new(),
-                        None,
+                        value,
                     )?,
                 })
             })
@@ -6723,30 +6975,42 @@ impl EngineRuntime {
             })?;
         let lower_bound = lower_bound
             .map(|bound| {
+                let value = self.eval_expr(
+                    bound.value_expr,
+                    &Dataset::empty(),
+                    &[],
+                    params,
+                    &BTreeMap::new(),
+                    None,
+                )?;
                 Ok(SimpleRangeBoundValue {
                     inclusive: bound.inclusive,
-                    value: self.eval_expr(
+                    value: coerce_lookup_literal(
+                        table_schema,
+                        filter_column,
                         bound.value_expr,
-                        &Dataset::empty(),
-                        &[],
-                        params,
-                        &BTreeMap::new(),
-                        None,
+                        value,
                     )?,
                 })
             })
             .transpose()?;
         let upper_bound = upper_bound
             .map(|bound| {
+                let value = self.eval_expr(
+                    bound.value_expr,
+                    &Dataset::empty(),
+                    &[],
+                    params,
+                    &BTreeMap::new(),
+                    None,
+                )?;
                 Ok(SimpleRangeBoundValue {
                     inclusive: bound.inclusive,
-                    value: self.eval_expr(
+                    value: coerce_lookup_literal(
+                        table_schema,
+                        filter_column,
                         bound.value_expr,
-                        &Dataset::empty(),
-                        &[],
-                        params,
-                        &BTreeMap::new(),
-                        None,
+                        value,
                     )?,
                 })
             })
@@ -11440,30 +11704,42 @@ impl EngineRuntime {
             })?;
         let lower_bound = lower_bound
             .map(|bound| {
+                let value = self.eval_expr(
+                    bound.value_expr,
+                    &Dataset::empty(),
+                    &[],
+                    params,
+                    &BTreeMap::new(),
+                    None,
+                )?;
                 Ok(SimpleRangeBoundValue {
                     inclusive: bound.inclusive,
-                    value: self.eval_expr(
+                    value: coerce_lookup_literal(
+                        table_schema,
+                        filter_column,
                         bound.value_expr,
-                        &Dataset::empty(),
-                        &[],
-                        params,
-                        &BTreeMap::new(),
-                        None,
+                        value,
                     )?,
                 })
             })
             .transpose()?;
         let upper_bound = upper_bound
             .map(|bound| {
+                let value = self.eval_expr(
+                    bound.value_expr,
+                    &Dataset::empty(),
+                    &[],
+                    params,
+                    &BTreeMap::new(),
+                    None,
+                )?;
                 Ok(SimpleRangeBoundValue {
                     inclusive: bound.inclusive,
-                    value: self.eval_expr(
+                    value: coerce_lookup_literal(
+                        table_schema,
+                        filter_column,
                         bound.value_expr,
-                        &Dataset::empty(),
-                        &[],
-                        params,
-                        &BTreeMap::new(),
-                        None,
+                        value,
                     )?,
                 })
             })
@@ -11597,30 +11873,42 @@ impl EngineRuntime {
 
         let lower_bound = lower_bound
             .map(|bound| {
+                let value = self.eval_expr(
+                    bound.value_expr,
+                    &Dataset::empty(),
+                    &[],
+                    params,
+                    &BTreeMap::new(),
+                    None,
+                )?;
                 Ok(SimpleRangeBoundValue {
                     inclusive: bound.inclusive,
-                    value: self.eval_expr(
+                    value: coerce_lookup_literal(
+                        table_schema,
+                        filter_column,
                         bound.value_expr,
-                        &Dataset::empty(),
-                        &[],
-                        params,
-                        &BTreeMap::new(),
-                        None,
+                        value,
                     )?,
                 })
             })
             .transpose()?;
         let upper_bound = upper_bound
             .map(|bound| {
+                let value = self.eval_expr(
+                    bound.value_expr,
+                    &Dataset::empty(),
+                    &[],
+                    params,
+                    &BTreeMap::new(),
+                    None,
+                )?;
                 Ok(SimpleRangeBoundValue {
                     inclusive: bound.inclusive,
-                    value: self.eval_expr(
+                    value: coerce_lookup_literal(
+                        table_schema,
+                        filter_column,
                         bound.value_expr,
-                        &Dataset::empty(),
-                        &[],
-                        params,
-                        &BTreeMap::new(),
-                        None,
+                        value,
                     )?,
                 })
             })

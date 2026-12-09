@@ -304,6 +304,224 @@ fn bench_trigram_kernels(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_index_order_and_range(c: &mut Criterion) {
+    let mut group = c.benchmark_group("index_order_and_range");
+    for (label, disabled) in [("indexed", false), ("full_scan", true)] {
+        let db = Db::open_or_create(
+            ":memory:",
+            DbConfig {
+                disable_fast_paths: disabled,
+                ..DbConfig::default()
+            },
+        )
+        .expect("open order fixture");
+        db.execute_batch(
+            "CREATE TABLE customers (id INT64 PRIMARY KEY, name TEXT NOT NULL);
+             CREATE TABLE orders (
+                 id INT64 PRIMARY KEY,
+                 customer_id INT64 NOT NULL REFERENCES customers(id),
+                 order_date TIMESTAMP NOT NULL,
+                 total_cents INT64 NOT NULL
+             );
+             CREATE INDEX idx_orders_date ON orders(order_date);",
+        )
+        .expect("create order fixture");
+        let mut seed = String::from("BEGIN;");
+        for id in 1..=1_000 {
+            seed.push_str(&format!(
+                "INSERT INTO customers VALUES ({id}, 'Customer {id}');"
+            ));
+        }
+        for id in 1..=20_000 {
+            let day = 1 + (id % 28);
+            let month = 1 + (id % 12);
+            let year = 2020 + (id % 5);
+            seed.push_str(&format!(
+                "INSERT INTO orders VALUES ({id}, {}, '{year:04}-{month:02}-{day:02} 12:00:00', {});",
+                1 + (id % 1_000),
+                id * 7
+            ));
+        }
+        seed.push_str("COMMIT;");
+        db.execute_batch(&seed).expect("seed order fixture");
+
+        let top_n = db
+            .prepare(
+                "SELECT orders.id, customers.name, orders.total_cents \
+                 FROM orders JOIN customers ON customers.id = orders.customer_id \
+                 ORDER BY orders.order_date DESC NULLS LAST LIMIT 12",
+            )
+            .expect("prepare top-n");
+        let range_aggregate = db
+            .prepare(
+                "SELECT COUNT(*), SUM(total_cents) FROM orders \
+                 WHERE order_date >= '2023-01-01 00:00:00'",
+            )
+            .expect("prepare range aggregate");
+
+        group.bench_function(BenchmarkId::new("top_n_join_limit", label), |b| {
+            b.iter(|| black_box(top_n.execute(&[]).expect("top-n")))
+        });
+        group.bench_function(BenchmarkId::new("timestamp_range_aggregate", label), |b| {
+            b.iter(|| black_box(range_aggregate.execute(&[]).expect("range aggregate")))
+        });
+    }
+    group.finish();
+}
+
+fn bench_search_index_warmup(c: &mut Criterion) {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let path = dir.path().join("search-warmup.ddb");
+    let db = Db::open_or_create(&path, DbConfig::default()).expect("open search fixture");
+    db.execute_batch(
+        "CREATE TABLE docs (id INT64 PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL);         CREATE INDEX idx_docs_fts ON docs USING fulltext(title, body) WITH (prefix = '2,3', stopwords = 'none');",
+    )
+    .expect("create search fixture");
+    let mut seed = String::from("BEGIN;");
+    for id in 1..=5_000 {
+        seed.push_str(&format!(
+            "INSERT INTO docs VALUES ({id}, 'Document {id}', 'durable cable battery sound quality item {id}');"
+        ));
+    }
+    seed.push_str("COMMIT;");
+    db.execute_batch(&seed).expect("seed search fixture");
+    let query = db
+        .prepare(
+            "SELECT id, bm25('idx_docs_fts') AS rank FROM docs \
+             WHERE fulltext_match('idx_docs_fts', 'battery OR durable') \
+             ORDER BY rank DESC LIMIT 20",
+        )
+        .expect("prepare search query");
+
+    let mut group = c.benchmark_group("search_index_warmup");
+    group.bench_function("warm_search_indexes", |b| {
+        b.iter(|| black_box(db.warm_search_indexes().expect("warm indexes")))
+    });
+    group.bench_function("warm_first_query", |b| {
+        b.iter(|| black_box(query.execute(&[]).expect("search query")))
+    });
+    group.finish();
+}
+
+fn bench_projection_identity(c: &mut Criterion) {
+    let db = Db::open_or_create(":memory:", DbConfig::default()).expect("open projection fixture");
+    db.execute("CREATE TABLE t (id INT64 PRIMARY KEY, name TEXT, score FLOAT64)")
+        .expect("create projection fixture");
+    let mut seed = String::from("BEGIN;");
+    for id in 1..=10_000 {
+        seed.push_str(&format!(
+            "INSERT INTO t VALUES ({id}, 'user-{id}', {}.5);",
+            id % 97
+        ));
+    }
+    seed.push_str("COMMIT;");
+    db.execute_batch(&seed).expect("seed projection fixture");
+    let star = db.prepare("SELECT * FROM t").expect("prepare star");
+    let identity = db
+        .prepare("SELECT id, name, score FROM t")
+        .expect("prepare identity");
+    let reordered = db
+        .prepare("SELECT score, id, name FROM t")
+        .expect("prepare reordered");
+
+    let mut group = c.benchmark_group("projection_identity");
+    group.bench_function("select_star_identity", |b| {
+        b.iter(|| black_box(star.execute(&[]).expect("star")))
+    });
+    group.bench_function("select_three_identity", |b| {
+        b.iter(|| black_box(identity.execute(&[]).expect("identity")))
+    });
+    group.bench_function("select_three_reordered_copy", |b| {
+        b.iter(|| black_box(reordered.execute(&[]).expect("reordered")))
+    });
+    group.finish();
+}
+
+fn bench_multi_join_reordering(c: &mut Criterion) {
+    let db = Db::open_or_create(":memory:", DbConfig::default()).expect("open join fixture");
+    db.execute_batch(
+        "CREATE TABLE customers (id INT64 PRIMARY KEY, name TEXT);
+         CREATE TABLE orders (id INT64 PRIMARY KEY, customer_id INT64, order_date TIMESTAMP);
+         CREATE TABLE order_items (id INT64 PRIMARY KEY, order_id INT64, product_id INT64, qty INT64);
+         CREATE TABLE products (id INT64 PRIMARY KEY, name TEXT, category TEXT);
+         CREATE TABLE inventory (id INT64 PRIMARY KEY, product_id INT64, on_hand INT64);
+         CREATE INDEX idx_orders_customer ON orders(customer_id);
+         CREATE INDEX idx_items_order ON order_items(order_id);
+         CREATE INDEX idx_items_product ON order_items(product_id);
+         CREATE INDEX idx_inventory_product ON inventory(product_id);",
+    )
+    .expect("create join fixture");
+    let mut seed = String::from("BEGIN;");
+    for id in 1..=500 {
+        seed.push_str(&format!(
+            "INSERT INTO customers VALUES ({id}, 'Customer {id}');"
+        ));
+        seed.push_str(&format!(
+            "INSERT INTO products VALUES ({id}, 'Product {id}', 'cat{}');",
+            id % 8
+        ));
+        seed.push_str(&format!(
+            "INSERT INTO inventory VALUES ({id}, {id}, {});",
+            id * 3
+        ));
+        seed.push_str(&format!(
+            "INSERT INTO orders VALUES ({id}, {}, '2026-01-01 00:00:00');",
+            1 + id % 500
+        ));
+        seed.push_str(&format!(
+            "INSERT INTO order_items VALUES ({id}, {id}, {}, {});",
+            1 + id % 500,
+            1 + id % 5
+        ));
+    }
+    seed.push_str("COMMIT;");
+    db.execute_batch(&seed).expect("seed join fixture");
+    let stmt = db
+        .prepare(
+            "SELECT c.name, p.category, SUM(oi.qty) AS qty \
+             FROM customers c \
+             JOIN orders o ON o.customer_id = c.id \
+             JOIN order_items oi ON oi.order_id = o.id \
+             JOIN products p ON p.id = oi.product_id \
+             JOIN inventory i ON i.product_id = p.id \
+             WHERE c.id <= 400 \
+             GROUP BY c.name, p.category ORDER BY c.name LIMIT 20",
+        )
+        .expect("prepare five-table join");
+    let mut group = c.benchmark_group("multi_join_reordering");
+    group.bench_function("five_table_aggregate", |b| {
+        b.iter(|| black_box(stmt.execute(&[]).expect("five-table join")))
+    });
+    group.finish();
+}
+
+fn bench_explain_dispatch(c: &mut Criterion) {
+    let db = Db::open_or_create(":memory:", DbConfig::default()).expect("open dispatch fixture");
+    db.execute("CREATE TABLE t (id INT64 PRIMARY KEY, val INT64)")
+        .expect("create dispatch fixture");
+    let mut seed = String::from("BEGIN;");
+    for id in 1..=1_000 {
+        seed.push_str(&format!("INSERT INTO t VALUES ({id}, {});", id % 17));
+    }
+    seed.push_str("COMMIT;");
+    db.execute_batch(&seed).expect("seed dispatch fixture");
+    let count = db.prepare("SELECT COUNT(*) FROM t").expect("prepare count");
+
+    let mut group = c.benchmark_group("explain_dispatch");
+    group.bench_function("count_direct_capture_off", |b| {
+        b.iter(|| black_box(count.execute(&[]).expect("count")))
+    });
+    group.bench_function("count_explain_analyze", |b| {
+        b.iter(|| {
+            black_box(
+                db.execute("EXPLAIN ANALYZE SELECT COUNT(*) FROM t")
+                    .expect("explain"),
+            )
+        })
+    });
+    group.finish();
+}
+
 criterion_group!(
     micro_hot_paths,
     bench_scalar_arithmetic,
@@ -315,6 +533,11 @@ criterion_group!(
     bench_btree_seek,
     bench_btree_insert_split,
     bench_record_encode_decode,
-    bench_trigram_kernels
+    bench_trigram_kernels,
+    bench_index_order_and_range,
+    bench_search_index_warmup,
+    bench_multi_join_reordering,
+    bench_projection_identity,
+    bench_explain_dispatch
 );
 criterion_main!(micro_hot_paths);

@@ -2,7 +2,7 @@
 """Merge README benchmark inputs into data/bench_summary.json.
 
 This script treats the native Rust benchmark summary as authoritative for the
-engines measured directly by `cargo bench -p decentdb --bench embedded_compare`
+engines measured directly by `cargo bench -p decentdb-benches --bench embedded_compare`
 and then optionally layers in additional engines from
 `benchmarks/python_embedded_compare/out/results_merged.json`.
 """
@@ -179,7 +179,7 @@ def load_native_summary(path):
     if not path.exists():
         raise SystemExit(
             f"Native benchmark summary not found: {path}\n"
-            "Run `cargo bench -p decentdb --bench embedded_compare` first."
+            "Run `cargo bench -p decentdb-benches --bench embedded_compare` first."
         )
 
     with path.open("r", encoding="utf-8") as handle:

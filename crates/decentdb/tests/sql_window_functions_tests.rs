@@ -945,3 +945,75 @@ fn window_value_accessors_work_with_partitions() {
         ]
     );
 }
+
+#[test]
+fn explain_shows_window_operator_with_estimates() {
+    let db = mem_db();
+    db.execute("CREATE TABLE t(id INT64, val INT64, grp TEXT)")
+        .unwrap();
+    let plan = db
+        .execute(
+            "EXPLAIN SELECT id, \
+             ROW_NUMBER() OVER (PARTITION BY grp ORDER BY val DESC) AS rn, \
+             LAG(val) OVER (ORDER BY id) AS prev FROM t",
+        )
+        .unwrap();
+    let plan = plan.explain_lines().join("\n");
+    assert!(
+        plan.contains("Window(functions="),
+        "unexpected plan:\n{plan}"
+    );
+    assert!(
+        plan.contains("ROW_NUMBER() OVER"),
+        "unexpected plan:\n{plan}"
+    );
+    assert!(plan.contains("LAG(val) OVER"), "unexpected plan:\n{plan}");
+    assert!(plan.contains("estRows="), "unexpected plan:\n{plan}");
+}
+
+#[test]
+fn window_functions_handle_null_ordering_multiple_windows_and_empty_input() {
+    let db = mem_db();
+    db.execute("CREATE TABLE t(id INT64, val INT64, grp TEXT)")
+        .unwrap();
+    db.execute("INSERT INTO t VALUES (1, 10, 'a'), (2, NULL, 'a'), (3, 20, 'a'), (4, 5, 'b')")
+        .unwrap();
+
+    let result = rows(
+        &db.execute(
+            "SELECT id, \
+             ROW_NUMBER() OVER (PARTITION BY grp ORDER BY val ASC NULLS FIRST, id) AS rn, \
+             RANK() OVER (PARTITION BY grp ORDER BY val ASC NULLS LAST, id) AS rnk, \
+             LAG(val) OVER (PARTITION BY grp ORDER BY val ASC NULLS FIRST, id) AS prev \
+             FROM t ORDER BY id",
+        )
+        .unwrap(),
+    );
+    assert_eq!(result[0][1], Value::Int64(2));
+    assert_eq!(result[1][1], Value::Int64(1));
+    assert_eq!(result[3][1], Value::Int64(1));
+    assert_eq!(result[0][3], Value::Null);
+    assert_eq!(result[1][3], Value::Null);
+    assert_eq!(result[2][3], Value::Int64(10));
+
+    let empty = rows(
+        &db.execute("SELECT id, ROW_NUMBER() OVER (ORDER BY val) AS rn FROM t WHERE id > 100")
+            .unwrap(),
+    );
+    assert!(empty.is_empty());
+}
+
+#[test]
+fn unsupported_window_function_names_the_construct() {
+    let db = mem_db();
+    db.execute("CREATE TABLE t(id INT64, val INT64)").unwrap();
+    db.execute("INSERT INTO t VALUES (1, 10)").unwrap();
+    let error = db
+        .execute("SELECT id, NOT_A_REAL_WINDOW(val) OVER (ORDER BY id) FROM t")
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("unsupported window function NOT_A_REAL_WINDOW"),
+        "unexpected error: {message}"
+    );
+}

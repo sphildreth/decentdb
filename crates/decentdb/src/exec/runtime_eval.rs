@@ -1747,6 +1747,7 @@ impl EngineRuntime {
         params: &[Value],
         ctes: &BTreeMap<String, Dataset>,
     ) -> Result<Dataset> {
+        crate::cancel::check_statement_cancelled()?;
         if select.group_by.iter().any(expr_contains_collation) {
             return Err(DbError::sql(
                 "COLLATE in GROUP BY keys is not supported in this compatibility slice",
@@ -2640,11 +2641,32 @@ impl EngineRuntime {
                 if membership_value_has_nulls(&value) {
                     return Ok(Value::Null);
                 }
-                let subquery = self.evaluate_query_with_outer(query, params, ctes, dataset, row)?;
                 let expected_width = match &value {
                     MembershipValue::Scalar(_) => 1,
                     MembershipValue::Row(values) => values.len(),
                 };
+                if !query_references_outer_scope(query, dataset) {
+                    // Uncorrelated IN subqueries must not be re-executed for
+                    // every outer row. Materialize once per statement and
+                    // answer membership from a hashed set.
+                    let cached =
+                        self.uncorrelated_in_subquery_result(query, params, ctes, expected_width)?;
+                    let key = match &value {
+                        MembershipValue::Scalar(value) => {
+                            row_identity(std::slice::from_ref(value))?
+                        }
+                        MembershipValue::Row(values) => row_identity(values)?,
+                    };
+                    if cached.keys.contains(&key) {
+                        return Ok(Value::Bool(!*negated));
+                    }
+                    return Ok(if cached.has_null {
+                        Value::Null
+                    } else {
+                        Value::Bool(*negated)
+                    });
+                }
+                let subquery = self.evaluate_query_with_outer(query, params, ctes, dataset, row)?;
                 if subquery.columns.len() != expected_width {
                     return Err(DbError::sql(format!(
                         "IN subquery must return exactly {} column{}",
@@ -2653,7 +2675,10 @@ impl EngineRuntime {
                     )));
                 }
                 let mut saw_null = false;
-                for subquery_row in subquery.rows.iter() {
+                for (row_index, subquery_row) in subquery.rows.iter().enumerate() {
+                    if row_index & 1023 == 0 {
+                        crate::cancel::check_statement_cancelled()?;
+                    }
                     let candidate = if expected_width == 1 {
                         MembershipValue::Scalar(
                             subquery_row.first().cloned().unwrap_or(Value::Null),
@@ -2862,6 +2887,64 @@ impl EngineRuntime {
             Err(DbError::sql(format!("unknown column {column}")))
         }
     }
+    fn uncorrelated_in_subquery_result(
+        &self,
+        query: &Query,
+        params: &[Value],
+        ctes: &BTreeMap<String, Dataset>,
+        expected_width: usize,
+    ) -> Result<Arc<InSubqueryResult>> {
+        let key = std::ptr::from_ref(query) as usize;
+        if let Some(cached) = self
+            .in_subquery_cache
+            .lock()
+            .map_err(|_| DbError::internal("IN subquery cache lock poisoned"))?
+            .entries
+            .get(&key)
+            .cloned()
+        {
+            if cached.width != expected_width {
+                return Err(DbError::sql(format!(
+                    "IN subquery must return exactly {} column{}",
+                    expected_width,
+                    if expected_width == 1 { "" } else { "s" }
+                )));
+            }
+            return Ok(cached);
+        }
+        let subquery = self.evaluate_query(query, params, ctes)?;
+        if subquery.columns.len() != expected_width {
+            return Err(DbError::sql(format!(
+                "IN subquery must return exactly {} column{}",
+                expected_width,
+                if expected_width == 1 { "" } else { "s" }
+            )));
+        }
+        let mut keys = HashSet::with_capacity(subquery.rows.len());
+        let mut has_null = false;
+        for subquery_row in subquery.rows.iter() {
+            if subquery_row
+                .iter()
+                .any(|value| matches!(value, Value::Null))
+            {
+                has_null = true;
+                continue;
+            }
+            keys.insert(row_identity(subquery_row)?);
+        }
+        let result = Arc::new(InSubqueryResult {
+            width: expected_width,
+            keys,
+            has_null,
+        });
+        self.in_subquery_cache
+            .lock()
+            .map_err(|_| DbError::internal("IN subquery cache lock poisoned"))?
+            .entries
+            .insert(key, Arc::clone(&result));
+        Ok(result)
+    }
+
     pub(super) fn apply_virtual_generated_columns(
         &self,
         table: &TableSchema,

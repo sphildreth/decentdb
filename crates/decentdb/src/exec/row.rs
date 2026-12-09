@@ -117,6 +117,49 @@ impl QueryResult {
     }
 }
 
+/// Borrowed or owned row values used by projection and join helpers.
+///
+/// The borrowed variant never outlives the source `Dataset` row. Callers must
+/// not retain it after the source dataset is dropped or mutated; this mirrors
+/// the C ABI row-view lifetime rule in ADR 0224.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum RowView<'a> {
+    Borrowed(&'a [Value]),
+}
+
+impl<'a> RowView<'a> {
+    #[must_use]
+    pub(crate) fn borrow(row: &'a [Value]) -> Self {
+        Self::Borrowed(row)
+    }
+
+    #[must_use]
+    pub(crate) fn as_slice(&self) -> &'a [Value] {
+        match self {
+            Self::Borrowed(row) => row,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn get(&self, index: usize) -> Option<&'a Value> {
+        self.as_slice().get(index)
+    }
+
+    pub(crate) fn project(&self, plan: &[usize]) -> crate::error::Result<Vec<Value>> {
+        let mut output = Vec::with_capacity(plan.len());
+        for index in plan {
+            output.push(
+                self.get(*index)
+                    .ok_or_else(|| {
+                        crate::DbError::internal("projection source index exceeds row width")
+                    })?
+                    .clone(),
+            );
+        }
+        Ok(output)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ColumnBinding {
     pub(crate) table: Option<String>,
@@ -160,6 +203,11 @@ impl Dataset {
             columns,
             rows: Arc::clone(&self.rows),
         }
+    }
+
+    /// Borrows each row as a scan-friendly `RowView` without cloning values.
+    pub(crate) fn row_views(&self) -> impl Iterator<Item = RowView<'_>> {
+        self.rows.iter().map(|row| RowView::borrow(row.as_slice()))
     }
 
     pub(crate) fn rows_mut(&mut self) -> &mut Vec<Vec<Value>> {

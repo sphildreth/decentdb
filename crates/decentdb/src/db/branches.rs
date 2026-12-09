@@ -604,10 +604,34 @@ pub(super) fn render_runtime_dump(
 ) -> Result<String> {
     let mut lines = Vec::new();
 
-    for table in runtime.catalog.tables.values() {
-        lines.push(render_create_table(table));
+    // Create referenced tables before the tables that depend on them, and
+    // defer foreign keys that would close a dependency cycle until every
+    // table exists. A plain alphabetical dump produced invalid restores for
+    // any schema whose child table sorted before its parent.
+    let table_names = table_creation_order(&runtime.catalog.tables);
+    let mut created = BTreeSet::new();
+    let mut deferred_foreign_keys = Vec::new();
+    for table_name in &table_names {
+        let table = runtime
+            .catalog
+            .table(table_name)
+            .ok_or_else(|| DbError::internal(format!("unknown table {table_name}")))?;
+        let (renderable, deferred) = split_deferred_foreign_keys(table, &created);
+        lines.push(render_create_table(&renderable));
+        deferred_foreign_keys.extend(
+            deferred
+                .into_iter()
+                .map(|foreign_key| (table_name.clone(), foreign_key)),
+        );
+        created.insert(table_name.clone());
     }
-    let table_names = runtime.catalog.tables.keys().cloned().collect::<Vec<_>>();
+    for (table_name, foreign_key) in deferred_foreign_keys {
+        lines.push(format!(
+            "ALTER TABLE {} ADD {};",
+            sql_identifier(&table_name),
+            render_foreign_key(&foreign_key)
+        ));
+    }
     for table_name in table_names {
         db.ensure_inspection_table_row_source(runtime, &table_name, snapshot_lsn)?;
         let table = runtime
@@ -656,6 +680,91 @@ pub(super) fn render_runtime_dump(
     Ok(lines.join("\n"))
 }
 
+fn table_creation_order(tables: &BTreeMap<String, TableSchema>) -> Vec<String> {
+    let all = tables.keys().cloned().collect::<BTreeSet<_>>();
+    let mut dependencies: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (name, table) in tables {
+        let mut required = BTreeSet::new();
+        for foreign_key in &table.foreign_keys {
+            if !identifiers_equal(&foreign_key.referenced_table, name)
+                && all.contains(&foreign_key.referenced_table)
+            {
+                required.insert(foreign_key.referenced_table.clone());
+            }
+        }
+        for column in &table.columns {
+            if let Some(foreign_key) = &column.foreign_key
+                && !identifiers_equal(&foreign_key.referenced_table, name)
+                && all.contains(&foreign_key.referenced_table)
+            {
+                required.insert(foreign_key.referenced_table.clone());
+            }
+        }
+        dependencies.insert(name.clone(), required);
+    }
+
+    let mut order = Vec::with_capacity(tables.len());
+    let mut created = BTreeSet::new();
+    let mut pending = all;
+    loop {
+        let ready = pending
+            .iter()
+            .find(|name| {
+                dependencies
+                    .get(*name)
+                    .is_none_or(|required| required.is_subset(&created))
+            })
+            .cloned();
+        let Some(name) = ready else {
+            // Remaining tables are part of a foreign-key cycle. Emit them in
+            // deterministic order; their deferred constraints are added after
+            // all tables exist.
+            order.extend(pending);
+            break;
+        };
+        pending.remove(&name);
+        created.insert(name.clone());
+        order.push(name);
+    }
+    order
+}
+
+fn split_deferred_foreign_keys(
+    table: &TableSchema,
+    created: &BTreeSet<String>,
+) -> (TableSchema, Vec<ForeignKeyConstraint>) {
+    let mut renderable = table.clone();
+    let mut deferred = Vec::new();
+
+    let ready = |foreign_key: &ForeignKeyConstraint| {
+        identifiers_equal(&foreign_key.referenced_table, &table.name)
+            || created.contains(&foreign_key.referenced_table)
+    };
+
+    renderable.foreign_keys.retain(|foreign_key| {
+        if ready(foreign_key) {
+            return true;
+        }
+        if !deferred.contains(foreign_key) {
+            deferred.push(foreign_key.clone());
+        }
+        false
+    });
+    for column in &mut renderable.columns {
+        let Some(foreign_key) = column.foreign_key.as_ref() else {
+            continue;
+        };
+        if ready(foreign_key) {
+            continue;
+        }
+        if !deferred.contains(foreign_key) {
+            deferred.push(foreign_key.clone());
+        }
+        column.foreign_key = None;
+    }
+    (renderable, deferred)
+}
+
 pub(super) fn render_create_table(table: &TableSchema) -> String {
     let mut definitions = Vec::new();
     for column in &table.columns {
@@ -692,7 +801,10 @@ pub(super) fn render_create_table(table: &TableSchema) -> String {
         }
         if let Some(foreign_key) = &column.foreign_key {
             definition.push(' ');
-            definition.push_str(&render_foreign_key(foreign_key));
+            // A column-level reference must stay inline (`col ... REFERENCES
+            // parent (id)`). Rendering the table-level `FOREIGN KEY (col)`
+            // form inside a column definition produces invalid SQL.
+            definition.push_str(&render_column_reference(foreign_key));
         }
         definitions.push(definition);
     }
@@ -709,6 +821,15 @@ pub(super) fn render_create_table(table: &TableSchema) -> String {
         ));
     }
     for foreign_key in &table.foreign_keys {
+        // Column-level references are also mirrored into `table.foreign_keys`
+        // by the catalog builder; emit each constraint exactly once.
+        if table
+            .columns
+            .iter()
+            .any(|column| column.foreign_key.as_ref() == Some(foreign_key))
+        {
+            continue;
+        }
         definitions.push(render_foreign_key(foreign_key));
     }
     for check in &table.checks {
@@ -721,6 +842,36 @@ pub(super) fn render_create_table(table: &TableSchema) -> String {
         sql_identifier(&table.name),
         definitions.join(", ")
     )
+}
+
+fn render_column_reference(foreign_key: &ForeignKeyConstraint) -> String {
+    let mut sql = String::new();
+    if let Some(name) = &foreign_key.name {
+        sql.push_str("CONSTRAINT ");
+        sql.push_str(&sql_identifier(name));
+        sql.push(' ');
+    }
+    sql.push_str("REFERENCES ");
+    sql.push_str(&sql_identifier(&foreign_key.referenced_table));
+    sql.push_str(" (");
+    sql.push_str(
+        &foreign_key
+            .referenced_columns
+            .iter()
+            .map(|name| sql_identifier(name))
+            .collect::<Vec<_>>()
+            .join(", "),
+    );
+    sql.push(')');
+    if foreign_key.on_delete != ForeignKeyAction::NoAction {
+        sql.push_str(" ON DELETE ");
+        sql.push_str(foreign_key_action_name(foreign_key.on_delete));
+    }
+    if foreign_key.on_update != ForeignKeyAction::NoAction {
+        sql.push_str(" ON UPDATE ");
+        sql.push_str(foreign_key_action_name(foreign_key.on_update));
+    }
+    sql
 }
 
 pub(super) fn render_foreign_key(foreign_key: &ForeignKeyConstraint) -> String {
@@ -763,16 +914,22 @@ pub(super) fn render_foreign_key(foreign_key: &ForeignKeyConstraint) -> String {
 }
 
 pub(super) fn render_insert(table: &TableSchema, values: &[Value]) -> String {
-    let columns = table
+    // Generated columns may not be written explicitly; the engine recomputes
+    // both STORED and VIRTUAL values from the base columns.
+    let writable = table
         .columns
         .iter()
-        .map(|column| sql_identifier(&column.name))
+        .zip(values.iter())
+        .filter(|(column, _)| column.generated_sql.is_none())
+        .collect::<Vec<_>>();
+    let columns = writable
+        .iter()
+        .map(|(column, _)| sql_identifier(&column.name))
         .collect::<Vec<_>>()
         .join(", ");
-    let values = values
+    let values = writable
         .iter()
-        .zip(table.columns.iter())
-        .map(|(value, column)| render_column_value_sql(column, value))
+        .map(|(column, value)| render_column_value_sql(column, value))
         .collect::<Vec<_>>()
         .join(", ");
     format!(
@@ -1008,7 +1165,7 @@ pub(super) fn render_value_sql(value: &Value) -> String {
         Value::Int64(value) => value.to_string(),
         Value::Float64(value) => {
             if value.is_finite() {
-                value.to_string()
+                format!("{value:?}")
             } else {
                 "NULL".to_string()
             }
@@ -1025,7 +1182,7 @@ pub(super) fn render_value_sql(value: &Value) -> String {
         Value::Geometry(value) | Value::Geography(value) => format!("X'{}'", hex_encode(value)),
         Value::Decimal { scaled, scale } => decimal_sql_text(*scaled, *scale),
         Value::Uuid(value) => format!("X'{}'", hex_encode(value)),
-        Value::TimestampMicros(value) => value.to_string(),
+        Value::TimestampMicros(value) => format!("'{}'", format_timestamp_micros(*value)),
         Value::Enum {
             enum_type_id,
             label_id,

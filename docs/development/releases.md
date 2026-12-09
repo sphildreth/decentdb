@@ -3,6 +3,23 @@
 Release readiness is gated through the Phase 4 workflows, benchmark binary, and
 binding matrix.
 
+## Capability validation
+
+Before tagging a release, run the executable SQL capability gate:
+
+```bash
+python3 scripts/generate_sql_capabilities.py --check
+cargo test -p decentdb --test sql_capability_matrix_tests
+```
+
+`crates/decentdb/tests/fixtures/sql_capabilities.json` is the single
+machine-readable source for advertised functions, statements, index types,
+window/CTE/set-operation support, and known unsupported features. The test
+executes every `supported` example and requires every `unsupported` entry to
+fail with the documented error. `docs/user-guide/sql-capability-matrix.md` is
+generated from the same manifest and the pre-commit runner fails when it drifts.
+Both checks also run in `python scripts/do-pre-commit-checks.py`.
+
 ## Triggering the GitHub release workflow
 
 The GitHub release workflow in `.github/workflows/release.yml` auto-starts when
@@ -120,7 +137,7 @@ create/insert/select smoke test on Linux, macOS, and Windows.
 The benchmark binary lives at:
 
 ```text
-crates/decentdb/benches/release_metrics.rs
+crates/decentdb-benches/benches/release_metrics.rs
 ```
 
 It produces named metrics for:
@@ -133,7 +150,7 @@ It produces named metrics for:
 Run locally with:
 
 ```bash
-cargo bench -p decentdb --bench release_metrics
+cargo bench -p decentdb-benches --bench release_metrics
 ```
 
 ## Binding verification

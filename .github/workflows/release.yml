@@ -184,8 +184,8 @@ jobs:
       - name: Workspace Checks
         timeout-minutes: 45
         run: |
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+          cargo test --locked --workspace --all-features
 
       - name: Short Crash Harness
         run: python tests/harness/runner.py tests/harness/scenarios/short_crash.json
@@ -198,7 +198,7 @@ jobs:
           python tests/harness/runner.py tests/harness/scenarios/grouped_commit_crash_after_sync.json
 
       - name: Build cdylib
-        run: cargo build -p decentdb
+        run: cargo build --locked -p decentdb
 
       - name: Python Binding Test Suite
         run: |
@@ -235,7 +235,7 @@ jobs:
           npm ci
           npm run build
           cd ../..
-          cargo build -p decentdb --target wasm32-unknown-unknown --release
+          cargo build --locked -p decentdb --target wasm32-unknown-unknown --release
           wasm-bindgen target/wasm32-unknown-unknown/release/decentdb.wasm \
             --target web \
             --out-dir bindings/web/dist \
@@ -249,12 +249,12 @@ jobs:
         run: python tests/harness/runner.py tests/harness/scenarios/soak_storage.json
 
       - name: Release Benchmarks
-        run: cargo bench -p decentdb --bench release_metrics
+        run: cargo bench --locked -p decentdb-benches --bench release_metrics
 
       - name: Docs Build
         run: |
-          cargo test -p decentdb --doc
-          cargo doc --workspace --no-deps
+          cargo test --locked -p decentdb --doc
+          cargo doc --locked --workspace --no-deps
           mkdocs build --config-file mkdocs.yml --site-dir site
 
   build:
@@ -312,13 +312,13 @@ jobs:
           echo "DBEAVER_PLUGIN_DIR=$dbeaver_dir/dbeaver/plugins" >> "$GITHUB_ENV"
 
       - name: Build native library (Rust cdylib)
-        run: cargo build -p decentdb --release
+        run: cargo build --locked -p decentdb --release
 
       - name: Build CLI (release)
-        run: cargo build -p decentdb-cli --release
+        run: cargo build --locked -p decentdb-cli --release
 
       - name: Build migrate tool (release)
-        run: cargo build -p decentdb-migrate --release
+        run: cargo build --locked -p decentdb-migrate --release
 
       - name: Build JNI bridge native library (Linux/macOS)
         if: runner.os != 'Windows'

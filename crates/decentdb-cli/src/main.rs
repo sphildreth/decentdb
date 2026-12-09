@@ -1,4 +1,5 @@
 mod commands;
+mod compat;
 mod output;
 mod repl;
 mod serve;

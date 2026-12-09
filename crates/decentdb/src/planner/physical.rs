@@ -26,6 +26,19 @@ pub(crate) enum PhysicalPlan {
         predicate: Expr,
         estimate: PlanEstimate,
     },
+    IndexRangeScan {
+        table: String,
+        index: String,
+        predicate: Expr,
+        estimate: PlanEstimate,
+    },
+    IndexOrderScan {
+        table: String,
+        index: String,
+        order_by: Vec<OrderBy>,
+        input: Box<PhysicalPlan>,
+        estimate: PlanEstimate,
+    },
     CoveringIndexSeek {
         table: String,
         index: String,
@@ -74,6 +87,12 @@ pub(crate) enum PhysicalPlan {
         predicate: Expr,
         estimate: PlanEstimate,
     },
+    MaterializedSubqueryFilter {
+        input: Box<PhysicalPlan>,
+        predicate: Expr,
+        subquery: Box<crate::sql::ast::Query>,
+        estimate: PlanEstimate,
+    },
     Project {
         input: Box<PhysicalPlan>,
         items: Vec<SelectItem>,
@@ -105,6 +124,11 @@ pub(crate) enum PhysicalPlan {
         input: Box<PhysicalPlan>,
         group_by: Vec<Expr>,
         having: Option<Expr>,
+        estimate: PlanEstimate,
+    },
+    Window {
+        input: Box<PhysicalPlan>,
+        functions: Vec<Expr>,
         estimate: PlanEstimate,
     },
     Sort {
@@ -148,6 +172,8 @@ impl PhysicalPlan {
         match self {
             Self::TableScan { estimate, .. } => *estimate,
             Self::IndexSeek { estimate, .. } => *estimate,
+            Self::IndexRangeScan { estimate, .. } => *estimate,
+            Self::IndexOrderScan { estimate, .. } => *estimate,
             Self::CoveringIndexSeek { estimate, .. } => *estimate,
             Self::RowIdLookup { estimate, .. } => *estimate,
             Self::OrderedRowIdScan { estimate, .. } => *estimate,
@@ -156,11 +182,13 @@ impl PhysicalPlan {
             Self::SpatialKnn { estimate, .. } => *estimate,
             Self::SpatialJoin { estimate, .. } => *estimate,
             Self::Filter { estimate, .. } => *estimate,
+            Self::MaterializedSubqueryFilter { estimate, .. } => *estimate,
             Self::Project { estimate, .. } => *estimate,
             Self::NestedLoopJoin { estimate, .. } => *estimate,
             Self::HashJoin { estimate, .. } => *estimate,
             Self::IndexedJoin { estimate, .. } => *estimate,
             Self::StreamingAggregate { estimate, .. } => *estimate,
+            Self::Window { estimate, .. } => *estimate,
             Self::Sort { estimate, .. } => *estimate,
             Self::Limit { estimate, .. } => *estimate,
             Self::SetOp { estimate, .. } => *estimate,
@@ -197,6 +225,36 @@ impl PhysicalPlan {
                 estimate.rows,
                 estimate.cost
             )),
+            Self::IndexRangeScan {
+                table,
+                index,
+                predicate,
+                estimate,
+            } => output.push(format!(
+                "{indent}IndexRangeScan(table={table}, index={index}, predicate={}, estRows={}, estCost={:.3})",
+                predicate.to_sql(),
+                estimate.rows,
+                estimate.cost
+            )),
+            Self::IndexOrderScan {
+                table,
+                index,
+                order_by,
+                input,
+                estimate,
+            } => {
+                output.push(format!(
+                    "{indent}IndexOrderScan(table={table}, index={index}, order={}, estRows={}, estCost={:.3})",
+                    order_by
+                        .iter()
+                        .map(OrderBy::to_sql)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    estimate.rows,
+                    estimate.cost
+                ));
+                input.render_into(depth + 1, output);
+            }
             Self::CoveringIndexSeek {
                 table,
                 index,
@@ -292,6 +350,21 @@ impl PhysicalPlan {
                 ));
                 input.render_into(depth + 1, output);
             }
+            Self::MaterializedSubqueryFilter {
+                input,
+                predicate,
+                subquery,
+                estimate,
+            } => {
+                output.push(format!(
+                    "{indent}MaterializedSubqueryFilter(materialize_once=true, predicate={}, subquery={}, estRows={}, estCost={:.3})",
+                    predicate.to_sql(),
+                    subquery.to_sql(),
+                    estimate.rows,
+                    estimate.cost
+                ));
+                input.render_into(depth + 1, output);
+            }
             Self::Project {
                 input,
                 items,
@@ -379,6 +452,23 @@ impl PhysicalPlan {
                 output.push(format!(
                     "{indent}StreamingAggregate(group_by={groups}{suffix}, estRows={}, estCost={:.3})",
                     estimate.rows, estimate.cost
+                ));
+                input.render_into(depth + 1, output);
+            }
+            Self::Window {
+                input,
+                functions,
+                estimate,
+            } => {
+                output.push(format!(
+                    "{indent}Window(functions={}, estRows={}, estCost={:.3})",
+                    functions
+                        .iter()
+                        .map(Expr::to_sql)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    estimate.rows,
+                    estimate.cost
                 ));
                 input.render_into(depth + 1, output);
             }

@@ -1,5 +1,11 @@
 # Upgrading Legacy Databases
 
+> This page covers on-disk *format* upgrades. For application schema migrations
+> (`decentdb migrate create/apply/status/verify`), see
+> [Application Migrations](app-migrations.md). The legacy format helper is
+> available as `decentdb migrate format --source ... --dest ...`; direct
+> `decentdb-migrate` usage is unchanged.
+
 As DecentDB evolves, the on-disk file format occasionally changes to support new features, optimizations, and durability enhancements. DecentDB prioritizes a lean, fast engine and therefore does not bundle legacy file parsers into the core database engine or the primary `decentdb` CLI.
 
 If you attempt to open an older database file (for example, a database created by a version 1.x Nim-era release) with a modern version of DecentDB, you will receive an `UnsupportedFormatVersion` error.

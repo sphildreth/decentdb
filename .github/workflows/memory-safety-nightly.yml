@@ -38,7 +38,7 @@ jobs:
         env:
           RUSTFLAGS: "-Zsanitizer=${{ matrix.sanitizer }}"
           RUSTDOCFLAGS: "-Zsanitizer=${{ matrix.sanitizer }}"
-        run: cargo build -p decentdb --target x86_64-unknown-linux-gnu
+        run: cargo build --locked -p decentdb --target x86_64-unknown-linux-gnu
 
       - name: Run tests with ${{ matrix.sanitizer }} sanitizer
         env:
@@ -48,7 +48,7 @@ jobs:
           # ASAN/LSAN need single-threaded execution for reliable results
           RUST_TEST_THREADS: "1"
         run: |
-          cargo test -p decentdb --target x86_64-unknown-linux-gnu -- --test-threads=1
+          cargo test --locked -p decentdb --target x86_64-unknown-linux-gnu -- --test-threads=1
 
   rust-miri:
     name: Rust Miri (Undefined Behavior)
@@ -88,7 +88,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Run differential corpus
-        run: cargo test -p decentdb --test differential_fast_paths -- --test-threads=1
+        run: cargo test --locked -p decentdb --test differential_fast_paths -- --test-threads=1
 
   generic-executor-suite:
     name: Generic Executor Suite
@@ -105,7 +105,7 @@ jobs:
       - name: Run engine suite with fast paths disabled
         env:
           DDB_DISABLE_FAST_PATHS: "1"
-        run: cargo test -p decentdb -- --test-threads=1
+        run: cargo test --locked -p decentdb -- --test-threads=1
 
   wal-fuzz:
     name: WAL Corruption Fuzz
@@ -122,7 +122,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Build WAL fuzz binary
-        run: cargo build --release -p decentdb --bin wal_fuzz --quiet
+        run: cargo build --locked --release -p decentdb --bin wal_fuzz --quiet
 
       - name: Run WAL corruption fuzz
         run: ./target/release/wal_fuzz
@@ -191,7 +191,7 @@ jobs:
           pip install pytest psutil
 
       - name: Build native library
-        run: cargo build -p decentdb --quiet
+        run: cargo build --locked -p decentdb --quiet
 
       - name: Run focused leak regressions
         run: |
@@ -235,7 +235,7 @@ jobs:
           sudo apt-get install -y valgrind build-essential
 
       - name: Build native library
-        run: cargo build -p decentdb --quiet
+        run: cargo build --locked -p decentdb --quiet
 
       - name: Compile C memory-safety probes
         run: |
@@ -326,7 +326,7 @@ jobs:
           pip install pytest psutil
 
       - name: Build native library
-        run: cargo build -p decentdb --quiet
+        run: cargo build --locked -p decentdb --quiet
 
       - name: Run Python leak probe under Valgrind
         run: |
@@ -392,7 +392,7 @@ jobs:
           pip install pytest psutil
 
       - name: Build native library
-        run: cargo build -p decentdb --quiet
+        run: cargo build --locked -p decentdb --quiet
 
       - name: Run heaptrack on Python leak tests
         run: |
@@ -447,7 +447,7 @@ jobs:
           pip install psutil
 
       - name: Build native library
-        run: cargo build -p decentdb --quiet
+        run: cargo build --locked -p decentdb --quiet
 
       - name: Run 30-minute stress test
         run: |
@@ -521,15 +521,15 @@ jobs:
 
       - name: Build native library (debug)
         if: matrix.binding != 'java'
-        run: cargo build -p decentdb --quiet
+        run: cargo build --locked -p decentdb --quiet
 
       - name: Build CLI (debug)
         if: matrix.binding == 'dotnet'
-        run: cargo build -p decentdb-cli --quiet
+        run: cargo build --locked -p decentdb-cli --quiet
 
       - name: Build native library (release)
         if: matrix.binding == 'java'
-        run: cargo build -p decentdb --release --quiet
+        run: cargo build --locked -p decentdb --release --quiet
 
       - name: Prepare DBeaver plugin dir
         if: matrix.binding == 'java'

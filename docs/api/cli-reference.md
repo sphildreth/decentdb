@@ -217,12 +217,37 @@ non-`main` branch head to a branch, snapshot, or head target.
 
 ### migrate
 
-Check a database file and assist in migrating unsupported legacy formats.
-Currently, this command detects the source version and provides a helpful message explaining the manual logical dump/restore path if the engine cannot natively upgrade it.
+Application schema migrations and legacy format upgrades.
 
 ```bash
-decentdb migrate --db=<path>
+decentdb migrate create --dir migrations --name create_users --sql "CREATE TABLE ..."
+decentdb migrate apply --db app.ddb --dir migrations [--dry-run|--plan]
+decentdb migrate apply --db app.ddb --dir migrations --branch rehearsal [--promote]
+decentdb migrate revert --db app.ddb --dir migrations --version 2 [--plan|--force]
+decentdb migrate status --db app.ddb --dir migrations
+decentdb migrate verify --db app.ddb --dir migrations
+
+# Legacy on-disk format helper
+decentdb migrate format --source old.ddb --dest new.ddb
 ```
+
+`apply --branch` rehearses on an isolated branch and prints the diff; `--promote`
+is the explicit confirmation that re-applies the validated files to `main`.
+`revert` is destructive and requires `--plan` review plus `--force` to execute.
+See [Application Migrations](../user-guide/app-migrations.md).
+
+### compat
+
+Assess SQLite schema and SQL compatibility without touching a database:
+
+```bash
+decentdb compat assess <schema.sql> [--sql <queries.sql>]... \
+  [--format json|table] [--fail-on error|warning|none] [--max-errors N]
+```
+
+Reports DDL, queries, PRAGMAs, indexes, SQLite-only functions, and collations
+with severity, hint, and documentation link. JSON output is deterministic and
+suitable for CI. See [SQLite Compatibility](../user-guide/sqlite-compat.md).
 
 ### info
 

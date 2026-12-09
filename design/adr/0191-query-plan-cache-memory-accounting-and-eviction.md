@@ -215,7 +215,7 @@ memory subsystem:
 - A new unit-test module `plan_cache_tests.rs` covers the
   accounting and the refusal path.
 - The default 256 KiB is asserted by a benchmark in
-  `crates/decentdb/benches/plan_cache.rs` that runs the
+  `crates/decentdb-benches/benches/plan_cache.rs` that runs the
   low-memory profile workload with the default and verifies
   the page-cache hit rate is not regressed.
 

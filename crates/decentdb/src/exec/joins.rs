@@ -188,7 +188,10 @@ pub(crate) fn nested_loop_join(
     let mut matched_right = vec![false; right.rows.len()];
     let left_nulls = vec![Value::Null; left.columns.len()];
     let right_nulls = vec![Value::Null; right.columns.len()];
-    for left_row in left.rows.iter() {
+    for (left_index, left_row) in left.rows.iter().enumerate() {
+        if left_index & 255 == 0 {
+            crate::cancel::check_statement_cancelled()?;
+        }
         let mut matched = false;
         for (right_index, right_row) in right.rows.iter().enumerate() {
             let mut eval_row = left_row.clone();
@@ -668,7 +671,7 @@ impl EngineRuntime {
         let left_binding_name = plan.left_alias.unwrap_or(plan.left_name);
         let right_binding_name = plan.right_alias.unwrap_or(plan.right_name);
 
-        let left_columns: Vec<ColumnBinding> = left_table
+        let mut left_columns: Vec<ColumnBinding> = left_table
             .columns
             .iter()
             .map(|c| {
@@ -680,7 +683,12 @@ impl EngineRuntime {
                 .with_type(c.column_type)
             })
             .collect();
-        let right_columns: Vec<ColumnBinding> = right_table
+        left_columns.push(ColumnBinding::hidden_source(
+            Some(left_binding_name.to_string()),
+            Some(plan.left_name.to_string()),
+            FTS_HIDDEN_ROW_ID_COLUMN.to_string(),
+        ));
+        let mut right_columns: Vec<ColumnBinding> = right_table
             .columns
             .iter()
             .map(|c| {
@@ -692,6 +700,11 @@ impl EngineRuntime {
                 .with_type(c.column_type)
             })
             .collect();
+        right_columns.push(ColumnBinding::hidden_source(
+            Some(right_binding_name.to_string()),
+            Some(plan.right_name.to_string()),
+            FTS_HIDDEN_ROW_ID_COLUMN.to_string(),
+        ));
 
         let using_columns = resolve_join_using_columns_for_schemas(
             &left_columns,
@@ -716,23 +729,32 @@ impl EngineRuntime {
         let right_nulls = vec![Value::Null; right_columns.len()];
 
         let mut right_rows: Vec<Vec<Value>> = Vec::new();
-        for row_result in right_source.rows() {
+        for (row_index, row_result) in right_source.rows().enumerate() {
+            if row_index & 1023 == 0 {
+                crate::cancel::check_statement_cancelled()?;
+            }
             let row_ref = row_result?;
             let mut values = row_ref.values().to_vec();
             if right_needs_virtual_generated {
                 self.apply_virtual_generated_columns(right_table, &mut values)?;
             }
+            values.push(Value::Int64(row_ref.row_id()));
             right_rows.push(values);
         }
 
         let mut matched_right = vec![false; right_rows.len()];
         let mut join_output: Vec<Vec<Value>> = Vec::new();
 
-        for left_row_result in left_source.rows() {
-            let mut left_values = left_row_result?.values().to_vec();
+        for (left_index, left_row_result) in left_source.rows().enumerate() {
+            if left_index & 255 == 0 {
+                crate::cancel::check_statement_cancelled()?;
+            }
+            let left_row = left_row_result?;
+            let mut left_values = left_row.values().to_vec();
             if left_needs_virtual_generated {
                 self.apply_virtual_generated_columns(left_table, &mut left_values)?;
             }
+            left_values.push(Value::Int64(left_row.row_id()));
 
             let mut matched = false;
             for (right_index, right_values) in right_rows.iter().enumerate() {
@@ -783,11 +805,35 @@ impl EngineRuntime {
             })
             .collect();
 
-        let join_ds_columns: Vec<ColumnBinding> = left_columns
+        let mut join_ds_columns: Vec<ColumnBinding> =
+            Vec::with_capacity(using_columns.len() + left_columns.len() + right_columns.len());
+        for using in &using_columns {
+            let mut binding = ColumnBinding::visible(None, using.name.clone());
+            binding.column_type = using.column_type;
+            join_ds_columns.push(binding);
+        }
+        let left_using = using_columns
             .iter()
-            .cloned()
-            .chain(right_columns.iter().cloned())
-            .collect();
+            .map(|column| column.left_index)
+            .collect::<BTreeSet<_>>();
+        for (index, column) in left_columns.iter().enumerate() {
+            let mut column = column.clone();
+            if left_using.contains(&index) {
+                column.hidden = true;
+            }
+            join_ds_columns.push(column);
+        }
+        let right_using = using_columns
+            .iter()
+            .map(|column| column.right_index)
+            .collect::<BTreeSet<_>>();
+        for (index, column) in right_columns.iter().enumerate() {
+            let mut column = column.clone();
+            if right_using.contains(&index) {
+                column.hidden = true;
+            }
+            join_ds_columns.push(column);
+        }
         let mut join_dataset = Dataset::with_rows(join_ds_columns, join_output);
         if let Some(filter) = plan.filter {
             let filter_ds = Dataset::with_rows(join_dataset.columns.clone(), Vec::new());
@@ -801,7 +847,14 @@ impl EngineRuntime {
             join_dataset.set_rows(filtered);
         }
 
-        let mut output_rows: Vec<Vec<Value>> = Vec::new();
+        let has_order_by = !plan.order_by.is_empty();
+        let order_projection_indexes = plan
+            .order_by
+            .iter()
+            .map(|order| order_by_projection_index(order, plan.projection))
+            .collect::<Vec<_>>();
+        let mut rows_with_order: Vec<(Vec<Value>, Vec<Value>)> =
+            Vec::with_capacity(join_dataset.rows.len());
         for row in join_dataset.rows.iter() {
             let mut projected = Vec::with_capacity(plan.projection.len());
             for item in plan.projection {
@@ -812,31 +865,24 @@ impl EngineRuntime {
                 };
                 projected.push(self.eval_expr(expr, &join_dataset, row, params, &ctes, None)?);
             }
-            output_rows.push(projected);
+            let order_values = if has_order_by {
+                plan.order_by
+                    .iter()
+                    .zip(&order_projection_indexes)
+                    .map(|(order, projection_index)| match projection_index {
+                        Some(index) => projected.get(*index).cloned().ok_or_else(|| {
+                            DbError::internal("order projection index is out of range")
+                        }),
+                        None => {
+                            self.eval_expr(&order.expr, &join_dataset, row, params, &ctes, None)
+                        }
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                Vec::new()
+            };
+            rows_with_order.push((projected, order_values));
         }
-
-        let has_order_by = !plan.order_by.is_empty();
-        let mut rows_with_order: Vec<(Vec<Value>, Vec<Value>)> = if has_order_by {
-            let order_ds = Dataset::with_rows(result_columns.clone(), output_rows.clone());
-            output_rows
-                .into_iter()
-                .map(|row| {
-                    let order_values: Vec<Value> = plan
-                        .order_by
-                        .iter()
-                        .map(|order| {
-                            self.eval_expr(&order.expr, &order_ds, &row, params, &ctes, None)
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    Ok((row, order_values))
-                })
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            output_rows
-                .into_iter()
-                .map(|row| (row, Vec::new()))
-                .collect()
-        };
 
         if has_order_by {
             let mut sort_error = None;
@@ -2402,7 +2448,19 @@ impl EngineRuntime {
         };
 
         let right_binding_name = right_alias.clone().unwrap_or_else(|| right_name.clone());
-        let mut columns = left.columns.clone();
+        let left_visible_indexes = left
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(_, column)| !column.hidden)
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        let mut columns = left
+            .columns
+            .iter()
+            .filter(|column| !column.hidden)
+            .cloned()
+            .collect::<Vec<_>>();
         columns.extend(right_table.columns.iter().map(|column| {
             ColumnBinding::visible_source(
                 Some(right_binding_name.clone()),
@@ -2430,8 +2488,11 @@ impl EngineRuntime {
                 .any(|join_value| matches!(join_value, Value::Null))
             {
                 if is_left_outer {
-                    let mut row = Vec::with_capacity(left_row.len() + right_column_count);
-                    row.extend_from_slice(left_row);
+                    let mut row =
+                        Vec::with_capacity(left_visible_indexes.len() + right_column_count);
+                    for index in &left_visible_indexes {
+                        row.push(left_row[*index].clone());
+                    }
                     row.extend(std::iter::repeat_n(Value::Null, right_column_count));
                     rows.push(row);
                 }
@@ -2451,8 +2512,11 @@ impl EngineRuntime {
                         if let Some(matched_right_row_ids) = matched_right_row_ids.as_mut() {
                             matched_right_row_ids.insert(*row_id, ());
                         }
-                        let mut row = Vec::with_capacity(left_row.len() + right_values.len());
-                        row.extend_from_slice(left_row);
+                        let mut row =
+                            Vec::with_capacity(left_visible_indexes.len() + right_values.len());
+                        for index in &left_visible_indexes {
+                            row.push(left_row[*index].clone());
+                        }
                         row.extend_from_slice(right_values);
                         rows.push(row);
                     }
@@ -2502,21 +2566,26 @@ impl EngineRuntime {
                     if let Some(matched_right_row_ids) = matched_right_row_ids.as_mut() {
                         matched_right_row_ids.insert(row_id, ());
                     }
-                    let mut row = Vec::with_capacity(left_row.len() + right_values.len());
-                    row.extend_from_slice(left_row);
+                    let mut row =
+                        Vec::with_capacity(left_visible_indexes.len() + right_values.len());
+                    for index in &left_visible_indexes {
+                        row.push(left_row[*index].clone());
+                    }
                     row.extend_from_slice(&right_values);
                     rows.push(row);
                 });
             }
             if is_left_outer && rows.len() == rows_before {
-                let mut row = Vec::with_capacity(left_row.len() + right_column_count);
-                row.extend_from_slice(left_row);
+                let mut row = Vec::with_capacity(left_visible_indexes.len() + right_column_count);
+                for index in &left_visible_indexes {
+                    row.push(left_row[*index].clone());
+                }
                 row.extend(std::iter::repeat_n(Value::Null, right_column_count));
                 rows.push(row);
             }
         }
         if let Some(matched_right_row_ids) = matched_right_row_ids.as_ref() {
-            let left_nulls = vec![Value::Null; left.columns.len()];
+            let left_nulls = vec![Value::Null; left_visible_indexes.len()];
             for right_row in right_source
                 .map(|source| source.rows())
                 .unwrap_or_else(TableRowIter::empty)

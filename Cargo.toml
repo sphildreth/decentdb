@@ -4,6 +4,8 @@ members = [
     "crates/decentdb-cli",   # CLI application
     "crates/decentdb-benchmark", # Rust-native benchmark runner
     "crates/decentdb-migrate",   # Migration tooling
+    "crates/decentdb-benches",   # Heavy comparison/micro benchmarks (isolated build)
+    "crates/decentdb-sqlite-differential", # SQLite differential corpus
 ]
 exclude = [
     "benchmarks/rust-baseline",   # Standalone baseline benchmark (not part of main workspace)

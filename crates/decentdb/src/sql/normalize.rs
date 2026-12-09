@@ -187,6 +187,9 @@ fn normalize_query(statement: &protobuf::SelectStmt) -> Result<Query> {
         .as_deref()
         .map(normalize_expr_node)
         .transpose()?;
+    let mut body = body;
+    let mut order_by = order_by;
+    resolve_select_ordinals(&mut body, &mut order_by)?;
     Ok(Query {
         recursive,
         ctes,
@@ -195,6 +198,68 @@ fn normalize_query(statement: &protobuf::SelectStmt) -> Result<Query> {
         limit,
         offset,
     })
+}
+
+/// Resolves integer ordinals in `GROUP BY`, `DISTINCT ON`, and `ORDER BY` to
+/// the corresponding select-list expression.
+///
+/// PostgreSQL (and therefore application/ORM-generated SQL) treats a bare
+/// integer in these clauses as a 1-based reference to the select list:
+/// `GROUP BY 1` groups by the first output expression. DecentDB previously
+/// left the integer as a literal expression, which silently collapsed a
+/// `GROUP BY 1` query to a single global group. Resolve the reference during
+/// normalization so every downstream planning/execution path sees the same
+/// expression it would see for the equivalent column or alias reference.
+fn resolve_select_ordinals(body: &mut QueryBody, order_by: &mut [OrderBy]) -> Result<()> {
+    let QueryBody::Select(select) = body else {
+        // Set operations expose positional ordering over the combined output;
+        // resolving those requires output-column construction, which happens
+        // later. Leave them untouched rather than guessing.
+        return Ok(());
+    };
+    let projection = select.projection.clone();
+    resolve_ordinal_exprs(&mut select.group_by, &projection, "GROUP BY")?;
+    for entry in order_by.iter_mut() {
+        resolve_ordinal_expr(&mut entry.expr, &projection, "ORDER BY")?;
+    }
+    Ok(())
+}
+
+fn resolve_ordinal_exprs(
+    exprs: &mut [Expr],
+    projection: &[SelectItem],
+    clause: &str,
+) -> Result<()> {
+    for expr in exprs.iter_mut() {
+        resolve_ordinal_expr(expr, projection, clause)?;
+    }
+    Ok(())
+}
+
+fn resolve_ordinal_expr(expr: &mut Expr, projection: &[SelectItem], clause: &str) -> Result<()> {
+    let Expr::Literal(Value::Int64(position)) = expr else {
+        return Ok(());
+    };
+    let position = *position;
+    let Some(item) = usize::try_from(position)
+        .ok()
+        .and_then(|position| position.checked_sub(1))
+        .and_then(|index| projection.get(index))
+    else {
+        return Err(DbError::sql(format!(
+            "{clause} position {position} is not in select list"
+        )));
+    };
+    match item {
+        SelectItem::Expr { expr: resolved, .. } => {
+            *expr = resolved.clone();
+            Ok(())
+        }
+        SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => Err(DbError::sql(format!(
+            "{clause} position {position} refers to a wildcard select item; \
+             name the column explicitly"
+        ))),
+    }
 }
 
 fn normalize_query_body(statement: &protobuf::SelectStmt) -> Result<QueryBody> {
@@ -2093,9 +2158,10 @@ fn normalize_function_call(call: &protobuf::FuncCall) -> Result<Expr> {
                 | "bool_or"
         );
         if !supports_window {
-            return Err(unsupported(
-                "unsupported window function in OVER (...) clause",
-            ));
+            return Err(unsupported(format!(
+                "unsupported window function {} in OVER (...) clause",
+                name.to_ascii_uppercase()
+            )));
         }
         let window = call
             .over

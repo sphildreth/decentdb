@@ -129,8 +129,10 @@ Notes:
 - Partial/filtered indexes are supported for BTREE indexes with arbitrary predicates (including multi-column and `UNIQUE`). Partial trigram indexes are not supported.
 - Full-text indexes are supported for one or more plain `TEXT` columns and are
   queried with `fulltext_match('index_name', query)` plus optional
-  `bm25('index_name')` ranking. Full-text indexes do not support `UNIQUE`,
-  predicates, expressions, or `INCLUDE` columns.
+  `bm25('index_name')` ranking. Predicates work on the base table, through
+  aliases, in joins, and in aggregate-only queries such as
+  `SELECT COUNT(*) FROM docs WHERE fulltext_match(...)`. Full-text indexes do
+  not support `UNIQUE`, predicates, expressions, or `INCLUDE` columns.
 - Spatial indexes are supported for a single `GEOMETRY` or `GEOGRAPHY` column and accelerate `ST_DWithin`, `ST_Intersects`, `ST_Contains`, `ST_Within`, `ST_Equals`, and nearest-neighbor `<->` planning.
 - Covering indexes (`INCLUDE (...)`) are supported for BTREE key-column indexes and store additional non-key columns in index metadata for compatibility.
 - Expression indexes are currently limited to **a single** deterministic expression:
@@ -385,6 +387,11 @@ Supports:
 - Scalar subqueries: a parenthesized `SELECT` that returns a single value, usable anywhere an expression is expected
 - Range predicates: `BETWEEN`, `NOT BETWEEN`
 - Existence predicates: `EXISTS (SELECT ...)`
+- Membership predicates: `col IN (SELECT ...)` / `col NOT IN (SELECT ...)`.
+  Uncorrelated subqueries are materialized once per statement and answered
+  from a hash set, so they scale with outer rows rather than re-running the
+  subquery per row. `EXPLAIN` shows `MaterializedSubqueryFilter`. Correlated
+  subqueries still evaluate with the outer row as before.
 - String concatenation: `lhs || rhs`
 
 NULL handling follows SQL three-valued logic:
@@ -402,6 +409,19 @@ independent of `ASC`/`DESC` and is preserved in views and SQL dumps.
 SELECT name, score FROM players ORDER BY score DESC NULLS LAST;
 SELECT name, score FROM players ORDER BY score ASC NULLS FIRST;
 ```
+
+A bare integer in `ORDER BY` is a 1-based ordinal reference to the select list,
+matching PostgreSQL: `ORDER BY 1` sorts by the first output expression. An
+out-of-range ordinal is rejected with `ORDER BY position N is not in select
+list`. The same ordinal rule applies to `GROUP BY` (see Aggregate Functions).
+
+When a single-column B-tree index covers the leading `ORDER BY` key, a query
+with `LIMIT` can be satisfied by walking that index instead of sorting the full
+input; `EXPLAIN` renders this as `IndexOrderScan`. Range predicates on an
+indexed column (for example `order_date >= '2026-01-01'` or `BETWEEN`) can use
+an `IndexRangeScan` instead of a full table scan. Index-order scans honor
+`ASC`/`DESC` and explicit `NULLS FIRST`/`NULLS LAST`; when the requested NULL
+placement cannot be produced by the index, the planner keeps an explicit sort.
 
 ```sql
 SELECT * FROM users WHERE age > 18 AND name LIKE '%son%';
@@ -516,11 +536,14 @@ Supported scalar functions:
 - `CAST(value AS TIMESTAMP)` — convert an ISO 8601 string or int64 microseconds to a native TIMESTAMP
 
 **Other:**
-- `PRINTF(format, args...)` — formatted string output (SQLite-compatible)
+- `PRINTF(format, args...)` — **not implemented**; calling it returns
+  `unsupported scalar function printf`. Use `||` and the string functions above.
 - `fulltext_match(index_name, query)` — boolean predicate over a full-text
-  index; supported in `WHERE` query blocks.
+  index. It resolves the indexed table through aliases, joins (including outer
+  joins), subqueries, and aggregate-only query blocks; the query text may be a
+  prepared parameter.
 - `bm25(index_name)` — FLOAT64 ranking score for rows matched by
-  `fulltext_match` in the same query block.
+  `fulltext_match` in the same query block, including joined query blocks.
 - `current_database()` / `current_schema()` — return `main`
 - `database()` / `schema()` — compatibility aliases returning `main`
 - `version()` — returns the DecentDB engine version string
@@ -584,7 +607,6 @@ SELECT NEXT_DAY('2024-03-15', 'Monday');
 SELECT MAKE_DATE(2024, 3, 15);
 SELECT TO_TIMESTAMP(1710505800);
 SELECT AGE('2024-03-15', '2024-03-14');
-SELECT PRINTF('Hello %s, you are %d', name, age) FROM users;
 SELECT ST_DWithin(geog, ST_GeogPoint(-97.7431, 30.2672), 5000) FROM places;
 SELECT ST_Area(ST_GeomFromText('POLYGON((0 0,10 0,10 10,0 10,0 0))'));
 ```
@@ -689,6 +711,14 @@ SELECT AVG(DISTINCT score) FROM results;
 SELECT ARRAY_AGG(DISTINCT category ORDER BY category) FROM products;
 ```
 
+`GROUP BY` accepts column references, aliases, arbitrary expressions, and
+1-based select-list ordinals. A bare integer is an ordinal reference, matching
+PostgreSQL: `SELECT category, SUM(amount) FROM orders GROUP BY 1` groups by
+`category`. Qualified references such as `GROUP BY p.category` resolve to the
+same expression as unqualified references. An out-of-range ordinal is rejected
+with `GROUP BY position N is not in select list` rather than being treated as a
+constant.
+
 `SUM` and `AVG` preserve DECIMAL/NUMERIC inputs as exact decimal values, including
 DISTINCT and window forms. Results use checked intermediates and the existing
 signed 64-bit coefficient/scale limits. Decimal averages calculate to the larger
@@ -744,11 +774,19 @@ SELECT name,
 FROM scores ORDER BY dept, id;
 ```
 
+`EXPLAIN` renders a `Window(functions=..., estRows=..., estCost=...)` operator above
+the input scan/join, listing each window expression and its partition/order
+specification.
+
 Current limits:
 
 - Window expressions are supported only in `SELECT` projection items.
 - `ORDER BY` in the outer query cannot reference window function aliases directly; use base column ordering instead.
-- Frame clauses (`ROWS BETWEEN ...`, `RANGE BETWEEN ...`) are not supported.
+- `ROWS BETWEEN ...` frames are supported, including running sums and rolling
+  averages. `RANGE` frames without offset bounds are supported; `RANGE` frames
+  with numeric offset bounds are rejected with an explicit error.
+- An unsupported function in `OVER (...)` fails with
+  `unsupported window function NAME in OVER (...) clause`.
 
 ### Transactions
 
@@ -774,6 +812,8 @@ EXPLAIN SELECT * FROM users WHERE id = 1;
 ```
 
 Produces a text-based query execution plan. `EXPLAIN` currently supports `SELECT` queries.
+It appends an `Execution: planner (...)` line noting that planning does not run the
+query; use `EXPLAIN ANALYZE` to see the dispatcher path.
 
 ### Explain Analyze
 
@@ -781,8 +821,21 @@ Produces a text-based query execution plan. `EXPLAIN` currently supports `SELECT
 EXPLAIN ANALYZE SELECT * FROM users WHERE id = 1;
 ```
 
-Executes the query and produces the execution plan annotated with actual row counts
-and execution time. The parenthesized form `EXPLAIN (ANALYZE) ...` is also supported.
+Executes the query through the same read dispatcher as normal execution and
+annotates the plan with the selected path, actual result row count, and elapsed
+time:
+
+```text
+Execution Path: fast-path simple_count
+Actual Rows: 1
+Actual Time: 0.042 ms
+```
+
+`Execution Path` is a diagnostic implementation detail and may change between
+releases; it is not a stable compatibility contract. It names the specialized
+fast path that handled the statement, or `generic` variants such as
+`generic (fast paths disabled)` and `generic (full-text index scan)`.
+The parenthesized form `EXPLAIN (ANALYZE) ...` is also supported.
 `EXPLAIN ANALYZE` currently supports `SELECT` queries only.
 
 ### PRAGMA Compatibility
@@ -948,6 +1001,12 @@ Columns defined with `GENERATED ALWAYS AS (expr)` support both storage modes:
 - `VIRTUAL` computes on read and is not persisted as a materialized value.
 
 See `design/adr/0108-generated-columns-stored.md` for the original STORED design baseline.
+
+Generated expressions are re-evaluated from their normalized SQL form after a
+reopen, so literal types are preserved: a float literal such as `1.0` stays
+`FLOAT64` and `(price_cents - 100) * 1.0 / price_cents` performs floating-point
+division. Integer division keeps SQL integer semantics (`5 / 2 = 2`), and
+division by zero yields `NULL`.
 
 ```sql
 CREATE TABLE products (

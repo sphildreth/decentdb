@@ -107,6 +107,7 @@ impl Drop for EncryptionKey {
 /// Local transparent data encryption configuration.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DbEncryptionConfig {
+    /// Application-owned encryption key material.
     pub key: EncryptionKey,
 }
 
@@ -130,8 +131,11 @@ impl DbEncryptionConfig {
 /// ```
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DbConfig {
+    /// Database page size in bytes.
     pub page_size: u32,
+    /// Page-cache budget in MiB.
     pub cache_size_mb: usize,
+    /// Maximum number of cached overflow payloads.
     pub cached_payloads_max_entries: usize,
     /// Test-only switch that forces read/query execution through the generic
     /// `evaluate_query` path, bypassing prepared and specialized fast paths.
@@ -150,6 +154,7 @@ pub struct DbConfig {
     ///
     /// Default: `256`.
     pub page_pool_max: usize,
+    /// WAL durability mode.
     pub wal_sync_mode: WalSyncMode,
     /// Cross-process WAL coordination mode for native on-disk databases.
     ///
@@ -161,8 +166,11 @@ pub struct DbConfig {
     ///
     /// Default: `30_000`.
     pub process_coordination_timeout_ms: u64,
+    /// Checkpoint timeout in seconds.
     pub checkpoint_timeout_sec: u64,
+    /// Posting threshold above which trigram candidates are capped.
     pub trigram_postings_threshold: usize,
+    /// Directory used for temporary files.
     pub temp_dir: PathBuf,
 
     /// Optional local transparent data encryption for database, WAL, and sync

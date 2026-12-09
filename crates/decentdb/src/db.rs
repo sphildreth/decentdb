@@ -48,9 +48,9 @@ use crate::reactive::{
 use crate::record::overflow::read_overflow;
 use crate::record::value::{
     Value, format_cidr, format_date_days, format_interval, format_ip_addr, format_mac_addr,
-    format_time_micros, format_timestamp_tz_micros, normalize_decimal, parse_cidr, parse_date_days,
-    parse_decimal_text, parse_interval, parse_ip_addr, parse_mac_addr, parse_time_micros,
-    parse_timestamp_tz_micros,
+    format_time_micros, format_timestamp_micros, format_timestamp_tz_micros, normalize_decimal,
+    parse_cidr, parse_date_days, parse_decimal_text, parse_interval, parse_ip_addr, parse_mac_addr,
+    parse_time_micros, parse_timestamp_tz_micros,
 };
 use crate::search::fulltext::analyzer::{
     AnalyzerConfig, AnalyzerDiacritics, AnalyzerLanguage, AnalyzerStemmer, AnalyzerStopwords,
@@ -99,6 +99,7 @@ mod branch_ops;
 mod pragmas;
 mod prepared_fast_paths;
 mod reactive_ops;
+#[allow(missing_docs)]
 mod sync_ops;
 
 use audit::*;
@@ -289,6 +290,18 @@ impl PageStore for PagerReadStore<'_> {
 ///
 /// Prepared statements become invalid after schema changes and must be
 /// re-prepared. Data changes remain visible across executions.
+/// Result of [`Db::warm_search_indexes`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SearchIndexWarmupReport {
+    /// Number of full-text/trigram runtime indexes rebuilt.
+    pub rebuilt: usize,
+    /// Number of search indexes already loaded and fresh.
+    pub already_loaded: usize,
+    /// Wall-clock time spent warming indexes.
+    pub elapsed_micros: u64,
+}
+
+/// Reusable prepared statement bound to one database handle.
 #[derive(Clone, Debug)]
 pub struct PreparedStatement {
     db: Db,
@@ -715,6 +728,16 @@ impl PreparedStatement {
     /// values as consumed once execution completes.
     pub fn execute_mut(&self, params: &mut [Value]) -> Result<QueryResult> {
         self.db.execute_prepared_statement_mut(self, params)
+    }
+
+    /// Executes the prepared statement with a cooperative cancellation token.
+    pub fn execute_cancellable(
+        &self,
+        params: &[Value],
+        token: &crate::CancellationToken,
+    ) -> Result<QueryResult> {
+        let _scope = crate::cancel::enter_statement(token.clone());
+        self.execute(params)
     }
 
     /// Executes the prepared statement inside an active [`SqlTransaction`].
@@ -2494,6 +2517,42 @@ impl Db {
         self.execute_batch_with_params(sql, &[])
     }
 
+    /// Executes a single SQL statement with a cooperative cancellation token.
+    ///
+    /// A token may be cloned into another thread and signalled with
+    /// [`crate::CancellationToken::cancel`] while the statement runs. The
+    /// statement returns [`DbError::Canceled`] at the next cooperative
+    /// checkpoint. If the statement was mutating, the normal statement
+    /// savepoint rolls the partial work back before the error is returned.
+    pub fn execute_cancellable(
+        &self,
+        sql: &str,
+        token: &crate::CancellationToken,
+    ) -> Result<QueryResult> {
+        self.execute_with_params_cancellable(sql, &[], token)
+    }
+
+    /// Executes one SQL statement with positional parameters and cancellation.
+    pub fn execute_with_params_cancellable(
+        &self,
+        sql: &str,
+        params: &[Value],
+        token: &crate::CancellationToken,
+    ) -> Result<QueryResult> {
+        let _scope = crate::cancel::enter_statement(token.clone());
+        self.execute_with_params(sql, params)
+    }
+
+    /// Executes a semicolon-delimited batch with a cancellation token.
+    pub fn execute_batch_cancellable(
+        &self,
+        sql: &str,
+        token: &crate::CancellationToken,
+    ) -> Result<Vec<QueryResult>> {
+        let _scope = crate::cancel::enter_statement(token.clone());
+        self.execute_batch(sql)
+    }
+
     /// Executes one SQL statement through the engine-owned write queue.
     ///
     /// The queued path preserves the existing single-writer model while
@@ -2713,11 +2772,21 @@ impl Db {
             .ok_or_else(|| DbError::internal("branch current head is missing"))?;
         let dump = self.dump_sql_at_snapshot_lsn(branch_lsn)?;
         let branch_db = Db::open_or_create(":memory:", self.inner.config.clone())?;
-        if !dump.trim().is_empty() {
-            branch_db.execute_batch(&dump)?;
-        }
-        for entry in crate::branch::branch_sql_log_for_head(self, head_id)? {
-            branch_db.execute_batch(&entry.sql)?;
+        execute_dump_with_context(
+            &branch_db,
+            &dump,
+            &format!("materializing branch '{}' at lsn {branch_lsn}", branch.name),
+        )?;
+        for (index, entry) in crate::branch::branch_sql_log_for_head(self, head_id)?
+            .into_iter()
+            .enumerate()
+        {
+            branch_db.execute_batch(&entry.sql).map_err(|error| {
+                DbError::sql(format!(
+                    "replaying branch '{}' log entry {index} failed: {error}; sql: {}",
+                    branch.name, entry.sql
+                ))
+            })?;
         }
         Ok(branch_db)
     }
@@ -2726,9 +2795,21 @@ impl Db {
         let branch_lsn = crate::branch::branch_head_lsn_by_id(self, head_id)?
             .ok_or_else(|| DbError::transaction(format!("unknown branch head '{head_id}'")))?;
         let dump = self.dump_sql_at_snapshot_lsn(branch_lsn)?;
-        let branch_db = self.materialize_dump_db(&dump)?;
-        for entry in crate::branch::branch_sql_log_for_head(self, head_id)? {
-            branch_db.execute_batch(&entry.sql)?;
+        let branch_db = self.materialize_dump_db(&dump).map_err(|error| {
+            DbError::sql(format!(
+                "materializing branch head '{head_id}' at lsn {branch_lsn} failed: {error}"
+            ))
+        })?;
+        for (index, entry) in crate::branch::branch_sql_log_for_head(self, head_id)?
+            .into_iter()
+            .enumerate()
+        {
+            branch_db.execute_batch(&entry.sql).map_err(|error| {
+                DbError::sql(format!(
+                    "replaying branch head '{head_id}' log entry {index} failed: {error}; sql: {}",
+                    entry.sql
+                ))
+            })?;
         }
         Ok(branch_db)
     }
@@ -2745,9 +2826,7 @@ impl Db {
 
     fn materialize_dump_db(&self, dump: &str) -> Result<Db> {
         let db = Db::open_or_create(":memory:", self.inner.config.clone())?;
-        if !dump.trim().is_empty() {
-            db.execute_batch(dump)?;
-        }
+        execute_dump_with_context(&db, dump, "materializing database dump")?;
         Ok(db)
     }
 
@@ -3802,6 +3881,60 @@ impl Db {
         self.persist_runtime(working).map(|_| ())
     }
 
+    /// Builds any missing or stale full-text and trigram runtime indexes and
+    /// returns a timing report.
+    ///
+    /// Runtime search indexes are connection-local. Opening a handle normally
+    /// rebuilds them, but applications that defer table materialization or
+    /// that want a deterministic first-search latency can call this after open
+    /// (or after a bulk load) instead of issuing `ALTER INDEX ... REBUILD` for
+    /// every search index.
+    pub fn warm_search_indexes(&self) -> Result<SearchIndexWarmupReport> {
+        let started = std::time::Instant::now();
+        let lw_start = if self.inner.tracing.config.lock_wait.enabled {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+        let _writer = self
+            .inner
+            .sql_write_lock
+            .lock()
+            .map_err(|_| DbError::internal("SQL writer lock poisoned"))?;
+        self.record_lock_wait(lw_start, "sql_write", "ok");
+        self.refresh_and_ensure_all_tables_loaded()?;
+        let mut runtime = self.engine_snapshot()?;
+        let names = runtime
+            .catalog
+            .indexes
+            .values()
+            .filter(|index| {
+                matches!(
+                    index.kind,
+                    crate::catalog::IndexKind::FullText | crate::catalog::IndexKind::Trigram
+                )
+            })
+            .map(|index| index.name.clone())
+            .collect::<Vec<_>>();
+        let mut report = SearchIndexWarmupReport::default();
+        for name in names {
+            let loaded = runtime
+                .catalog
+                .index(&name)
+                .is_some_and(|index| index.fresh)
+                && runtime.index(&name).is_some();
+            if loaded {
+                report.already_loaded = report.already_loaded.saturating_add(1);
+            } else {
+                runtime.rebuild_index(&name, self.inner.config.page_size)?;
+                report.rebuilt = report.rebuilt.saturating_add(1);
+            }
+        }
+        self.persist_runtime(runtime)?;
+        report.elapsed_micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        Ok(report)
+    }
+
     /// Holds a snapshot open until `release_snapshot` is called.
     pub fn hold_snapshot(&self) -> Result<u64> {
         let guard = self.inner.wal.begin_reader_with_pager(&self.inner.pager)?;
@@ -4460,6 +4593,7 @@ impl Db {
         Ok(OpenWithVfsOutcome::Opened(db))
     }
 
+    /// Returns the configuration this handle was opened with.
     #[must_use]
     pub fn config(&self) -> &DbConfig {
         &self.inner.config
@@ -4472,6 +4606,7 @@ impl Db {
         self.inner.fast_paths_disabled
     }
 
+    /// Returns the on-disk path for this handle (`:memory:` for memory databases).
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.inner.path
@@ -4511,6 +4646,7 @@ impl Db {
             .snapshot())
     }
 
+    /// Returns the current catalog schema cookie.
     pub fn schema_cookie(&self) -> Result<u32> {
         self.inner.catalog.schema_cookie()
     }
@@ -4589,6 +4725,7 @@ impl Db {
         self.inner.policy_mask_generation.current()
     }
 
+    /// Returns a session-scoped extension manager view.
     #[must_use]
     pub fn extensions(&self) -> crate::extensions::ExtensionManager<'_> {
         crate::extensions::ExtensionManager::new(self)
@@ -8462,7 +8599,9 @@ impl Db {
         params: &[Value],
         snapshot_lsn: u64,
     ) -> Result<Option<QueryResult>> {
-        if !runtime.has_deferred_tables() {
+        if !runtime.has_deferred_tables()
+            || crate::exec::query_select_contains_fulltext_function(query)
+        {
             return Ok(None);
         }
         let Some(base_tables) = self.safe_referenced_base_tables_in_runtime(runtime, statement)
@@ -10343,3 +10482,24 @@ pub fn evict_shared_wal(path: impl AsRef<Path>) -> Result<()> {
 
 #[cfg(test)]
 mod tests;
+
+/// Executes a dump statement-by-statement so a failure names the statement and
+/// the object being materialized instead of surfacing an opaque parser error.
+fn execute_dump_with_context(db: &Db, dump: &str, context: &str) -> Result<()> {
+    for statement in split_sql_batch(dump) {
+        let statement = statement.trim();
+        if statement.is_empty() {
+            continue;
+        }
+        db.execute(statement).map_err(|error| {
+            let mut preview = statement.chars().take(240).collect::<String>();
+            if statement.chars().count() > 240 {
+                preview.push_str("...");
+            }
+            DbError::sql(format!(
+                "{context} failed while executing: {preview} ({error})"
+            ))
+        })?;
+    }
+    Ok(())
+}

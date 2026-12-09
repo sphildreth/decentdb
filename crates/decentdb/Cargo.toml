@@ -22,6 +22,7 @@ targets = ["x86_64-unknown-linux-gnu"]
 default = ["lua-extensions"]
 bench-internals = []
 fuzz-internals = []
+test-internals = []
 lua-extensions = ["dep:mlua"]
 
 [dependencies]
@@ -54,41 +55,14 @@ js-sys = "0.3.107"
 wasm-bindgen = "0.2.130"
 
 [dev-dependencies]
-criterion = "0.8.2"
-gungraun = "0.20.1"
 proptest = "1.12.0"
 insta = { version = "1.49.0", features = ["json"] }
-rusqlite = "0.43"
-duckdb = { version = "1.20001.0", features = ["bundled"] }
-hdrhistogram = "7.6.0"
 serde = { version = "1.0.229", features = ["derive"] }
 tempfile = "3.27.0"
 rand = "0.10.4"
 
 [lib]
 crate-type = ["rlib", "cdylib", "staticlib"]
-
-[[bench]]
-name = "release_metrics"
-harness = false
-
-[[bench]]
-name = "embedded_compare"
-harness = false
-
-[[bench]]
-name = "micro_hot_paths"
-harness = false
-required-features = ["bench-internals"]
-
-[[bench]]
-name = "micro_hot_paths_callgrind"
-harness = false
-required-features = ["bench-internals"]
-
-[[bench]]
-name = "plan_cache"
-harness = false
 
 [[bin]]
 name = "wal_fuzz"

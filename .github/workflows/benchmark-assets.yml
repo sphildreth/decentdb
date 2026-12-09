@@ -140,14 +140,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build -p decentdb --release --quiet
+          cargo build --locked -p decentdb --release --quiet
 
       - name: Generate rust-baseline release cross-check
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p .tmp/benchmark-assets/rust-baseline-current
-          cargo run \
+          cargo run --locked \
             --manifest-path benchmarks/rust-baseline/Cargo.toml \
             --bin rust-baseline \
             --release \
@@ -166,7 +166,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo bench -p decentdb --bench embedded_compare --quiet
+          cargo bench --locked -p decentdb-benches --bench embedded_compare --quiet
 
       - name: Refresh workload C docs assets
         shell: bash

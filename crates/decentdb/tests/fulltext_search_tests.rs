@@ -247,3 +247,128 @@ fn ids(result: &decentdb::QueryResult) -> Vec<i64> {
         })
         .collect()
 }
+
+#[test]
+fn fulltext_match_works_in_joins_aliases_and_aggregate_only_queries() {
+    let db = Db::open_or_create(":memory:", DbConfig::default()).expect("open db");
+    db.execute(
+        "CREATE TABLE products (id INT64 PRIMARY KEY, name TEXT NOT NULL, category TEXT NOT NULL)",
+    )
+    .expect("create products");
+    db.execute(
+        "CREATE TABLE reviews (
+            id INT64 PRIMARY KEY,
+            product_id INT64 NOT NULL REFERENCES products(id),
+            title TEXT NOT NULL,
+            body TEXT NOT NULL
+        )",
+    )
+    .expect("create reviews");
+    db.execute(
+        "CREATE INDEX idx_reviews_fts ON reviews USING fulltext(title, body) \
+         WITH (prefix = '2,3', stopwords = 'none')",
+    )
+    .expect("create fulltext index");
+    db.execute(
+        "INSERT INTO products VALUES (1, 'Headphones', 'Audio'), (2, 'Cable', 'Accessories')",
+    )
+    .expect("insert products");
+    db.execute(
+        "INSERT INTO reviews VALUES \
+         (1, 1, 'Battery life', 'battery battery durability'), \
+         (2, 1, 'Sound', 'sound quality'), \
+         (3, 2, 'Durable cable', 'durability of the cable')",
+    )
+    .expect("insert reviews");
+
+    let standalone = db
+        .execute(
+            "SELECT id, title, bm25('idx_reviews_fts') AS rank \
+             FROM reviews \
+             WHERE fulltext_match('idx_reviews_fts', 'battery OR durability') \
+             ORDER BY rank DESC",
+        )
+        .expect("standalone fulltext query");
+    assert_eq!(standalone.rows().len(), 2);
+
+    let joined = db
+        .execute(
+            "SELECT r.id, p.name, r.title, bm25('idx_reviews_fts') AS rank \
+             FROM reviews r JOIN products p ON p.id = r.product_id \
+             WHERE fulltext_match('idx_reviews_fts', 'battery OR durability') \
+             ORDER BY rank DESC",
+        )
+        .expect("joined fulltext query");
+    assert_eq!(joined.rows().len(), 2);
+    assert_eq!(
+        joined.rows()[0].values()[0],
+        standalone.rows()[0].values()[0]
+    );
+    assert_eq!(
+        joined.rows()[0].values()[1],
+        Value::Text("Headphones".into())
+    );
+    assert_eq!(joined.rows()[1].values()[1], Value::Text("Cable".into()));
+
+    let alias_only = db
+        .execute(
+            "SELECT r.id FROM reviews AS r \
+             WHERE fulltext_match('idx_reviews_fts', 'durability')",
+        )
+        .expect("alias-only fulltext query");
+    assert_eq!(ids(&alias_only), vec![1, 3]);
+
+    let left_joined = db
+        .execute(
+            "SELECT r.id, p.name FROM reviews r \
+             LEFT JOIN products p ON p.id = r.product_id \
+             WHERE fulltext_match('idx_reviews_fts', 'battery')",
+        )
+        .expect("left-joined fulltext query");
+    assert_eq!(left_joined.rows().len(), 1);
+    assert_eq!(
+        left_joined.rows()[0].values()[1],
+        Value::Text("Headphones".into())
+    );
+
+    let count = db
+        .execute(
+            "SELECT COUNT(*) FROM reviews \
+             WHERE fulltext_match('idx_reviews_fts', 'battery')",
+        )
+        .expect("aggregate-only fulltext query");
+    assert_eq!(count.rows()[0].values()[0], Value::Int64(1));
+
+    let prepared = db
+        .prepare(
+            "SELECT r.id, p.name FROM reviews r JOIN products p ON p.id = r.product_id \
+             WHERE fulltext_match('idx_reviews_fts', $1) ORDER BY r.id",
+        )
+        .expect("prepare joined fulltext query");
+    let prepared_rows = prepared
+        .execute(&[Value::Text("battery".into())])
+        .expect("execute prepared joined fulltext query");
+    assert_eq!(prepared_rows.rows().len(), 1);
+    assert_eq!(
+        prepared_rows.rows()[0].values()[1],
+        Value::Text("Headphones".into())
+    );
+
+    let grouped = db
+        .execute(
+            "SELECT p.category, COUNT(*) AS matches \
+             FROM reviews r JOIN products p ON p.id = r.product_id \
+             WHERE fulltext_match('idx_reviews_fts', 'durability') \
+             GROUP BY p.category",
+        )
+        .expect("grouped fulltext query");
+    assert_eq!(grouped.rows().len(), 2);
+
+    let no_match = db
+        .execute(
+            "SELECT COUNT(*) FROM reviews \
+             WHERE fulltext_match('idx_reviews_fts', 'nonexistentterm')",
+        )
+        .expect("no-match fulltext query");
+    assert_eq!(no_match.rows()[0].values()[0], Value::Int64(0));
+}

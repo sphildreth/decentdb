@@ -481,6 +481,13 @@ pub(crate) fn parse_timestamp_tz_micros(input: &str) -> Result<i64> {
 }
 
 #[must_use]
+pub(crate) fn format_timestamp_micros(micros: i64) -> String {
+    let mut value = format_timestamp_tz_micros(micros);
+    value.pop();
+    value
+}
+
+#[must_use]
 pub(crate) fn format_timestamp_tz_micros(micros: i64) -> String {
     let days = micros.div_euclid(MICROS_PER_DAY);
     let time = micros.rem_euclid(MICROS_PER_DAY);

@@ -305,3 +305,53 @@ comparison.
 
 Every behavior-changing code change should include tests at the narrowest layer
 that proves the behavior.
+
+## Deterministic mode and snapshot assertions
+
+Engine tests can opt into deterministic timestamps, `random()`, and sequence
+values with the non-default `test-internals` feature:
+
+```bash
+cargo test -p decentdb --features test-internals --test deterministic_mode_tests
+```
+
+```rust
+use decentdb::testing::{with_deterministic_mode, assert_rows_snapshot};
+
+with_deterministic_mode(42, || {
+    let db = decentdb::Db::open_or_create(":memory:", decentdb::DbConfig::default())?;
+    db.execute("CREATE TABLE t (id INT64 PRIMARY KEY, name TEXT)")?;
+    db.execute("INSERT INTO t VALUES (1, 'Ada')")?;
+    let rows = db.execute("SELECT id, name FROM t")?;
+    assert_rows_snapshot(&rows, &[&["I:1", "T:Ada"]]);
+    Ok::<(), decentdb::DbError>(())
+})?;
+```
+
+- `DeterministicMode` / `with_deterministic_mode(seed, ...)` are thread-local
+  guards and restore the previous state on drop.
+- `CURRENT_TIMESTAMP` advances by 1 ms per call from `2024-01-01T00:00:00Z`;
+  `random()` uses a seeded SplitMix64 sequence; auto-increment row IDs already
+  start deterministically at 1.
+- `rows_snapshot` and `assert_rows_snapshot` use the cross-binding convention:
+  `I:` integer, `F:` six-decimal float, `T:` text, `B:` bool, `X:` hex blob,
+  `NULL`.
+- `diff_schema_snapshots(before, after)` reports added/removed/changed tables,
+  columns, constraints, and indexes.
+- `benchmark_schema_sql()` is the reproducible fixture schema for benchmark-like
+  tests.
+- The mode only substitutes observation values. It does not change WAL,
+  recovery, crash, or durability behavior.
+
+Bindings provide matching helpers:
+
+- Python: `decentdb.testing.assert_rows_snapshot`,
+  `assert_schema_snapshot`, `format_value`
+  (`bindings/python/tests/test_testing_snapshot.py`).
+- Node.js: `bindings/node/decentdb/testing.js` exports `assertRowsSnapshot`,
+  `assertSchemaSnapshot`, `rowsSnapshot`, and `formatValue`
+  (`bindings/node/decentdb/test/snapshot_helpers.test.js`).
+
+Keep the typed-cell prefixes identical across languages when adding a binding
+helper. Schema snapshots are compared as canonical key-sorted JSON so map
+ordering does not create flaky tests.

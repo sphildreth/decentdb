@@ -105,6 +105,9 @@ pub enum Commands {
     Doctor(DoctorCommand),
     /// Migrate a legacy database format to the current version
     Migrate(MigrateCommand),
+    /// Assess SQLite schema/SQL compatibility without executing on a user database
+    #[command(subcommand)]
+    Compat(CompatCommand),
     /// Local-first sync journal management
     #[command(subcommand)]
     Sync(SyncCommand),
@@ -116,6 +119,37 @@ pub enum Commands {
     Extension(ExtensionCommand),
     /// Serve a local HTTP API and web console
     Serve(ServeCommand),
+}
+
+#[derive(Clone, Debug, Subcommand)]
+pub enum CompatCommand {
+    /// Assess a SQLite schema and optional SQL corpus files
+    Assess(CompatAssessCommand),
+}
+
+#[derive(Clone, Debug, Parser)]
+pub struct CompatAssessCommand {
+    /// SQLite schema or SQL file
+    pub schema: PathBuf,
+    /// Additional SQL corpus file (repeatable)
+    #[arg(long = "sql")]
+    pub sql: Vec<PathBuf>,
+    /// Output format
+    #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+    pub format: OutputFormat,
+    /// Exit non-zero when findings at this severity or higher are present
+    #[arg(long, value_enum, default_value_t = CompatFailOn::Error)]
+    pub fail_on: CompatFailOn,
+    /// Allowed error count before --fail-on error fails (default 0)
+    #[arg(long, default_value_t = 0)]
+    pub max_errors: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum CompatFailOn {
+    None,
+    Warning,
+    Error,
 }
 
 #[derive(Clone, Debug, Parser)]
@@ -680,9 +714,109 @@ pub struct VerifyIndexCommand {
 
 #[derive(Clone, Debug, Parser)]
 pub struct MigrateCommand {
+    #[command(subcommand)]
+    pub command: MigrateSubcommand,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+pub enum MigrateSubcommand {
+    /// Create a versioned SQL migration file
+    Create(MigrateCreateCommand),
+    /// Apply pending migration files
+    Apply(MigrateApplyCommand),
+    /// Revert one migration using its companion .down.sql file
+    Revert(MigrateRevertCommand),
+    /// Show applied, pending, and drifted migrations
+    Status(MigrateStatusCommand),
+    /// Validate checksums, views, indexes, policies, and sync metadata
+    Verify(MigrateVerifyCommand),
+    /// Upgrade a legacy on-disk database format
+    Format(MigrateFormatCommand),
+}
+
+#[derive(Clone, Debug, Parser)]
+pub struct MigrateCreateCommand {
+    /// Migration directory
+    #[arg(long, default_value = "migrations")]
+    pub dir: String,
+    /// Migration name (normalized for the filename)
+    #[arg(long)]
+    pub name: String,
+    /// Explicit version; defaults to the next available version
+    #[arg(long)]
+    pub version: Option<i64>,
+    /// Initial SQL body
+    #[arg(long)]
+    pub sql: Option<String>,
+}
+
+#[derive(Clone, Debug, Parser)]
+pub struct MigrateApplyCommand {
+    #[arg(long)]
+    pub db: String,
+    #[arg(long, default_value = "migrations")]
+    pub dir: String,
+    /// Print the statements without mutating any database
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Alias for --dry-run that emphasizes plan output
+    #[arg(long)]
+    pub plan: bool,
+    /// Rehearse on a branch instead of apply to main
+    #[arg(long)]
+    pub branch: Option<String>,
+    /// After branch rehearsal, apply the validated files to main
+    #[arg(long)]
+    pub promote: bool,
+    #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+    pub format: OutputFormat,
+}
+
+#[derive(Clone, Debug, Parser)]
+pub struct MigrateRevertCommand {
+    #[arg(long)]
+    pub db: String,
+    #[arg(long, default_value = "migrations")]
+    pub dir: String,
+    #[arg(long)]
+    pub version: i64,
+    #[arg(long)]
+    pub dry_run: bool,
+    #[arg(long)]
+    pub plan: bool,
+    /// Required to execute destructive down SQL
+    #[arg(long)]
+    pub force: bool,
+    #[arg(long)]
+    pub branch: Option<String>,
+    #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+    pub format: OutputFormat,
+}
+
+#[derive(Clone, Debug, Parser)]
+pub struct MigrateStatusCommand {
+    #[arg(long)]
+    pub db: String,
+    #[arg(long, default_value = "migrations")]
+    pub dir: String,
+    #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+    pub format: OutputFormat,
+}
+
+#[derive(Clone, Debug, Parser)]
+pub struct MigrateVerifyCommand {
+    #[arg(long)]
+    pub db: String,
+    #[arg(long, default_value = "migrations")]
+    pub dir: String,
+    #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+    pub format: OutputFormat,
+}
+
+#[derive(Clone, Debug, Parser)]
+pub struct MigrateFormatCommand {
     /// The source legacy database file path
     pub source: String,
-
     /// The destination database file path for the current format
     pub dest: String,
 }
@@ -1451,6 +1585,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         Commands::VerifyHeader(command) => run_verify_header(command)?,
         Commands::VerifyIndex(command) => run_verify_index(command)?,
         Commands::Migrate(command) => run_migrate(command)?,
+        Commands::Compat(command) => run_compat(command)?,
         Commands::Sync(command) => run_sync(command)?,
         Commands::Relay(command) => run_relay(command)?,
         Commands::Extension(command) => run_extension(command)?,
@@ -2471,31 +2606,283 @@ fn run_verify_index(command: VerifyIndexCommand) -> Result<()> {
     Ok(())
 }
 
-fn run_migrate(command: MigrateCommand) -> Result<()> {
-    let source_path = Path::new(&command.source);
+fn run_compat(command: CompatCommand) -> Result<()> {
+    match command {
+        CompatCommand::Assess(cmd) => run_compat_assess(cmd),
+    }
+}
 
+fn run_compat_assess(cmd: CompatAssessCommand) -> Result<()> {
+    let report = crate::compat::assess(&cmd.schema, &cmd.sql)?;
+    match cmd.format {
+        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+        _ => {
+            println!(
+                "SQLite compatibility assessment: {} statement(s), {} info, {} warning(s), {} error(s)",
+                report.summary.statements,
+                report.summary.info,
+                report.summary.warnings,
+                report.summary.errors
+            );
+            for finding in &report.findings {
+                println!(
+                    "{}:{} [{}] {}: {}",
+                    finding.file,
+                    finding.statement,
+                    finding.severity.as_str(),
+                    finding.kind,
+                    finding.message
+                );
+                if !finding.hint.is_empty() {
+                    println!("  hint: {}", finding.hint);
+                }
+            }
+        }
+    }
+    let fail_on = match cmd.fail_on {
+        CompatFailOn::None => crate::compat::Severity::Info,
+        CompatFailOn::Warning => crate::compat::Severity::Warning,
+        CompatFailOn::Error => crate::compat::Severity::Error,
+    };
+    let code = if cmd.fail_on == CompatFailOn::None {
+        0
+    } else {
+        report.exit_code(fail_on, cmd.max_errors)
+    };
+    if code != 0 {
+        return Err(anyhow!(
+            "compatibility assessment exceeds configured threshold"
+        ));
+    }
+    Ok(())
+}
+
+fn run_migrate(command: MigrateCommand) -> Result<()> {
+    match command.command {
+        MigrateSubcommand::Create(cmd) => run_migrate_create(cmd),
+        MigrateSubcommand::Apply(cmd) => run_migrate_apply(cmd),
+        MigrateSubcommand::Revert(cmd) => run_migrate_revert(cmd),
+        MigrateSubcommand::Status(cmd) => run_migrate_status(cmd),
+        MigrateSubcommand::Verify(cmd) => run_migrate_verify(cmd),
+        MigrateSubcommand::Format(cmd) => run_migrate_format(cmd),
+    }
+}
+
+fn run_migrate_create(cmd: MigrateCreateCommand) -> Result<()> {
+    let path = decentdb::create_migration_file(
+        Path::new(&cmd.dir),
+        &cmd.name,
+        cmd.sql.as_deref().unwrap_or(""),
+        cmd.version,
+    )?;
+    println!("created {}", path.display());
+    Ok(())
+}
+
+fn run_migrate_apply(cmd: MigrateApplyCommand) -> Result<()> {
+    if cmd.promote && cmd.branch.is_none() {
+        return Err(anyhow!("--promote requires --branch for rehearsal"));
+    }
+    let db = open_db(&cmd.db, true, 0, 0)?;
+    db.ensure_migration_history()?;
+    if let Some(branch) = cmd.branch.as_deref()
+        && !db.branch_list()?.iter().any(|info| info.name == branch)
+    {
+        db.branch_create(branch, Some("main"))?;
+    }
+    let options = decentdb::MigrationOptions {
+        dry_run: cmd.dry_run || cmd.plan,
+        plan: cmd.plan,
+        branch: cmd.branch.clone(),
+        force: false,
+    };
+    let report = db.apply_migrations(Path::new(&cmd.dir), &options)?;
+    if cmd.format == OutputFormat::Json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "dry_run": report.dry_run,
+                "branch": report.branch,
+                "applied": report.applied.iter().map(|item| item.version).collect::<Vec<_>>(),
+                "skipped": report.skipped.iter().map(|item| item.version).collect::<Vec<_>>(),
+                "statements": report.statements,
+            })
+        );
+    } else if report.dry_run {
+        println!(
+            "Migration plan ({} file(s), no changes applied):",
+            report.statements.len()
+        );
+        for statement in &report.statements {
+            println!("{statement}");
+        }
+    } else {
+        println!(
+            "applied {} migration(s), skipped {} already-applied migration(s)",
+            report.applied.len(),
+            report.skipped.len()
+        );
+        for migration in &report.applied {
+            println!("  {} {}", migration.version, migration.name);
+        }
+    }
+    if let Some(branch) = cmd.branch.as_deref() {
+        let validation = db.verify_branch_migrations(Path::new(&cmd.dir), branch)?;
+        for check in &validation.checks {
+            println!(
+                "branch validation {} {}: {}",
+                if check.ok { "OK" } else { "FAIL" },
+                check.name,
+                check.detail
+            );
+        }
+        if !validation.ok() {
+            return Err(anyhow!("branch rehearsal validation failed"));
+        }
+        let diff = db.branch_diff("main", branch)?;
+        println!(
+            "branch {}: {} table(s) changed, +{} ~{} -{}",
+            branch,
+            diff.changed_table_count,
+            diff.added_row_count,
+            diff.updated_row_count,
+            diff.deleted_row_count
+        );
+        if cmd.promote {
+            let promote_options = decentdb::MigrationOptions::default();
+            let promoted = db.apply_migrations(Path::new(&cmd.dir), &promote_options)?;
+            println!(
+                "promoted {} migration(s) from branch {} to main",
+                promoted.applied.len(),
+                branch
+            );
+        } else {
+            println!("rehearsal only; pass --promote after reviewing the diff to apply to main");
+        }
+    }
+    Ok(())
+}
+
+fn run_migrate_revert(cmd: MigrateRevertCommand) -> Result<()> {
+    let db = open_db(&cmd.db, false, 0, 0)?;
+    let options = decentdb::MigrationOptions {
+        dry_run: cmd.dry_run || cmd.plan,
+        plan: cmd.plan,
+        branch: cmd.branch.clone(),
+        force: cmd.force,
+    };
+    let report = db.revert_migration(Path::new(&cmd.dir), cmd.version, &options)?;
+    if cmd.format == OutputFormat::Json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "version": report.version,
+                "name": report.name,
+                "dry_run": report.dry_run,
+                "requires_force": report.requires_force,
+                "message": report.message,
+                "statements": report.statements,
+            })
+        );
+    } else {
+        println!(
+            "rollback plan for {} {}: {}",
+            report.version, report.name, report.message
+        );
+        for statement in &report.statements {
+            println!("{statement}");
+        }
+        if !report.dry_run {
+            println!("reverted {} {}", report.version, report.name);
+        }
+    }
+    Ok(())
+}
+
+fn run_migrate_status(cmd: MigrateStatusCommand) -> Result<()> {
+    let db = open_db(&cmd.db, false, 0, 0)?;
+    let entries = db.migration_status(Path::new(&cmd.dir))?;
+    if cmd.format == OutputFormat::Json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "migrations": entries.iter().map(|entry| serde_json::json!({
+                    "version": entry.version,
+                    "name": entry.name,
+                    "status": entry.status,
+                    "checksum": entry.checksum,
+                    "applied_at_micros": entry.applied_at_micros,
+                    "reverted_at_micros": entry.reverted_at_micros,
+                })).collect::<Vec<_>>(),
+            })
+        );
+    } else {
+        println!("version | name | status | checksum");
+        for entry in entries {
+            println!(
+                "{} | {} | {} | {}",
+                entry.version, entry.name, entry.status, entry.checksum
+            );
+        }
+    }
+    Ok(())
+}
+
+fn run_migrate_verify(cmd: MigrateVerifyCommand) -> Result<()> {
+    let db = open_db(&cmd.db, false, 0, 0)?;
+    let report = db.verify_migrations(Path::new(&cmd.dir))?;
+    if cmd.format == OutputFormat::Json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": report.ok(),
+                "checks": report.checks.iter().map(|check| serde_json::json!({
+                    "name": check.name,
+                    "ok": check.ok,
+                    "detail": check.detail,
+                })).collect::<Vec<_>>(),
+            })
+        );
+    } else {
+        for check in &report.checks {
+            println!(
+                "{} {}: {}",
+                if check.ok { "OK" } else { "FAIL" },
+                check.name,
+                check.detail
+            );
+        }
+    }
+    if !report.ok() {
+        return Err(anyhow!("migration verification failed"));
+    }
+    Ok(())
+}
+
+fn run_migrate_format(command: MigrateFormatCommand) -> Result<()> {
+    let source_path = Path::new(&command.source);
     if !source_path.exists() {
         return Err(anyhow!(
             "Source database file not found: {}",
             command.source
         ));
     }
-
     let header = Db::read_header_info(&command.source)?;
-
     if header.format_version == decentdb::DB_FORMAT_VERSION {
         return Err(anyhow!(
             "Source database is already in the current format version ({})",
             decentdb::DB_FORMAT_VERSION
         ));
     }
-
-    // Direct the user to the standalone migration tool.
     Err(anyhow!(
-        "Database is in legacy format version {}. To upgrade it to the current format version {}, please use the standalone migration tool:\n\n    decentdb-migrate --source {} --dest <new_path.ddb>\n",
+        "Database is in legacy format version {}. To upgrade it to the current format version {}, please use the standalone migration tool:\n\n    decentdb-migrate --source {} --dest {}\n",
         header.format_version,
         decentdb::DB_FORMAT_VERSION,
-        command.source
+        command.source,
+        command.dest
     ))
 }
 

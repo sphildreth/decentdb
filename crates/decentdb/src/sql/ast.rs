@@ -1224,11 +1224,29 @@ impl Expr {
     }
 }
 
+/// Render a FLOAT64 literal so that parsing the rendered SQL yields a
+/// FLOAT64 literal again.
+///
+/// `f64::to_string` renders `1.0` as `1`, which turns a floating-point literal
+/// into an integer literal when SQL is round-tripped through `to_sql` (for
+/// example generated-column expressions and saved views). That changes
+/// arithmetic semantics — `(x * 1) / y` is integer division while
+/// `(x * 1.0) / y` is not. Debug rendering preserves the `.0` suffix.
+fn format_float_literal(value: f64) -> String {
+    if value.is_finite() {
+        format!("{value:?}")
+    } else {
+        // SQL has no portable literal syntax for NaN/Infinity. Keep the
+        // historical rendering rather than emitting invalid SQL silently.
+        value.to_string()
+    }
+}
+
 fn literal_to_sql(value: &Value) -> String {
     match value {
         Value::Null => "NULL".to_string(),
         Value::Int64(value) => value.to_string(),
-        Value::Float64(value) => value.to_string(),
+        Value::Float64(value) => format_float_literal(*value),
         Value::Bool(value) => {
             if *value {
                 "TRUE".to_string()
@@ -1252,7 +1270,12 @@ fn literal_to_sql(value: &Value) -> String {
                 .collect::<String>();
             format!("'{hex}'")
         }
-        Value::TimestampMicros(value) => value.to_string(),
+        Value::TimestampMicros(value) => {
+            format!(
+                "'{}'",
+                crate::record::value::format_timestamp_micros(*value)
+            )
+        }
         Value::Enum {
             enum_type_id,
             label_id,

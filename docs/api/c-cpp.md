@@ -17,6 +17,7 @@ C++ wrapper library.
 | Rust ABI implementation | `crates/decentdb/src/c_api.rs` |
 | C smoke test | `tests/bindings/c/smoke.c` |
 | C memory churn test | `tests/bindings/c/memory_churn.c` |
+| C row-view/early-close test | `tests/bindings/c/row_view_smoke.c` |
 | Local compile script | `tests/bindings/c/run.sh` |
 
 ## Build And Link
@@ -537,7 +538,10 @@ check(ddb_stmt_free(&stmt), "free stmt");
 ```
 
 Borrowed row-view pointers are valid until the next DecentDB call that mutates
-or advances the same statement.
+or advances the same statement. Early close is always allowed; callers do not
+need to drain a cursor before `ddb_stmt_free`. See the
+[Binding Cursor and Batch Capability Matrix](binding-capability-matrix.md) for
+row-view lifetime rules and the per-language streaming/fallback matrix.
 
 The ABI also includes specialized fast paths for common binding workloads:
 

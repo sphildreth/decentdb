@@ -42,6 +42,30 @@ Install the binding's test extras with `python -m pip install -e
 3.15 requires a full JDK, Ant, CMake, and a C++ compiler. Use
 `docs/requirements.txt` for the documentation toolchain.
 
+## Toolchain contract and native prerequisites
+
+`rust-toolchain.toml` pins channel `1.100.1` with `clippy` and `rustfmt`.
+That is both the current stable release and the workspace `rust-version`, so
+the CI job named `toolchain-contract` verifies the declared compiler rather
+than claiming an older MSRV. A future MSRV reduction requires a release
+decision and a genuinely older compiler in that job.
+
+The vendored `pg_query` build uses bindgen, so a C/C++ toolchain and libclang
+are required. There is no hardcoded clang include path in
+`.cargo/config.toml`. If your system installs libclang somewhere unusual,
+point `LIBCLANG_PATH` at its library directory instead of patching repository
+configuration:
+
+```bash
+# Linux/macOS example
+export LIBCLANG_PATH="$(llvm-config --libdir)"
+# Windows (PowerShell) example
+$env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
+```
+
+Workflow YAML is checked with `actionlint` in CI; run `actionlint` locally
+after editing `.github/workflows/*.yml`.
+
 Build the optional Python decoder for the active interpreter with
 `python scripts/build_python_fastdecode.py`; this uses the host C compiler and
 the setuptools version in the test extras. .NET tests use xUnit v3 and the
@@ -49,7 +73,8 @@ Microsoft.Testing.Platform runner selected by `global.json`; invoke them with
 `dotnet test --solution bindings/dotnet/DecentDB.NET.sln`. The pre-commit smoke check builds
 it automatically before importing it.
 
-Run `python scripts/do-pre-commit-checks.py --mode paranoid` for the full local
+CI cargo invocations use `--locked`, and the lint/test jobs enable all
+features. Run `python scripts/do-pre-commit-checks.py --mode paranoid` for the full local
 suite. `python scripts/validate_dependency_platform.py` additionally builds and
 checks every desktop binding, standalone .NET helper, and the DBeaver extension;
 it requires all listed desktop toolchains and downloads the DBeaver 26.2.2 SDK
