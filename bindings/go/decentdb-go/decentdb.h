@@ -473,6 +473,40 @@ ddb_status_t ddb_db_commit_transaction(ddb_db_t *db, uint64_t *out_lsn);
 ddb_status_t ddb_db_rollback_transaction(ddb_db_t *db);
 ddb_status_t ddb_db_in_transaction(ddb_db_t *db, uint8_t *out_flag);
 ddb_status_t ddb_db_save_as(ddb_db_t *db, const char *dest_path);
+
+ddb_status_t ddb_db_quota_json(ddb_db_t *db, char **out_json);
+
+/*
+ * Backup workflow (additive surface, available alongside ABI v7).
+ * JSON outputs are owned by the caller and must be freed with ddb_string_free.
+ * `replace` is 0 or 1. Incremental `marker_path` may be NULL.
+ */
+ddb_status_t ddb_db_backup_create_json(
+    ddb_db_t *db,
+    const char *dir_path,
+    uint8_t replace,
+    char **out_json);
+ddb_status_t ddb_db_backup_incremental_json(
+    ddb_db_t *db,
+    const char *dir_path,
+    const char *marker_path,
+    char **out_json);
+ddb_status_t ddb_db_backup_verify_json(
+    ddb_db_t *db,
+    const char *dir_path,
+    char **out_json);
+ddb_status_t ddb_db_backup_list_json(
+    ddb_db_t *db,
+    const char *dir_path,
+    char **out_json);
+/* Restore without a source handle. `target` is latest, lsn:N,
+ * timestamp:MICROS, or marker:NAME. `key_hex` may be NULL. */
+ddb_status_t ddb_backup_restore_json(
+    const char *dir_path,
+    const char *dest_path,
+    const char *target,
+    const char *key_hex,
+    char **out_json);
 ddb_status_t ddb_db_list_tables_json(ddb_db_t *db, char **out_json);
 ddb_status_t ddb_db_describe_table_json(ddb_db_t *db, const char *name, char **out_json);
 ddb_status_t ddb_db_get_table_ddl(ddb_db_t *db, const char *name, char **out_ddl);

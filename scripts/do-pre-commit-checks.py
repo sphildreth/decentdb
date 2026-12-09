@@ -531,6 +531,16 @@ def build_checks() -> list[Check]:
             cargo_bound=True,
         ),
         Check(
+            key="tracked-artifacts",
+            title="Tracked artifact guard",
+            cwd=REPO_ROOT,
+            command="python3 scripts/check_tracked_artifacts.py",
+            env={},
+            stage=0,
+            modes=("fast", "paranoid"),
+            requires="python3",
+        ),
+        Check(
             key="test-module-size",
             title="Test module size guard",
             cwd=REPO_ROOT,

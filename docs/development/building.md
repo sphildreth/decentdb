@@ -12,6 +12,20 @@ contributors and native artifacts.
   dependencies (for example `build-essential` on Debian/Ubuntu or Xcode command
   line tools on macOS)
 
+## Repository hygiene
+
+Generated benchmark runs, test coverage, and agent-tool scratch files belong in
+ignored local directories, not in git. The repository ignores nested
+`TestResults/`, `*.coverage`, `build/bench/**`, `benchmarks/rust-baseline/results/**`,
+`.kilo/`, `.kilocode/`, `kilo.jsonc`, and `memories/`.
+
+`scripts/check_tracked_artifacts.py` fails when a generated-artifact glob or a
+tracked file above 5 MiB (outside the intentional image/asset allowlist) is
+committed. It runs in the pre-commit runner. Keep benchmark outputs under
+`.tmp/` or upload them as CI artifacts instead of committing dated reports.
+The cleanup removed 112 generated files and reduced tracked content from
+24.93 MiB to 22.89 MiB.
+
 ## Current dependency matrix
 
 | Area | Toolchain / package line | Notes |

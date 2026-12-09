@@ -18,9 +18,13 @@ nav:
     - SQL Feature Matrix: user-guide/sql-feature-matrix.md
     - SQL Capability Matrix: user-guide/sql-capability-matrix.md
     - Application Migrations: user-guide/app-migrations.md
+    - Backup and Restore: user-guide/backup-restore.md
+    - Resource Governance: user-guide/resource-governance.md
     - SQLite Compatibility: user-guide/sqlite-compat.md
     - Binding Cursor/Batch Matrix: api/binding-capability-matrix.md
     - Data Types: user-guide/data-types.md
+    - JSONB: user-guide/jsonb.md
+    - Vector and Hybrid Search: user-guide/vector-search.md
     - Interactive SQL Shell: user-guide/repl.md
     - Branching, Diff, Restore, And Time Travel: user-guide/branching.md
     - Migrations: user-guide/migration.md
@@ -89,6 +93,7 @@ nav:
     - Project Management: development/project-management.md
     - Building from Source: development/building.md
     - Testing: development/testing.md
+    - Online-Safe Schema Changes: development/online-schema.md
     - Release process: development/releases.md
     - GitHub Releases: https://github.com/sphildreth/decentdb/releases
     - Import Tools: development/import-tools.md

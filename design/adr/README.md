@@ -2,6 +2,12 @@
 
 This directory contains the historical and active ADRs for DecentDB.
 
+- **0231-online-schema-tiers.md**: Accepted metadata-only, online-reader, and exclusive schema tiers, CLI/migration guards, and resumable staged drop-column rewrites for simple tables.
+- **0230-vector-hybrid-search.md**: Accepted VECTOR type, flat exact payload index, distance functions, hybrid ranking/RRF, diagnostics, and vector planning; ANN segments remain future work.
+- **0229-jsonb-binary-storage.md**: Accepted JSONB binary encoding, typed functions, path/expression indexes, format bump, and migration.
+- **0228-authenticated-tde-v2.md**: Accepted authenticated TDE v2 format (XChaCha20-Poly1305 blocks, file-bound AAD, Argon2id/HKDF), threat model, v1 readability, and migration plan.
+- **0227-resource-governance-boundaries.md**: Defines the logical database byte quota, quota diagnostics/retention composition, explicit maintenance boundaries, and the remaining memory/scheduler slices.
+- **0226-backup-manifest-and-wal-restore.md**: Defines backup manifests, WAL-snapshot incrementals, marker/LSN/timestamp restore targets, encrypted backup metadata, verification, and retention.
 - **0225-default-profile-performance-measurement.md**: Records accepted-lane insert/cold-open/storage measurements, the closed insert gap, and the measured decision to defer page/key compression.
 - **0224-row-view-execrow-abstraction.md**: Defines the borrowed `RowView` lifetime/ownership/error contract and its adoption in scan, identity projection, and simple-join paths without public-API or C ABI changes.
 - **0223-plan-cache-scope-decision.md**: Records the measured decision to keep plan caching connection-local and eager-invalidation based instead of adding process-global sharing or object-level invalidation.

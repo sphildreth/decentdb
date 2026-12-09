@@ -2,7 +2,7 @@
 
 This document helps developers decide between **DecentDB** and **DuckDB** for embedded database workloads. Both are embeddable, but they target fundamentally different use cases.
 
-> **Versions compared:** DecentDB 2.15.0 workspace behavior vs DuckDB 1.4.x.
+> **Versions compared:** DecentDB 3.0.0 workspace behavior vs DuckDB 1.4.x.
 >
 > **See also:** [SQL Feature Matrix](sql-feature-matrix.md) for a per-feature support grid, and [SQL Reference](sql-reference.md) for DecentDB's full SQL surface.
 

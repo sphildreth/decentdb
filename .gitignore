@@ -108,10 +108,23 @@ bindings/dart/examples/console_complex/*.json
 *.pyc
 
 bindings/dotnet/.tmp/*
-bindings/dotnet/tests/DecentDB.Tests/TestResults/*
-bindings/dotnet/tests/DecentDB.EntityFrameworkCore.Tests/TestResults/*
+# Match nested TestResults run directories, not just one level.
+**/TestResults/**
+*.coverage
+bindings/dotnet/tests/DecentDB.Tests/TestResults/**
+bindings/dotnet/tests/DecentDB.EntityFrameworkCore.Tests/TestResults/**
 
 benchmarks/rust-baseline/.tmp/*
+benchmarks/rust-baseline/results/**
+build/bench/**
+build/bench*/reports/**
+build/bench*/baselines/**
+
+# Agent-tool configuration and session scratch notes
+.kilo/
+.kilocode/
+kilo.jsonc
+memories/
 
 # Python packaging artifacts
 bindings/python/decentdb.egg-info/

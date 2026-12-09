@@ -255,3 +255,42 @@ fn branch_rehearsal_and_promote_cli() {
     ]);
     assert!(main_schema.contains("status"), "{main_schema}");
 }
+
+#[test]
+fn online_migration_rejects_exclusive_schema_change_before_apply() {
+    let dir = temp_dir();
+    let migrations = dir.join("migrations");
+    let db = dir.join("app.ddb");
+    let migrations_arg = migrations.to_string_lossy().to_string();
+    let db_arg = db.to_string_lossy().to_string();
+    run(&[
+        "migrate",
+        "create",
+        "--dir",
+        &migrations_arg,
+        "--name",
+        "bad",
+        "--sql",
+        "ALTER TABLE t DROP COLUMN c",
+    ]);
+    let (code, _, stderr) = run_status(&[
+        "migrate",
+        "apply",
+        "--db",
+        &db_arg,
+        "--dir",
+        &migrations_arg,
+        "--online",
+    ]);
+    assert_ne!(code, 0);
+    assert!(stderr.contains("exclusive schema change"), "{stderr}");
+    let status = run(&[
+        "migrate",
+        "status",
+        "--db",
+        &db_arg,
+        "--dir",
+        &migrations_arg,
+    ]);
+    assert!(status.contains("pending"), "{status}");
+}

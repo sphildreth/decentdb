@@ -1207,6 +1207,13 @@ pub(super) fn json_to_typed_value(
                 "column '{column_name}' in table '{table_name}' must be BLOB"
             ))),
         },
+        ColumnType::Vector(_) => Err(DbError::sql(format!(
+            "column '{column_name}' in table '{table_name}' must be supplied as JSONB-compatible vector text"
+        ))),
+        ColumnType::Jsonb => {
+            let encoded = crate::record::jsonb::encode(value);
+            Ok(Value::Blob(encoded))
+        }
         ColumnType::Geometry => match value {
             JsonValue::String(value) => Ok(Value::Geometry(parse_json_blob(value)?)),
             _ => Err(DbError::sql(format!(

@@ -5,7 +5,7 @@ Database** for embedded and local-first SQL workloads. Both projects are
 Rust-native embedded SQL engines in the SQLite-adjacent space, but they are not
 the same product and they optimize for different adoption paths.
 
-> **Versions compared:** DecentDB 2.15.0 workspace behavior vs Turso Database
+> **Versions compared:** DecentDB 3.0.0 workspace behavior vs Turso Database
 > public docs and repository state as of 2026-06-28.
 >
 > **Scope note:** This page compares DecentDB with **Turso Database**, the
@@ -49,14 +49,14 @@ The short version:
 |-----------|----------|----------------|
 | **Core identity** | Independent Rust-native embedded relational database | Rust rewrite/reimplementation of SQLite |
 | **Primary compatibility goal** | SQLite-comparable where useful; Postgres-style SQL subset where useful | SQLite-compatible SQL, file/API behavior, and migration path |
-| **Maturity framing** | DecentDB 2.15.0 workspace behavior | Turso Database is evolving/beta; libSQL is production-ready |
+| **Maturity framing** | DecentDB 3.0.0 workspace behavior | Turso Database is evolving/beta; libSQL is production-ready |
 | **Default durability posture** | WAL + fsync-on-commit by default; relaxed sync is an explicit open-time choice | SQLite-compatible durability behavior; cloud/libSQL surfaces vary by deployment |
 | **Concurrency model** | One writer, many readers; local native cross-process WAL coordination when supported | Designed around modern SQLite-compatible concurrency, including concurrent-write direction |
 | **SQL direction** | Deliberate Postgres-like application SQL surface | SQLite compatibility first |
 | **File format** | DecentDB `.ddb` format | SQLite-compatible direction; encrypted/experimental features may require Turso-specific handling |
 | **Local-first sync** | Built-in sync journal, scopes, conflicts, relay/dev transport, CLI/SQL inspection | Turso Sync and Turso Cloud ecosystem, with push/pull and managed-service workflows |
 | **Branches / time travel** | Built-in retained snapshots, branch-local writes, diff, guarded restore, constrained merge | Turso Cloud offers branching; local Turso Database branch workflow depends on Turso tooling |
-| **Search** | Native full-text and trigram indexes; vector search is future work | Native vector search is a headline feature; FTS/index-method details depend on current feature flags |
+| **Search** | Native full-text, trigram, JSONB, and `VECTOR(dim)` storage/distance/RRF with a flat exact payload index; ANN remains future work | Native vector/ANN search is a headline feature; FTS/index-method details depend on current feature flags |
 | **Security model** | TDE, durable row policies, projection masks, audit context | Turso Cloud BYOK/scoped tokens; Turso Database encryption is documented as experimental in SQL docs |
 | **Extensions** | Sandboxed Lua packages; no arbitrary native `.load` | SQLite ecosystem compatibility direction; Turso/libSQL extension story differs by package/service |
 | **Managed cloud** | No hosted DecentDB service in core project | Turso Cloud is a primary product surface |
@@ -274,16 +274,19 @@ That makes libSQL a better fit when you need:
 Turso Database is the forward-looking rewrite. libSQL is the production-ready
 SQLite fork.
 
-### 4. You need native vector search now
+### 4. You need approximate nearest-neighbor search now
 
 Turso markets native vector search as a first-class capability. DecentDB has
-native full-text search and trigram substring search, but vector search and
-rank-fusion are future roadmap items.
+native full-text/trigram search, `VECTOR(dim)` storage and distances, RRF, and
+hybrid CTEs, but its vector index is flat/exact rather than ANN.
 
 ```sql
--- DecentDB today: keyword/substring search, not vector search.
+-- DecentDB today: exact vector search plus keyword/substring search.
+CREATE TABLE docs (id INT64 PRIMARY KEY, body TEXT, embedding VECTOR(768));
 CREATE INDEX idx_docs_body_fts ON docs USING fulltext(body);
 CREATE INDEX idx_docs_title_trgm ON docs USING trigram(title);
+SELECT id, vector_cosine(embedding, CAST($1 AS VECTOR(768))) AS distance
+FROM docs ORDER BY distance LIMIT 10;
 ```
 
 If your near-term application is local RAG, embeddings, or vector similarity
@@ -395,7 +398,7 @@ more natural lane.
 | Need SQLite drop-in compatibility | **Turso Database** or **libSQL** |
 | Need production-ready SQLite-fork behavior today | **libSQL / Turso Cloud** |
 | Need a managed database service with API provisioning | **Turso Cloud** |
-| Need native vector search today | **Turso Database / Turso Cloud** |
+| Need an ANN vector index today | **Turso Database / Turso Cloud** |
 | Need concurrent-write architecture as a core requirement | **Turso Database**, with beta-maturity testing |
 | Need async-first SQLite rewrite direction | **Turso Database** |
 | Need DecentDB's durable fsync-on-commit defaults | **DecentDB** |

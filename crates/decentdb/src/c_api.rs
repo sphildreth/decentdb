@@ -1564,6 +1564,21 @@ fn db_config_from_options(options: Option<&str>) -> Result<DbConfig> {
             "write_queue_max_group_delay_us" => {
                 config.write_queue_max_group_delay_us = parse_u64_option(&value, key.as_str())?;
             }
+            "max_database_bytes" => {
+                config.max_database_bytes = Some(parse_u64_option(&value, key.as_str())?);
+            }
+            "max_result_rows" => {
+                config.max_result_rows = Some(parse_usize_option(&value, key.as_str())?);
+            }
+            "max_result_bytes" => {
+                config.max_result_bytes = Some(parse_u64_option(&value, key.as_str())?);
+            }
+            "max_query_bytes" => {
+                config.max_query_bytes = Some(parse_usize_option(&value, key.as_str())?);
+            }
+            "max_temp_rows" => {
+                config.max_temp_rows = Some(parse_usize_option(&value, key.as_str())?);
+            }
             "encryption_key" | "tde_key" => {
                 config.encryption = Some(DbEncryptionConfig::from_key_bytes(value.as_bytes())?);
             }
@@ -2791,6 +2806,167 @@ pub extern "C" fn ddb_db_save_as(db: *mut DbHandle, dest_path: *const c_char) ->
         let dest = utf8_arg(dest_path, "dest_path")?;
         handle_ref(db, "db")?.db.save_as(dest)
     })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ddb_db_quota_json(db: *mut DbHandle, out_json: *mut *mut c_char) -> u32 {
+    ffi_boundary(|| {
+        let usage = handle_ref(db, "db")?.db.quota_usage()?;
+        *out_ptr(out_json, "out_json")? = sync_json_response(&usage)?;
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ddb_db_backup_create_json(
+    db: *mut DbHandle,
+    dir_path: *const c_char,
+    replace: u8,
+    out_json: *mut *mut c_char,
+) -> u32 {
+    ffi_boundary(|| {
+        let dir = utf8_arg(dir_path, "dir_path")?;
+        let manifest = handle_ref(db, "db")?.db.backup_create(
+            std::path::Path::new(&dir),
+            &crate::backup::BackupCreateOptions {
+                replace: replace != 0,
+                marker: None,
+            },
+        )?;
+        *out_ptr(out_json, "out_json")? = sync_json_response(&manifest)?;
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ddb_db_backup_incremental_json(
+    db: *mut DbHandle,
+    dir_path: *const c_char,
+    marker_path: *const c_char,
+    out_json: *mut *mut c_char,
+) -> u32 {
+    ffi_boundary(|| {
+        let dir = utf8_arg(dir_path, "dir_path")?;
+        let marker = if marker_path.is_null() {
+            None
+        } else {
+            Some(utf8_arg(marker_path, "marker_path")?.to_string())
+        };
+        let manifest = handle_ref(db, "db")?.db.backup_incremental(
+            std::path::Path::new(&dir),
+            &crate::backup::BackupCreateOptions {
+                replace: false,
+                marker,
+            },
+        )?;
+        *out_ptr(out_json, "out_json")? = sync_json_response(&manifest)?;
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ddb_db_backup_verify_json(
+    db: *mut DbHandle,
+    dir_path: *const c_char,
+    out_json: *mut *mut c_char,
+) -> u32 {
+    ffi_boundary(|| {
+        let dir = utf8_arg(dir_path, "dir_path")?;
+        let manifest = handle_ref(db, "db")?
+            .db
+            .backup_verify(std::path::Path::new(&dir))?;
+        *out_ptr(out_json, "out_json")? = sync_json_response(&manifest)?;
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ddb_db_backup_list_json(
+    db: *mut DbHandle,
+    dir_path: *const c_char,
+    out_json: *mut *mut c_char,
+) -> u32 {
+    ffi_boundary(|| {
+        let dir = utf8_arg(dir_path, "dir_path")?;
+        let manifest = crate::backup::read_manifest(std::path::Path::new(&dir))?;
+        let _ = handle_ref(db, "db")?;
+        *out_ptr(out_json, "out_json")? = sync_json_response(&manifest)?;
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ddb_backup_restore_json(
+    dir_path: *const c_char,
+    dest_path: *const c_char,
+    target: *const c_char,
+    key_hex: *const c_char,
+    out_json: *mut *mut c_char,
+) -> u32 {
+    ffi_boundary(|| {
+        let dir = utf8_arg(dir_path, "dir_path")?;
+        let dest = utf8_arg(dest_path, "dest_path")?;
+        let target = utf8_arg(target, "target")?;
+        let target = parse_backup_restore_target(&target)?;
+        let mut config = crate::DbConfig::default();
+        if !key_hex.is_null() {
+            let key = utf8_arg(key_hex, "key_hex")?;
+            config.encryption = Some(crate::DbEncryptionConfig::from_key_bytes(decode_hex_key(
+                &key,
+            )?)?);
+        }
+        let report = crate::backup::restore_backup(
+            std::path::Path::new(&dir),
+            std::path::Path::new(&dest),
+            &target,
+            config,
+        )?;
+        *out_ptr(out_json, "out_json")? = sync_json_response(&report)?;
+        Ok(())
+    })
+}
+
+fn parse_backup_restore_target(value: &str) -> Result<crate::backup::BackupRestoreTarget> {
+    if value == "latest" {
+        return Ok(crate::backup::BackupRestoreTarget::Latest);
+    }
+    if let Some(lsn) = value.strip_prefix("lsn:") {
+        return Ok(crate::backup::BackupRestoreTarget::Lsn(
+            lsn.parse()
+                .map_err(|error| DbError::sql(format!("invalid backup LSN: {error}")))?,
+        ));
+    }
+    if let Some(timestamp) = value.strip_prefix("timestamp:") {
+        return Ok(crate::backup::BackupRestoreTarget::TimestampMicros(
+            timestamp
+                .parse()
+                .map_err(|error| DbError::sql(format!("invalid backup timestamp: {error}")))?,
+        ));
+    }
+    if let Some(marker) = value.strip_prefix("marker:") {
+        return Ok(crate::backup::BackupRestoreTarget::Marker(
+            marker.to_string(),
+        ));
+    }
+    Err(DbError::sql(format!(
+        "invalid backup restore target `{value}`; use latest, lsn:<n>, timestamp:<micros>, or marker:<name>"
+    )))
+}
+
+fn decode_hex_key(value: &str) -> Result<Vec<u8>> {
+    let value = value.trim();
+    if !value.len().is_multiple_of(2) {
+        return Err(DbError::sql("encryption key hex must have an even length"));
+    }
+    let mut bytes = Vec::with_capacity(value.len() / 2);
+    for pair in value.as_bytes().as_chunks::<2>().0 {
+        let text = std::str::from_utf8(pair)
+            .map_err(|_| DbError::sql("encryption key hex is not valid UTF-8"))?;
+        let byte = u8::from_str_radix(text, 16)
+            .map_err(|_| DbError::sql("encryption key hex contains non-hex characters"))?;
+        bytes.push(byte);
+    }
+    Ok(bytes)
 }
 
 #[unsafe(no_mangle)]

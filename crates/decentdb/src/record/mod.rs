@@ -191,3 +191,7 @@ mod tests {
         assert_eq!(second, 400);
     }
 }
+
+pub(crate) mod jsonb;
+
+pub(crate) mod vector;

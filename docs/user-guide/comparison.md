@@ -10,7 +10,7 @@ This comparison was written against:
 - SQLite `3.51.2` (sqlite3 CLI)
 - DuckDB `v1.4.3` (duckdb CLI)
 
-DecentDB's current workspace version is **v2.15.0**. This document describes the current feature set and constraints; details may change
+DecentDB's current workspace version is **v3.0.0**. This document describes the current feature set and constraints; details may change
 as DecentDB continues to evolve.
 
 DecentDB is intentionally scoped around:
@@ -155,7 +155,8 @@ DecentDB has implemented many previously planned baseline features, including:
 - Date/time functions (`NOW()`, `CURRENT_TIMESTAMP`, `CURRENT_DATE`, `CURRENT_TIME`, `date()`, `datetime()`, `strftime()`, `EXTRACT()`, `DATE_TRUNC()`, `DATE_PART()`, `DATE_DIFF()`, `LAST_DAY()`, `NEXT_DAY()`, `MAKE_DATE()`, `MAKE_TIMESTAMP()`, `TO_TIMESTAMP()`, `AGE()`, and timestamp/date `INTERVAL` arithmetic)
 - Math functions (`SQRT`, `POWER`/`POW`, `MOD`, `SIGN`, `LOG`, `LN`, `EXP`, `RANDOM`)
 - String functions (`LTRIM`, `RTRIM`, `LEFT`, `RIGHT`, `LPAD`, `RPAD`, `REPEAT`, `REVERSE`, `CHR`, `HEX`, `INSTR`)
-- JSON functions (`JSON_EXTRACT`, `JSON_ARRAY_LENGTH`, `json_type`, `json_valid`, `json_object`, `json_array`, `->`, `->>`, `json_each()`, `json_tree()`)
+- JSON functions (`JSON_EXTRACT`, `JSON_ARRAY_LENGTH`, `json_type`, `json_valid`, `json_object`, `json_array`, `->`, `->>`, `json_each()`, `json_tree()`) and binary JSONB with `jsonb_*` aliases/path expression indexes
+- Vector/hybrid search (`VECTOR(dim)`, L2/cosine/dot, RRF, hybrid FTS/vector CTE queries, exact `USING vector` payload indexes; ANN is future work)
 - Indexing options (multi-column, partial v0 subset, expression index v0 subset)
 - `EXPLAIN` / `EXPLAIN ANALYZE` plan output
 - Join types (`INNER`, `LEFT`, `RIGHT`, `FULL OUTER`, `CROSS`, `NATURAL`)

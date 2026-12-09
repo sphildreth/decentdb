@@ -63,6 +63,8 @@ pub struct DoctorOptions {
     pub include_recommendations: bool,
     pub path_mode: DoctorPathMode,
     pub fix: bool,
+    /// Optional quota limit used to evaluate quota-pressure findings.
+    pub max_database_bytes: Option<u64>,
 }
 
 impl Default for DoctorOptions {
@@ -73,6 +75,7 @@ impl Default for DoctorOptions {
             include_recommendations: true,
             path_mode: DoctorPathMode::Absolute,
             fix: false,
+            max_database_bytes: None,
         }
     }
 }
@@ -131,6 +134,7 @@ pub enum DoctorCategory {
     Statistics,
     Indexes,
     Compatibility,
+    Quota,
 }
 
 impl DoctorCategory {
@@ -145,6 +149,7 @@ impl DoctorCategory {
             Self::Statistics => 5,
             Self::Indexes => 6,
             Self::Compatibility => 7,
+            Self::Quota => 8,
         }
     }
 }
@@ -1102,6 +1107,7 @@ pub fn run_doctor(path: impl AsRef<Path>, options: DoctorOptions) -> Result<Doct
         path,
         DbConfig {
             auto_checkpoint_on_open_mb: 0,
+            max_database_bytes: options.max_database_bytes,
             ..DbConfig::default()
         },
     ) {
@@ -1137,6 +1143,12 @@ pub fn run_doctor(path: impl AsRef<Path>, options: DoctorOptions) -> Result<Doct
 
     // Step 4: evaluate rules.
     let mut raw_findings = evaluate_rules(&data);
+    if let Ok(usage) = db.quota_usage()
+        && let Some(limit) = usage.max_database_bytes
+        && usage.usage_percent >= 80
+    {
+        raw_findings.push(quota_pressure(usage, limit));
+    }
 
     // Step 5: index verification (DR-04 — opt-in).
     let verif = run_index_verification(&db, &options, &data.indexes);
@@ -1434,7 +1446,49 @@ fn all_category_list() -> Vec<DoctorCategory> {
         Statistics,
         Indexes,
         Compatibility,
+        Quota,
     ]
+}
+
+fn quota_pressure(usage: crate::db::QuotaUsage, limit: u64) -> DoctorFinding {
+    let severity = if usage.usage_percent >= 100 {
+        DoctorSeverity::Error
+    } else {
+        DoctorSeverity::Warning
+    };
+    DoctorFinding {
+        id: "quota.approaching_limit".into(),
+        severity,
+        category: DoctorCategory::Quota,
+        title: "Database quota is approaching its limit".into(),
+        message: format!(
+            "logical database usage is {}% of the configured {} byte quota",
+            usage.usage_percent, limit
+        ),
+        evidence: vec![
+            DoctorEvidence {
+                field: "max_database_bytes".into(),
+                value: DoctorEvidenceValue::Uint(limit),
+                unit: Some("bytes".into()),
+            },
+            DoctorEvidence {
+                field: "used_bytes".into(),
+                value: DoctorEvidenceValue::Uint(usage.used_bytes),
+                unit: Some("bytes".into()),
+            },
+            DoctorEvidence {
+                field: "usage_percent".into(),
+                value: DoctorEvidenceValue::Uint(u64::from(usage.usage_percent)),
+                unit: Some("%".into()),
+            },
+        ],
+        recommendation: Some(DoctorRecommendation {
+            summary: "Archive or delete data, checkpoint the WAL, or raise the quota before writes start failing."
+                .into(),
+            commands: vec!["decentdb quota --db app.ddb --format json".into()],
+            safe_to_automate: false,
+        }),
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -42,7 +42,7 @@ Suppose you have an old version 3 database named `musicbrainz.ddb`.
    If you try to run the standard CLI on it, you will see a message like this:
    ```bash
    decentdb info --db musicbrainz.ddb
-   # Error: Database is in legacy format version 3. To upgrade it to the current format version 12, please use the standalone migration tool...
+   # Error: Database is in legacy format version 3. To upgrade it to the current format version 16, please use the standalone migration tool...
    ```
 
 2. **Run the migration:**
@@ -52,7 +52,7 @@ Suppose you have an old version 3 database named `musicbrainz.ddb`.
    
    *Output:*
    ```text
-   Migrating database from format version 3 to 12...
+   Migrating database from format version 3 to 16...
    Detected Nim-era Version 3 format.
    Extracting schema...
    Migrating table 'artists'... [10,000 rows]
@@ -72,9 +72,32 @@ Suppose you have an old version 3 database named `musicbrainz.ddb`.
 
 ## Supported Legacy Formats
 
-Currently, `decentdb-migrate` supports upgrades from the widely-used
-**Version 3** final Nim-era format and selected Rust-era storage formats,
-including the format-11 to format-12 metadata migration for native full-text
-indexes.
+`decentdb-migrate` supports **format 3** (final Nim-era) plus Rust-era formats
+**8 through 15**. The current format is **16**. Recent parser steps include:
+
+- format 14 → 15: JSONB column type tag;
+- format 15 → 16: VECTOR column type tag.
+
+Both are header-version patches because earlier payloads never contain those
+types; WAL sidecars are carried forward.
 
 If you encounter an even older format version that is unsupported, please open an issue on the DecentDB GitHub repository.
+
+## Encrypted (TDE) databases
+
+TDE-encrypted databases are migrated logically: open the source with the key
+and write the destination through `save_as`, which re-encrypts with the current
+TDE v2 format.
+
+```bash
+decentdb-migrate --source legacy-secure.ddb --dest secure-v2.ddb \
+  --tde-key-hex "$DDB_KEY_HEX"
+
+# Equivalent CLI path:
+decentdb save-as --db legacy-secure.ddb --output secure-v2.ddb \
+  --key-hex "$DDB_KEY_HEX"
+```
+
+v1 (`DDBTDE1`) files remain readable; v2 adds authenticated blocks, file-bound
+AAD, random file nonces, HKDF, and optional Argon2id passphrases. See the
+security guide and ADR 0228.

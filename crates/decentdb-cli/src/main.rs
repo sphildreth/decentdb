@@ -1,8 +1,10 @@
 mod commands;
 mod compat;
+mod online_schema;
 mod output;
 mod repl;
 mod serve;
+mod staged_schema;
 
 use clap::Parser;
 

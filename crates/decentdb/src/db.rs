@@ -302,6 +302,22 @@ pub struct SearchIndexWarmupReport {
 }
 
 /// Reusable prepared statement bound to one database handle.
+/// Current logical database quota usage.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct QuotaUsage {
+    /// Configured quota, or `None` when unlimited.
+    pub max_database_bytes: Option<u64>,
+    /// Logical database page bytes.
+    pub database_bytes: u64,
+    /// WAL sidecar bytes when coordination metadata is available.
+    pub wal_bytes: u64,
+    /// `database_bytes + wal_bytes`.
+    pub used_bytes: u64,
+    /// Integer percentage of the quota in use (`0` when unlimited).
+    pub usage_percent: u32,
+}
+
+/// Reusable prepared statement bound to one database handle.
 #[derive(Clone, Debug)]
 pub struct PreparedStatement {
     db: Db,
@@ -718,7 +734,9 @@ impl PreparedStatement {
     /// Executes the prepared statement with the provided positional `$n`
     /// parameters.
     pub fn execute(&self, params: &[Value]) -> Result<QueryResult> {
-        self.db.execute_prepared_statement(self, params)
+        let result = self.db.execute_prepared_statement(self, params)?;
+        self.db.enforce_result_budget(&result, &self.prepared_sql)?;
+        Ok(result)
     }
 
     /// Executes the prepared statement with mutable positional parameters.
@@ -727,7 +745,9 @@ impl PreparedStatement {
     /// that consume all parameters directly. Callers should treat parameter
     /// values as consumed once execution completes.
     pub fn execute_mut(&self, params: &mut [Value]) -> Result<QueryResult> {
-        self.db.execute_prepared_statement_mut(self, params)
+        let result = self.db.execute_prepared_statement_mut(self, params)?;
+        self.db.enforce_result_budget(&result, &self.prepared_sql)?;
+        Ok(result)
     }
 
     /// Executes the prepared statement with a cooperative cancellation token.
@@ -1919,6 +1939,38 @@ impl Db {
         })
     }
 
+    /// Returns logical database/WAL bytes and current quota usage.
+    pub fn quota_usage(&self) -> Result<QuotaUsage> {
+        let page_count = self.inner.pager.on_disk_page_count()?;
+        let database_bytes =
+            u64::from(page_count).saturating_mul(u64::from(self.inner.config.page_size));
+        let wal_bytes = self
+            .inner
+            .wal
+            .process_coordination_snapshot()?
+            .map(|snapshot| snapshot.wal_end_lsn)
+            .map_or(0, |_| {
+                std::fs::metadata(format!("{}.wal", self.path().display()))
+                    .map(|metadata| metadata.len())
+                    .unwrap_or(0)
+            });
+        let used_bytes = database_bytes.saturating_add(wal_bytes);
+        let usage_percent = self.inner.config.max_database_bytes.map_or(0, |max| {
+            used_bytes
+                .saturating_mul(100)
+                .checked_div(max)
+                .and_then(|percent| u32::try_from(percent).ok())
+                .unwrap_or(100)
+        });
+        Ok(QuotaUsage {
+            max_database_bytes: self.inner.config.max_database_bytes,
+            database_bytes,
+            wal_bytes,
+            used_bytes,
+            usage_percent,
+        })
+    }
+
     /// Writes a checkpointed snapshot of the database into a new destination file.
     pub fn save_as(&self, dest: impl AsRef<Path>) -> Result<()> {
         let dest = dest.as_ref();
@@ -2171,6 +2223,15 @@ impl Db {
                 "database page-id space exhausted; maximum page id {max_allocated_page_id} is already allocated"
             ))
         })?;
+        if let Some(max_bytes) = self.inner.config.max_database_bytes {
+            let projected_bytes =
+                u64::from(next_page_id).saturating_mul(u64::from(self.inner.config.page_size));
+            if projected_bytes > max_bytes {
+                return Err(DbError::constraint(format!(
+                    "database quota exceeded: allocating page {next_page_id} would use {projected_bytes} bytes, limit is {max_bytes}"
+                )));
+            }
+        }
         txn.staged_pages
             .entry(next_page_id)
             .or_insert_with(|| page::zeroed_page(self.inner.config.page_size));
@@ -2465,6 +2526,52 @@ impl Db {
 
     /// Executes a single SQL statement with positional `$n` parameters.
     pub fn execute_with_params(&self, sql: &str, params: &[Value]) -> Result<QueryResult> {
+        if let Some(max_bytes) = self.inner.config.max_query_bytes
+            && sql.len() > max_bytes
+        {
+            return Err(DbError::constraint(format!(
+                "query byte budget exceeded: {} bytes, limit {max_bytes}",
+                sql.len()
+            )));
+        }
+        let _quota_scope = sql
+            .to_ascii_lowercase()
+            .contains("sys.quota")
+            .then(|| crate::quota::QuotaScope::new(self.quota_usage().ok()));
+        let result = self.execute_with_params_unbounded(sql, params)?;
+        self.enforce_result_budget(&result, sql)?;
+        Ok(result)
+    }
+
+    fn enforce_result_budget(&self, result: &QueryResult, sql: &str) -> Result<()> {
+        if let Some(max_rows) = self.inner.config.max_result_rows
+            && result.rows().len() > max_rows
+        {
+            return Err(DbError::constraint(format!(
+                "result row budget exceeded for statement `{sql}`: {} rows, limit {max_rows}",
+                result.rows().len()
+            )));
+        }
+        if let Some(max_bytes) = self.inner.config.max_result_bytes {
+            let bytes = result.rows().iter().fold(0u64, |total, row| {
+                total.saturating_add(
+                    row.values()
+                        .iter()
+                        .map(estimated_value_bytes)
+                        .sum::<u64>()
+                        .saturating_add(16),
+                )
+            });
+            if bytes > max_bytes {
+                return Err(DbError::constraint(format!(
+                    "result byte budget exceeded for statement `{sql}`: {bytes} bytes, limit {max_bytes}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn execute_with_params_unbounded(&self, sql: &str, params: &[Value]) -> Result<QueryResult> {
         if let Some(trimmed) = simple_single_statement_fast_path_sql(sql) {
             if let Some(result) = self.try_execute_simple_count_sql_fast_path(trimmed, params)? {
                 self.record_statement_trace(
@@ -10502,4 +10609,14 @@ fn execute_dump_with_context(db: &Db, dump: &str, context: &str) -> Result<()> {
         })?;
     }
     Ok(())
+}
+
+fn estimated_value_bytes(value: &Value) -> u64 {
+    match value {
+        Value::Null => 0,
+        Value::Text(text) => text.len() as u64 + 8,
+        Value::Blob(bytes) => bytes.len() as u64 + 8,
+        Value::Geometry(bytes) | Value::Geography(bytes) => bytes.len() as u64 + 8,
+        _ => 8,
+    }
 }

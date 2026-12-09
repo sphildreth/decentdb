@@ -2,7 +2,7 @@
 
 This document helps developers decide between **DecentDB** and **SQLite** for embedded database workloads. Both are single-file, embedded relational databases with ACID transactions, but they make different design trade-offs.
 
-> **Versions compared:** DecentDB 2.15.0 workspace behavior vs the SQLite 3.51.x baseline used by the DecentDB comparison harness.
+> **Versions compared:** DecentDB 3.0.0 workspace behavior vs the SQLite 3.51.x baseline used by the DecentDB comparison harness.
 >
 > **See also:** [SQL Feature Matrix](sql-feature-matrix.md) for a per-feature support grid, and [SQL Reference](sql-reference.md) for DecentDB's full SQL surface.
 

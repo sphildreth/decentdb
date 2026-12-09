@@ -4439,6 +4439,61 @@ class Connection:
         if code != ERR_OK:
             _raise_error(code, sql="save_as", params=None)
 
+    def quota_usage(self):
+        self._ensure_open()
+        return self._call_json_api(self._lib.ddb_db_quota_json)
+
+    def backup_create(self, dir_path, replace=False):
+        self._ensure_open()
+        return self._call_json_api(
+            self._lib.ddb_db_backup_create_json,
+            os.fspath(dir_path).encode("utf-8"),
+            1 if replace else 0,
+        )
+
+    def backup_incremental(self, dir_path, marker=None):
+        self._ensure_open()
+        marker_bytes = marker.encode("utf-8") if marker is not None else None
+        return self._call_json_api(
+            self._lib.ddb_db_backup_incremental_json,
+            os.fspath(dir_path).encode("utf-8"),
+            marker_bytes,
+        )
+
+    def backup_verify(self, dir_path):
+        self._ensure_open()
+        return self._call_json_api(
+            self._lib.ddb_db_backup_verify_json,
+            os.fspath(dir_path).encode("utf-8"),
+        )
+
+    def backup_list(self, dir_path):
+        self._ensure_open()
+        return self._call_json_api(
+            self._lib.ddb_db_backup_list_json,
+            os.fspath(dir_path).encode("utf-8"),
+        )
+
+    @staticmethod
+    def backup_restore(dir_path, dest_path, target="latest", key_hex=None):
+        lib = load_library()
+        out = ctypes.c_char_p()
+        key_bytes = key_hex.encode("utf-8") if key_hex is not None else None
+        code = lib.ddb_backup_restore_json(
+            os.fspath(dir_path).encode("utf-8"),
+            os.fspath(dest_path).encode("utf-8"),
+            target.encode("utf-8"),
+            key_bytes,
+            ctypes.byref(out),
+        )
+        if code != ERR_OK:
+            _raise_error(code)
+        try:
+            raw = out.value.decode("utf-8") if out.value else ""
+            return json.loads(raw)
+        finally:
+            lib.ddb_string_free(ctypes.byref(out))
+
     def __enter__(self):
         return self
 
@@ -4454,6 +4509,10 @@ def connect(dsn, **kwargs):
     stmt_cache_size = kwargs.pop("stmt_cache_size", 128)
     mode = kwargs.pop("mode", "open_or_create")
     options = kwargs.pop("options", "")
+    for budget in ("max_database_bytes", "max_result_rows", "max_result_bytes", "max_query_bytes", "max_temp_rows"):
+        value = kwargs.pop(budget, None)
+        if value is not None:
+            options = f"{options};{budget}={int(value)}" if options else f"{budget}={int(value)}"
     process_coordination = kwargs.pop("process_coordination", None)
     process_coordination_timeout_ms = kwargs.pop("process_coordination_timeout_ms", None)
     write_queue_enabled = kwargs.pop("write_queue_enabled", None)

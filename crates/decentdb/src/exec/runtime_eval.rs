@@ -202,6 +202,14 @@ pub(crate) fn sort_dataset_by_projection_order(
     dataset: &mut Dataset,
     order_by: &[SimpleOrderByPlan],
 ) -> Result<()> {
+    if let Some(max_rows) = runtime.and_then(|runtime| runtime.max_temp_rows)
+        && dataset.rows.len() > max_rows
+    {
+        return Err(crate::DbError::constraint(format!(
+            "temporary row budget exceeded: {} rows would be sorted, limit {max_rows}",
+            dataset.rows.len()
+        )));
+    }
     let mut sort_error = None;
     dataset.rows_mut().sort_by(|left, right| {
         for order in order_by {

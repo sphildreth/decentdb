@@ -841,7 +841,11 @@ fn normalize_column_definition(
     };
     if is_json_type(type_name)? {
         checks.push(Expr::Function {
-            name: "json_valid".to_string(),
+            name: if column_type == ColumnType::Jsonb {
+                "jsonb_valid".to_string()
+            } else {
+                "json_valid".to_string()
+            },
             args: vec![Expr::Column {
                 table: None,
                 column: column.colname.clone(),
@@ -2584,9 +2588,8 @@ fn normalize_column_type_name(
         | "pg_catalog.float8" => Ok((ColumnType::Float64, None, None)),
         "text" | "varchar" | "character varying" | "char" | "character" | "pg_catalog.text"
         | "pg_catalog.varchar" | "pg_catalog.bpchar" => Ok((ColumnType::Text, None, None)),
-        "json" | "jsonb" | "pg_catalog.json" | "pg_catalog.jsonb" => {
-            Ok((ColumnType::Text, None, None))
-        }
+        "json" | "pg_catalog.json" => Ok((ColumnType::Text, None, None)),
+        "jsonb" | "pg_catalog.jsonb" => Ok((ColumnType::Jsonb, None, None)),
         "bool" | "boolean" | "pg_catalog.bool" => Ok((ColumnType::Bool, None, None)),
         "bytea" | "blob" | "pg_catalog.bytea" => Ok((ColumnType::Blob, None, None)),
         "decimal" | "numeric" | "pg_catalog.numeric" => Ok((ColumnType::Decimal, None, None)),
@@ -2609,6 +2612,11 @@ fn normalize_column_type_name(
             ColumnType::Enum,
             None,
             Some(normalize_enum_type_modifier(&type_name.typmods)?),
+        )),
+        "vector" => Ok((
+            ColumnType::Vector(normalize_vector_dim(&type_name.typmods)?),
+            None,
+            None,
         )),
         "geometry" | "pg_catalog.geometry" => Ok((
             ColumnType::Geometry,
@@ -2659,6 +2667,27 @@ fn normalize_enum_label(node: &protobuf::Node) -> Result<String> {
             describe_node(other)
         ))),
     }
+}
+
+fn normalize_vector_dim(typmods: &[protobuf::Node]) -> Result<u32> {
+    let Some(node) = typmods.first() else {
+        return Ok(0);
+    };
+    let dim = match node_kind(node)? {
+        NodeEnum::AConst(value) => match value.val.as_ref() {
+            Some(protobuf::a_const::Val::Ival(value)) => value.ival,
+            Some(protobuf::a_const::Val::Fval(value)) => value
+                .fval
+                .parse::<i32>()
+                .map_err(|_| unsupported("VECTOR dimension must be an integer"))?,
+            _ => return Err(unsupported("VECTOR dimension must be an integer")),
+        },
+        _ => return Err(unsupported("VECTOR dimension must be an integer")),
+    };
+    if !(1..=4096).contains(&dim) {
+        return Err(unsupported("VECTOR dimension must be between 1 and 4096"));
+    }
+    Ok(dim as u32)
 }
 
 fn normalize_spatial_type_modifier(

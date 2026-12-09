@@ -4,7 +4,7 @@ This document helps developers decide between **DecentDB** and **Firebird
 Embedded** for local SQL workloads. Both can be embedded into applications, but
 they come from different database traditions.
 
-> **Versions compared:** DecentDB 2.15.0 workspace behavior vs public
+> **Versions compared:** DecentDB 3.0.0 workspace behavior vs public
 > Firebird Embedded and Firebird feature documentation as of 2026-06-28.
 >
 > **Scope note:** Firebird is a full SQL relational database system with server

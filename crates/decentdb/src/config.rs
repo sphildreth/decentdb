@@ -104,18 +104,54 @@ impl Drop for EncryptionKey {
     }
 }
 
+/// How the supplied key material is converted into a v2 TDE master key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EncryptionKdf {
+    /// High-entropy key material expanded with HKDF-SHA256.
+    RawHkdf,
+    /// Passphrase-derived key using Argon2id.
+    Argon2id {
+        /// Memory cost in KiB.
+        memory_kib: u32,
+        /// Iterations.
+        iterations: u32,
+        /// Parallelism.
+        parallelism: u32,
+    },
+}
+
+impl EncryptionKdf {
+    /// Argon2id defaults targeting 64 MiB, 3 iterations, one lane.
+    pub const DEFAULT_ARGON2ID: Self = Self::Argon2id {
+        memory_kib: 65_536,
+        iterations: 3,
+        parallelism: 1,
+    };
+}
+
 /// Local transparent data encryption configuration.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DbEncryptionConfig {
-    /// Application-owned encryption key material.
+    /// Application-owned encryption key material or passphrase bytes.
     pub key: EncryptionKey,
+    /// Key-derivation mode for new v2 encrypted files.
+    pub kdf: EncryptionKdf,
 }
 
 impl DbEncryptionConfig {
-    /// Creates a TDE configuration from application-owned key bytes.
+    /// Creates a TDE configuration from high-entropy raw key bytes.
     pub fn from_key_bytes(bytes: impl AsRef<[u8]>) -> Result<Self> {
         Ok(Self {
             key: EncryptionKey::from_bytes(bytes)?,
+            kdf: EncryptionKdf::RawHkdf,
+        })
+    }
+
+    /// Creates a TDE configuration from a passphrase using Argon2id defaults.
+    pub fn from_passphrase(passphrase: impl AsRef<[u8]>) -> Result<Self> {
+        Ok(Self {
+            key: EncryptionKey::from_bytes(passphrase)?,
+            kdf: EncryptionKdf::DEFAULT_ARGON2ID,
         })
     }
 }
@@ -183,6 +219,36 @@ pub struct DbConfig {
     ///
     /// Default: `None`.
     pub encryption: Option<DbEncryptionConfig>,
+
+    /// Optional maximum SQL text length accepted for a statement.
+    ///
+    /// This bounds planner/parser work before execution. `None` disables it.
+    pub max_query_bytes: Option<usize>,
+
+    /// Optional maximum rows a generic sort/group working set may hold.
+    ///
+    /// Applies to executor sort paths that materialize a temporary row vector.
+    /// `None` disables it.
+    pub max_temp_rows: Option<usize>,
+
+    /// Optional maximum number of rows a single result may materialize.
+    ///
+    /// Exceeding the budget returns a constraint error instead of building an
+    /// unbounded `QueryResult`. `None` disables the row budget.
+    pub max_result_rows: Option<usize>,
+
+    /// Optional approximate maximum bytes a single result may materialize.
+    ///
+    /// Text/blob cell payloads plus a small per-cell overhead are counted.
+    /// `None` disables the byte budget.
+    pub max_result_bytes: Option<u64>,
+
+    /// Optional logical database byte quota.
+    ///
+    /// When set, page allocation that would grow the logical database beyond
+    /// this size fails with a constraint error before the write is committed.
+    /// Reads continue to work. `None` disables the quota.
+    pub max_database_bytes: Option<u64>,
 
     /// Trigger an automatic checkpoint when the in-memory WAL has accumulated
     /// at least this many distinct dirty page versions since the last
@@ -551,6 +617,11 @@ impl Default for DbConfig {
             persistent_pk_index: false,
             paged_row_storage: true,
             retain_paged_row_sources_after_commit: false,
+            max_query_bytes: None,
+            max_temp_rows: None,
+            max_result_rows: None,
+            max_result_bytes: None,
+            max_database_bytes: None,
             auto_checkpoint_on_open_mb: 16,
             write_queue_enabled: false,
             write_queue_capacity: 1024,

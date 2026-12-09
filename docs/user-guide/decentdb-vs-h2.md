@@ -4,7 +4,7 @@ This document helps developers decide between **DecentDB** and **H2** for
 embedded SQL workloads. Both can run inside an application process, but they
 serve different ecosystems and different production assumptions.
 
-> **Versions compared:** DecentDB 2.15.0 workspace behavior vs public H2
+> **Versions compared:** DecentDB 3.0.0 workspace behavior vs public H2
 > documentation as of 2026-06-28.
 >
 > **Scope note:** This page focuses on H2 as an embedded Java/JDBC database.

@@ -283,6 +283,40 @@ def load_library():
     _lib.ddb_db_checkpoint.restype = c_uint32
     _lib.ddb_db_save_as.argtypes = [c_void_p, c_char_p]
     _lib.ddb_db_save_as.restype = c_uint32
+    if hasattr(_lib, "ddb_db_quota_json"):
+        _lib.ddb_db_quota_json.argtypes = [c_void_p, POINTER(c_char_p)]
+        _lib.ddb_db_quota_json.restype = c_uint32
+    if hasattr(_lib, "ddb_db_backup_create_json"):
+        _lib.ddb_db_backup_create_json.argtypes = [
+            c_void_p,
+            c_char_p,
+            c_uint8,
+            POINTER(c_char_p),
+        ]
+        _lib.ddb_db_backup_create_json.restype = c_uint32
+    if hasattr(_lib, "ddb_db_backup_incremental_json"):
+        _lib.ddb_db_backup_incremental_json.argtypes = [
+            c_void_p,
+            c_char_p,
+            c_char_p,
+            POINTER(c_char_p),
+        ]
+        _lib.ddb_db_backup_incremental_json.restype = c_uint32
+    if hasattr(_lib, "ddb_db_backup_verify_json"):
+        _lib.ddb_db_backup_verify_json.argtypes = [c_void_p, c_char_p, POINTER(c_char_p)]
+        _lib.ddb_db_backup_verify_json.restype = c_uint32
+    if hasattr(_lib, "ddb_db_backup_list_json"):
+        _lib.ddb_db_backup_list_json.argtypes = [c_void_p, c_char_p, POINTER(c_char_p)]
+        _lib.ddb_db_backup_list_json.restype = c_uint32
+    if hasattr(_lib, "ddb_backup_restore_json"):
+        _lib.ddb_backup_restore_json.argtypes = [
+            c_char_p,
+            c_char_p,
+            c_char_p,
+            c_char_p,
+            POINTER(c_char_p),
+        ]
+        _lib.ddb_backup_restore_json.restype = c_uint32
     _lib.ddb_db_list_tables_json.argtypes = [c_void_p, POINTER(c_char_p)]
     _lib.ddb_db_list_tables_json.restype = c_uint32
     _lib.ddb_db_describe_table_json.argtypes = [c_void_p, c_char_p, POINTER(c_char_p)]

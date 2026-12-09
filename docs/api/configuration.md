@@ -202,7 +202,9 @@ encryption_key=development-only-text-key
 `tde_key` use the UTF-8 bytes of the option value. Avoid logging option strings
 that contain key material.
 
-TDE v1 provides local encryption-at-rest confidentiality. Key storage, key
+New encrypted files use authenticated v2 (XChaCha20-Poly1305 per 4 KiB block,
+HKDF for raw keys, Argon2id for `from_passphrase`). v1 files remain readable.
+Key storage, key
 rotation, and authenticated page/chunk encryption are separate follow-up
 concerns; keep production keys in a platform key store, secure enclave, KMS, or
 equivalent secret manager.

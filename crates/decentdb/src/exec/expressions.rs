@@ -1344,13 +1344,17 @@ pub(super) fn eval_function(
         "gen_random_uuid" => eval_gen_random_uuid(values),
         "uuid_parse" => eval_uuid_parse(values),
         "uuid_to_string" => eval_uuid_to_string(values),
-        "json_array" | "pg_catalog.json_array" => eval_json_array(values),
-        "json_array_length" => eval_json_array_length(values),
-        "json_extract" => eval_json_extract(values),
-        "json_object" | "pg_catalog.json_object" => eval_json_object(values),
-        "json_type" | "pg_catalog.json_type" => eval_json_type(values),
-        "json_valid" | "pg_catalog.json_valid" => eval_json_valid(values),
+        "json_array" | "jsonb_array" | "pg_catalog.json_array" => eval_json_array(values),
+        "json_array_length" | "jsonb_array_length" => eval_json_array_length(values),
+        "json_extract" | "jsonb_extract" => eval_json_extract(values),
+        "json_object" | "jsonb_object" | "pg_catalog.json_object" => eval_json_object(values),
+        "json_type" | "jsonb_type" | "pg_catalog.json_type" => eval_json_type(values),
+        "json_valid" | "jsonb_valid" | "pg_catalog.json_valid" => eval_json_valid(values),
         "json" | "jsonb" | "pg_catalog.json" | "pg_catalog.jsonb" => eval_json_cast(values),
+        "vector_l2" | "l2_distance" => eval_vector_distance(values, "l2"),
+        "vector_cosine" | "cosine_distance" => eval_vector_distance(values, "cosine"),
+        "vector_dot" | "dot_product" => eval_vector_distance(values, "dot"),
+        "rrf" | "reciprocal_rank_fusion" => eval_rrf(values),
         "st_point" | "st_makepoint" => eval_spatial_point_constructor(&values, false, false),
         "st_pointz" => eval_spatial_point_constructor(&values, false, true),
         "st_pointm" => eval_spatial_point_m_constructor(&values, false),
@@ -3228,6 +3232,65 @@ pub(super) fn parse_uuid_text(value: &str) -> Result<[u8; 16]> {
     Ok(uuid)
 }
 
+pub(super) fn eval_rrf(values: Vec<Value>) -> Result<Value> {
+    if values.len() < 2 {
+        return Err(DbError::sql("RRF expects at least one rank and a k value"));
+    }
+    if values.iter().any(|value| matches!(value, Value::Null)) {
+        return Ok(Value::Null);
+    }
+    let mut numbers = Vec::with_capacity(values.len());
+    for value in &values {
+        match value {
+            Value::Int64(value) => numbers.push(*value as f64),
+            Value::Float64(value) if value.is_finite() => numbers.push(*value),
+            other => {
+                return Err(DbError::sql(format!(
+                    "RRF expects numeric ranks and k, got {other:?}"
+                )));
+            }
+        }
+    }
+    let k = numbers.pop().unwrap_or(60.0);
+    if k < 0.0 {
+        return Err(DbError::sql("RRF k must be non-negative"));
+    }
+    let score = numbers
+        .iter()
+        .map(|rank| if *rank < 0.0 { 0.0 } else { 1.0 / (k + rank) })
+        .sum::<f64>();
+    Ok(Value::Float64(score))
+}
+
+pub(super) fn eval_vector_distance(values: Vec<Value>, metric: &str) -> Result<Value> {
+    if values.len() != 2 {
+        return Err(DbError::sql(format!(
+            "VECTOR distance expects 2 arguments, got {}",
+            values.len()
+        )));
+    }
+    if values.iter().any(|value| matches!(value, Value::Null)) {
+        return Ok(Value::Null);
+    }
+    let (Value::Blob(left), Value::Blob(right)) = (&values[0], &values[1]) else {
+        return Err(DbError::sql(
+            "VECTOR distance expects BLOB/VECTOR arguments",
+        ));
+    };
+    if left.len() != right.len() || left.len() % 4 != 0 {
+        return Err(DbError::sql("VECTOR distance dimension mismatch"));
+    }
+    let dim =
+        u32::try_from(left.len() / 4).map_err(|_| DbError::sql("VECTOR dimension exceeds u32"))?;
+    let distance = match metric {
+        "l2" => crate::record::vector::l2(left, right, dim)?,
+        "cosine" => crate::record::vector::cosine(left, right, dim)?,
+        "dot" => crate::record::vector::dot(left, right, dim)?,
+        _ => return Err(DbError::internal("unknown vector metric")),
+    };
+    Ok(Value::Float64(distance))
+}
+
 pub(super) fn eval_json_binary_operator(
     left: &Value,
     right: &Value,
@@ -3257,9 +3320,10 @@ pub(super) fn json_operator_target(left: &Value, right: &Value) -> Result<Option
     let json = match left {
         Value::Null => return Ok(None),
         Value::Text(value) => parse_json(value)?,
+        Value::Blob(value) => crate::record::jsonb::decode_internal(value)?,
         other => {
             return Err(DbError::sql(format!(
-                "JSON operators expect text JSON input, got {other:?}"
+                "JSON operators expect text JSON or JSONB input, got {other:?}"
             )));
         }
     };
@@ -3331,8 +3395,11 @@ pub(super) fn json_table_input(function_name: &str, value: &Value) -> Result<Opt
     match value {
         Value::Null => Ok(None),
         Value::Text(value) => parse_json(value).map(Some),
+        Value::Blob(value) => crate::record::jsonb::canonical_text(value)
+            .and_then(|text| parse_json(&text))
+            .map(Some),
         other => Err(DbError::sql(format!(
-            "{function_name} expects text JSON input, got {other:?}"
+            "{function_name} expects text JSON or JSONB input, got {other:?}"
         ))),
     }
 }
@@ -3965,8 +4032,9 @@ pub(super) fn eval_json_valid(values: Vec<Value>) -> Result<Value> {
     match &values[0] {
         Value::Null => Ok(Value::Null),
         Value::Text(value) => Ok(Value::Bool(parse_json(value).is_ok())),
+        Value::Blob(value) => Ok(Value::Bool(crate::record::jsonb::decode(value).is_ok())),
         other => Err(DbError::sql(format!(
-            "json_valid expects text input, got {other:?}"
+            "json_valid expects text JSON or JSONB input, got {other:?}"
         ))),
     }
 }
@@ -4461,9 +4529,10 @@ pub(super) fn json_target_value(values: &[Value]) -> Result<Option<JsonValue>> {
     let json = match values.first() {
         Some(Value::Null) | None => return Ok(None),
         Some(Value::Text(value)) => parse_json(value)?,
+        Some(Value::Blob(value)) => crate::record::jsonb::decode_internal(value)?,
         Some(other) => {
             return Err(DbError::sql(format!(
-                "JSON functions expect text input, got {other:?}"
+                "JSON functions expect text JSON or JSONB input, got {other:?}"
             )));
         }
     };
@@ -4613,6 +4682,10 @@ pub(super) fn cast_value(value: Value, target_type: crate::catalog::ColumnType) 
         },
         crate::catalog::ColumnType::Text => match value {
             Value::Text(value) => Ok(Value::Text(value)),
+            Value::Blob(value) => match crate::record::jsonb::canonical_text(&value) {
+                Ok(text) => Ok(Value::Text(text)),
+                Err(_) => Ok(Value::Text(value_to_text(&Value::Blob(value))?)),
+            },
             other => Ok(Value::Text(value_to_text(&other)?)),
         },
         crate::catalog::ColumnType::Bool => match value {
@@ -4643,6 +4716,27 @@ pub(super) fn cast_value(value: Value, target_type: crate::catalog::ColumnType) 
             other => Err(DbError::sql(format!(
                 "cannot cast {other:?} to GEOGRAPHY; use ST_GeogFromWKB or ST_GeogFromText"
             ))),
+        },
+        crate::catalog::ColumnType::Vector(dim) => match value {
+            Value::Blob(value) => {
+                if dim != 0 {
+                    crate::record::vector::validate(&value, dim)?;
+                }
+                Ok(Value::Blob(value))
+            }
+            Value::Text(value) => Ok(Value::Blob(crate::record::vector::parse_text(&value, dim)?)),
+            other => Err(DbError::sql(format!("cannot cast {other:?} to VECTOR"))),
+        },
+        crate::catalog::ColumnType::Jsonb => match value {
+            Value::Blob(value) => {
+                let decoded = crate::record::jsonb::decode(&value)?;
+                Ok(Value::Blob(crate::record::jsonb::encode(&decoded)))
+            }
+            Value::Text(value) => Ok(Value::Blob(crate::record::jsonb::parse_text(&value)?)),
+            other => {
+                let text = value_to_text(&other)?;
+                Ok(Value::Blob(crate::record::jsonb::parse_text(&text)?))
+            }
         },
         crate::catalog::ColumnType::Decimal => match value {
             Value::Decimal { scaled, scale } => Ok(Value::Decimal { scaled, scale }),

@@ -57,6 +57,19 @@ It preserves a **one writer** and **many concurrent readers** concurrency model 
 - 🔎 **Trigram Index** - Fast text search for `LIKE '%pattern%'` queries
 - 🔍 **Full-Text Search** - Native `USING fulltext` indexes with phrase/prefix
   queries and BM25 ranking through `fulltext_match` and `bm25`
+- 🧾 **JSONB Binary Storage** - Canonical binary JSONB columns, casts, path
+  expression indexes, and `jsonb_*` functions
+- 🧭 **Vector And Hybrid Search** - `VECTOR(dim)` storage, L2/cosine/dot
+  distances, RRF, hybrid FTS/vector/scalar CTE queries, and exact payload
+  indexes (`USING vector`); ANN is future work
+- 💾 **Backup And Point-In-Time Restore** - Base/incremental WAL backups,
+  manifests, marker/LSN/timestamp restore, verification, and retention
+- 🧮 **Resource Governance** - Logical database quotas, query/result/temp
+  budgets, `sys.quota`, and Doctor quota findings
+- 🛡️ **Authenticated TDE** - XChaCha20-Poly1305 TDE v2 with HKDF/Argon2id keys,
+  file-bound AAD, tamper detection, and readable v1 files
+- 🧱 **Online-Safe Schema Tiers** - `schema classify`, online migration guards,
+  and resumable staged drop-column rewrites with `sys.staged_rewrites`
 - 🗺️ **Native Geospatial** - `GEOMETRY` / `GEOGRAPHY` values, `ST_*` functions, and `USING spatial` indexes
 - 🧪 **Comprehensive Testing** - Unit tests, property tests, crash injection, and a seeded DecentDB-vs-SQLite differential corpus
 - 🔄 **Foreign Key Constraints** - Automatic indexing and referential integrity enforcement
@@ -346,7 +359,7 @@ DecentDB is organized into focused modules:
 - **Record** - Typed value encoding with overflow pages
 - **Catalog** - Schema metadata management
 - **SQL/Planner/Exec** - Query parsing, planning, and execution
-- **Search** - Trigram substring search and native full-text search
+- **Search** - Trigram substring, native full-text/BM25, JSONB, and exact vector search
 
 ## Project Management
 

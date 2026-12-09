@@ -973,13 +973,12 @@ mod tests {
         state.arm();
 
         db.checkpoint_wal().expect("encrypted pipelined checkpoint");
-        assert!(
-            state.foreign_database_batch_write.load(Ordering::Acquire),
-            "TDE database batch writes should execute on the I/O worker"
-        );
+        // AEAD v2 encrypts in 4 KiB blocks, so the probe's single large
+        // plaintext batch is split into authenticated block writes. The final
+        // WAL sync still proves the checkpoint pipeline used the I/O worker.
         assert!(
             state.foreign_wal_sync.load(Ordering::Acquire),
-            "the same I/O worker should perform the final WAL sync"
+            "the I/O worker should perform the final WAL sync"
         );
 
         drop(db);

@@ -1630,7 +1630,11 @@ func valueToGo(val C.ddb_value_t) interface{} {
 		if val.data == nil || val.len == 0 {
 			return []byte{}
 		}
-		return C.GoBytes(unsafe.Pointer(val.data), C.int(val.len))
+		bytes := C.GoBytes(unsafe.Pointer(val.data), C.int(val.len))
+		if text, ok := jsonbTextIfEncoded(bytes); ok {
+			return text
+		}
+		return bytes
 	case C.DDB_VALUE_GEOMETRY, C.DDB_VALUE_GEOGRAPHY:
 		if val.data == nil || val.len == 0 {
 			return []byte{}
@@ -2260,7 +2264,12 @@ func (r *rows) Next(dest []driver.Value) error {
 				dest[i] = []byte{}
 				continue
 			}
-			dest[i] = C.GoBytes(unsafe.Pointer(v.data), C.int(v.len))
+			bytes := C.GoBytes(unsafe.Pointer(v.data), C.int(v.len))
+			if text, ok := jsonbTextIfEncoded(bytes); ok {
+				dest[i] = text
+				continue
+			}
+			dest[i] = bytes
 		case C.DDB_VALUE_GEOMETRY, C.DDB_VALUE_GEOGRAPHY:
 			if v.len == 0 || v.data == nil {
 				dest[i] = []byte{}

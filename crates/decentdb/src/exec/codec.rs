@@ -52,7 +52,7 @@ pub(crate) fn encode_runtime_payload(runtime: &EngineRuntime) -> Result<Vec<u8>>
         encode_u32(&mut output, table.columns.len() as u32);
         for column in &table.columns {
             encode_string(&mut output, &column.name)?;
-            output.push(encode_column_type(column.column_type));
+            encode_column_type_with_dim(&mut output, column.column_type);
             output.push(u8::from(column.nullable));
             encode_optional_string(&mut output, column.default_sql.as_deref())?;
             output.push(u8::from(column.primary_key));
@@ -155,7 +155,7 @@ pub(crate) fn decode_runtime_payload(bytes: &[u8]) -> Result<EngineRuntime> {
         };
         for _ in 0..column_count {
             let name = cursor.read_string()?;
-            let column_type = decode_column_type(cursor.read_u8()?)?;
+            let column_type = decode_column_type_with_dim(&mut cursor)?;
             let nullable = cursor.read_bool()?;
             let default_sql = cursor.read_optional_string()?;
             let primary_key = cursor.read_bool()?;
@@ -329,7 +329,7 @@ pub(crate) fn encode_manifest_payload_with_offsets(
         encode_u32(&mut output, table.columns.len() as u32);
         for column in &table.columns {
             encode_string(&mut output, &column.name)?;
-            output.push(encode_column_type(column.column_type));
+            encode_column_type_with_dim(&mut output, column.column_type);
             output.push(u8::from(column.nullable));
             encode_optional_string(&mut output, column.default_sql.as_deref())?;
             output.push(u8::from(column.primary_key));
@@ -466,7 +466,7 @@ pub(crate) fn decode_manifest_payload<S: PageStore>(
         };
         for _ in 0..column_count {
             let name = cursor.read_string()?;
-            let column_type = decode_column_type(cursor.read_u8()?)?;
+            let column_type = decode_column_type_with_dim(&mut cursor)?;
             let nullable = cursor.read_bool()?;
             let default_sql = cursor.read_optional_string()?;
             let primary_key = cursor.read_bool()?;
@@ -1562,6 +1562,22 @@ pub(crate) fn decode_spatial_dimensions_tag(tag: u8) -> Result<crate::catalog::S
     }
 }
 
+fn encode_column_type_with_dim(output: &mut Vec<u8>, column_type: crate::catalog::ColumnType) {
+    output.push(encode_column_type(column_type));
+    if let crate::catalog::ColumnType::Vector(dim) = column_type {
+        encode_u32(output, dim);
+    }
+}
+
+fn decode_column_type_with_dim(cursor: &mut Cursor<'_>) -> Result<crate::catalog::ColumnType> {
+    let tag = cursor.read_u8()?;
+    if tag == 19 {
+        Ok(crate::catalog::ColumnType::Vector(cursor.read_u32()?))
+    } else {
+        decode_column_type(tag)
+    }
+}
+
 pub(crate) fn encode_column_type(column_type: crate::catalog::ColumnType) -> u8 {
     match column_type {
         crate::catalog::ColumnType::Int64 => 0,
@@ -1582,6 +1598,8 @@ pub(crate) fn encode_column_type(column_type: crate::catalog::ColumnType) -> u8 
         crate::catalog::ColumnType::TimestampTz => 15,
         crate::catalog::ColumnType::Interval => 16,
         crate::catalog::ColumnType::MacAddr => 17,
+        crate::catalog::ColumnType::Jsonb => 18,
+        crate::catalog::ColumnType::Vector(_) => 19,
     }
 }
 
@@ -1605,6 +1623,7 @@ pub(crate) fn decode_column_type(tag: u8) -> Result<crate::catalog::ColumnType> 
         15 => Ok(crate::catalog::ColumnType::TimestampTz),
         16 => Ok(crate::catalog::ColumnType::Interval),
         17 => Ok(crate::catalog::ColumnType::MacAddr),
+        18 => Ok(crate::catalog::ColumnType::Jsonb),
         _ => Err(DbError::corruption("unknown column type tag")),
     }
 }

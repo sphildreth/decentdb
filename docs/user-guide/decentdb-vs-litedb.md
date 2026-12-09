@@ -4,7 +4,7 @@ This document helps developers decide between **DecentDB** and **LiteDB** for
 embedded application data. They are both serverless, file-backed databases, but
 they use different data models and target different developer experiences.
 
-> **Versions compared:** DecentDB 2.15.0 workspace behavior vs public LiteDB
+> **Versions compared:** DecentDB 3.0.0 workspace behavior vs public LiteDB
 > documentation as of 2026-06-28.
 >
 > **Scope note:** LiteDB is a .NET embedded document database. It supports a

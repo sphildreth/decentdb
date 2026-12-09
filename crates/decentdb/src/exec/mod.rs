@@ -1664,6 +1664,7 @@ pub(crate) struct EngineRuntime {
     pub(crate) sync_mutations: Vec<crate::sync::SyncMutation>,
     reactive_capture_active: bool,
     pub(crate) reactive_mutations: Vec<crate::reactive::RowChange>,
+    pub(crate) max_temp_rows: Option<usize>,
     pub(crate) extension_trust_anchors: Arc<Vec<crate::extensions::ExtensionTrustAnchor>>,
     pub(crate) extension_unsigned_development_mode: bool,
     pub(crate) audit_context: Arc<Mutex<crate::security::AuditContext>>,
@@ -1862,6 +1863,7 @@ impl Clone for EngineRuntime {
             index_state_epoch: self.index_state_epoch,
             paged_row_storage: self.paged_row_storage,
             fast_paths_disabled: self.fast_paths_disabled,
+            max_temp_rows: self.max_temp_rows,
             // These caches are keyed by persisted overflow pointers and remain
             // valid across clone-and-replace write transactions until the
             // corresponding table is rewritten.
@@ -2007,6 +2009,7 @@ impl EngineRuntime {
             sync_mutations: Vec::new(),
             reactive_capture_active: false,
             reactive_mutations: Vec::new(),
+            max_temp_rows: config.max_temp_rows,
             extension_trust_anchors: Arc::new(config.extension_trust_anchors.clone()),
             extension_unsigned_development_mode: config.extension_unsigned_development_mode,
             audit_context: Arc::new(Mutex::new(crate::security::AuditContext::default())),

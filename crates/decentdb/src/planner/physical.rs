@@ -68,6 +68,15 @@ pub(crate) enum PhysicalPlan {
         predicate: Expr,
         estimate: PlanEstimate,
     },
+    VectorSearch {
+        table: String,
+        column: String,
+        metric: String,
+        order: Expr,
+        limit: Option<Expr>,
+        input: Box<PhysicalPlan>,
+        estimate: PlanEstimate,
+    },
     SpatialKnn {
         table: String,
         index: String,
@@ -179,6 +188,7 @@ impl PhysicalPlan {
             Self::OrderedRowIdScan { estimate, .. } => *estimate,
             Self::TrigramSearch { estimate, .. } => *estimate,
             Self::SpatialFilter { estimate, .. } => *estimate,
+            Self::VectorSearch { estimate, .. } => *estimate,
             Self::SpatialKnn { estimate, .. } => *estimate,
             Self::SpatialJoin { estimate, .. } => *estimate,
             Self::Filter { estimate, .. } => *estimate,
@@ -307,6 +317,24 @@ impl PhysicalPlan {
                 estimate.rows,
                 estimate.cost
             )),
+            Self::VectorSearch {
+                table,
+                column,
+                metric,
+                order,
+                limit,
+                input,
+                estimate,
+            } => {
+                output.push(format!(
+                    "{indent}VectorSearch(table={table}, column={column}, metric={metric}, order={}, limit={}, estRows={}, estCost={:.3})",
+                    order.to_sql(),
+                    limit.as_ref().map_or_else(|| "none".to_string(), Expr::to_sql),
+                    estimate.rows,
+                    estimate.cost
+                ));
+                input.render_into(depth + 1, output);
+            }
             Self::SpatialKnn {
                 table,
                 index,

@@ -372,3 +372,21 @@ fn fulltext_match_works_in_joins_aliases_and_aggregate_only_queries() {
         .expect("no-match fulltext query");
     assert_eq!(no_match.rows()[0].values()[0], Value::Int64(0));
 }
+
+#[test]
+fn jsonb_function_aliases_validate_and_extract_text_json() {
+    let db = decentdb::Db::open_or_create(":memory:", decentdb::DbConfig::default()).unwrap();
+    let result = db
+        .execute(
+            "SELECT JSONB_VALID('{\"a\":1}'), JSONB_TYPE('{\"a\":1}'), \
+             JSONB_EXTRACT('{\"a\":{\"b\":2}}', '$.a.b'), JSONB_ARRAY_LENGTH('[1,2,3]')",
+        )
+        .unwrap();
+    assert_eq!(result.rows()[0].values()[0], decentdb::Value::Bool(true));
+    assert_eq!(
+        result.rows()[0].values()[1],
+        decentdb::Value::Text("object".into())
+    );
+    assert_eq!(result.rows()[0].values()[2], decentdb::Value::Int64(2));
+    assert_eq!(result.rows()[0].values()[3], decentdb::Value::Int64(3));
+}

@@ -957,6 +957,18 @@ pub(super) fn render_column_value_sql(
     column: &crate::catalog::ColumnSchema,
     value: &Value,
 ) -> String {
+    if let crate::catalog::ColumnType::Vector(dim) = column.column_type
+        && let Value::Blob(bytes) = value
+        && let Ok(text) = crate::record::vector::canonical_text(bytes, dim)
+    {
+        return format!("CAST({} AS VECTOR({dim}))", sql_string_literal(&text));
+    }
+    if column.column_type == crate::catalog::ColumnType::Jsonb
+        && let Value::Blob(bytes) = value
+        && let Ok(text) = crate::record::jsonb::canonical_text(bytes)
+    {
+        return format!("CAST({} AS JSONB)", sql_string_literal(&text));
+    }
     if let (
         crate::catalog::ColumnType::Enum,
         Some(enum_type),

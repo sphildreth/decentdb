@@ -239,8 +239,10 @@ authoritative implementation.
 - DecentDB exposes a sandboxed Lua extension model. It does not support
   arbitrary native extension loading, SQLite-style `.load`, direct database
   handles inside extension code, or Lua execution in browser/WASM artifacts.
-- Some roadmap items, including vector search and full-text
-  ranking, are planned work rather than shipped features.
+- Native full-text/BM25, trigram, JSONB, and vector storage/distance/RRF are
+  shipped, with a flat exact vector payload index. Approximate nearest-neighbor
+  (ANN) vector indexes remain planned; the current vector index is exact
+  (recall 1.0).
 
 ## Releases And Packages
 

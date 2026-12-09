@@ -35,6 +35,8 @@ pub(crate) enum ColumnType {
     Interval,
     Geometry,
     Geography,
+    Jsonb,
+    Vector(u32),
 }
 
 impl ColumnType {
@@ -59,6 +61,8 @@ impl ColumnType {
             Self::Interval => "INTERVAL",
             Self::Geometry => "GEOMETRY",
             Self::Geography => "GEOGRAPHY",
+            Self::Jsonb => "JSONB",
+            Self::Vector(_) => "VECTOR",
         }
     }
 

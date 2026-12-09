@@ -38,6 +38,9 @@ smallvec = { version = "1.16.6", features = ["union"] }
 toml = "1.2.3"
 base64 = "0.23.1"
 chacha20 = "0.10.2"
+chacha20poly1305 = "0.10.1"
+hkdf = "0.13.0"
+argon2 = "0.5.3"
 ed25519-dalek = { version = "3.0.0", default-features = false }
 zeroize = "1.9.2"
 
@@ -51,6 +54,7 @@ mlua = { version = "0.12.3", optional = true, features = ["lua54", "vendored", "
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom_02 = { package = "getrandom", version = "0.2.17", features = ["js"] }
 js-sys = "0.3.107"
 wasm-bindgen = "0.2.130"
 

@@ -337,7 +337,7 @@ impl EngineRuntime {
             statement.access_method.to_ascii_lowercase()
         };
         let kind = match access_method.as_str() {
-            "btree" => IndexKind::Btree,
+            "btree" | "vector" => IndexKind::Btree,
             "gin" | "trigram" => IndexKind::Trigram,
             "spatial" => IndexKind::Spatial,
             "fulltext" => IndexKind::FullText,

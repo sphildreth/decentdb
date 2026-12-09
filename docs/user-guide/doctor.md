@@ -71,10 +71,12 @@ decentdb doctor --db <path> [options]
 Category names accepted by `--checks` are:
 
 ```text
-header,storage,wal,fragmentation,schema,statistics,indexes,compatibility
+header,storage,wal,fragmentation,schema,statistics,indexes,compatibility,quota
 ```
 
-Use `all` to run every available category:
+`quota` findings require `--max-db-bytes`; the category reports when logical
+usage reaches 80% or more of that limit. Use `all` to run every available
+category:
 
 ```bash
 decentdb doctor --db app.ddb --checks all
@@ -429,6 +431,7 @@ decentdb doctor --db app.ddb --format json --fail-on warning > after.json
 | `header.unreadable` | `error` | The file header cannot be read. | Check path, permissions, and file type. |
 | `database.open_failed` | `error` | Header was readable, but the engine could not fully open the database. | Use `decentdb info`, migration tooling, or a compatible engine version. |
 | `compatibility.format_version_unknown` | `warning` | Header format differs from the current engine format but opened successfully. | Confirm the expected engine version. |
+| `quota.approaching_limit` | `warning`/`error` | Logical database usage is at least 80% (error at 100%) of `--max-db-bytes`. | Archive/delete data, checkpoint, or raise the quota. |
 | `wal.large_file` | `warning` | WAL size exceeds the configured v1 threshold. | Checkpoint when readers are not holding snapshots; `--fix` may do this safely. |
 | `wal.many_versions` | `warning` | Many page versions are retained in the WAL. | Look for long readers or checkpoint starvation. |
 | `wal.long_readers_present` | `warning` | Active readers are holding WAL space. | Close long readers before checkpoint-sensitive operations. |

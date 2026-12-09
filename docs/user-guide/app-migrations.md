@@ -52,11 +52,20 @@ decentdb migrate create --dir migrations --name create_users \
   --sql "CREATE TABLE users (id INT64 PRIMARY KEY, name TEXT NOT NULL)"
 
 # Review without mutating the database
-decentdb migrate apply --db app.ddb --dir migrations --dry-run
-decentdb migrate apply --db app.ddb --dir migrations --plan
+decentdb migrate apply --db app.ddb --dir migrations
+
+# Refuse exclusive schema changes before applying anything
+decentdb migrate apply --db app.ddb --dir migrations --online --dry-run
+decentdb migrate apply --db app.ddb --dir migrations
+
+# Refuse exclusive schema changes before applying anything
+decentdb migrate apply --db app.ddb --dir migrations --online --plan
 
 # Apply pending files
 decentdb migrate apply --db app.ddb --dir migrations
+
+# Refuse exclusive schema changes before applying anything
+decentdb migrate apply --db app.ddb --dir migrations --online
 
 # Applied / pending / reverted / drift
 decentdb migrate status --db app.ddb --dir migrations
@@ -87,7 +96,10 @@ again.
 ## Branch rehearsal and promotion
 
 ```bash
-decentdb migrate apply --db app.ddb --dir migrations \
+decentdb migrate apply --db app.ddb --dir migrations
+
+# Refuse exclusive schema changes before applying anything
+decentdb migrate apply --db app.ddb --dir migrations --online \
   --branch migration-rehearsal
 ```
 
@@ -96,7 +108,10 @@ prints the branch diff, and leaves `main` untouched. Review the output, then
 promote explicitly:
 
 ```bash
-decentdb migrate apply --db app.ddb --dir migrations \
+decentdb migrate apply --db app.ddb --dir migrations
+
+# Refuse exclusive schema changes before applying anything
+decentdb migrate apply --db app.ddb --dir migrations --online \
   --branch migration-rehearsal --promote
 ```
 
@@ -151,8 +166,14 @@ for rehearsal/validation by exporting the generated SQL into ordered files:
 ```bash
 flyway migrate -url=jdbc:postgresql://... -locations=filesystem:db/migration
 cp db/migration/V*.sql migrations/
-decentdb migrate apply --db app.ddb --dir migrations --branch flyway-rehearsal
-decentdb migrate apply --db app.ddb --dir migrations --branch flyway-rehearsal --promote
+decentdb migrate apply --db app.ddb --dir migrations
+
+# Refuse exclusive schema changes before applying anything
+decentdb migrate apply --db app.ddb --dir migrations --online --branch flyway-rehearsal
+decentdb migrate apply --db app.ddb --dir migrations
+
+# Refuse exclusive schema changes before applying anything
+decentdb migrate apply --db app.ddb --dir migrations --online --branch flyway-rehearsal --promote
 ```
 
 A Liquibase `updateSQL` output can be split into ordered files the same way.

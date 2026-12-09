@@ -117,7 +117,7 @@ PostgreSQL types are mapped to DecentDB types as follows:
 | `varchar`, `char`, `text` | `TEXT` | |
 | `timestamp`, `timestamptz`, `date` | `TEXT` | ISO format preserved |
 | `uuid` | `TEXT` | |
-| `json`, `jsonb` | `TEXT` | |
+| `json`, `jsonb` | `TEXT` | Imported as JSON text; cast to `JSONB` after import if binary storage is desired |
 | `bytea` | `BLOB` | Binary data |
 | Arrays (e.g., `text[]`) | `TEXT` | PostgreSQL array literal format |
 | All other types | `TEXT` | Fallback |

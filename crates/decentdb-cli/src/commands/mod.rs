@@ -108,6 +108,17 @@ pub enum Commands {
     /// Assess SQLite schema/SQL compatibility without executing on a user database
     #[command(subcommand)]
     Compat(CompatCommand),
+    /// Create, verify, list, retain, and restore base/incremental backups
+    #[command(subcommand)]
+    Backup(BackupCommand),
+    /// Show logical database quota usage
+    Quota(QuotaCommand),
+    /// Run throttled maintenance steps with per-step progress
+    #[command(subcommand)]
+    Maintenance(MaintenanceCommand),
+    /// Classify schema changes for online-safe execution
+    #[command(subcommand)]
+    Schema(SchemaCommand),
     /// Local-first sync journal management
     #[command(subcommand)]
     Sync(SyncCommand),
@@ -119,6 +130,168 @@ pub enum Commands {
     Extension(ExtensionCommand),
     /// Serve a local HTTP API and web console
     Serve(ServeCommand),
+}
+
+#[derive(Clone, Debug, Subcommand)]
+pub enum SchemaCommand {
+    /// Classify one SQL statement and optionally require online safety
+    Classify(SchemaClassifyCommand),
+    /// Run/resume a staged table rewrite
+    Rewrite(SchemaRewriteCommand),
+}
+
+#[derive(Clone, Debug, Parser)]
+pub struct SchemaRewriteCommand {
+    #[arg(long)]
+    pub db: String,
+    #[arg(long)]
+    pub table: String,
+    /// Column to drop via a shadow-table rewrite
+    #[arg(long = "drop-column")]
+    pub drop_column: String,
+    #[arg(long, default_value_t = 1000)]
+    pub chunk_rows: usize,
+    #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
+    pub format: OutputFormat,
+}
+
+#[derive(Clone, Debug, Parser)]
+pub struct SchemaClassifyCommand {
+    #[arg(long)]
+    pub sql: String,
+    /// Exit non-zero unless the statement is metadata-only/online-reader safe
+    #[arg(long)]
+    pub require_online: bool,
+    #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+    pub format: OutputFormat,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+pub enum MaintenanceCommand {
+    /// Run selected maintenance steps
+    Run(MaintenanceRunCommand),
+}
+
+#[derive(Clone, Debug, Parser)]
+pub struct MaintenanceRunCommand {
+    #[arg(long)]
+    pub db: String,
+    /// Comma-separated: analyze,integrity,checkpoint,rebuild-indexes,warm-indexes
+    #[arg(long, default_value = "analyze,integrity")]
+    pub steps: String,
+    /// Cooperative pause between steps
+    #[arg(long, default_value_t = 0)]
+    pub delay_ms: u64,
+    /// Stop before the next step when total elapsed time reaches this budget
+    #[arg(long)]
+    pub max_duration_ms: Option<u64>,
+    #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+    pub format: OutputFormat,
+}
+
+#[derive(Clone, Debug, Parser)]
+pub struct QuotaCommand {
+    #[arg(long)]
+    pub db: String,
+    #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+    pub format: OutputFormat,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+pub enum BackupCommand {
+    /// Create a consistent base backup
+    Create(BackupCreateCommand),
+    /// Capture the current WAL as an incremental restore point
+    Incremental(BackupIncrementalCommand),
+    /// Restore a backup to a new database path
+    Restore(BackupRestoreCommand),
+    /// Verify manifest hashes and base metadata
+    Verify(BackupVerifyCommand),
+    /// List backup restore points
+    List(BackupListCommand),
+    /// Enforce incremental retention
+    Retention(BackupRetentionCommand),
+}
+
+#[derive(Clone, Debug, Parser)]
+pub struct BackupCreateCommand {
+    #[arg(long)]
+    pub db: String,
+    #[arg(long)]
+    pub dir: String,
+    #[arg(long)]
+    pub replace: bool,
+    #[arg(long)]
+    pub key_hex: Option<String>,
+    #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+    pub format: OutputFormat,
+}
+
+#[derive(Clone, Debug, Parser)]
+pub struct BackupIncrementalCommand {
+    #[arg(long)]
+    pub db: String,
+    #[arg(long)]
+    pub dir: String,
+    #[arg(long)]
+    pub marker: Option<String>,
+    #[arg(long)]
+    pub key_hex: Option<String>,
+    #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+    pub format: OutputFormat,
+}
+
+#[derive(Clone, Debug, Parser)]
+pub struct BackupRestoreCommand {
+    #[arg(long)]
+    pub dir: String,
+    #[arg(long)]
+    pub dest: String,
+    /// `latest`, `lsn:<n>`, `timestamp:<micros>`, or `marker:<name>`
+    #[arg(long, default_value = "latest")]
+    pub to: String,
+    #[arg(long)]
+    pub key_hex: Option<String>,
+    #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+    pub format: OutputFormat,
+}
+
+#[derive(Clone, Debug, Parser)]
+pub struct BackupVerifyCommand {
+    #[arg(long)]
+    pub dir: String,
+    #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+    pub format: OutputFormat,
+}
+
+#[derive(Clone, Debug, Parser)]
+pub struct BackupListCommand {
+    #[arg(long)]
+    pub dir: String,
+    #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+    pub format: OutputFormat,
+}
+
+#[derive(Clone, Debug, Parser)]
+pub struct BackupRetentionCommand {
+    #[arg(long)]
+    pub dir: String,
+    /// Source database handle, required for snapshot/branch retention
+    #[arg(long)]
+    pub db: Option<String>,
+    #[arg(long, default_value_t = 1)]
+    pub keep: usize,
+    /// Retain at most N named snapshots when --db is supplied
+    #[arg(long)]
+    pub keep_snapshots: Option<usize>,
+    /// Retain at most N non-main branches when --db is supplied
+    #[arg(long)]
+    pub keep_branches: Option<usize>,
+    /// Prune the sync journal through this sequence when --db is supplied
+    #[arg(long)]
+    pub prune_sync_through: Option<u64>,
+    #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+    pub format: OutputFormat,
 }
 
 #[derive(Clone, Debug, Subcommand)]
@@ -380,6 +553,9 @@ pub struct SaveAsCommand {
     pub db: String,
     #[arg(long)]
     pub output: PathBuf,
+    /// Encryption key in hex (also migrates v1 TDE to the current v2 format)
+    #[arg(long)]
+    pub key_hex: Option<String>,
 }
 
 #[derive(Clone, Debug, Subcommand)]
@@ -768,6 +944,9 @@ pub struct MigrateApplyCommand {
     /// After branch rehearsal, apply the validated files to main
     #[arg(long)]
     pub promote: bool,
+    /// Refuse migrations containing exclusive (non-online-safe) schema changes
+    #[arg(long)]
+    pub online: bool,
     #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
     pub format: OutputFormat,
 }
@@ -1400,6 +1579,7 @@ fn parse_checks(raw: &str) -> Result<DoctorCheckSelection, String> {
             "statistics" => Ok(DoctorCategory::Statistics),
             "indexes" => Ok(DoctorCategory::Indexes),
             "compatibility" => Ok(DoctorCategory::Compatibility),
+            "quota" => Ok(DoctorCategory::Quota),
             other => Err(format!("invalid check category: {other}")),
         })
         .collect();
@@ -1471,6 +1651,10 @@ pub struct DoctorCommand {
     #[arg(long = "fail-on", default_value = "error")]
     pub fail_on: String,
 
+    /// Optional logical database quota for quota-pressure findings
+    #[arg(long = "max-db-bytes")]
+    pub max_db_bytes: Option<u64>,
+
     #[arg(
         long = "include-recommendations",
         default_value_t = true,
@@ -1509,6 +1693,7 @@ impl DoctorCommand {
             include_recommendations: self.include_recommendations,
             path_mode,
             fix: self.fix,
+            max_database_bytes: self.max_db_bytes,
         })
     }
 }
@@ -1562,7 +1747,8 @@ fn dispatch(cli: Cli) -> Result<()> {
             println!("checkpoint complete");
         }
         Commands::SaveAs(command) => {
-            open_db(&command.db, false, 0, 0)?.save_as(&command.output)?;
+            open_backup_source(&command.db, command.key_hex.as_deref())?
+                .save_as(&command.output)?;
             println!("{}", command.output.display());
         }
         Commands::Snapshot(command) => run_snapshot(command)?,
@@ -1586,6 +1772,10 @@ fn dispatch(cli: Cli) -> Result<()> {
         Commands::VerifyIndex(command) => run_verify_index(command)?,
         Commands::Migrate(command) => run_migrate(command)?,
         Commands::Compat(command) => run_compat(command)?,
+        Commands::Backup(command) => run_backup(command)?,
+        Commands::Quota(command) => run_quota(command)?,
+        Commands::Maintenance(command) => run_maintenance(command)?,
+        Commands::Schema(command) => run_schema(command)?,
         Commands::Sync(command) => run_sync(command)?,
         Commands::Relay(command) => run_relay(command)?,
         Commands::Extension(command) => run_extension(command)?,
@@ -2606,6 +2796,381 @@ fn run_verify_index(command: VerifyIndexCommand) -> Result<()> {
     Ok(())
 }
 
+fn run_schema(command: SchemaCommand) -> Result<()> {
+    match command {
+        SchemaCommand::Classify(cmd) => run_schema_classify(cmd),
+        SchemaCommand::Rewrite(cmd) => run_schema_rewrite(cmd),
+    }
+}
+
+fn run_schema_rewrite(cmd: SchemaRewriteCommand) -> Result<()> {
+    let db = open_db(&cmd.db, false, 0, 0)?;
+    let mut last_report = 0_i64;
+    let mut progress = |table: &str, last_pk: i64, baseline: i64| {
+        if last_pk.saturating_sub(last_report) >= cmd.chunk_rows as i64 || last_pk == baseline {
+            last_report = last_pk;
+            if cmd.format == OutputFormat::Json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "table": table,
+                        "last_pk": last_pk,
+                        "baseline_rows": baseline,
+                        "phase": "copying",
+                    })
+                );
+            } else {
+                println!("{table}: copied through pk {last_pk}/{baseline}");
+            }
+        }
+    };
+    crate::staged_schema::rewrite_drop_column(
+        &db,
+        &cmd.table,
+        &cmd.drop_column,
+        cmd.chunk_rows,
+        &mut progress,
+    )?;
+    if cmd.format == OutputFormat::Json {
+        println!(
+            "{}",
+            serde_json::json!({"ok": true, "table": cmd.table, "dropped": cmd.drop_column})
+        );
+    } else {
+        println!("rewrote {} (dropped {})", cmd.table, cmd.drop_column);
+    }
+    Ok(())
+}
+
+fn run_schema_classify(cmd: SchemaClassifyCommand) -> Result<()> {
+    let tier = crate::online_schema::classify_statement(&cmd.sql);
+    if cmd.format == OutputFormat::Json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "tier": tier.as_str(),
+                "blocks_writer": tier.blocks_writer(),
+                "sql": cmd.sql,
+            })
+        );
+    } else {
+        println!(
+            "tier={} blocks_writer={}",
+            tier.as_str(),
+            tier.blocks_writer()
+        );
+    }
+    if cmd.require_online && tier == crate::online_schema::SchemaTier::Exclusive {
+        return Err(anyhow!(
+            "schema change is not online-safe; classify it as exclusive and run it in a maintenance window"
+        ));
+    }
+    Ok(())
+}
+
+fn run_maintenance(command: MaintenanceCommand) -> Result<()> {
+    match command {
+        MaintenanceCommand::Run(cmd) => run_maintenance_run(cmd),
+    }
+}
+
+fn run_maintenance_run(cmd: MaintenanceRunCommand) -> Result<()> {
+    let db = open_db(&cmd.db, false, 0, 0)?;
+    let steps = cmd
+        .steps
+        .split(',')
+        .map(str::trim)
+        .filter(|step| !step.is_empty())
+        .map(ToOwned::to_owned)
+        .collect::<Vec<_>>();
+    if steps.is_empty() {
+        return Err(anyhow!("--steps must name at least one maintenance step"));
+    }
+    let started = Instant::now();
+    let mut records = Vec::new();
+    for step in &steps {
+        if cmd
+            .max_duration_ms
+            .is_some_and(|limit| started.elapsed() >= Duration::from_millis(limit))
+        {
+            records.push(serde_json::json!({
+                "step": step,
+                "status": "skipped",
+                "reason": "time budget exhausted",
+            }));
+            continue;
+        }
+        let step_started = Instant::now();
+        let status: Result<(), String> = match step.as_str() {
+            "analyze" => db
+                .execute("ANALYZE")
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
+            "integrity" => db
+                .execute("PRAGMA integrity_check")
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
+            "checkpoint" => db.checkpoint().map_err(|error| error.to_string()),
+            "rebuild-indexes" => db.rebuild_indexes().map_err(|error| error.to_string()),
+            "warm-indexes" => db
+                .warm_search_indexes()
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
+            other => Err(format!("unknown maintenance step `{other}`")),
+        };
+        let elapsed_ms = step_started.elapsed().as_millis();
+        match status {
+            Ok(()) => records.push(serde_json::json!({
+                "step": step,
+                "status": "ok",
+                "elapsed_ms": elapsed_ms,
+            })),
+            Err(error) => {
+                records.push(serde_json::json!({
+                    "step": step,
+                    "status": "failed",
+                    "elapsed_ms": elapsed_ms,
+                    "error": error,
+                }));
+                break;
+            }
+        }
+        if cmd.delay_ms > 0 {
+            thread::sleep(Duration::from_millis(cmd.delay_ms));
+        }
+        thread::yield_now();
+    }
+    if cmd.format == OutputFormat::Json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": records.iter().all(|record| record["status"] != "failed"),
+                "elapsed_ms": started.elapsed().as_millis(),
+                "steps": records,
+            })
+        );
+    } else {
+        for record in &records {
+            println!(
+                "{}: {} ({} ms)",
+                record["step"],
+                record["status"],
+                record["elapsed_ms"].as_u64().unwrap_or(0)
+            );
+        }
+    }
+    if records.iter().any(|record| record["status"] == "failed") {
+        return Err(anyhow!("maintenance step failed"));
+    }
+    Ok(())
+}
+
+fn run_quota(command: QuotaCommand) -> Result<()> {
+    let db = open_db(&command.db, false, 0, 0)?;
+    let usage = db.quota_usage()?;
+    if command.format == OutputFormat::Json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "max_database_bytes": usage.max_database_bytes,
+                "database_bytes": usage.database_bytes,
+                "wal_bytes": usage.wal_bytes,
+                "used_bytes": usage.used_bytes,
+                "usage_percent": usage.usage_percent,
+            })
+        );
+    } else {
+        println!(
+            "database={} wal={} used={} limit={} usage={}%",
+            usage.database_bytes,
+            usage.wal_bytes,
+            usage.used_bytes,
+            usage
+                .max_database_bytes
+                .map_or_else(|| "unlimited".to_string(), |value| value.to_string()),
+            usage.usage_percent
+        );
+    }
+    Ok(())
+}
+
+fn run_backup(command: BackupCommand) -> Result<()> {
+    match command {
+        BackupCommand::Create(cmd) => run_backup_create(cmd),
+        BackupCommand::Incremental(cmd) => run_backup_incremental(cmd),
+        BackupCommand::Restore(cmd) => run_backup_restore(cmd),
+        BackupCommand::Verify(cmd) => run_backup_verify(cmd),
+        BackupCommand::List(cmd) => run_backup_list(cmd),
+        BackupCommand::Retention(cmd) => run_backup_retention(cmd),
+    }
+}
+
+fn open_backup_source(db: &str, key_hex: Option<&str>) -> Result<Db> {
+    let mut config = DbConfig::default();
+    if let Some(key_hex) = key_hex {
+        config.encryption = Some(decentdb::DbEncryptionConfig::from_key_bytes(hex_to_bytes(
+            key_hex,
+        )?)?);
+    }
+    Db::open_or_create(db, config).map_err(Into::into)
+}
+
+fn run_backup_create(cmd: BackupCreateCommand) -> Result<()> {
+    let db = open_backup_source(&cmd.db, cmd.key_hex.as_deref())?;
+    let manifest = db.backup_create(
+        Path::new(&cmd.dir),
+        &decentdb::BackupCreateOptions {
+            replace: cmd.replace,
+            marker: None,
+        },
+    )?;
+    print_backup_manifest(&manifest, cmd.format)
+}
+
+fn run_backup_incremental(cmd: BackupIncrementalCommand) -> Result<()> {
+    let db = open_backup_source(&cmd.db, cmd.key_hex.as_deref())?;
+    let manifest = db.backup_incremental(
+        Path::new(&cmd.dir),
+        &decentdb::BackupCreateOptions {
+            replace: false,
+            marker: cmd.marker,
+        },
+    )?;
+    print_backup_manifest(&manifest, cmd.format)
+}
+
+fn run_backup_restore(cmd: BackupRestoreCommand) -> Result<()> {
+    let target = parse_backup_target(&cmd.to)?;
+    let mut config = DbConfig::default();
+    if let Some(key_hex) = cmd.key_hex.as_deref() {
+        config.encryption = Some(decentdb::DbEncryptionConfig::from_key_bytes(hex_to_bytes(
+            key_hex,
+        )?)?);
+    }
+    let report =
+        decentdb::restore_backup(Path::new(&cmd.dir), Path::new(&cmd.dest), &target, config)?;
+    if cmd.format == OutputFormat::Json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "destination": report.destination,
+                "base": report.base,
+                "increment": report.increment,
+                "wal_lsn": report.wal_lsn,
+                "marker": report.marker,
+                "verified": report.verified,
+            })
+        );
+    } else {
+        println!(
+            "restored {} from {} + {} at lsn {} (verified={})",
+            report.destination.display(),
+            report.base,
+            report.increment.as_deref().unwrap_or("<base>"),
+            report.wal_lsn,
+            report.verified
+        );
+    }
+    Ok(())
+}
+
+fn run_backup_verify(cmd: BackupVerifyCommand) -> Result<()> {
+    let manifest = decentdb::verify_backup(Path::new(&cmd.dir))?;
+    if cmd.format == OutputFormat::Json {
+        println!("{}", serde_json::to_string_pretty(&manifest)?);
+    } else {
+        println!(
+            "backup OK: {} base + {} incremental(s)",
+            manifest.base.name,
+            manifest.incrementals.len()
+        );
+    }
+    Ok(())
+}
+
+fn run_backup_list(cmd: BackupListCommand) -> Result<()> {
+    let manifest = decentdb::read_manifest(Path::new(&cmd.dir))?;
+    if cmd.format == OutputFormat::Json {
+        println!("{}", serde_json::to_string_pretty(&manifest)?);
+        return Ok(());
+    }
+    println!(
+        "base {} ({} bytes, checkpoint lsn {})",
+        manifest.base.name, manifest.base.bytes, manifest.base_checkpoint_lsn
+    );
+    for (index, increment) in manifest.incrementals.iter().enumerate() {
+        println!(
+            "{}: {} lsn={} bytes={} marker={}",
+            index + 1,
+            increment.file.name,
+            increment.wal_lsn,
+            increment.file.bytes,
+            increment.marker.as_deref().unwrap_or("-")
+        );
+    }
+    Ok(())
+}
+
+fn run_backup_retention(cmd: BackupRetentionCommand) -> Result<()> {
+    let manifest =
+        if cmd.db.is_some() || cmd.keep_snapshots.is_some() || cmd.keep_branches.is_some() {
+            let db = open_backup_source(
+                cmd.db.as_deref().ok_or_else(|| {
+                    anyhow!("--db is required with --keep-snapshots or --keep-branches")
+                })?,
+                None,
+            )?;
+            db.backup_retention_with_policy(
+                Path::new(&cmd.dir),
+                &decentdb::BackupRetentionOptions {
+                    keep_incrementals: cmd.keep,
+                    keep_snapshots: cmd.keep_snapshots,
+                    keep_branches: cmd.keep_branches,
+                    prune_sync_through: cmd.prune_sync_through,
+                },
+            )?
+        } else {
+            decentdb::backup_retention(Path::new(&cmd.dir), cmd.keep)?
+        };
+    print_backup_manifest(&manifest, cmd.format)
+}
+
+fn print_backup_manifest(manifest: &decentdb::BackupManifest, format: OutputFormat) -> Result<()> {
+    if format == OutputFormat::Json {
+        println!("{}", serde_json::to_string_pretty(manifest)?);
+    } else {
+        println!(
+            "backup {}: {} base + {} incremental(s), encrypted={}",
+            manifest.source_path,
+            manifest.base.name,
+            manifest.incrementals.len(),
+            manifest.encrypted
+        );
+    }
+    Ok(())
+}
+
+fn parse_backup_target(value: &str) -> Result<decentdb::BackupRestoreTarget> {
+    if value == "latest" {
+        return Ok(decentdb::BackupRestoreTarget::Latest);
+    }
+    if let Some(lsn) = value.strip_prefix("lsn:") {
+        return Ok(decentdb::BackupRestoreTarget::Lsn(lsn.parse()?));
+    }
+    if let Some(timestamp) = value.strip_prefix("timestamp:") {
+        return Ok(decentdb::BackupRestoreTarget::TimestampMicros(
+            timestamp.parse()?,
+        ));
+    }
+    if let Some(marker) = value.strip_prefix("marker:") {
+        return Ok(decentdb::BackupRestoreTarget::Marker(marker.to_string()));
+    }
+    Err(anyhow!(
+        "invalid --to `{value}`; use latest, lsn:<n>, timestamp:<micros>, or marker:<name>"
+    ))
+}
+
 fn run_compat(command: CompatCommand) -> Result<()> {
     match command {
         CompatCommand::Assess(cmd) => run_compat_assess(cmd),
@@ -2685,6 +3250,22 @@ fn run_migrate_apply(cmd: MigrateApplyCommand) -> Result<()> {
     }
     let db = open_db(&cmd.db, true, 0, 0)?;
     db.ensure_migration_history()?;
+    if cmd.online {
+        let files = decentdb::load_migration_directory(Path::new(&cmd.dir))?;
+        for file in &files {
+            for statement in crate::compat::split_statements(&file.sql) {
+                let tier = crate::online_schema::classify_statement(&statement);
+                if tier == crate::online_schema::SchemaTier::Exclusive {
+                    return Err(anyhow!(
+                        "migration {} contains an exclusive schema change ({}); remove --online or schedule it in a maintenance window",
+                        file.version,
+                        statement.trim()
+                    ));
+                }
+                println!("migration {} tier={}", file.version, tier.as_str());
+            }
+        }
+    }
     if let Some(branch) = cmd.branch.as_deref()
         && !db.branch_list()?.iter().any(|info| info.name == branch)
     {

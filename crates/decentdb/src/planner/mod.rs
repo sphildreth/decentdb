@@ -38,7 +38,8 @@ pub(crate) fn plan_query(query: &Query, catalog: &CatalogState) -> Result<Physic
     let view_pushdown = simple_view_pushdown_flags(query, catalog);
     let mut plan = plan_query_body(&query.body, catalog)?;
     if !query.order_by.is_empty() {
-        plan = maybe_spatial_knn_plan(&plan, query, catalog)
+        plan = maybe_vector_search_plan(&plan, query, catalog)
+            .or_else(|| maybe_spatial_knn_plan(&plan, query, catalog))
             .or_else(|| maybe_ordered_row_id_scan_plan(query, catalog))
             .or_else(|| maybe_index_order_scan_plan(query, &plan, catalog))
             .unwrap_or_else(|| PhysicalPlan::Sort {
@@ -204,6 +205,7 @@ fn plan_select(select: &Select, catalog: &CatalogState) -> Result<PhysicalPlan> 
                 estimate: PlanEstimate::ZERO,
             };
         } else if let Some(index_plan) = maybe_index_plan(select, filter, catalog)
+            .or_else(|| maybe_expression_index_plan(select, filter, catalog))
             .or_else(|| maybe_range_index_plan(select, filter, catalog))
         {
             plan = index_plan;
@@ -1207,6 +1209,57 @@ fn first_in_subquery(filter: &Expr) -> Option<&Query> {
     }
 }
 
+fn maybe_expression_index_plan(
+    select: &Select,
+    filter: &Expr,
+    catalog: &CatalogState,
+) -> Option<PhysicalPlan> {
+    let FromItem::Table { name, .. } = select.from.first()? else {
+        return None;
+    };
+    let (expr, _value) = match filter {
+        Expr::Binary {
+            left,
+            op: BinaryOp::Eq,
+            right,
+        } => (
+            expression_index_candidate(left).or_else(|| expression_index_candidate(right))?,
+            if expression_index_candidate(left).is_some() {
+                right
+            } else {
+                left
+            },
+        ),
+        _ => return None,
+    };
+    let expression_sql = expr.to_sql();
+    let table = catalog.table(name)?;
+    let index = catalog.indexes.values().find(|index| {
+        identifiers_equal(&index.table_name, &table.name)
+            && index.kind == IndexKind::Btree
+            && index.fresh
+            && index.predicate_sql.is_none()
+            && index.columns.len() == 1
+            && index.columns[0]
+                .expression_sql
+                .as_deref()
+                .is_some_and(|sql| sql.eq_ignore_ascii_case(&expression_sql))
+    })?;
+    Some(PhysicalPlan::IndexSeek {
+        table: table.name.clone(),
+        index: index.name.clone(),
+        predicate: filter.clone(),
+        estimate: PlanEstimate::ZERO,
+    })
+}
+
+fn expression_index_candidate(expr: &Expr) -> Option<&Expr> {
+    match expr {
+        Expr::Function { name, .. } if name.eq_ignore_ascii_case("jsonb_extract") => Some(expr),
+        _ => None,
+    }
+}
+
 fn maybe_range_index_plan(
     select: &Select,
     filter: &Expr,
@@ -1584,6 +1637,64 @@ fn should_use_btree_index(table_name: &str, index_name: &str, catalog: &CatalogS
         (i128::from(index_stats.entry_count) + i128::from(index_stats.distinct_key_count) - 1)
             / i128::from(index_stats.distinct_key_count);
     estimated_matches * 4 < i128::from(table_stats.row_count)
+}
+
+fn maybe_vector_search_plan(
+    input: &PhysicalPlan,
+    query: &Query,
+    catalog: &CatalogState,
+) -> Option<PhysicalPlan> {
+    if !query.ctes.is_empty() || query.limit.is_none() || query.order_by.len() != 1 {
+        return None;
+    }
+    let QueryBody::Select(select) = &query.body else {
+        return None;
+    };
+    if select.from.len() != 1 {
+        return None;
+    }
+    let FromItem::Table { name, .. } = &select.from[0] else {
+        return None;
+    };
+    let table = catalog.table(name)?;
+    let order = &query.order_by[0];
+    if order.descending {
+        return None;
+    }
+    let Expr::Function {
+        name: function,
+        args,
+    } = &order.expr
+    else {
+        return None;
+    };
+    let metric = if function.eq_ignore_ascii_case("vector_l2")
+        || function.eq_ignore_ascii_case("l2_distance")
+    {
+        "l2"
+    } else if function.eq_ignore_ascii_case("vector_cosine")
+        || function.eq_ignore_ascii_case("cosine_distance")
+    {
+        "cosine"
+    } else if function.eq_ignore_ascii_case("vector_dot")
+        || function.eq_ignore_ascii_case("dot_product")
+    {
+        "dot"
+    } else {
+        return None;
+    };
+    let Expr::Column { column, .. } = args.first()? else {
+        return None;
+    };
+    Some(PhysicalPlan::VectorSearch {
+        table: table.name.clone(),
+        column: column.clone(),
+        metric: metric.to_string(),
+        order: order.expr.clone(),
+        limit: query.limit.clone(),
+        input: Box::new(input.clone()),
+        estimate: PlanEstimate::ZERO,
+    })
 }
 
 fn maybe_spatial_knn_plan(
@@ -2054,6 +2165,30 @@ fn annotate_plan(plan: PhysicalPlan, catalog: &CatalogState) -> PhysicalPlan {
             let rows = estimate_table_rows(catalog, &table);
             PhysicalPlan::TableScan {
                 table,
+                estimate: PlanEstimate {
+                    rows,
+                    cost: scan_cost_u64(rows),
+                },
+            }
+        }
+        PhysicalPlan::VectorSearch {
+            table,
+            column,
+            metric,
+            order,
+            limit,
+            input,
+            ..
+        } => {
+            let input = Box::new(annotate_plan(*input, catalog));
+            let rows = estimate_table_rows(catalog, &table);
+            PhysicalPlan::VectorSearch {
+                table,
+                column,
+                metric,
+                order,
+                limit,
+                input,
                 estimate: PlanEstimate {
                     rows,
                     cost: scan_cost_u64(rows),

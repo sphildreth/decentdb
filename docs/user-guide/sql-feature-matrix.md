@@ -566,6 +566,10 @@ FROM orders;
 | ->> | ✅ | ✅ | ✅ | ✅ |
 | json_each() | ✅ | ✅ | ❌ | ❌ (use unnest) |
 | json_tree() | ✅ | ✅ | ❌ | ❌ |
+| JSONB_VALID/EXTRACT/TYPE/ARRAY_LENGTH/OBJECT/ARRAY | ✅ (binary or text JSON) | ❌ | ❌ | ❌ |
+| vector_l2/vector_cosine/vector_dot | ✅ (aliases l2_distance/cosine_distance/dot_product) | ❌ | ⚠️ (pgvector operators) | ⚠️ (extension) |
+| rrf()/reciprocal_rank_fusion() | ✅ (rank fusion) | ❌ | ❌ | ❌ |
+| CREATE INDEX ... USING vector | ✅ (durable exact payload index) | ❌ | ⚠️ (pgvector) | ❌ |
 
 ### Table-Valued And Compatibility Functions
 
@@ -890,6 +894,8 @@ SELECT name FROM users ORDER BY name COLLATE NOCASE;
 | TIMESTAMP | ✅ (native int64 µs UTC) | ✅ | ✅ | ✅ (native) |
 | GEOMETRY | ✅ | ⚠️ (extension) | ✅ (PostGIS) | ✅ (spatial extension) |
 | GEOGRAPHY | ✅ (SRID 4326) | ⚠️ (extension) | ✅ (PostGIS) | ⚠️ (via GEOMETRY) |
+| JSONB | ✅ (canonical binary, overflow-backed) | ❌ (JSON text) | ✅ | ✅ (JSON) |
+| VECTOR(dim) | ✅ (f32, dim 1–4096) | ❌ | ⚠️ (pgvector) | ⚠️ (extension) |
 
 ### Examples
 

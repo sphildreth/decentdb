@@ -171,6 +171,8 @@
 //! # Ok::<(), decentdb::DbError>(())
 //! ```
 
+#[allow(missing_docs)]
+pub mod backup;
 #[cfg(feature = "bench-internals")]
 #[allow(missing_docs)]
 pub mod benchmark;
@@ -207,6 +209,8 @@ pub mod migrations;
 #[allow(missing_docs)]
 pub(crate) mod plan_cache;
 mod planner;
+#[allow(missing_docs)]
+mod quota;
 #[allow(missing_docs)]
 mod reactive;
 #[allow(missing_docs)]
@@ -332,6 +336,11 @@ pub use crate::tracing::config::SqlTextMode;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub use crate::wasm::WebDb;
 pub use crate::write_queue::{QueuedWriteOptions, WriteQueueMetricsSnapshot};
+pub use backup::{
+    BACKUP_FORMAT_VERSION, BackupCreateOptions, BackupFile, BackupIncrement, BackupManifest,
+    BackupRestoreReport, BackupRestoreTarget, BackupRetentionOptions, backup_retention,
+    read_manifest, restore_backup, verify_backup,
+};
 pub use cancel::CancellationToken;
 pub use migrations::{
     AppliedMigration, MigrationApplyReport, MigrationCheck, MigrationFile, MigrationOptions,

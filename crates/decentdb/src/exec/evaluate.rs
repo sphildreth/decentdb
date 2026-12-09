@@ -370,10 +370,10 @@ impl EngineRuntime {
     ) -> Result<Dataset> {
         let table_name = alias.clone().unwrap_or_else(|| name.to_string());
         match name {
-            "json_each" | "pg_catalog.json_each" => {
+            "json_each" | "jsonb_each" | "pg_catalog.json_each" => {
                 self.evaluate_json_table_function(table_name, values, false)
             }
-            "json_tree" | "pg_catalog.json_tree" => {
+            "json_tree" | "jsonb_tree" | "pg_catalog.json_tree" => {
                 self.evaluate_json_table_function(table_name, values, true)
             }
             "generate_series" | "pg_catalog.generate_series" => {
@@ -443,11 +443,164 @@ impl EngineRuntime {
             "sys.migrations" => {
                 return Ok(Some(self.sys_migrations_dataset()));
             }
+            "sys.quota" => {
+                return Ok(Some(self.sys_quota_dataset()));
+            }
+            "sys.vector_indexes" => {
+                return Ok(Some(self.sys_vector_indexes_dataset()));
+            }
+            "sys.staged_rewrites" => {
+                return Ok(Some(self.sys_staged_rewrites_dataset()));
+            }
             _ => name,
         };
         let _ = table_name;
         Ok(None)
     }
+    fn sys_staged_rewrites_dataset(&self) -> Dataset {
+        let mut rows = Vec::new();
+        if let Some(table) = self.catalog.table("__decentdb_staged_rewrites")
+            && let Some(source) = self.table_row_source("__decentdb_staged_rewrites")
+        {
+            let index = |name: &str| {
+                table
+                    .columns
+                    .iter()
+                    .position(|column| identifiers_equal(&column.name, name))
+            };
+            let table_index = index("table_name");
+            let column_index = index("column_name");
+            let shadow_index = index("shadow_name");
+            let last_index = index("last_pk");
+            let baseline_index = index("baseline_rows");
+            let phase_index = index("phase");
+            for row in source.rows().flatten() {
+                let values = row.values();
+                let text = |index: Option<usize>| {
+                    index
+                        .and_then(|index| values.get(index))
+                        .and_then(|value| match value {
+                            Value::Text(value) => Some(value.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_default()
+                };
+                let integer = |index: Option<usize>| {
+                    index
+                        .and_then(|index| values.get(index))
+                        .and_then(|value| match value {
+                            Value::Int64(value) => Some(*value),
+                            _ => None,
+                        })
+                        .unwrap_or(0)
+                };
+                rows.push(vec![
+                    Value::Text(text(table_index)),
+                    Value::Text(text(column_index)),
+                    Value::Text(text(shadow_index)),
+                    Value::Int64(integer(last_index)),
+                    Value::Int64(integer(baseline_index)),
+                    Value::Text(text(phase_index)),
+                ]);
+            }
+        }
+        Dataset::with_rows(
+            visible_columns(
+                "sys.staged_rewrites",
+                &[
+                    "table_name",
+                    "column_name",
+                    "shadow_name",
+                    "last_pk",
+                    "baseline_rows",
+                    "phase",
+                ],
+            ),
+            rows,
+        )
+    }
+
+    fn sys_vector_indexes_dataset(&self) -> Dataset {
+        let mut rows = Vec::new();
+        for index in self.catalog.indexes.values() {
+            let Some(column) = index.columns.first() else {
+                continue;
+            };
+            let Some(column_name) = column.column_name.as_deref() else {
+                continue;
+            };
+            let Some(table) = self.catalog.table(&index.table_name) else {
+                continue;
+            };
+            let Some(dimension) = table.columns.iter().find_map(|candidate| {
+                if identifiers_equal(&candidate.name, column_name)
+                    && let crate::catalog::ColumnType::Vector(dimension) = candidate.column_type
+                {
+                    Some(dimension)
+                } else {
+                    None
+                }
+            }) else {
+                continue;
+            };
+            rows.push(vec![
+                Value::Text(index.name.clone()),
+                Value::Text(index.table_name.clone()),
+                Value::Text(column_name.to_string()),
+                Value::Int64(i64::from(dimension)),
+                Value::Text("exact".to_string()),
+            ]);
+        }
+        Dataset::with_rows(
+            visible_columns(
+                "sys.vector_indexes",
+                &[
+                    "index_name",
+                    "table_name",
+                    "column_name",
+                    "dimension",
+                    "metric",
+                ],
+            ),
+            rows,
+        )
+    }
+
+    fn sys_quota_dataset(&self) -> Dataset {
+        let usage = crate::quota::current_quota_usage();
+        let row = match usage {
+            Some(usage) => vec![
+                usage
+                    .max_database_bytes
+                    .map_or(Value::Null, |value| Value::Int64(value as i64)),
+                Value::Int64(usage.database_bytes as i64),
+                Value::Int64(usage.wal_bytes as i64),
+                Value::Int64(usage.used_bytes as i64),
+                Value::Int64(i64::from(usage.usage_percent)),
+            ],
+            None => vec![
+                Value::Null,
+                Value::Int64(0),
+                Value::Int64(0),
+                Value::Int64(0),
+                Value::Int64(0),
+            ],
+        };
+        Dataset::with_rows(
+            visible_columns(
+                "sys.quota",
+                &[
+                    "max_database_bytes",
+                    "database_bytes",
+                    "wal_bytes",
+                    "used_bytes",
+                    "usage_percent",
+                ],
+            ),
+            vec![row],
+        )
+    }
+
     fn sys_migrations_dataset(&self) -> Dataset {
         let mut rows = Vec::new();
         if let Some(table) = self.catalog.table(crate::migrations::MIGRATIONS_TABLE)

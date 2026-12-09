@@ -1,7 +1,7 @@
 //! Fixed main-database header encoding and validation.
 
 use crate::error::{DbError, Result};
-use crate::vfs::encrypted::TDE_MAGIC;
+use crate::vfs::encrypted::is_tde_magic;
 use crate::vfs::{VfsFile, read_exact_at, write_all_at};
 
 use super::checksum;
@@ -9,7 +9,7 @@ use super::freelist::FreelistState;
 use super::page;
 
 pub(crate) const DB_HEADER_SIZE: usize = 128;
-pub const DB_FORMAT_VERSION: u32 = 14;
+pub const DB_FORMAT_VERSION: u32 = 16;
 #[allow(dead_code)]
 pub(crate) const WAL_HEADER_VERSION: u32 = 1;
 pub(crate) const HEADER_PAGE_ID: u32 = 1;
@@ -97,7 +97,7 @@ impl DatabaseHeader {
     pub(crate) fn decode_loose(bytes: &[u8; DB_HEADER_SIZE]) -> Result<Self> {
         let magic = read_array::<16>(bytes, 0);
         if magic != DB_MAGIC {
-            if &magic[..TDE_MAGIC.len()] == TDE_MAGIC {
+            if is_tde_magic(&magic) {
                 return Err(DbError::corruption(
                     "database is encrypted; supply DbConfig::encryption with the correct key",
                 ));

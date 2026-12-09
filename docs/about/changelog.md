@@ -5,6 +5,50 @@ All notable changes to DecentDB will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Authenticated TDE v2** (ADR 0228): XChaCha20-Poly1305 per 4 KiB block,
+  file-bound AAD, authenticated prefix, random file nonces, HKDF for raw keys,
+  and Argon2id passphrases. TDE v1 files remain readable; `save-as --key-hex`
+  and `decentdb-migrate --tde-key-hex` migrate to v2.
+- **Backup and point-in-time restore** (ADR 0226): base/incremental WAL
+  snapshots, SHA-256 manifests, marker/LSN/timestamp restore targets,
+  verification, retention composition, and encrypted-backup metadata.
+- **Resource governance** (ADR 0227): logical database byte quotas, query/
+  result/temp budgets, `sys.quota`, `quota` CLI, and Doctor quota findings.
+- **JSONB binary storage** (ADR 0229): canonical binary encoding, JSONB
+  columns/casts/functions, expression path indexes, dump/reopen, and
+  `jsonb_*` aliases.
+- **Vector and hybrid search** (ADR 0230): `VECTOR(dim)`, L2/cosine/dot,
+  `RRF`, hybrid FTS/vector/scalar CTE queries, `VectorSearch` planning,
+  `USING vector` payload indexes, and `sys.vector_indexes`. ANN remains future
+  work; the current index is exact.
+- **Online-safe schema tiers** (ADR 0231): `schema classify`,
+  `migrate apply --online`, and resumable staged drop-column rewrites with
+  `sys.staged_rewrites` progress.
+- Application migration workflow (ADR 0222) with `sys.migrations`, planning,
+  branch rehearsal/promotion, checksums, and rollback.
+
+### Changed
+
+- Database format is now **16**. `decentdb-migrate` supports format 3 and
+  formats 8–15, including 14→15 (JSONB) and 15→16 (VECTOR) header migrations.
+- Benchmark-only crates and the SQLite differential harness moved out of
+  `decentdb`; deterministic test helpers and the benchmark schema moved into
+  testing support.
+- Go/Bun JSONB payloads decode to canonical JSON text so ORM JSON fields keep
+  round-tripping.
+- Documentation now covers JSONB, vectors/hybrid search, online schema tiers,
+  backup/restore, security/TDE v2, resource governance, and the CLI additions.
+
+### Security
+
+- TDE v2 replaces the unauthenticated v1 block format with authenticated
+  encryption and adds tamper tests for bit flips, truncation, block swaps, and
+  cross-file splicing.
+
 ## [3.0.0] - 2026-12-08
 
 This major release raises supported runtime and package minimums, refreshes

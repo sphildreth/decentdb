@@ -223,6 +223,7 @@ Application schema migrations and legacy format upgrades.
 decentdb migrate create --dir migrations --name create_users --sql "CREATE TABLE ..."
 decentdb migrate apply --db app.ddb --dir migrations [--dry-run|--plan]
 decentdb migrate apply --db app.ddb --dir migrations --branch rehearsal [--promote]
+decentdb migrate apply --db app.ddb --dir migrations --online
 decentdb migrate revert --db app.ddb --dir migrations --version 2 [--plan|--force]
 decentdb migrate status --db app.ddb --dir migrations
 decentdb migrate verify --db app.ddb --dir migrations
@@ -235,6 +236,42 @@ decentdb migrate format --source old.ddb --dest new.ddb
 is the explicit confirmation that re-applies the validated files to `main`.
 `revert` is destructive and requires `--plan` review plus `--force` to execute.
 See [Application Migrations](../user-guide/app-migrations.md).
+
+### maintenance
+
+Run selected maintenance steps with progress and throttling:
+
+```bash
+decentdb maintenance run --db app.ddb \
+  --steps analyze,integrity,checkpoint,rebuild-indexes,warm-indexes \
+  [--delay-ms N] [--max-duration-ms N] [--format json|table]
+```
+
+### quota
+
+Show logical database quota usage:
+
+```bash
+decentdb quota --db app.ddb [--format json|table]
+```
+
+See [Resource Governance](../user-guide/resource-governance.md).
+
+### backup
+
+Create and restore consistent base/incremental backups:
+
+```bash
+decentdb backup create --db app.ddb --dir backups [--replace] [--key-hex HEX]
+decentdb backup incremental --db app.ddb --dir backups [--marker NAME] [--key-hex HEX]
+decentdb backup list --dir backups [--format json]
+decentdb backup verify --dir backups [--format json]
+decentdb backup retention --dir backups --keep N [--db app.ddb --keep-snapshots N --keep-branches N --prune-sync-through SEQ]
+decentdb backup restore --dir backups --dest restored.ddb \
+  --to latest|lsn:N|timestamp:MICROS|marker:NAME [--key-hex HEX]
+```
+
+See [Backup and Point-in-Time Restore](../user-guide/backup-restore.md).
 
 ### compat
 
@@ -801,6 +838,17 @@ decentdb sync doctor --db=app.ddb --format=table
 decentdb sync prune --db=app.ddb --through=42 --dry-run --format=table
 ```
 
+### schema
+
+`decentdb schema classify --sql "..." [--require-online] [--format json]`
+reports `metadata_only`, `online_readers`, or `exclusive`; `--require-online`
+exits non-zero for exclusive changes.
+
+`decentdb schema rewrite --db PATH --table T --drop-column C [--chunk-rows N]`
+runs or resumes a staged drop-column rewrite. Progress is persisted and visible
+in `sys.staged_rewrites`; conflicting writes abort the rewrite. See
+[Online-Safe Schema Changes](../development/online-schema.md).
+
 ## Output Formats
 
 `json` renders machine-readable tables or command results.
@@ -808,3 +856,4 @@ decentdb sync prune --db=app.ddb --through=42 --dry-run --format=table
 `csv` renders comma-separated rows.
 
 `table` renders an aligned plain-text table with headers.
+

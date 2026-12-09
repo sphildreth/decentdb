@@ -39,8 +39,10 @@ Constraints:
 
 `SERIAL`, `BIGSERIAL`, and `SMALLSERIAL` declarations use native auto-assignment
 when the declared column is the single integer primary key. Other serial
-declarations are rejected. JSON/JSONB declarations store validated JSON text;
-BYTEA accepts PostgreSQL hex input such as `'\x0001ff'`.
+declarations are rejected. JSON declarations store validated JSON text; JSONB
+declarations store canonical binary JSONB (BLOB-backed, overflow-aware);
+`VECTOR(dim)` stores fixed-dimension f32 values (`dim` 1–4096). BYTEA accepts
+PostgreSQL hex input such as `'\x0001ff'`.
 
 ### CREATE TEMP TABLE / CREATE TEMP VIEW
 
@@ -511,10 +513,29 @@ Supported scalar functions:
 - `JSON_EXTRACT(json, path)` — extracts a value using JSONPath (`$`, `$[N]`, `$.key`)
 - `JSON_TYPE(json)` — returns the type as a string (`null`, `boolean`, `integer`, `real`, `text`, `array`, `object`)
 - `JSON_VALID(json)` — returns 1 if valid JSON, 0 otherwise
+- `JSONB_VALID`, `JSONB_EXTRACT`, `JSONB_TYPE`, `JSONB_ARRAY_LENGTH`,
+  `JSONB_OBJECT`, `JSONB_ARRAY` — JSONB aliases that accept binary JSONB or
+  text JSON. `CAST(text AS JSONB)` validates/canonicalizes;
+  `CAST(jsonb AS TEXT)` returns canonical text.
 - `JSON_OBJECT(key1, val1, ...)` — creates a JSON object from key-value pairs
 - `JSON_ARRAY(val1, val2, ...)` — creates a JSON array from arguments
 - `json -> key` — JSON field access (returns JSON text). Works with text keys on objects and integer indexes on arrays.
 - `json ->> key` — JSON field access (returns text). Extracts the value as plain text.
+
+**VECTOR:**
+
+- `VECTOR(dim)` — fixed-dimension `f32` vector, `dim` 1–4096, stored in the
+  BLOB/overflow path. `CAST('[1,2,3]' AS VECTOR(3))` validates dimensions and
+  finite values; dumps render the same cast.
+- `VECTOR_L2(a, b)` / `l2_distance(a, b)` — Euclidean distance.
+- `VECTOR_COSINE(a, b)` / `cosine_distance(a, b)` — cosine distance.
+- `VECTOR_DOT(a, b)` / `dot_product(a, b)` — dot product.
+- `RRF(rank1, ..., rankN, k)` / `reciprocal_rank_fusion(...)` — reciprocal rank
+  fusion score `sum(1/(k+rank))`.
+- `CREATE INDEX ... USING vector (column)` — durable exact payload index;
+  `sys.vector_indexes` reports dimension and metric. ANN is not enabled.
+- `ORDER BY vector_l2(column, query) LIMIT k` reports `VectorSearch` in
+  `EXPLAIN`; result ordering is exact.
 
 **Date/Time:**
 - `NOW()` / `CURRENT_TIMESTAMP` — current date and time as a native TIMESTAMP value
@@ -593,6 +614,11 @@ SELECT JSON_TYPE('{"a":1}');  -- Returns 'object'
 SELECT JSON_VALID('not json');  -- Returns 0
 SELECT JSON_OBJECT('name', 'Alice', 'age', 30);
 SELECT JSON_ARRAY(1, 'two', 3.0);
+
+-- JSONB and vectors
+SELECT JSONB_EXTRACT(CAST('{"a":{"b":2}}' AS JSONB), '$.a.b');  -- 2
+SELECT VECTOR_L2(CAST('[1,2,3]' AS VECTOR(3)), CAST('[1,2,4]' AS VECTOR(3)));  -- 1
+SELECT RRF(1, 2, 60);
 SELECT '{"a":1}' -> 'a';  -- Returns '1' (JSON text)
 SELECT '{"a":"hello"}' ->> 'a';  -- Returns 'hello' (text)
 SELECT '[10,20,30]' -> 1;  -- Returns '20' (JSON text, 0-indexed)
@@ -921,13 +947,27 @@ SELECT table_schema, table_name, table_type FROM information_schema.tables;
 SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'users';
 ```
 
+- `sys.quota` with `max_database_bytes`, `database_bytes`, `wal_bytes`,
+  `used_bytes`, and `usage_percent` for the current handle.
+
+```sql
+SELECT * FROM sys.quota;
+```
+
+- `sys.vector_indexes` with `index_name`, `table_name`, `column_name`,
+  `dimension`, and `metric` (`exact`) for vector payload indexes.
+- `sys.staged_rewrites` with `table_name`, `column_name`, `shadow_name`,
+  `last_pk`, `baseline_rows`, and `phase` for in-progress/resumable staged
+  schema rewrites.
+
 These are virtual read-only views, not mutable catalog tables.
 
 ### Table-Valued Functions
 
 Table-valued functions appear in the `FROM` clause and return a set of rows. See `design/adr/0111-table-valued-functions.md`.
 
-**`json_each(json)`** — iterates top-level key/value pairs of a JSON object or array.
+**`json_each(json)` / `jsonb_each(json)`** — iterates top-level key/value pairs
+of a JSON object or array. The `jsonb_` form also accepts binary JSONB.
 
 Returns columns: `key` (TEXT), `value` (TEXT), `type` (TEXT).
 
@@ -941,7 +981,8 @@ SELECT key, value, type FROM json_each('[10, 20, 30]');
 -- Returns: 0|10|number, 1|20|number, 2|30|number
 ```
 
-**`json_tree(json)`** — recursively walks a nested JSON structure.
+**`json_tree(json)` / `jsonb_tree(json)`** — recursively walks a nested JSON
+structure. The `jsonb_` form also accepts binary JSONB.
 
 Returns columns: `key` (TEXT), `value` (TEXT), `type` (TEXT), `path` (TEXT).
 

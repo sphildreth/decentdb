@@ -5,7 +5,7 @@ local, embedded, browser, and JavaScript-first database workloads. Both can
 place a relational database inside an application process, but they optimize
 for very different ecosystems.
 
-> **Versions compared:** DecentDB 2.15.0 workspace behavior vs public PGlite
+> **Versions compared:** DecentDB 3.0.0 workspace behavior vs public PGlite
 > documentation as of 2026-06-28.
 >
 > **Scope note:** PGlite is a WASM build of Postgres packaged as a
