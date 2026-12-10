@@ -1,0 +1,27 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 1K of event 'cycles:u'
+# Event count (approx.): 9690892489
+#
+# Overhead  Symbol                                                                                                                                                                                                                                 IPC   [IPC Coverage]
+# ........  .....................................................................................................................................................................................................................................  ....................
+#
+    23.71%  [.] decentdb::exec::expressions::coerce_comparison_pair                                                                                                                                                                                -      -            
+    21.00%  [.] __memmove_avx_unaligned_erms                                                                                                                                                                                                       -      -            
+    10.67%  [.] decentdb::exec::expressions::compare_values_with_runtime_collation                                                                                                                                                                 -      -            
+     5.11%  [.] <decentdb::record::value::Value as core::clone::Clone>::clone                                                                                                                                                                      -      -            
+     4.56%  [.] <[decentdb::exec::row::QueryRow]>::sort_by::<decentdb::exec::sort_query_rows_by_projection_order::{closure#0}>::{closure#0}                                                                                                        -      -            
+     4.56%  [.] decentdb::exec::visit_table_payload_rows_from_bytes::<decentdb::exec::codec::decode_table_payload_rows::{closure#0}>                                                                                                               -      -            
+     3.57%  [k] 0000000000000000                                                                                                                                                                                                                   -      -            
+     3.25%  [.] __memmove_avx_unaligned                                                                                                                                                                                                            -      -            
+     3.06%  [.] <decentdb::record::row::Row>::decode                                                                                                                                                                                               -      -            
+     2.72%  [.] decentdb::exec::expressions::compare_values                                                                                                                                                                                        -      -            
+     2.42%  [.] <decentdb::record::value::Value>::text_from_bytes                                                                                                                                                                                  -      -            
+
+
+#
+# (Tip: Limit to show entries above 5% only: perf report --percent-limit 5)
+#

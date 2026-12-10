@@ -1,292 +1,327 @@
 # DecentDB 3.0.0 — Engine Performance and Architecture Readiness Audit
 
 **Audit date:** 2026-12-09
-**Released version audited:** 3.0.0, tag `v3.0.0`, commit `8290ddb` (2026-12-08)
-**Checked-out tree:** branch `work/ddb-2026-12-sprint`, HEAD `5d7db4c` (`v3.0.0-10-g5d7db4c-dirty`)
-**Previous baseline:** v2.18.0 (`38649b0`)
-**Verdict:** **ENGINE WORK REQUIRED**
+**Released version audited:** 3.0.0, tag `v3.0.0` (tag object `b68278b`), commit
+`8290ddb` (2026-12-08)
+**Checked-out tree:** branch `work/ddb-2026-12-sprint`, HEAD `e460f6d`
+(`v3.0.0-12-ge460f6d`), clean at audit start; the audit directory is the only
+changed path
+**Verdict:** **ENGINE WORK REQUIRED** for the proposed performance-first,
+bounded-memory, 15 GB-capable architecture. See §7 for the narrower
+3 GB/READY-WITH-CONDITIONS path.
 
 ---
 
 ## 1. Executive summary
 
-DecentDB 3.0.0 is a solid, durable embedded engine with an excellent row-at-a-time insert path, but
-the belief that it corrected the v2.18.x bulk-import and index limitations is **not supported by the
-source or by measurement**. The 3.0.0 release was a toolchain/benchmark-integrity release; the
-bulk-load path is byte-identical to v2.18.0 (`git diff v2.18.0 v3.0.0 --
-crates/decentdb/src/exec/bulk_load.rs` is empty), and the index-build/constraint-validation
-algorithms are unchanged.
+The belief that DecentDB 3.0.0 corrected the v2.18.x bulk-import limitations is
+**not supported for the released tag**. The 3.0.0 release was a
+toolchain/benchmark-integrity release. Its `bulk_load_rows` still takes a slice,
+still rebuilds every index at the end of every call, still ignores
+`disable_indexes`, and still clones catalog metadata per row. The CLI still
+materializes the whole CSV. Those are the historical findings, unchanged in
+`v3.0.0`.
 
-Of the ten historical findings:
+The checked-out branch is materially better, but it is **not 3.0.0**. Twelve
+post-tag commits add incremental bulk index maintenance, streaming CLI parsing,
+read-only opens, cancellation, result budgets, backup/PITR, a new database
+format, and a UNIQUE-constraint fix. Several historical findings are fixed
+there. None of that can be attributed to the released crate.
 
-| Status | Count |
-|---|---:|
-| FIXED | **0** |
-| PARTIALLY FIXED | **1** (ENG-010) |
-| NOT FIXED | **8** (ENG-001…008) |
-| SUPERSEDED | **1** (ENG-009, by `prepared_batch`) |
-| UNVERIFIED | **0** |
+The good news is that the engine already contains a fast ingest primitive in
+both revisions: `SqlTransaction::prepared_batch`. With explicit batched
+commits it loads 1M narrow rows in **1.43 s (3.0.0) / 1.45 s (HEAD)** at
+**130 MB** peak RSS, and 1M rows with three secondary indexes in **3.0 s /
+417 MB**. A new `BulkIngest` API is not needed for throughput.
 
-Nine additional material findings were discovered (ENG-011…019), including two that block the Decent
-Bench rewrite's core goals:
+The bad news is scale. The write path materializes the target table row source,
+so memory grows with the table, not the batch. Measured HEAD:
 
-1. **Ordered top-K is O(rows × limit).** `ORDER BY … LIMIT 100` at 1M rows takes **3.28 s**, and
-   `ORDER BY … LIMIT 100` at 100k takes 333 ms while sorting all 100k rows without `LIMIT` takes only
-   154 ms — returning fewer rows is slower. Deep `OFFSET` is worse: **31.96 s** for 100 rows at
-   offset 1,000 of 1M. This breaks the results grid's paging model.
-2. **Ingestion memory scales with the dataset, not the batch.** A 15 GB wide-row import peaked at
-   **30.2 GB RSS** (~2× source); an 805 MB import failed under a 1 GB address-space limit. The
-   proposal's "arbitrary size in constant RSS" property cannot be met on 3.0.0.
+- 10M narrow rows: **62 s, 1.15 GB**;
+- 3.5M wide rows (2.95 GB source): **81 s, 3.35 GB** (3.1 GB with per-batch
+  checkpoints);
+- 17.8M wide rows (15.0 GB source, released 3.0.0): **265 s, 15.8 GB RSS**;
+- a 3 GB wide load under a 2 GiB address-space limit fails at ~2.2M rows.
 
-The good news is equally clear. `SqlTransaction::prepared_batch` is a genuinely fast, plan-once,
-row-at-a-time API: **844k rows/s** at 1M rows without secondary indexes and **377k rows/s** with three
-indexes. Cross-process one-writer/many-readers works: readers sustained 42–44k queries during a
-50k-row ingest and 392k during a 1M-row ingest, with p95 ≈ 0.05 ms and zero errors. Point reads are 62 µs at 100k and 124 µs at 1M rows. SIGKILL tests at
-six different crash points all reopened with `integrity_check = ok`, correct committed row counts, and
-writable databases. A journal row committed in the same transaction as the data survives atomically —
-so crash-safe resumable imports do **not** require an external journal or engine changes.
+Per-batch checkpoints bound the WAL (3.04 GB → 96 MB) but not table RSS. This
+violates the primary acceptance criterion for a bounded-memory 15 GB import.
+The requested “process datasets substantially larger than RAM” property is not
+present in 3.0.0 or at HEAD.
 
-**Readiness:** the rewrite can be built on 3.0.0 only if it accepts ~2× source memory and abandons
-ordered/large result paging at scale. Those are not acceptable constraints for a performance-first,
-bounded-memory rewrite, so the verdict is **ENGINE WORK REQUIRED**, with the P0 items in §7.
+Query results are fully materialized. `LIMIT 100` is fast (0.85 ms, 12 MB), but
+a 1M-row scan is 364 MB and a 1M-row wide scan is 872 MB. There is no Rust
+cursor. Deep OFFSET is 12.5 s at 1M in 3.0.0 (580 ms at HEAD); keyset with
+`ORDER BY id` is 1.63 s/page (3.0.0) / 0.62 s (HEAD), while the same keyset
+without `ORDER BY` is 0.55 ms. The GUI must page with keyset/LIMIT and cannot
+rely on native streaming.
+
+Concurrency and durability are strong. One writer + 1/2/4 reader processes ran
+with zero errors and no writer slowdown; readers observed new commits. SIGKILL
+at six points reopened with `integrity_check=ok`, correct committed counts, and
+writable databases. An import-journal row committed in the same transaction as
+100k data rows survived atomically. A separate external journal is unnecessary.
+
+**Readiness:** the rewrite can use existing public APIs for a 800 MB–3 GB,
+1–3 GB-RSS scope, but not for the stated 15 GB/bounded-memory target. The
+released tag also lacks read-only enforcement and cancellation; the branch adds
+them but is unreleased.
 
 ---
 
 ## 2. Baseline and release distinction
 
-- Working tree is dirty: 12 modified and 13 untracked paths, plus this audit directory. The uncommitted
-  changes add `rekey`/TDE key rotation, backup/PITR, release tooling, and docs; they do not touch
-  import, bulk-load, index, or ordered-query code.
-- HEAD is 10 commits past the tag. Backup/PITR, quota/resource governance, JSONB, vector search, and
-  TDE v2 exist **only after the tag** (`backup.rs` and `quota.rs` are absent at `v3.0.0`). They are
-  explicitly excluded from capability claims.
-- Hot-path parity with the tag: `exec/bulk_load.rs` is identical; `exec/ddl.rs` differs by one line
-  (`"vector"` access method); `indexes.rs`/`constraints.rs` retain the in-memory build, clone, and
-  unique-scan behaviors; `simple_queries.rs`'s ordered projection exists at the tag. Measurements
-  therefore describe 3.0.0 behavior.
-- The 3.0.0 changelog confirms the framing: toolchain modernization, benchmark-integrity fixes,
-  `ORDER BY NULLS` semantics, coordination-sidecar fix. No storage/index performance work is claimed.
+| Item | Value |
+|---|---|
+| Branch | `work/ddb-2026-12-sprint` |
+| HEAD | `e460f6d` (`v3.0.0-12-ge460f6d`) |
+| Release tag | `v3.0.0` (annotated object `b68278b`) |
+| Release commit | `8290ddb` (2026-12-08) |
+| Commits after release | 12 |
+| Working tree | clean; audit directory untracked |
+| Format version | 14 at `v3.0.0`; 16 at HEAD |
+| Rust | 1.100.1, edition 2024 |
+| Host | Ryzen 9 3900X, 62 GiB RAM, Fedora 45, kernel 7.3.8, btrfs/zstd on NVMe |
 
-Hardware/software: AMD Ryzen 9 3900X (12C/24T), 62 GiB RAM, Fedora 45, kernel 7.3.8, btrfs on NVMe,
-Rust 1.100.1, release build (`opt-level=3`, no LTO, debug info). Full details in `environment.json`.
+The 12 post-tag commits are not a small delta. Commit `9f0dd56` (message:
+CI checks) bundles a large feature set including read-only opens, cancellation,
+result budgets, backup/PITR, quota, JSONB, vector, format 16, and more. Commit
+`e460f6d` (message: Go Windows fix) also contains the bulk-load incremental
+index change and the streaming CLI CSV parser. Commit messages are not a
+reliable capability map; `git diff v3.0.0..HEAD` is.
+
+This audit measured both trees. Every result is tagged with its engine commit in
+`results/`. Capabilities marked HEAD-only are not part of 3.0.0.
 
 ---
 
-## 3. Historical findings — one-line results
+## 3. Historical findings — results
 
-| ID | Status | Finding → current reality |
-|---|---|---|
-| ENG-001 | **NOT FIXED** | `bulk_load_rows(&[Vec<Value>])` still requires the full slice; measured **6.7 KB peak RSS per input row**. |
-| ENG-002 | **NOT FIXED** | Unconditional `rebuild_indexes` per call; 100 × 10k calls over 1M indexed rows = **118 s** vs 2.65 s for `prepared_batch`. |
-| ENG-003 | **NOT FIXED** | `disable_indexes` is never read; 1.58 s vs 1.58 s. |
-| ENG-004 | **NOT FIXED** | Per-row `catalog.tables.get(...).cloned()` and `source_row.clone()` remain. |
-| ENG-005 | **NOT FIXED** | `validate_existing_rows_with_staged_table` still deep-clones resident rows (`ddl.rs:1617-1623`). |
-| ENG-006 | **NOT FIXED** | `build_runtime_index` builds in-memory maps; 3 indexes on 1M rows = 428 MB RSS. |
-| ENG-007 | **NOT FIXED** | Sequential index build/validation; no rayon/worker pool; ~100% of one core. |
-| ENG-008 | **NOT FIXED** | CLI `parse_csv_file` reads the whole file and collects all rows; 5M rows → 2.0 GB RSS. |
-| ENG-009 | **SUPERSEDED** | `SqlTransaction::prepared_batch` is the existing plan-once API; no new API needed for throughput. |
-| ENG-010 | **PARTIALLY FIXED** | Paged storage/deferred materialization are default and bound steady-state RSS, but write/index/DDL paths still materialize whole tables. |
+| ID | Released 3.0.0 | HEAD | One-line result |
+|---|---|---|---|
+| ENG-001 | **NOT FIXED** | **NOT FIXED** | `bulk_load_rows` still takes `&[Vec<Value>]`; 6.7 KB peak RSS per input row (1M single call = 6.65 GB). |
+| ENG-002 | **NOT FIXED** | **FIXED** | 3.0.0 rebuilds all indexes per call (1M/3 indexes/10k calls = 136.8 s); HEAD updates incrementally (33.9 s). |
+| ENG-003 | **NOT FIXED** | **SUPERSEDED** | 3.0.0 accepts `disable_indexes` but never reads it; HEAD removed the option and maintains indexes incrementally. |
+| ENG-004 | **NOT FIXED** | **FIXED** | Per-row `catalog.tables.get().cloned()` and `source_row.clone()` removed at HEAD. |
+| ENG-005 | **NOT FIXED** | **NOT FIXED** | `validate_existing_rows_with_staged_table` still clones `resident_data().rows` for `ADD FOREIGN KEY`. |
+| ENG-006 | **NOT FIXED** | **NOT FIXED** | Index build is in-memory; 3.5M wide unique = 3.0 GB, trigram = 3.8 GB peak. No external sort. |
+| ENG-007 | **NOT FIXED** | **NOT FIXED** | Index/constraint paths are sequential; CPU ~99% of one core. |
+| ENG-008 | **NOT FIXED** | **PARTIALLY FIXED** | 3.0.0 CLI materializes CSV (5M = 2.0 GB); HEAD streams but is 163 s for 5M (superlinear). REPL parser still materializes. |
+| ENG-009 | **SUPERSEDED** | **SUPERSEDED** | `prepared_batch` is the plan-once API; 1M in 1.43–1.45 s / 130 MB. A true streaming append is still missing. |
+| ENG-010 | **PARTIALLY FIXED** | **PARTIALLY FIXED** | Paged storage/deferred defaults exist, but the write path materializes the whole table: 15 GB source = 15.8 GB RSS. |
 
-Full evidence, line numbers, tests, and runtime data: `FINDINGS.md`.
+Released counts: **0 FIXED, 1 PARTIALLY FIXED, 8 NOT FIXED, 1 SUPERSEDED,
+0 UNVERIFIED.**
+
+HEAD counts: **2 FIXED, 2 PARTIALLY FIXED, 4 NOT FIXED, 2 SUPERSEDED,
+0 UNVERIFIED.**
+
+Additional material findings: **ENG-011…ENG-019** (table-sized write working
+set, no native cursor, ordered/OFFSET paging costs, pinned-reader checkpoint
+silence, HEAD-only read-only/cancel/budgets, 3.0.0 O(n²) UNIQUE, count-only
+index verification, CHECK cost, CLI not reusable). Details in `FINDINGS.md`.
 
 ---
 
 ## 4. Key performance results
 
-### 4.1 Ingest (narrow, no secondary indexes, one transaction, `Full` sync)
+All numbers use the default 4 MiB cache and `WalSyncMode::Full`. “Ingest” is the
+timed ingest phase; verification/checkpoint/close are excluded unless stated.
 
-| Rows | `prepared_batch` | `bulk_load` (10k batch) | `bulk_load_single` |
-|---:|---:|---:|---:|
-| 10k | 248k rows/s, 19 MB | — | — |
-| 100k | **710k rows/s, 35 MB** | 151k rows/s, 94 MB | 94k rows/s, 706 MB |
-| 1M | **844k rows/s, 177 MB** | 190k rows/s, 779 MB | 163k rows/s, **6,653 MB** |
+### 4.1 Ingestion — fast path
 
-With three secondary indexes, `prepared_batch` at 1M rows: 377k rows/s, 428 MB peak. Bulk-load with
-256-row calls at 100k indexed rows: **2.4k rows/s** (42 s), versus 207k rows/s for `prepared_batch`.
+| Dataset | Strategy | v3.0.0 | HEAD |
+|---|---|---:|---:|
+| 1M narrow, no indexes | `prepared_batch`, one txn | 0.92 s / 177 MB | 0.99 s / 177 MB |
+| 1M narrow, no indexes | `txn_batches`, 100k commits | **1.43 s / 130 MB** | **1.45 s / 130 MB** |
+| 1M narrow, 3 indexes | `prepared_batch` | 2.99 s / 417 MB | 3.19 s / 417 MB |
+| 1M narrow, 3 indexes | `txn_batches`, 100k commits | — | 3.71 s / 418 MB |
+| 1M FK declared | `txn_batches`, 100k commits | — | 1.53 s / 133 MB |
+| 1M CHECK declared | `txn_batches`, 100k commits | — | **11.50 s / 131 MB** |
+| 1M narrow, no indexes | `bulk_load` 10k calls | 17.85 s / 206 MB | 10.32 s / 205 MB |
+| 1M narrow, 3 indexes | `bulk_load` 10k calls | **136.84 s / 637 MB** | 33.90 s / 652 MB |
+| 1M narrow, no indexes | `bulk_load_single` | 5.97 s / **6,654 MB** | 6.22 s / **6,653 MB** |
 
-### 4.2 Scale and memory (wide rows, ~845 B source per row)
+The fast path is `prepared_batch`. `bulk_load_rows` is not competitive and has a
+6.7 KB/row single-call memory penalty.
 
-| Rows | Source | Wall | Rows/s | Peak RSS | WAL peak | Final DB |
-|---:|---:|---:|---:|---:|---:|---:|
-| 100k | 80.5 MB | 0.58 s | 172k | 189 MB | 16 MB | 82 MB |
-| 1M | 805 MB | 5.55 s | 180k | 1,715 MB | 832 MB | 823 MB |
-| 3.5M | 2.95 GB | 19.1 s | 183k | 5,960 MB | 2.90 GB | 2.88 GB |
-| 17.8M | 15.0 GB | 98.7 s | 180k | **30,242 MB** | 14.70 GB | 14.64 GB |
+### 4.2 Scale and memory
 
-Steady state is bounded (1M wide drops to 40 MB after reopen), but the write transaction working set is
-~2× source. Under `ulimit -v 1 GB`, an 805 MB dataset failed; under 3 GB, a 2.95 GB dataset aborted.
+| Dataset | Rows | Strategy | Ingest | Peak RSS | WAL peak |
+|---|---:|---|---:|---:|---:|
+| narrow | 10M | `txn_batches` 100k | 62.16 s | 1,155 MB | 740 MB |
+| narrow, 3 indexes | 10M | `txn_batches` 100k | 91.35 s | 3,393 MB | 740 MB |
+| wide, 2.95 GB | 3.5M | `prepared_batch` one txn (v3.0.0) | 14.11 s | 5,960 MB | 2.90 GB |
+| wide, 2.95 GB | 3.5M | `txn_batches` 100k, checkpoint every batch (v3.0.0) | 76.38 s | **3,074 MB** | 96 MB |
+| wide, 2.95 GB | 3.5M | same (HEAD) | 82.61 s | **3,072 MB** | 96 MB |
+| wide, 15.0 GB | 17.8M | `txn_batches` 1M, checkpoint every batch (v3.0.0) | **265.23 s** | **15,801 MB** | 832 MB |
+| wide, 2.95 GB | 3.5M | under `ulimit -v 2 GiB` | fails at ~2.2M rows | — | — |
 
-### 4.3 Query (narrow, no secondary indexes)
+Memory is ~1× source with per-batch checkpoints, not batch-bounded. Checkpoints
+bound WAL only. This is the central scale deficiency.
 
-| Query | 100k | 1M |
+### 4.3 Query and paging (narrow 1M, no secondary indexes)
+
+| Query | v3.0.0 | HEAD | Peak RSS |
+|---|---:|---:|---:|
+| Full scan | 548 ms | 523 ms | 364 MB |
+| `LIMIT 100` | 0.85 ms | 0.90 ms | 12 MB |
+| Point lookup p50 | 0.137 ms | 0.120 ms | 11 MB |
+| `ORDER BY score DESC LIMIT 100` | 1,506 ms | 1,316 ms | 141–206 MB |
+| `OFFSET 1000 LIMIT 100` max | **12,478 ms** | **580 ms** | 364 MB |
+| Keyset with `ORDER BY id` | 1,633 ms/page | 620 ms/page | 364 MB |
+| Keyset without `ORDER BY` | 0.554 ms/page | 0.547 ms/page | 12 MB |
+| Wide scan (1M wide) | 1,689 ms | 1,676 ms | 872 MB |
+
+### 4.4 Index and constraints
+
+| Operation | v3.0.0 | HEAD |
 |---|---:|---:|
-| Point lookup | 0.062 ms p50 | 0.124 ms p50 |
-| Full scan | 51.5 ms / 48 MB | 672 ms / 368 MB |
-| Keyset, no `ORDER BY` (100 rows) | 0.35 ms | 0.37 ms |
-| Keyset with `ORDER BY` | 339 ms | **3,435 ms** |
-| `ORDER BY score LIMIT 100` | 333 ms | **3,280 ms** |
-| `ORDER BY score` (all rows) | 154 ms | not run |
-| `OFFSET 1000 LIMIT 100` | 3.16 s | **31.96 s** |
-| `GROUP BY flag` | 48 ms | 454 ms |
-| `DISTINCT flag` | 43 ms | 431 ms |
-
-The full-sort row is the proof: returning 100 rows costs more than returning 1M because the bounded
-top-K path is O(n·k) (`exec/mod.rs:10665-10697`). Perf attributes 98% of that time to the comparison/
-coercion path.
-
-### 4.4 Indexes and constraints
-
-| Operation | 1M rows |
-|---|---:|
-| Unique B-tree build | 0.93 s / 181 MB peak |
-| Non-unique B-tree | 0.94 s / 145 MB |
-| Composite | 1.05 s / 153 MB |
-| Trigram | 2.52 s / 269 MB |
-| `ANALYZE` | 0.31 s / 86 MB |
-| Deferred FK validation | 1.56 s / 266 MB |
-| Deferred CHECK (300k) | 3.67 s |
-| Deferred UNIQUE, 2k/5k/10k | 1.30 s / 8.24 s / 32.2 s (**O(n²)**) |
-
-Failed FK validation leaves the database consistent (`integrity_check = ok`, writes succeed,
-constraint absent).
+| 1M unique B-tree | 0.88 s / 178 MB | 0.82 s / 178 MB |
+| 1M trigram | 1.59 s / 264 MB | 1.55 s / 264 MB |
+| 3.5M wide unique | 9.56 s / 3,045 MB | — |
+| 3.5M wide trigram | 17.48 s / 3,760 MB | — |
+| FK validation 1M | 1.45 s / 260 MB | 1.47 s / 260 MB |
+| CHECK validation 300k | 3.36 s / 92 MB | 3.54 s / 92 MB |
+| UNIQUE constraint 10k | **33.76 s** | **0.010 s** |
 
 ### 4.5 Concurrency and recovery
 
-- 1 writer + 2 readers (50k rows/50 commits): writer 1.11 s, readers 42–44k queries, 0 errors,
-  p95 0.057 ms, no slowdown versus writer-only (1.10 s); both readers observed the row count grow
-  100,000 → 150,000.
-- 1 writer + 1 long reader (1M rows/100 commits): writer 9.56 s, reader 392k queries, 0 errors,
-  p95 0.052 ms.
-- `ALTER TABLE` briefly blocks readers (max 35–56 ms); readers' `describe_table` refreshed from 5 to
-  6 columns without reopening. `CREATE INDEX` and FK validation over 1M rows did not measurably block
-  readers (max 0.34 ms).
-- **A second simultaneous writer fails immediately** with `transaction conflict: WAL advanced`, not a
-  clean queue. One writer must be enforced by process ownership.
-- A held reader snapshot pinned the WAL at 80 MB; `checkpoint_wal()` returned `Ok` in 0.028 ms without
-  reclaiming; after release, checkpoint truncated to 32 B in 89 ms.
-- Six SIGKILL points (after commit, before commit, mid-batch, mid-checkpoint, mid-index-build,
-  mid-FK-validation): all reopened with correct counts, `integrity_check = ok`, and writable.
-  Recovery 0.4–94 ms. A journal row committed with the data survives atomically.
+- 1 writer + 1/2/4 readers: writer 1.15–1.23 s, no slowdown; readers 30–44k
+  queries each, zero errors, p95 0.06–0.09 ms; counts grew 100k→150k.
+- DDL under readers: writer ~1.8–2.0 s; readers briefly blocked (max 140–176 ms);
+  schema refreshed 5→6 columns without reconnect.
+- Index build under readers: 73–75 ms; reader max 0.6–1.1 ms.
+- Two writers: second fails immediately with `transaction conflict: WAL
+  advanced`; one writer must be process-owned.
+- Held reader: WAL pinned at 80 MB; checkpoint during hold returns `Ok` without
+  reclaiming (0.04 ms v3.0.0 / 0.19 ms HEAD); after drain it truncates in
+  ~100 ms.
+- SIGKILL at six points: all reopen `integrity_check=ok`, correct committed
+  counts, writable; recovery 0.4–96 ms. Journal row committed with data
+  survives (`journal_rows=1`).
 
-### 4.6 Official CLI vs direct Rust
+### 4.6 CLI
 
-| Rows | CLI `bulk-load` | CLI max RSS | Direct `prepared_batch` |
-|---:|---:|---:|---:|
-| 100k | 0.33 s | 59 MB | 0.14 s (`bulk_load` 0.66 s) |
-| 1M | 3.19 s | 415 MB | 1.19 s (`bulk_load` 5.27 s) |
-| 5M | 16.52 s | **2,014 MB** | not run (would need ~1 GB) |
+| Rows | v3.0.0 CLI | v3.0.0 RSS | HEAD CLI | HEAD RSS |
+|---:|---:|---:|---:|---:|
+| 100k | 0.47 s | 58 MB | 0.47 s | 33 MB |
+| 1M | 4.38 s | 405 MB | 9.04 s | 126 MB |
+| 5M | **16.78 s** | **1,964 MB** | **163.00 s** | 777 MB |
 
-The CLI is competitive with a single `bulk_load_rows` call but is fully materializing, CSV-only,
-unconfigurable for durability/checkpointing, and not reusable as a library. `--disableIndexes` is a
-no-op (0.46 s vs 0.46 s).
+3.0.0 materializes; HEAD streams but is superlinear because each 10k
+`bulk_load_rows` call reloads the table. Direct `prepared_batch` is faster than
+both.
 
 ---
 
 ## 5. Critical remaining issues
 
-### P0 — must be fixed before committing to the proposed architecture
+### P0 — must be fixed before the 15 GB/bounded-memory architecture
 
-1. **Bounded-memory ingestion.** Peak RSS is ~2× source (30.2 GB for 15 GB) and `bulk_load_rows` is
-   6.7 KB/row. Evidence: `BENCHMARKS.md` §3, constrained-memory probes. Needed because the rewrite's
-   acceptance property is constant-RSS ingest; existing `prepared_batch` is incremental but not
-   bounded.
-2. **Ordered top-K / result paging.** `ORDER BY … LIMIT k` is O(n·k), and `OFFSET` is worse. Evidence:
-   3.28 s for 100 ordered rows at 1M; 31.96 s at offset 1,000; full sort is faster than top-100.
-   Needed for the results grid, which is a core feature of the rewrite.
+1. **Table-sized write working set / streaming append gap.** The engine
+   materializes the target table row source on every write transaction. With
+   checkpoints, 3.5M wide (2.95 GB) uses 3.07–3.08 GB RSS and 17.8M wide
+   (15.0 GB) uses 15.8 GB; a 2 GiB process fails at ~2.2M rows. Evidence:
+   `BENCHMARKS.md` §4; `results/constrained_memory.json`.
+   This directly violates the rewrite’s primary bounded-memory criterion.
 
-### P1 — fix before depending on the feature
+### P1 — fix before depending on the feature at scale
 
-3. **Deferred UNIQUE constraint validation is O(n²)** (32 s at 10k rows). Use `CREATE UNIQUE INDEX`
-   as a workaround; fix the validation path.
-4. **No streaming/ordered result cursor.** `QueryResult` materializes; the C ABI "cursor" is an index
-   over a materialized result (368 MB for a 1M-row scan).
-5. **Checkpoint no-ops under readers without reporting it.** WAL can grow to the dataset size; the
-   caller cannot distinguish "reclaimed" from "skipped" except by polling file size.
-6. **`bulk_load_rows` is unsafe to keep as a supported import API** (materializes, quadratic rebuilds,
-   plaintext no-op flags, loads all deferred tables). Either fix or document as deprecated.
+2. **Index/constraint builds are in-memory and RAM-bound.** 3.5M wide unique =
+   3.0 GB, trigram = 3.8 GB; 15 GB tables would need >15 GB. No external sort or
+   spill. Evidence: `BENCHMARKS.md` §5; ENG-006.
+3. **No native bounded result cursor.** A 1M scan is 364 MB; wide scan 872 MB;
+   Rust `QueryResult` is a `Vec`; C ABI step materializes then indexes. The GUI
+   must page manually. ENG-012/013.
+4. **3.0.0 lacks read-only, cancellation, and result budgets.** HEAD has them
+   (verified by probe), but they are unreleased. If the architecture requires
+   them on 3.0.0, engine work or a release is required. ENG-015.
 
-### P2 — hardening and correctness
+### P2 — correctness/performance quality
 
-7. Read-only open mode (GUI cannot be prevented from writing today).
-8. Incremental BLOB handle.
-9. `verify_index` should compare keys, not only entry counts.
-10. Correct the performance guide claims (external merge sort, `disableIndexes`, `batchSize`).
+5. **3.0.0 UNIQUE constraint validation is O(n²)** (10k = 33.8 s). Workaround:
+   `CREATE UNIQUE INDEX`; fixed at HEAD. ENG-016.
+6. **`verify_index` compares counts only.** Equal-count corruption passes; the
+   HEAD content signature is internal. ENG-017.
+7. **CHECK constraints cost ~8× insert time** (1M = 11.5 s). ENG-018.
+8. **Explicit `ORDER BY pk` keyset is ~1,000× slower than implicit PK order**
+   and materializes the table; deep OFFSET is 12.5 s at 1M in 3.0.0.
+9. **The CLI is not a library** and its HEAD streaming path is superlinear
+   (5M = 163 s). ENG-019.
 
 ---
 
 ## 6. Recommended engine integration strategy
 
-Use only the verified fast paths, and do not design around capabilities that do not exist:
+If the rewrite proceeds on released 3.0.0 within a 800 MB–3 GB scope:
 
-1. **Worker process is the only writer.** The GUI opens a read handle and never calls a write API. This
-   is required by the engine's immediate `transaction conflict` behavior, not just for crash isolation.
-2. **Ingest with `prepared_batch` inside explicit transactions.** Commit every N rows (100k rows was
-   reasonable: 1.83 s/1M, 129 MB). Do not use `bulk_load_rows` or the CLI import path.
-3. **Create secondary indexes after load** with `CREATE INDEX`; use `CREATE UNIQUE INDEX` instead of
-   deferred unique constraints. Add FK/CHECK before load if possible; deferred FK/CHECK is acceptable
-   at ~1.5–3.7 s per million/300k rows.
-4. **Store import checkpoint metadata in an `_import_journal` table, in the same transaction as the
-   data.** This is verified atomic under SIGKILL; an external journal is only a UX mirror.
-5. **Page with bounded `LIMIT`.** Never deep `OFFSET`. Do not rely on ordered paging at scale until
-   ENG-011 is fixed; if order is non-negotiable, treat it as an engine dependency.
-6. **Budget ~2× source memory plus indexes** and enforce a preflight check. On hosts that cannot
-   supply it, shard/segment the import or wait for the P0 engine work.
-7. **Monitor `active_readers` and `wal_file_size`.** Keep GUI read snapshots short; checkpoint between
-   batches when no reader is active.
-8. **Verify after import** with `PRAGMA integrity_check`, exact counts, `verify_index` plus sampled key
-   checks, and a close/reopen cycle.
+1. **Ingest with `SqlTransaction::prepared_batch`**, not `bulk_load_rows`.
+   Commit every 100k–1M rows; call `checkpoint_wal()` at each commit or every
+   few commits (bounds WAL; no measurable time cost).
+2. **Write an `_import_journal` row in the same transaction as each batch**;
+   resume from the journal. Do not build an external journal.
+3. **Create secondary indexes after load**, once. Use `CREATE UNIQUE INDEX`,
+   not `ALTER TABLE ADD UNIQUE`, on 3.0.0. Declare FKs/CHECKs before load if
+   possible.
+4. **Page results by keyset with `LIMIT`**, 100–1,000 rows. Avoid OFFSET and
+   avoid `ORDER BY pk` on the fast path; verify plans if ordering is required.
+   Convert each page to Arrow immediately.
+5. **Use a separate writer worker process** (optional for correctness, useful
+   for crash isolation/detached work) and reader-only handles in the GUI. On
+   3.0.0 read-only is by convention; on HEAD set `read_only=true`.
+6. **Cancel imports by terminating the worker on 3.0.0**; use
+   `CancellationToken` on HEAD.
+7. **Bound the scope or fund P0.** For 15 GB/bounded memory, do not commit to
+   the architecture on 3.0.0.
 
-This is sufficient for a functional, durable, single-writer rewrite. It is **not** sufficient for the
-"constant RSS / arbitrary size / millions of ordered rows" performance thesis that motivates the
-rewrite.
-
----
-
-## 7. Prioritized engine work
-
-| Priority | Work | Why | Evidence the current implementation is insufficient |
-|---|---|---|---|
-| **P0** | Streaming/spilling write path or engine-owned ingest with backpressure | The rewrite's core bounded-memory property | 15 GB source → 30.2 GB peak; 805 MB dataset fails under 1 GB limit; 6.7 KB/row `bulk_load` |
-| **P0** | Replace bounded top-K O(n·k) with a heap or full sort + truncate; remove per-comparison coercion | Ordered grid pages are unusable | 3.28 s for 100 rows at 1M; at 100k, 333 ms top-100 vs 154 ms full sort; 46.8% cycles in `coerce_comparison_pair` |
-| **P1** | Fix deferred UNIQUE validation (build index or hash set before validating) | `ALTER TABLE ADD CONSTRAINT UNIQUE` unusable | 32 s at 10k rows, >60 s at 30k, quadratic |
-| **P1** | True streaming result cursor (Rust and C ABI) | Millions-row results without full materialization | `QueryResult` owns all rows; C ABI step executes fully first; 368 MB for 1M-row scan |
-| **P1** | Report checkpoint reclamation status; bound WAL under readers | Prevent silent disk exhaustion | `Ok` in 0.028 ms with 80 MB WAL unchanged |
-| **P1** | Fix or deprecate `bulk_load_rows` (stream, honor flags, no per-call rebuild, no all-table load) | It is the documented bulk path and is unsafe at scale | Quadratic rebuilds; 6.7 KB/row; no-op flags; loads all tables |
-| **P2** | Read-only open mode | Enforce GUI read-only role | No `DbConfig`/VFS/C ABI read-only mode |
-| **P2** | Incremental BLOB handle | Large binary retrieval | Only all-or-nothing `Value::Blob` |
-| **P2** | Key-level `verify_index` | Stronger post-import integrity | Compares entry counts only |
-| **P3** | Parallel index/constraint builds | Throughput after algorithmic fixes | Single-threaded, but not the primary bottleneck measured |
-
-No engine change is recommended merely to match an architectural assumption. Each item above is backed
-by a measured failure of an existing public path.
+If the rewrite can adopt the unreleased branch, it inherits incremental bulk
+index maintenance, streaming CLI, read-only, cancellation, budgets, and the
+UNIQUE fix. It still does not solve P0 table-sized write memory.
 
 ---
 
-## 8. Evidence quality and limitations
-
-- One host, one filesystem, one engine build. Ratios and asymptotic shapes are the transferable
-  results; absolute throughput will vary.
-- Three process repetitions for 10k/100k/1M prepared-batch scaling, 100k index builds, and
-  unique-validation scaling; query modes at 100k used three in-process repetitions. The 15 GB run, 3.5M-wide run, and 1M bulk-load variants are single runs.
-- OS crash/power loss was **not** tested; only process SIGKILL with the OS alive. Full-sync durability
-  is documented and exercised, but not power-cut-verified.
-- ENG-017 is source-derived; it was not measured with a second large table.
-- The audit did not run the engine's own `decentdb-benchmark` suite or the Python cross-engine
-  comparison; those cover different workloads (durable commit latency, point/range reads, storage
-  efficiency) and do not exercise bulk ingest, ordered paging, or constraint validation.
-- No production code, tests, formats, APIs, ADRs, or version files were modified. The harness and
-  scripts live only under `decentdb-3.0.0-readiness-audit/`.
-
----
-
-## 9. Final verdict
+## 7. Final readiness verdict
 
 **ENGINE WORK REQUIRED.**
 
-DecentDB 3.0.0 provides a durable, correct, concurrency-safe engine and a fast incremental insert API,
-but it does **not** provide the bounded-memory ingestion or usable ordered result paging that the
-Decent Bench rewrite is premised on. The historical v2.18.x limitations were not corrected in 3.0.0;
-eight remain exactly as described, one is partially addressed, and one is superseded by an existing
-API. The rewrite can proceed on the verified fast paths only as an interim design with documented
-memory and paging restrictions; the P0 engine work above is required before committing to the
-performance-first, constant-memory architecture.
+The released 3.0.0 provides a fast, durable, concurrent engine and an excellent
+plan-once insert path, but it does not provide bounded-memory ingestion for
+datasets of the proposed size. A 15 GB wide import needs ~15.8 GB RSS and
+~4.5 minutes on this host; a 3 GB import needs ~3.1 GB and fails under 2 GiB.
+The primary acceptance criterion — process datasets substantially larger than
+RAM with bounded memory — is not met. The historical bulk-load findings are
+also largely unchanged in the release.
+
+A narrower verdict applies if the rewrite caps its dataset at ~3 GB and accepts
+~3 GB RSS: **READY WITH CONDITIONS** using `prepared_batch`, batched commits,
+per-batch checkpoints, deferred indexes, keyset paging, and a same-transaction
+journal. In that scope the existing public APIs are sufficient and no new bulk
+API is required. The conditions are documented in
+`DECENT-BENCH-IMPLICATIONS.md` §2.
+
+If the target is 15 GB or datasets larger than RAM, the P0 streaming-append
+work must land first. P1 items (external index build, native cursor, released
+read-only/cancel/budgets) should follow before those features are depended on.
+
+### Prioritized engine work
+
+| Priority | Item | Evidence |
+|---|---|---|
+| **P0** | Streaming append that does not materialize the whole table; table-independent RSS | 3.1 GB for 3 GB; 15.8 GB for 15 GB; 2 GiB limit fails at 2.2M rows |
+| **P1** | External/disk-backed index and constraint build | 3.5M wide unique 3.0 GB, trigram 3.8 GB; 1M trigram 264 MB |
+| **P1** | Native bounded result cursor / lazy C ABI step | 1M scan 364 MB; wide scan 872 MB; `QueryResult: Vec` |
+| **P1** | Release/backport read-only, cancellation, result budgets | 3.0.0 probe: capabilities absent; HEAD probe: work |
+| **P2** | Index-ordered keyset planning; faster top-K/OFFSET | 0.55 ms without ORDER BY vs 0.62–1.63 s with; 12.5 s OFFSET |
+| **P2** | Parallel/multi-index build; CHECK fast path | CPU ~99% one core; CHECK 11.5 s vs 1.45 s |
+| **P3** | Public index content verification; progress API; BLOB handles | Count-only verify; no progress; all-or-nothing BLOB |
+
+### What would change the verdict
+
+- A P0 streaming append that keeps 15 GB under a few hundred MB RSS and
+  linear time would move the verdict to **READY WITH CONDITIONS** for the full
+  scope.
+- Releasing the HEAD read-only/cancellation/budget APIs plus P0 would remove
+  the remaining integration caveats.
+- Capping the rewrite at 3 GB/3 GB RSS is sufficient for **READY WITH
+  CONDITIONS** today, but it is a scope decision, not an engine capability.
+

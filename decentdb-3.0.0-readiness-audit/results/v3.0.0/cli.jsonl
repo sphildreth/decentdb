@@ -1,0 +1,6 @@
+{"engine":"v3.0.0","rows":100000,"label":"rows100k","wall_s":0.47,"maxrss_kb":59436}
+{"engine":"v3.0.0","rows":100000,"label":"rows100k","db_bytes":6377472,"wal_bytes":32}
+{"engine":"v3.0.0","rows":1000000,"label":"rows1m","wall_s":4.38,"maxrss_kb":415060}
+{"engine":"v3.0.0","rows":1000000,"label":"rows1m","db_bytes":64577536,"wal_bytes":32}
+{"engine":"v3.0.0","rows":5000000,"label":"rows5m","wall_s":16.78,"maxrss_kb":2011112}
+{"engine":"v3.0.0","rows":5000000,"label":"rows5m","db_bytes":330895360,"wal_bytes":32}

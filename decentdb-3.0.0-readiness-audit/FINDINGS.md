@@ -1,681 +1,645 @@
-# FINDINGS — DecentDB 3.0.0 historical issue validation
+# FINDINGS — historical issues and additional material findings
 
-Audit target: DecentDB **3.0.0** (tag `v3.0.0`, commit `8290ddb`), checked-out HEAD `5d7db4c` (`v3.0.0-10-g5d7db4c-dirty`).
-All source line numbers refer to the audited working tree unless stated otherwise.
+Audit scope: released **DecentDB 3.0.0** (`v3.0.0` = commit `8290ddb`) and the
+checked-out post-3.0.0 branch (HEAD `e460f6d`). Line numbers for the release use
+`v3.0.0:<path>:<line>`; HEAD uses the working tree.
 
-> **Release distinction.** The released 3.0.0 tag is `8290ddb`. HEAD is ten commits past it and the
-> working tree is dirty. Backup/PITR, quota/resource governance, JSONB, vector search, TDE v2 and
-> `rekey` exist **only after the tag** (`git cat-file -e v3.0.0:crates/decentdb/src/backup.rs`
-> fails; `quota.rs` is absent at the tag). No capability in this document is attributed to 3.0.0
-> unless it exists at `8290ddb`. The ingestion, index, and ordered-scan hot paths investigated here
-> are byte-identical or functionally identical between the tag and HEAD (see §0).
+## 0. Release distinction
 
-## 0. Release delta relevant to the historical findings
+The tag is annotated: `v3.0.0` is tag object `b68278b`, peeling to commit
+`8290ddb`. HEAD is 12 commits past it. The branch contains a large unreleased
+feature bundle (read-only opens, `CancellationToken`, result budgets,
+backup/PITR, quota, JSONB, vector, format 16, bulk-load incremental index
+maintenance, streaming CSV CLI). None of those are part of the 3.0.0 release.
+The 3.0.0 changelog describes a toolchain/benchmark-integrity release, not a
+storage/index rewrite.
 
-| Path | v2.18.0 → v3.0.0 | v3.0.0 → HEAD |
+| Area | v3.0.0 | HEAD |
 |---|---|---|
-| `crates/decentdb/src/exec/bulk_load.rs` | **no diff** (identical file) | no diff |
-| `crates/decentdb/src/exec/indexes.rs` | changed for index features; in-memory build retained | no diff |
-| `crates/decentdb/src/exec/ddl.rs` | changed for DDL features; staged-row clone retained | 1 line (`"vector"` access method) |
-| `crates/decentdb/src/exec/constraints.rs` | refactors; unique fallback retained | no diff |
-| `crates/decentdb-cli/src/commands/mod.rs` | changed for CLI features; `parse_csv_file` still materializes | uncommitted `rekey` additions only |
-| `crates/decentdb/src/exec/simple_queries.rs` | ordered row-id projection present | unrelated additions |
+| `exec/bulk_load.rs` | per-call `rebuild_indexes`, per-row catalog clone | incremental index updates, one catalog clone |
+| CLI CSV import | `parse_csv_file` materializes the file | `csv_stream::read_csv` + 10k `bulk_load_rows` calls |
+| Read-only open | absent | `DbConfig::read_only` |
+| Cancellation | absent | `CancellationToken` + `*_cancellable` |
+| Result budgets | absent | `max_result_rows`, `max_result_bytes`, `max_temp_rows` |
+| UNIQUE constraint over existing rows | resident-row scan, O(n²) | index rebuild, O(n) |
+| Backup/PITR, quota, JSONB, vector | absent | present |
 
-`git diff v2.18.0 v3.0.0 -- crates/decentdb/src/exec/bulk_load.rs` is empty. The 3.0.0 changelog frames
-the release as a toolchain/benchmark-integrity release, not a storage/index performance release
-(`docs/about/changelog.md:55-60`). The historical findings were therefore **not addressed by the
-3.0.0 release**; they are inherited from v2.18.x. The earlier assessment's belief that 3.0.0
-corrected them is not supported by the source.
+## 1. Status summary
 
-The genuinely useful ingestion primitive, `SqlTransaction::prepared_batch`, is not new either: it is
-present in v2.18.0 (`git show v2.18.0:crates/decentdb/src/db.rs | grep prepared_batch`) and was
-introduced around v2.14 (`c9ec45a`, 2026-06-18). Paged row storage/deferred materialization date to
-v2.10 (`eb4bf84`, `5ada797`).
-
-### Design documents vs implementation
-
-| Document | Claim | Implementation reality |
+| ID | Released 3.0.0 | HEAD |
 |---|---|---|
-| ADR 0017 / 0027 (bulk load) | Batched iterator load, deferred durability, `disableIndexes` rebuilds at the end, external sorting may be needed for larger-than-memory loads | The public API takes a slice; `batch_size`/`sync_interval`/`disable_indexes` are inert; indexes rebuild after every call. No streaming or external sort. |
-| ADR 0019 (WAL retention for readers) | Never truncate frames needed by an active reader; a long reader can grow the WAL until disk exhaustion | Implemented: checkpoint early-returns and only warns (`wal/checkpoint.rs:68-88`). |
-| ADR 0022 (external merge sort) | K-way external merge sort with spilling | Not implemented; sorts are in-memory `Vec::sort_by` with an optional row cap (`exec/runtime_eval.rs:198-240`). The user guide still advertises spilling. |
-| ADR 0037 (group commit) | Deferred post-1.0; full fsync default | Superseded by ADR 0135 (`WalSyncMode::AsyncCommit`) and the write queue; `Full` remains the default. |
-| ADR 0137 / 0058 (size-based checkpoint + background worker) | Periodic checkpoint triggers, skipped while readers exist | Implemented and default-on (`config.rs:262-317`). |
-| ADR 0143 / 0145 (deferred materialization, paged row source) | Avoid whole-table decode on open; paged row source | Implemented and default-on (`config.rs:328-365`), but write/index/DDL paths still materialize (ENG-010). |
-| ADR 0219 (`ORDER BY NULLS`) | PostgreSQL-compatible NULL placement | Implemented; not relevant to the complexity finding. |
+| ENG-001 | NOT FIXED | NOT FIXED |
+| ENG-002 | NOT FIXED | **FIXED** |
+| ENG-003 | NOT FIXED | **SUPERSEDED** (option removed; incremental maintenance) |
+| ENG-004 | NOT FIXED | **FIXED** |
+| ENG-005 | NOT FIXED | NOT FIXED |
+| ENG-006 | NOT FIXED | NOT FIXED |
+| ENG-007 | NOT FIXED | NOT FIXED |
+| ENG-008 | NOT FIXED | **PARTIALLY FIXED** |
+| ENG-009 | **SUPERSEDED** | **SUPERSEDED** |
+| ENG-010 | **PARTIALLY FIXED** | **PARTIALLY FIXED** |
 
-The ADR set therefore describes several capabilities (streaming batch load, external sort) that the
-3.0.0 code does not implement. The audit treats the code, not the ADRs, as authoritative.
+Released counts: **0 FIXED, 1 PARTIALLY FIXED, 8 NOT FIXED, 1 SUPERSEDED,
+0 UNVERIFIED.**
+
+HEAD counts: **2 FIXED, 2 PARTIALLY FIXED, 4 NOT FIXED, 2 SUPERSEDED,
+0 UNVERIFIED.**
+
+Additional findings ENG-011…ENG-019 are documented in §12.
 
 ---
 
 ## ENG-001 — `bulk_load_rows(&[Vec<Value>])` requires the entire dataset in memory
 
-**Status: NOT FIXED.**
+**Status: NOT FIXED in 3.0.0 and at HEAD.**
 
-**Evidence**
+Source:
 
-- Public signature: `Db::bulk_load_rows(&self, table_name: &str, columns: &[&str], rows: &[Vec<Value>], options: BulkLoadOptions) -> Result<u64>` — `crates/decentdb/src/db.rs:3876-3881`.
-- Internal implementation consumes a slice and iterates it row by row: `crates/decentdb/src/exec/bulk_load.rs:10-17`, `:32-70`.
-- There is no iterator, `Read`, channel, callback, or sender variant in the public API (`crates/decentdb/src/lib.rs:296` re-exports only `BulkLoadOptions`; `grep -R "bulk_load" crates/decentdb/src/lib.rs crates/decentdb/src/db.rs` shows one public method).
-- The deferred-materialization branch additionally loads **all** runtime row sources before the load (`crates/decentdb/src/db.rs:3894-3900`), so the working set includes every table, not just the target.
+- Public signature `Db::bulk_load_rows(&self, table_name, columns, rows: &[Vec<Value>], options)`
+  — `v3.0.0:crates/decentdb/src/db.rs:3667`, HEAD `crates/decentdb/src/db.rs:3883`.
+- The inner loop consumes the slice: `v3.0.0:crates/decentdb/src/exec/bulk_load.rs:10`,
+  HEAD `crates/decentdb/src/exec/bulk_load.rs:10`.
+- There is no iterator, `Read`, callback, channel, or streaming variant in the
+  public API. `BulkLoadOptions` at HEAD has only `checkpoint_on_complete`.
 
-**Test coverage.** `crates/decentdb/src/exec/bulk_load_tests.rs` covers row/column mapping, triggers,
-invalid options, and the deferred flag, but never a slice larger than a small fixture. No test
-asserts bounded memory.
+Runtime (HEAD, 4 MiB cache, `Full` sync, no secondary indexes):
 
-**Runtime verification** (1M narrow rows, 4 MiB cache, `Full` sync, no indexes):
+| Call shape | Ingest | Peak RSS | RSS / row |
+|---|---:|---:|---:|
+| one 100k-row slice | 0.63 s | 683 MB | 6.8 KB |
+| one 1M-row slice | 6.22 s | 6,653 MB | 6.7 KB |
+| 10 × 100k slices | 4.36 s | 786 MB | 0.8 KB per call |
+| `prepared_batch`, one transaction | 0.99 s | 177 MB | 0.18 KB |
 
-| Strategy | Input shape | Wall | Peak RSS | RSS / row |
-|---|---|---:|---:|---:|
-| `bulk_load_single` | one 1M-row `Vec` | 6.15 s | **6,653 MB** | **~6.7 KB** |
-| `bulk_load_single` | one 500k-row `Vec` | 3.01 s | 3,336 MB | ~6.7 KB |
-| `bulk_load_single` | one 250k-row `Vec` | 1.61 s | 1,678 MB | ~6.7 KB |
-| `bulk_load` | 100k-row slices ×10 | 5.27 s | 779 MB | ~0.8 KB per row *per call* |
-| `prepared_batch` | one transaction, row-at-a-time | 1.19 s | 177 MB | ~0.18 KB |
+Peak RSS is linear in the slice length (6.7–6.8 KB per input row), not in a
+batch limit. A 15 GB dataset passed as one slice would need roughly 100 GB at
+this rate; chunking avoids the single allocation but not the table-sized write
+path (ENG-010/011).
 
-The 6.7 KB/row figure is the measured peak for the public bulk-load path and scales linearly with the
-single-call slice length. A 15 GB dataset (~17.8M wide rows) passed as one slice would require on the
-order of 100 GB at this rate; the API is unusable for the proposed workload.
+Tests: `crates/decentdb/src/exec/bulk_load_tests.rs` covers row/column mapping,
+empty input, partial columns, views, type coercion, NULLs, triggers, and order.
+No test asserts a memory bound or uses a large slice.
 
-**Remaining limitation.** The caller must materialize the whole dataset (or chunk it manually, which
-triggers ENG-002). Peak memory is linear in the slice, not the batch size.
+Remaining limitation: callers must chunk manually and still pay the write-path
+memory cost.
 
-**Decent Bench impact.** Must not use `bulk_load_rows` as the primary ingest API. The measurement also
-invalidates the historical proposal's premise that chunks of 256 rows are the problem: chunking with
-`bulk_load_rows` is slow (ENG-002), and single-call bulk load is memory-prohibitive.
+Decent Bench impact: do not use `bulk_load_rows` as the primary ingest API.
 
 ---
 
-## ENG-002 — `bulk_load_rows()` rebuilds all indexes at the end of every invocation
+## ENG-002 — `bulk_load_rows()` rebuilds indexes at the end of every invocation
 
-**Status: NOT FIXED.**
+**Status: NOT FIXED in 3.0.0; FIXED at HEAD (unreleased).**
 
-**Evidence**
+Evidence:
 
-- Unconditional `self.rebuild_indexes(page_size)?;` at the end of every call: `crates/decentdb/src/exec/bulk_load.rs:71`.
-- `rebuild_indexes` clones the catalog index list and rebuilds every index into a new `BTreeMap<String, Arc<RuntimeIndex>>`: `crates/decentdb/src/exec/indexes.rs:471-486`.
-- `BulkLoadOptions.batch_size` is only validated non-zero (`crates/decentdb/src/exec/bulk_load.rs:18-21`); it never chunks anything, so "batch size" is a caller-side chunk count that multiplies the rebuild cost.
-- The primary-key runtime index (`pk_<table>_<pk>`) is included in `catalog.indexes`, so every call rebuilds at least the PK index even when the application created no secondary indexes.
+- 3.0.0 unconditionally calls `self.rebuild_indexes(page_size)?` at the end of
+  every call: `v3.0.0:crates/decentdb/src/exec/bulk_load.rs:71`.
+- `rebuild_indexes` rebuilds every catalog index: `v3.0.0:crates/decentdb/src/exec/indexes.rs:471`.
+- HEAD removed the call. It prepares index updates per row and applies them
+  after the row append: `crates/decentdb/src/exec/bulk_load.rs:60-64`.
+- The fix is part of commit `e460f6d` (body: “fix(load): drop deprecated
+  bulk-load config flags … indexes update incrementally”). It is **not in
+  `v3.0.0`**.
 
-**Runtime verification** (100k narrow rows, indexes pre-created, `Full` sync):
+Runtime, narrow table, three secondary indexes pre-created, `Full` sync:
 
-| Bulk-load call size | Calls | Ingest time | Throughput |
+| Rows | Calls | v3.0.0 ingest | HEAD ingest |
 |---:|---:|---:|---:|
-| 256 rows | 391 | **42.0 s** | 2.4k rows/s |
-| 1,000 | 100 | 10.8 s | 9.1k rows/s |
-| 10,000 | 10 | 1.69 s (median of 3) | 52k rows/s |
-| 50,000 | 2 | not measured with indexes pre-created | — |
-| 100,000 | 1 | not measured with indexes pre-created | — |
+| 100k | 391 (256 rows) | **43.65 s** | **11.49 s** |
+| 100k | 100 (1k) | 14.50 s | 3.23 s |
+| 100k | 10 (10k) | 1.58 s | 1.56 s |
+| 1M | 100 (10k) | **136.84 s** | **33.90 s** |
+| 1M | 10 (100k) | 17.45 s | 10.20 s |
 
-The same data loaded row-at-a-time with `prepared_batch` (indexes maintained incrementally) takes
-**0.27 s** at 100k rows. Bulk-load chunking is strictly worse: it is quadratic in the number of calls
-and pays the index rebuild each time.
+For comparison, `prepared_batch` does 1M rows with the same three indexes in
+2.99 s (v3.0.0) / 3.19 s (HEAD), and `txn_batches` in 3.71 s (HEAD).
 
-At 1M rows with three indexes, 100 × 10k bulk-load calls took **118 s** (10 × 100k calls took
-16.6 s) versus **2.65 s** for `prepared_batch`. The cost is dominated by rebuilding all three indexes
-on every call.
+Tests: `bulk_load_tests.rs` checks that a load updates indexes, but no test
+asserts that successive calls avoid rebuilding. The 3.0.0 “invalid options”
+test was deleted at HEAD along with the options.
 
-**Test coverage.** `bulk_load_tests.rs` checks that a load updates indexes, but there is no test that
-counts rebuilds or asserts that two successive calls are not quadratic.
+Remaining limitation: even at HEAD, repeated `bulk_load_rows` calls are slower
+than `prepared_batch` because each call reloads the target row source.
 
-**Remaining limitation.** No batched variant that defers index maintenance across calls.
-
-**Decent Bench impact.** A batched import built on `bulk_load_rows` will be quadratic. Use
-`prepared_batch` or load-then-`CREATE INDEX`.
+Decent Bench impact: 3.0.0 must not use `bulk_load_rows` for batched imports;
+HEAD improves it but still does not make it the fastest path.
 
 ---
 
 ## ENG-003 — `BulkLoadOptions.disable_indexes` is accepted but not honored
 
-**Status: NOT FIXED.**
+**Status: NOT FIXED in 3.0.0; SUPERSEDED at HEAD.**
 
-**Evidence**
+Evidence:
 
-- Field declared: `crates/decentdb/src/exec/mod.rs:1818-1832`.
-- `grep -R "disable_indexes" crates/decentdb/src crates/decentdb-cli/src` returns only the declaration,
-  the default, test literals, and the CLI plumbing. It is never read by `exec/bulk_load.rs`.
-- Indexes are unconditionally rebuilt at `crates/decentdb/src/exec/bulk_load.rs:71`.
-- The user guide advertises the opposite: `docs/user-guide/performance.md:371-373` says
-  `--disableIndexes` "skips index updates during load. Rebuild indexes after the import."
-- `batch_size` and `sync_interval` are also only zero-checked (`crates/decentdb/src/exec/bulk_load.rs:18-21`); neither drives chunking or intermediate syncs.
+- 3.0.0 declares `disable_indexes` in `BulkLoadOptions`
+  (`v3.0.0:crates/decentdb/src/exec/mod.rs:1771-1784`) and plumbs it from the
+  CLI (`v3.0.0:crates/decentdb-cli/src/commands/mod.rs:2144`), but the engine
+  never reads it. `v3.0.0:crates/decentdb/src/exec/bulk_load.rs:71` rebuilds
+  indexes regardless.
+- The 3.0.0 user guide claimed `--disableIndexes` “skips index updates during
+  load” (`v3.0.0:docs/user-guide/performance.md:374`). That claim is false.
+- HEAD removed `disable_indexes`, `batch_size`, and `sync_interval` from
+  `BulkLoadOptions`; only `checkpoint_on_complete` remains
+  (`crates/decentdb/src/exec/mod.rs:1887`). Indexes are always maintained
+  incrementally.
 
-**Runtime verification** (100k rows, index pre-created, `bulk_load`, batch 10,000):
+Runtime (100k rows, indexes pre-created, 10k `bulk_load_rows` calls):
 
-| Option | Ingest time |
+| Option | v3.0.0 ingest |
 |---|---:|
-| default | 1.58 s |
-| `--disable_indexes` | 1.58 s |
+| default | 1.853 s |
+| `--disable_indexes` | 1.834 s |
 
-Identical within noise. The CLI comparison is the same: `decentdb bulk-load --disableIndexes` 0.46 s
-vs 0.46 s without, both on a table with a unique index.
+The difference is ~1% (noise); the flag has no effect. The CLI `--disableIndexes` comparison showed the same.
 
-**Test coverage.** `bulk_load_tests.rs:228-285` constructs options with `disable_indexes: false` only.
+Tests: 3.0.0 tests only construct the field with `false`. There is no test that
+compares indexed and unindexed loading with the flag set.
 
-**Remaining limitation.** There is no working "load without index maintenance" switch.
+Remaining limitation: there is no “load without index maintenance” switch in
+3.0.0. The supported workaround is to create the table without secondary
+indexes, load, then `CREATE INDEX`.
 
-**Decent Bench impact.** `--disableIndexes` must not be used as a performance lever; deferred index
-construction must be implemented as "create the table without indexes, load, then `CREATE INDEX`".
+Decent Bench impact: never use `--disableIndexes` as a performance lever. Use
+deferred index construction (create after load) if loading into a new table.
 
 ---
 
 ## ENG-004 — the bulk-load row loop repeatedly clones catalog metadata
 
-**Status: NOT FIXED.**
+**Status: NOT FIXED in 3.0.0; FIXED at HEAD.**
 
-**Evidence**
+Evidence:
 
-- Per row: `self.catalog.tables.get(table_name).cloned()` at `crates/decentdb/src/exec/bulk_load.rs:34-39`.
-- The cloned `staged_table` is only used to advance `next_row_id`; it is written back at `:47-51`.
-- `source_row.clone()` at `:44` clones the entire incoming row before `build_insert_row_values`.
+- 3.0.0 clones the staged table inside the row loop:
+  `v3.0.0:crates/decentdb/src/exec/bulk_load.rs:34-39`, and clones the incoming
+  row with `source_row.clone()` at `:44` because
+  `build_insert_row_values` takes `Vec<Value>`.
+- HEAD clones the table once before the loop
+  (`crates/decentdb/src/exec/bulk_load.rs:25-30`) and passes `source_row` by
+  reference; `build_insert_row_values` now takes `&[Value]`
+  (`crates/decentdb/src/exec/dml.rs:6098`).
 
-**Runtime verification.** The 1M no-index bulk-load profile is dominated by row decode/UTF-8
-validation (25%) and index rebuild (3.2%) rather than catalog cloning. Even in a single call,
-`bulk_load` takes 5.0 s of ingest for 1M rows versus 0.91 s for `prepared_batch` (~5.5×); with
-10k-row calls it takes 19.3 s (~21×) because each call rebuilds the PK index. The per-row catalog
-clone is on that path.
+The source diff is unambiguous. Runtime attribution is harder because the
+per-call index rebuild dominates 3.0.0; profiling at old HEAD showed decode and
+index rebuild, not catalog cloning, as the largest costs. The fix removes
+avoidable metadata work but is not by itself the source of the large speedup
+between 3.0.0 and HEAD (ENG-002 is).
 
-**Test coverage.** None specific.
+Tests: none specific.
 
-**Remaining limitation.** Still a per-row catalog `TableSchema` clone (columns, constraints, indexes).
+Remaining limitation at HEAD: the loop still performs two catalog
+`tables.get(...)` lookups per row to read `next_row_id`; this is a map lookup,
+not a clone.
 
-**Decent Bench impact.** Avoid the bulk-load path; `prepared_batch` resolves the insert plan once.
-
----
-
-## ENG-005 — `validate_existing_rows_with_staged_table` clones resident rows
-
-**Status: NOT FIXED.**
-
-**Evidence**
-
-- `crates/decentdb/src/exec/ddl.rs:1608-1636`.
-- It inserts the staged table schema, then does
-  `runtime.tables.get(table_name)...resident_data().rows.clone()` at `:1617-1623`, then validates the
-  cloned `Vec<StoredRow>` row by row (`:1624-1626`).
-- `resident_data()` is only valid for the `Resident` row-source variant; `Paged` hits
-  `unreachable!("paged row sources are not resident table data")` (`crates/decentdb/src/exec/table_data.rs:710-716`).
-  The DDL path therefore materializes the table before this call, defeating deferred materialization.
-- The clone is a deep clone: `StoredRow` contains `Vec<Value>`.
-
-**Runtime verification.** Deferred FK validation on 1M child rows: 1.56 s, peak RSS 266 MB (the table
-itself is ~30 MB of payload). The peak is consistent with a resident row vector plus a second cloned
-copy and validation state. Deferred `CHECK` validation on 300k rows took 3.67 s.
-
-**Test coverage.** `crates/decentdb/src/exec/ddl.rs` tests cover constraint addition semantics; no
-test asserts that validation streams without cloning.
-
-**Remaining limitation.** Validation is O(rows) in memory and time, with a full clone.
-
-**Decent Bench impact.** Adding constraints after a large import doubles memory; do it before load or
-accept the spike.
+Decent Bench impact: no application workaround; use `prepared_batch`, which does
+not clone the table per row.
 
 ---
 
-## ENG-006 — `build_runtime_index` builds complete in-memory structures
+## ENG-005 — `validate_existing_rows_with_staged_table` clones resident table rows
 
-**Status: NOT FIXED.**
+**Status: NOT FIXED in 3.0.0 and at HEAD.**
 
-**Evidence**
+Evidence:
 
-- `build_runtime_index` constructs `UniqueInt64Keys`, `BTreeMap<[u8;16], i64>`, `BTreeSet`, trigram
-  postings and covering payloads from `source.rows()`: `crates/decentdb/src/exec/indexes.rs:5-120`
-  (the function extends to ~line 300; the in-memory collections are the core).
-- `rebuild_indexes` swaps the whole `BTreeMap<String, Arc<RuntimeIndex>>` in at `crates/decentdb/src/exec/indexes.rs:471-486`.
-- There is no external-sort, spill, on-disk index-build path, or temporary-file use in
-  `crates/decentdb/src/exec` (`grep` for `external_sort`/`spill` finds only key-encoding spill, not
-  index build).
+- `v3.0.0:crates/decentdb/src/exec/ddl.rs:1608` and HEAD
+  `crates/decentdb/src/exec/ddl.rs:1600` are effectively the same function.
+- It calls `runtime.tables.get(table_name).resident_data().rows.clone()`
+  before validating every row. `resident_data()` is only valid for a resident
+  row source; paged sources panic (`exec/table_data.rs:746`), so the DDL path
+  must have materialized the table first.
+- The function is used by `ALTER TABLE ... ADD FOREIGN KEY` (call site at
+  `exec/ddl.rs:1200` in both revisions). CHECK validation also uses
+  `resident_data()` directly and therefore materializes; UNIQUE at HEAD uses
+  `rebuild_index` instead.
 
-**Runtime verification** (1M narrow rows, 4 MiB cache):
+Runtime: adding an FK over 1M narrow rows takes 1.45 s (v3.0.0) / 1.47 s
+(HEAD) with 260 MB peak RSS. That memory is table-sized and includes the clone;
+the clone is not separately measurable because the table is resident anyway.
 
-| Index | Build time | Peak RSS | RSS retained after build |
+Tests: `crates/decentdb/tests/sql_ddl_constraints_tests.rs` covers FK/CHECK
+behavior and failures; no test asserts borrowed validation or bounded memory.
+
+Remaining limitation: large `ALTER TABLE ... ADD FOREIGN KEY` operations
+materialize and clone the table. Prefer declaring FKs before load, or validate
+in the application.
+
+Decent Bench impact: create FK constraints before ingestion; do not rely on
+post-load `ALTER TABLE ADD FOREIGN KEY` for 15 GB tables.
+
+---
+
+## ENG-006 — `build_runtime_index` constructs complete in-memory index structures
+
+**Status: NOT FIXED in 3.0.0 and at HEAD.**
+
+Evidence:
+
+- `build_runtime_index` at `v3.0.0:crates/decentdb/src/exec/indexes.rs:5` and
+  HEAD `crates/decentdb/src/exec/indexes.rs:5` iterates the row source and
+  inserts every key into in-memory `BTreeMap`/typed maps. There is no external
+  sort, spill file, or run merge.
+- B-tree, trigram, spatial, and fulltext runtime indexes are all memory
+  resident. `RuntimeIndex` lives in `EngineRuntime` and is retained after
+  build.
+- `ANALYZE` also builds its statistics in memory.
+
+Runtime (HEAD; v3.0.0 is statistically identical):
+
+| Operation | Rows | Build | Peak RSS |
 |---|---:|---:|---:|
-| unique B-tree | 0.93 s | 181 MB | 107 MB |
-| non-unique B-tree | 0.94 s | 145 MB | 71 MB |
-| composite B-tree | 1.05 s | 153 MB | 79 MB |
-| trigram | 2.52 s | 269 MB | 198 MB |
-| ANALYZE stats | 0.31 s | 86 MB | 88 MB |
+| unique B-tree | 1M | 0.82–0.88 s | 178 MB |
+| non-unique B-tree | 1M | 0.90–0.95 s | 144 MB |
+| composite B-tree | 1M | 1.00–1.09 s | 152 MB |
+| trigram | 1M | 1.55–1.59 s | 264 MB |
+| `ANALYZE` | 1M | 0.27 s | 86 MB |
+| unique B-tree | 3.5M wide | 9.56 s | 3,045 MB |
+| trigram (after unique) | 3.5M wide | 17.48 s | 3,760 MB |
 
-The retained RSS is roughly 70–200 MB per 1M rows per index. Three secondary indexes on 1M rows drove
-ingest peak RSS from 177 MB (no indexes) to 428 MB. At 100M rows the same indexes would need roughly
-7–20 GB resident, independent of cache size.
+Peak RSS is roughly table size plus index size; it is not bounded by a cache or
+temporary-memory budget. On a 15 GB table a single B-tree index is expected to
+need well over 15 GB, and a trigram index more.
 
-**Test coverage.** Index correctness tests exist; no memory-bound test.
+Tests: index tests cover correctness and persistence, not memory or spilling.
 
-**Remaining limitation.** Index size and build memory are bounded by RAM; cold opens/rebuilds must
-reconstruct them.
+Remaining limitation: index construction is RAM-bound; there is no disk-backed
+build.
 
-**Decent Bench impact.** Index-heavy imports scale memory with `rows × indexes`. Index count must be
-treated as a first-class memory budget input.
+Decent Bench impact: index large tables only on a host with enough RAM, or
+accept table-sized index-build memory. This is a P1 engine work item for
+arbitrary-size imports.
 
 ---
 
 ## ENG-007 — index construction and constraint validation are single-threaded
 
-**Status: NOT FIXED.**
+**Status: NOT FIXED in 3.0.0 and at HEAD.**
 
-**Evidence**
+Evidence:
 
-- No `rayon`, `par_iter`, or worker pool in `crates/decentdb/src/exec` (`grep -R "rayon\|par_iter"` is empty).
-- The only `std::thread` uses in the engine are the WAL group-commit/sync path
-  (`crates/decentdb/src/wal/mod.rs:1331`) and the bootstrap file sync (`crates/decentdb/src/db.rs:1583`),
-  plus the background checkpoint worker.
-- `rebuild_indexes` is a sequential `for index in indexes` loop (`crates/decentdb/src/exec/indexes.rs:474-479`).
-- `validate_existing_rows_with_staged_table` is a sequential `try_for_each` (`crates/decentdb/src/exec/ddl.rs:1624-1626`).
+- `build_runtime_index` is a sequential `for row in source.rows()` loop.
+- There is no rayon/thread-pool dependency in the engine's index/constraint
+  paths (`rg rayon` finds no use in `exec/`).
+- Measured CPU during index builds is ~98–99% of one core (1M unique 98.3%,
+  trigram 99.1%, FK validation 96.7%).
+- CHECK validation is also sequential (`exec/ddl.rs` loop).
 
-**Runtime verification.** 1M-row index builds consume ~100% of one core (CPU% ~99 in the harness
-process) and their wall time equals user+sys time. No worker threads are created during build.
+Parallelizing a single index build would need a partitioned key extraction and
+merge; parallelizing multiple indexes is simpler but not currently attempted.
+The current 1M build times (0.8–1.6 s) are not the dominant ingest cost; the
+lack of parallelism matters at 100M+ rows.
 
-**Test coverage.** None for parallelism.
+Tests: none for parallel execution (there is none).
 
-**Remaining limitation.** Build time is one core regardless of host width.
-
-**Decent Bench impact.** Parallelism is **not** the primary fix: the dominant verified problems are
-algorithmic (O(n·k) top-K, O(n²) unique validation, quadratic bulk-load rebuilds). Parallel index build
-would help after those are fixed, not instead of fixing them.
+Decent Bench impact: not a blocker at the measured scales; plan for longer
+index builds on very large tables. Parallelization is P2, not P0.
 
 ---
 
-## ENG-008 — the official CLI `parse_csv_file` path materializes the entire CSV
+## ENG-008 — the official CLI `parse_csv_file` path materializes the entire CSV file
 
-**Status: NOT FIXED.**
+**Status: NOT FIXED in 3.0.0; PARTIALLY FIXED at HEAD.**
 
-**Evidence**
+Evidence:
 
-- `fn parse_csv_file(path: &Path) -> Result<(Vec<String>, Vec<Vec<Value>>)>` does
-  `fs::read_to_string(path)` (`crates/decentdb-cli/src/commands/mod.rs:6976-6991`) and
-  `.collect::<Vec<Vec<Value>>>()` (`:6989`).
-- Both `run_import` (`:2515`) and `run_bulk_load` (`:2544`) call it before touching the engine.
-- `import`/`bulk-load` accept **CSV only**; `run_import` hard-rejects JSON (`:2511-2512`).
-- The parser is line-oriented and does not support quoted multi-line fields, BOMs, or configurable
-  delimiters; every field is `.trim()`ed, so spaces inside quoted fields are lost.
+- 3.0.0 `run_import`/`run_bulk_load` call `parse_csv_file`
+  (`v3.0.0:crates/decentdb-cli/src/commands/mod.rs:2101`, `:2133`), which reads
+  the file into a `Vec<Vec<Value>>` (`:5924`); the whole CSV is resident before
+  the single `bulk_load_rows` call.
+- HEAD added `crates/decentdb-cli/src/csv_stream.rs` and
+  `stream_csv_into_table` (`crates/decentdb-cli/src/commands/mod.rs:2590`),
+  which reads incrementally and calls `bulk_load_rows` every 10,000 rows.
+  `run_import`/`run_bulk_load` use it.
+- The REPL `.import` path still uses a private `parse_csv_file`
+  (`crates/decentdb-cli/src/repl.rs:1228`), so the materializing parser still
+  exists for that command.
+- The HEAD streaming path trades memory for time: 5M rows = 163 s / 777 MB,
+  versus 16.78 s / 1,964 MB at 3.0.0. The 10k `bulk_load_rows` calls each
+  reload the table row source, so the CLI path is superlinear (ENG-011).
 
-**Runtime verification** (official CLI, `bulk-load`, 4 MiB cache, `Full` sync):
+Runtime (official CLI, 5-column CSV, `Full` sync):
 
-| Rows | CSV size | Wall | Max RSS |
-|---:|---:|---:|---:|
-| 100,000 | 4.3 MB | 0.33 s | 59 MB |
-| 1,000,000 | 44 MB | 3.19 s | 415 MB |
-| 5,000,000 | 227 MB | 16.52 s | **2,014 MB** |
+| Rows | v3.0.0 CLI | v3.0.0 RSS | HEAD CLI | HEAD RSS |
+|---:|---:|---:|---:|---:|
+| 100k | 0.47 s | 58 MB | 0.47 s | 33 MB |
+| 1M | 4.38 s | 405 MB | 9.04 s | 126 MB |
+| 5M | 16.78 s | 1,964 MB | **163.00 s** | 777 MB |
 
-Memory is ~9× the CSV size, confirming full materialization.
+Tests: `csv_stream.rs` unit tests cover quoting, BOM, CRLF, delimiters, and
+blank lines. No large-file memory test exists.
 
-**Test coverage.** CLI tests cover command dispatch and some import behavior, not streaming/memory.
+Remaining limitation: HEAD streaming is bounded per CSV row but not in engine
+memory; it is much slower than the 3.0.0 materializing path, and not reusable as
+a library.
 
-**Remaining limitation.** No streaming parser or streaming load; no reuse as a library (the CLI is
-bin-only, `publish = false`).
-
-**Decent Bench impact.** Do not reuse the CLI import path for large files. A Rust ingest library must
-own parsing.
+Decent Bench impact: do not build the ingest library on the CLI. Use
+`prepared_batch` in batched transactions (ENG-009/011).
 
 ---
 
 ## ENG-009 — efficient streaming bulk ingestion requires a new engine-level API
 
-**Status: SUPERSEDED.**
+**Status: SUPERSEDED in 3.0.0 and at HEAD by `SqlTransaction::prepared_batch`.**
 
-**Evidence**
+Evidence:
 
-- The engine now exposes an incremental, plan-once insertion API:
-  - `Db::transaction() -> SqlTransaction` (`crates/decentdb/src/db.rs:1475`).
-  - `SqlTransaction::prepare()` (`db.rs:803`) and `execute_prepared*` (`db.rs:764/778`).
-  - `SqlTransaction::prepared_batch(&mut self, prepared: &PreparedStatement, param_count: usize) -> PreparedStatementBatch` (`db.rs:852`).
-  - `PreparedStatementBatch::execute_mut(&mut self, params: &mut [Value]) -> Result<u64>` (`db.rs:908-958`).
-- The batch handle resolves a `PreparedSimpleInsert` plan once, reuses candidate/encoded buffers, caches
-  `next_row_id`, and applies index updates incrementally. The caller supplies one row per call; no
-  `Vec<Vec<Value>>` is required.
+- `v3.0.0:crates/decentdb/src/db.rs:809` and HEAD `:852` expose
+  `prepared_batch`; `PreparedStatementBatch::execute_mut` executes one row with
+  reused plan/state.
+- Measured at 1M narrow rows, no indexes, `Full` sync:
 
-**Runtime verification** (narrow, no secondary indexes, one transaction):
+| Strategy | v3.0.0 | HEAD |
+|---|---:|---:|
+| `prepared_batch`, one transaction | 0.92 s / 177 MB | 0.99 s / 177 MB |
+| `txn_batches` (100k-row commits) | 1.43 s / 130 MB | 1.45 s / 130 MB |
+| `txn_handle` (per-row execute in txn) | 1.16 s / 177 MB | 1.13 s / 177 MB |
+| `txn_sql` (re-execute SQL per row) | 0.99 s / 37.5 MB | 1.07 s / 37.7 MB |
+| `bulk_load_rows` 10k chunks | 17.85 s / 206 MB | 10.32 s / 205 MB |
 
-| Rows | prepared_batch | txn_handle (prepare once, execute per row) | txn_sql (execute_with_params per row) |
-|---:|---:|---:|---:|
-| 10k | 248k rows/s | — | — |
-| 100k | **710k rows/s** | 552k rows/s | 86k rows/s |
-| 1M | **844k rows/s** | 711k rows/s | — |
+`prepared_batch` is plan-once, row-at-a-time, and available in 3.0.0. No new
+“BulkIngest” API is needed for throughput.
 
-With three secondary indexes, `prepared_batch` still achieved 377k rows/s at 1M rows.
+What `prepared_batch` does **not** provide is a table-independent streaming
+append: each transaction still materializes the target row source (ENG-010/
+ENG-011). At 10M rows it takes 62 s / 1.15 GB, and at 17.8M wide rows 265 s /
+15.8 GB. A true streaming append API would be an ergonomic/scale improvement,
+not a requirement for the 1M-row use case.
 
-**Remaining limitation.** "Streaming" here means **incremental API calls**, not bounded engine memory.
-The row source and indexes still grow with the transaction's rows; peak RSS was 177 MB at 1M narrow
-rows and 1.7 GB at 1M wide rows. There is no engine-level backpressure, progress, or cancellation on
-this path. A new API is **not** required to avoid `bulk_load_rows`; it *is* required if "constant RSS
-for arbitrary input" is a hard requirement (see ENG-016).
+Tests: `crates/decentdb/tests/sql_transactions_prepared_tests.rs` covers
+prepared transactions and batch execution; no memory-bound test.
 
-**Test coverage.** `crates/decentdb/src/exec/dml_more_tests.rs` covers prepared-batch buffer reuse;
-`db/tests/part01.rs` covers ordered prepared projections. No memory test.
-
-**Decent Bench impact.** Use `prepared_batch`; do not design a new bulk API merely for throughput.
+Decent Bench impact: use `prepared_batch` + explicit commit boundaries now; do
+not wait for a new API for 1M-row-scale imports. For 15 GB, see ENG-010/011.
 
 ---
 
-## ENG-010 — index and constraint paths defeat paged storage and deferred materialization
+## ENG-010 — index and constraint paths may defeat paged row storage and deferred table materialization
 
-**Status: PARTIALLY FIXED.**
+**Status: PARTIALLY FIXED in 3.0.0; PARTIALLY FIXED at HEAD.**
 
-**Evidence**
+Evidence:
 
-- Paged row storage and deferred materialization now exist and are on by default:
-  `DbConfig::paged_row_storage = true`, `defer_table_materialization = true`
-  (`crates/decentdb/src/config.rs:592-620`), implemented in
-  `crates/decentdb/src/exec/table_data.rs:590-780` and `crates/decentdb/src/exec/manifest.rs`.
-- Read-only statements can load only their target tables (`ensure_tables_loaded_for_statement_at_snapshot`,
-  `crates/decentdb/src/db.rs:5186-5198`).
-- **But** the write paths still materialize:
-  - `bulk_load_rows` with deferred materialization calls `load_all_runtime_row_sources_at_snapshot`
-    (`db.rs:3894-3900`) — every table.
-  - `rebuild_index`/`rebuild_indexes` load the affected/all deferred row sources (`db.rs:3954-3968`,
-    `:3994-4008`).
-  - `refresh_and_ensure_all_tables_loaded` is used on the non-deferred path (`db.rs:3920`, `:4008`).
-  - `validate_existing_rows_with_staged_table` clones resident rows after materialization (ENG-005).
-  - `build_runtime_index` iterates the full row source (ENG-006).
-- Consequence: after a checkpoint, the first metadata/write call on the same handle can reload the
-  whole table. Measured: `list_indexes()` on the handle that had just loaded 17.8M wide rows took
-  24.8 s and was preceded by a full row-source reconstruction; a fresh process listed the same catalog
-  in <0.01 s.
+- Paged row storage and deferred materialization are on by default:
+  `v3.0.0:crates/decentdb/src/config.rs:542-544`; HEAD `:623-625`.
+- Index build streams `source.rows()` rather than materializing a `Vec`, so
+  paged rows are decoded incrementally. However, the runtime index itself is
+  in-memory (ENG-006).
+- The write path still materializes the target table row source. In
+  `Db::bulk_load_rows`, the deferred branch calls
+  `load_runtime_table_row_sources_at_snapshot` for the target table
+  (`crates/decentdb/src/db.rs:3902-3918`); `prepared_batch` inside a
+  transaction similarly loads the table row source.
+- DDL `ALTER TABLE ... ADD FOREIGN KEY` calls `resident_data()` and clones
+  rows (ENG-005); CHECK validation uses `resident_data()`.
+- Runtime proof: 3.5M wide rows (2.95 GB source), `txn_batches` with
+  checkpoint after every 100k rows:
+  - v3.0.0: 76.4 s, **3,074 MB peak RSS**, WAL peak 96 MB.
+  - HEAD: 82.6 s, **3,072 MB peak RSS**, WAL peak 96 MB.
+  - Under a 2 GiB address-space limit the load fails at about 2.2M rows.
+  - 17.8M wide rows (15.0 GB source), v3.0.0: 265 s, **15,801 MB peak RSS**,
+  WAL peak 832 MB, DB 15.35 GB.
 
-**Runtime verification.** Lifecycle at 1M wide rows: peak during load 1,715 MB, after commit 73 MB,
-after checkpoint 59 MB, after reopen 40 MB. The paged/deferred machinery does bound **steady state**,
-but not the peak of a write, index build, or constraint validation.
+Steady-state after close/reopen is small (wide 1M: 40 MB), so this is a write
+working-set issue, not a leak. But the write working set is the whole table,
+not the batch.
 
-**Test coverage.** Paged/deferred behavior is covered by the paged-table and deferred-materialization
-tests; no test asserts "no full materialization during DDL/index build".
+Tests: paged/deferred tests cover correctness, not write-path residency.
 
-**Remaining limitation.** Deferred materialization is a read-path optimization, not a write-path bound.
+Remaining limitation: there is no public “append to paged table without loading
+it” path. The application cannot bound memory by batch size alone; it can only
+bound WAL growth with explicit checkpoints.
 
-**Decent Bench impact.** The worker cannot assume that a write, index build, or constraint addition
-keeps memory at the batch size. It must budget for table-sized working sets.
+Decent Bench impact: this is the primary engine deficiency for the proposed
+15 GB/bounded-memory import. See ENG-011 and the P0 recommendation in
+`REPORT.md`.
 
 ---
 
-# Additional material findings
+## 11. Additional material findings
 
-## ENG-011 — ordered scans and `ORDER BY … LIMIT k` are O(rows × k) (P0)
+### ENG-011 — batched ingestion is table-sized in memory and superlinear in time
 
-**Status: NEW / NOT FIXED (no known tracking issue).**
+**Status: NOT FIXED in 3.0.0 or at HEAD.**
 
-**Evidence**
+The best existing public path (`prepared_batch` + explicit commits) still
+materializes the target table row source per transaction. Measured HEAD:
 
-- `ORDER BY` with a bound pushes each candidate into a fixed-size buffer and, once full, scans the
-  entire buffer to find the current worst row for **every subsequent input row**:
-  `crates/decentdb/src/exec/mod.rs:10665-10697` (`push_bounded_projection_ordered_query_row`).
-  That is O(k) per input row → O(n·k) per query.
-- Each comparison runs through `compare_query_rows_by_projection_order` →
-  `compare_values_with_runtime_collation` → `coerce_comparison_pair`, which are expensive.
-- `ORDER BY id` (the primary key) is planned as `OrderedRowIdScan` / `IndexOrderScan`
-  (`crates/decentdb/src/planner/mod.rs:1740`, `:2234`) but still accumulates through the same bounded
-  push path; the plan does not eliminate the top-K scan.
-- Full sorting without `LIMIT` uses `sort_dataset_by_projection_order` (O(n log n)) —
-  `crates/decentdb/src/exec/runtime_eval.rs:198-240`.
+| Dataset | Rows | Ingest | Peak RSS | WAL peak | Throughput |
+|---|---:|---:|---:|---:|---:|
+| narrow, no indexes, 100k commits | 1M | 1.45 s | 130 MB | 80 MB | 690k rows/s |
+| narrow, no indexes, 100k commits | 10M | 62.16 s | 1,155 MB | 740 MB | 161k rows/s |
+| narrow, 3 indexes, 100k commits | 10M | 91.35 s | 3,393 MB | 740 MB | 109k rows/s |
+| wide, no indexes, 100k commits | 3.5M | 81.40 s | 3,351 MB | 3.04 GB | 43k rows/s |
+| wide, no indexes, 100k commits + checkpoint every batch | 3.5M | 82.61 s | 3,072 MB | 96 MB | 42k rows/s |
+| wide, no indexes, 1M commits + checkpoint every batch (v3.0.0) | 17.8M | 265.23 s | 15,801 MB | 832 MB | 67k rows/s |
+| wide, one transaction (`prepared_batch`) | 3.5M | 14.1–20.7 s | 5,960 MB | 2.90 GB | 170–248k rows/s |
+
+The 10M/1M ratio is 43× for 10× rows; the 3.5M-wide/1M-wide ratio is 21× for
+3.5× rows. The exact exponent depends on row width, indexes, and checkpoint
+cadence, but the direction is consistent: per-transaction table reload and
+index state retention make batched ingestion superlinear.
+
+Checkpointing bounds the WAL (96 MB with per-batch checkpoints versus 3.04 GB
+without) but does **not** bound table working-set memory. Under `ulimit -v 2 GiB`
+a 3 GB wide load fails at ~2.2M rows with
+`failed to reserve 2200000 entries for dense row locators`.
 
-**Runtime verification** (1M narrow rows, no secondary indexes, warm cache):
+Decent Bench impact: for 800 MB–3 GB, 1–3 GB RSS is workable on a 16 GB host;
+for 15 GB, the import needs ~16 GB RSS and about 4.5 minutes. A bounded-memory
+15 GB import requires an engine streaming-append path.
+
+### ENG-012 — no true streaming query cursor; `QueryResult` is fully materialized
+
+**Status: NOT FIXED in 3.0.0 or at HEAD.**
+
+- Rust `QueryResult` stores `rows: Vec<QueryRow>` and exposes only
+  `rows(&self) -> &[QueryRow]` (`crates/decentdb/src/exec/row.rs:34-117`).
+  There is no iterator, `fetch(n)`, cursor, or disk-backed result.
+- The C ABI `ddb_stmt_step`/`ddb_stmt_fetch_row_views` looks cursor-like, but
+  the first step executes the whole statement and stores a `QueryResult`
+  (`crates/decentdb/src/c_api.rs:3571`); `fetch` returns slices of that
+  materialized vector.
+- Runtime: 1M-row full scan 548 ms, 364 MB peak (v3.0.0) / 523 ms, 364 MB
+  (HEAD); 1M wide scan 1.69 s, 872 MB. `LIMIT 100` is 0.85–0.90 ms, 11.7 MB.
+- `max_result_rows` (HEAD only) returns a constraint error; it does not stream.
+
+Tests: result/pagination tests cover LIMIT/OFFSET and row values; no cursor.
+
+Decent Bench impact: page with keyset predicates; never request an unbounded
+result for the GUI. See ENG-013.
 
-| Query | Rows returned | p50 | Peak RSS |
-|---|---:|---:|---:|
-| `SELECT * FROM events` | 1,000,000 | 0.67 s | 368 MB |
-| `SELECT * FROM events ORDER BY id LIMIT 10` | 10 | ~0.3 s (query only) | — |
-| `SELECT * FROM events ORDER BY id LIMIT 100` | 100 | 3.28 s | 142 MB |
-| `SELECT * FROM events ORDER BY score LIMIT 100` | 100 | 3.28 s | 142 MB |
-| `SELECT * FROM events ORDER BY score` (no LIMIT) | 1,000,000 | not run at 1M; 154 ms at 100k | 42 MB at 100k |
-| `SELECT * FROM events WHERE id > $1 LIMIT 100` (keyset, no ORDER BY) | 100 | **0.37 ms** | 11 MB |
+### ENG-013 — ordered result paging and deep OFFSET are expensive in 3.0.0
 
-At 100k rows `ORDER BY id LIMIT 100` was 333 ms; `ORDER BY id LIMIT 1000` was 2.85 s; the full sort of
-100k rows was **154 ms** — returning fewer rows is 2× slower than returning all of them.
+**Status: PARTIALLY FIXED at HEAD; NOT FIXED in 3.0.0.**
 
-Perf profile of `ORDER BY id LIMIT 1000` at 100k rows: 46.8% `coerce_comparison_pair`, 18.2%
-`compare_values_with_runtime_collation`, 14.6% `compare_query_rows_by_projection_order`, 8.4%
-`push_bounded_projection_ordered_query_row`.
+Measured (`ORDER BY id LIMIT 100 OFFSET n`, narrow 1M):
 
-**Test coverage.** Ordered-query correctness tests exist; no performance/complexity guard. A
-`sql_crm_perf_regression_tests.rs` exists but does not cover ordered top-K complexity.
+| Pattern | v3.0.0 | HEAD |
+|---|---:|---:|
+| `OFFSET 0/100/1000`, p50 | 2,588 ms | 504 ms |
+| max (offset 1000) | 12,478 ms | 580 ms |
+| keyset `WHERE id > ? ORDER BY id LIMIT 100` | 1,633 ms/page | 620 ms/page |
+| keyset `WHERE id > ? LIMIT 100` (no ORDER BY) | 0.554 ms/page | 0.547 ms/page |
+| `ORDER BY score DESC LIMIT 100` | 1,506 ms | 1,316 ms |
+| `ORDER BY score` (all rows) | 1,905 ms | 2,172 ms |
 
-**Remaining limitation.** Any grid page that orders by a column and fetches more than a handful of rows
-is unusable at scale. `OFFSET` compounds it (ENG-013).
+The explicit `ORDER BY id` defeats the primary-key range fast path in both
+revisions and materializes the table (364 MB peak). Omitting `ORDER BY` uses
+the PK index and is ~1,000× faster, but SQL does not guarantee the order.
+HEAD improves deep OFFSET substantially but still materializes.
 
-**Decent Bench impact.** **P0.** The results grid cannot be built on `ORDER BY … LIMIT/OFFSET` against
-3.0.0 for large tables. Until fixed, the only fast path is an unordered/limited PK range scan, which
-does not provide a contractual order.
+Tests: `querybench` measures these shapes; no planner regression test asserts
+index-ordered keyset.
 
-## ENG-012 — deferred `UNIQUE` constraint validation is O(n²) (P1)
+Decent Bench impact: use the implicit PK order for “next page” if the UI can
+accept it, or create an index and verify the plan; avoid OFFSET.
 
-**Status: NEW / NOT FIXED.**
+### ENG-014 — checkpoint silently skips reclamation while a reader holds a snapshot
 
-**Evidence**
+**Status: PARTIALLY FIXED at HEAD (diagnostics only); NOT FIXED in 3.0.0.**
 
-- `ALTER TABLE … ADD CONSTRAINT … UNIQUE` inserts the staged table and calls
-  `validate_existing_rows_with_staged_table` (`crates/decentdb/src/exec/ddl.rs:1198-1200`), which
-  validates every row (`:1617-1626`).
-- For each row, `validate_row_inner` checks unique indexes (`crates/decentdb/src/exec/constraints.rs:119-170`).
-- `unique_index_row_ids` returns `None` when the index is not `fresh` or has no runtime index
-  (`constraints.rs:548-566`). A newly added constraint's index is not built yet, so validation falls
-  back to scanning the entire row source for each row (`constraints.rs:140-168`) → O(n²).
+- A held reader pins the WAL at 80 MB in both revisions. A checkpoint during
+  the hold returns `Ok` in 0.04 ms (v3.0.0) / 0.19 ms (HEAD) and leaves the WAL
+  at 80 MB. After the reader drains, checkpoint truncates to 32 B in ~100 ms.
+- HEAD adds `Db::checkpoint_wal_with_outcome()` and `CheckpointOutcome`
+  (`crates/decentdb/src/wal/checkpoint.rs:35-44`), exposing `skipped`, `reason`,
+  and reader LSNs. 3.0.0 has no outcome; `checkpoint_wal()` just returns `Ok`.
+- The WAL can grow while a long reader is open; ADR 0019 documents this. It is
+  application policy to bound snapshot lifetime.
 
-**Runtime verification** (deferred `ADD CONSTRAINT … UNIQUE`, 3 reps):
+Tests: `wal/checkpoint_tests.rs`, `wal/coordination.rs` cover pinned-reader
+retention; `crates/decentdb/tests/checkpoint_outcome_tests.rs` at HEAD covers
+outcomes.
 
-| Rows | Build/validate time |
-|---:|---:|
-| 2,000 | 1.30 s |
-| 5,000 | 8.24 s |
-| 10,000 | 32.2 s |
-| 30,000 | > 60 s (timed out) |
-| 300,000 | > 300 s (timed out) |
+Decent Bench impact: keep read snapshots short; on HEAD inspect the outcome and
+retry/alert; on 3.0.0 compare WAL size before/after.
 
-Doubling rows quadrupled time. For comparison, `CREATE UNIQUE INDEX` on 1M rows took 0.93 s (it builds
-the index once and detects duplicates during the build). Deferred FK validation on 1M rows took 1.56 s;
-deferred CHECK on 300k took 3.67 s.
+### ENG-015 — 3.0.0 has no read-only mode, cancellation, or result budgets
 
-**Test coverage.** Semantics are tested; no complexity test for large deferred unique validation.
+**Status: RELEASE GAP (present at HEAD only).**
 
-**Remaining limitation.** Deferred unique constraints are not usable at scale. `CREATE UNIQUE INDEX`
-is the practical alternative, but it is index DDL rather than a named table constraint.
+- `DbConfig::read_only` is absent at `v3.0.0:crates/decentdb/src/config.rs` and
+  present at HEAD `:227`. Probe (HEAD, 1M-row DB): SELECT works, INSERT fails
+  with `database is read-only`.
+- `CancellationToken` and `execute_cancellable` are absent at 3.0.0 and present
+  at HEAD (`crates/decentdb/src/cancel.rs`, `db.rs:2664`). Probe: a full sort
+  canceled after 5 ms returned `operation canceled` at 581 ms (before the
+  ~1.3 s full sort).
+- `max_result_rows`/`max_result_bytes`/`max_temp_rows` are absent at 3.0.0 and
+  present at HEAD (`config.rs:240-250`). Probe: `SELECT * FROM events` with
+  `max_result_rows=100` fails with `result row budget exceeded … 1000000 rows,
+  limit 100`.
+- Backup/PITR, quota, JSONB, vector, and TDE v2 are also HEAD-only.
 
-**Decent Bench impact.** Do not use `ALTER TABLE ADD CONSTRAINT UNIQUE` after ingestion. Create the
-unique index before load (incremental maintenance) or after load with `CREATE UNIQUE INDEX`.
+Tests: `crates/decentdb/tests/read_only_tests.rs` (HEAD) and cancellation unit
+tests. No 3.0.0 equivalents.
 
-## ENG-013 — result sets are fully materialized, including the C ABI "cursor" (P1)
+Decent Bench impact: if the rewrite must enforce read-only GUI connections or
+cancel imports/queries, it needs either the unreleased branch or engine work.
+On 3.0.0, use a separate reader connection by convention and kill the worker
+process for cancellation.
 
-**Status: NEW / NOT FIXED.**
+### ENG-016 — 3.0.0 UNIQUE constraint validation is O(n²); HEAD fixes it
 
-**Evidence**
+**Status: NOT FIXED in 3.0.0; FIXED at HEAD.**
 
-- `QueryResult` owns `rows: Vec<QueryRow>` and only exposes `columns()`/`rows()`/`affected_rows()`
-  (`crates/decentdb/src/exec/row.rs:34-117`). There is no iterator, `next()`, cursor, or fetch API.
-- `dc_api`'s `StmtHandle` stores `result: Option<QueryResult>` and `ddb_stmt_step` advances an index
-  into `result.rows()` after `execute_stmt_if_needed` runs the whole query
-  (`crates/decentdb/src/c_api.rs:228-238`, `:3568-3590`). `ddb_stmt_fetch_row_views(..., max_rows, ...)`
-  is bounded fetching **from an already materialized result** (`c_api.rs:3826`).
-- `max_result_rows` / `max_result_bytes` are hard caps that return a constraint error, not paging
-  controls (`crates/decentdb/src/config.rs:234-244`).
+- 3.0.0 `ALTER TABLE ... ADD CONSTRAINT UNIQUE` inserts the index schema, then
+  scans resident rows and calls `validate_row` for each row
+  (`v3.0.0:crates/decentdb/src/exec/ddl.rs:1272-1285`), which re-scans for
+  uniqueness; the result is quadratic.
+- HEAD replaces the scan with `rebuild_index` (`crates/decentdb/src/exec/ddl.rs:1272-1288`),
+  which builds the unique B-tree once and reports duplicate keys.
 
-**Runtime verification** (1M rows): `SELECT *` returned 1M rows in 0.67 s with 368 MB peak RSS; a
-1M-row result necessarily lives in memory before the first row is visible. Deep `OFFSET` pagination
-(100 rows/page) was p50 6.26 s and max 31.96 s at 1M rows; keyset without `ORDER BY` was 0.37 ms/page.
+Measured (narrow FK child table):
 
-**Test coverage.** Result-budget tests (`tests/result_budget_tests.rs`) cover the caps. No cursor tests.
+| Rows | v3.0.0 | HEAD |
+|---:|---:|---:|
+| 2,000 | 1.33 s | 0.004 s |
+| 5,000 | 8.31 s | 0.006 s |
+| 10,000 | 33.76 s | 0.010 s |
 
-**Remaining limitation.** No engine-native streaming or random-access paging. `LIMIT/OFFSET` is the
-only random access and is quadratic in offset; keyset works but only without `ORDER BY` (ENG-011).
+Workaround on 3.0.0: use `CREATE UNIQUE INDEX`; at 1M rows it takes 0.88 s.
 
-**Decent Bench impact.** **P1.** The GUI must page with `LIMIT` and must not rely on `OFFSET` beyond
-shallow pages. A true streaming result API (or a bounded cursor) is required for "millions of rows
-without retaining them".
+Tests: `sql_ddl_constraints_tests.rs` covers uniqueness failures; no
+complexity test.
 
-## ENG-014 — no read-only connection mode (P2)
+Decent Bench impact: do not use `ALTER TABLE ADD UNIQUE` on 3.0.0 for large
+tables; use a unique index after load.
 
-**Status: NEW / NOT FIXED.**
+### ENG-017 — public `verify_index` compares entry counts only
 
-**Evidence**
+**Status: NOT FIXED in 3.0.0 or at HEAD.**
 
-- `DbConfig` has no `read_only` field (`crates/decentdb/src/config.rs:169-459`); `OpenMode` is
-  `CreateNew | OpenExisting | OpenOrCreate` (`crates/decentdb/src/vfs/mod.rs:43-47`); the C ABI open
-  options list has no read-only flag (`include/decentdb.h:178-188`).
-- Read-only is a per-statement classification (`statement_is_read_only`), not a connection mode.
+- `Db::verify_index` at `v3.0.0:crates/decentdb/src/db.rs:4087` and HEAD `:4368`
+  rebuilds the index and compares `runtime_index_entry_count` values. An index
+  with the correct number of wrong entries passes.
+- HEAD added a `content_signature` to the internal `EngineRuntime::verify_index`
+  (`exec/indexes.rs:505-520`), but the public `Db::verify_index` still uses only
+  counts; the signature is not exposed through `IndexVerification`.
+- `PRAGMA integrity_check` is broader but not a full page-checksum audit.
 
-**Runtime verification.** A second process can open the database read/write while a writer is active
-and executes reads successfully; but nothing prevents it from writing. Simultaneous writers fail with
-`transaction conflict: WAL advanced from 0 to 77157` (see BENCHMARKS §8), which is the only practical
-guard.
+Tests: index verification tests use count mismatches; no corruption test with
+equal counts.
 
-**Test coverage.** None for a read-only mode.
+Decent Bench impact: treat `verify_index` as a smoke check, not proof of index
+correctness. For critical imports, rebuild the index after load or compare query
+results against a known checksum.
 
-**Remaining limitation.** The GUI process can accidentally write; one-writer safety depends on
-application discipline or a separate writer process.
+### ENG-018 — CHECK constraints materially slow ingestion
 
-**Decent Bench impact.** The dedicated writer process remains required for correctness, not just crash
-isolation. A real read-only open flag would be a useful P2 hardening.
+**Status: NOT FIXED (by design); performance limitation.**
 
-## ENG-015 — checkpoints silently no-op under active readers; WAL grows to dataset size (P1)
+- With `ALTER TABLE ... ADD CONSTRAINT CHECK (score >= 0)` before load, HEAD
+  ingests 1M narrow rows in 11.50 s (131 MB) versus 1.45 s without the CHECK.
+- A 300k-row `ALTER TABLE ADD CHECK` validation takes 3.36 s (v3.0.0) / 3.54 s
+  (HEAD).
+- Each row evaluates the expression through the generic evaluator; there is no
+  compiled predicate fast path.
 
-**Status: NEW / NOT FIXED.**
+Tests: constraint tests cover correctness.
 
-**Evidence**
+Decent Bench impact: avoid CHECK constraints during bulk load if the source is
+already trusted; otherwise budget ~8× insert time.
 
-- Checkpoint returns early without copy-back/truncation when any local/process reader or held snapshot
-  exists; it only records warnings (`crates/decentdb/src/wal/checkpoint.rs:68-88`).
-- ADR 0019 documents that a long reader can grow the WAL until disk exhaustion
-  (`design/adr/0019-wal-retention-for-active-readers.md:21-37`).
-- Auto-checkpoint triggers are skipped while readers exist (`crates/decentdb/src/config.rs:253-258`).
+### ENG-019 — the official CLI ingestion logic is not reusable as a library
 
-**Runtime verification.** With a 1M-row writer and a reader holding a snapshot for 15 s:
-WAL grew from 32 B to **80 MB**; `checkpoint_wal()` while the reader held returned `Ok` in **0.028 ms**
-but the WAL remained 80 MB; after the reader released, the same checkpoint truncated to 32 B in 89 ms.
-For the 15 GB import, WAL peaked at **14.70 GB** (the full dataset) because a single transaction does
-not checkpoint mid-flight.
+**Status: NOT FIXED.**
 
-**Test coverage.** Checkpoint/reader tests exist; no test asserts that `checkpoint_wal` reports
-"did not reclaim" to the caller.
+- `run_import`/`run_bulk_load`/`stream_csv_into_table` and `parse_csv_file` are
+  private functions in the `decentdb-cli` binary crate
+  (`crates/decentdb-cli/src/commands/mod.rs`, `repl.rs`); there is no library
+  target or public ingest module.
+- The CLI hardcodes 10,000-row batches (HEAD) or one materialized call
+  (3.0.0), exposes no progress callback/API, and has no checkpoint cadence
+  control beyond end-of-import.
+- Reusing the CLI would mean copying code, not linking a stable library.
 
-**Remaining limitation.** Checkpoint success is not a reclamation guarantee. Applications must track
-`StorageInfo::active_readers`, bound snapshot lifetime, and budget 2× dataset disk during import.
+Tests: CLI tests exercise commands, not ingestion as a library.
 
-**Decent Bench impact.** The worker must commit in bounded batches, checkpoint between batches when no
-reader holds a snapshot, and monitor WAL size; a GUI reader holding a long transaction can pin the WAL.
-
-## ENG-016 — ingest memory scales with total dataset size (P0)
-
-**Status: NEW / NOT FIXED.**
-
-**Evidence / measurements** (default `DbConfig`, `Full` sync, one transaction, prepared inserts):
-
-| Dataset | Rows | Source | Peak RSS | Peak / source |
-|---|---:|---:|---:|---:|
-| narrow | 100k | 6.6 MB | 35 MB | 5.3× |
-| narrow | 1M | 66 MB | 177 MB | 2.7× |
-| wide (700 B body + 64 B blob) | 100k | 80.5 MB | 189 MB | 2.3× |
-| wide | 1M | 805 MB | 1,715 MB | 2.1× |
-| wide | 3.5M | 2.95 GB | 5,960 MB | 2.0× |
-| wide | 17.8M | 15.0 GB | **30,242 MB** | 2.0× |
-
-Lifecycle: after commit the row sources are released — 1M wide dropped from 1,715 MB peak to 73 MB
-after commit, 59 MB after checkpoint, 40 MB after reopen. So the **steady state is bounded**, but the
-**transaction working set is proportional to the table** (it is re-materialized on each write
-transaction; batching commits therefore does not bound it).
-
-Constrained-memory probes:
-- 1M wide (805 MB source) under a 1 GB address-space limit: failed with
-  `failed to reserve 1 entries for dense chunk ranges: ... memory allocator returned an error`.
-- 3.5M wide (2.95 GB source) under a 3 GB address-space limit: aborted (`memory allocation of 65536 bytes failed`).
-
-**Test coverage.** No memory-bound test exists for ingestion. The engine's own benchmark
-`memory_footprint` measures steady/reopen RSS, not the peak during a large load.
-
-**Remaining limitation.** No spilling, no chunked on-disk row source for the write path. The engine
-cannot ingest a dataset substantially larger than available RAM.
-
-**Decent Bench impact.** **P0.** The rewrite's "arbitrary size in constant RSS" goal cannot be met on
-3.0.0. Minimum realistic budget is ~2× source size (plus indexes). This alone prevents
-`READY` for the proposed architecture.
-
-## ENG-017 — `bulk_load_rows` materializes every table under deferred materialization (P1)
-
-**Status: NEW / NOT FIXED.**
-
-**Evidence.** `crates/decentdb/src/db.rs:3894-3900` calls
-`load_all_runtime_row_sources_at_snapshot` before invoking the bulk loader; `rebuild_indexes` does the
-same for all deferred tables (`db.rs:3994-4008`). A bulk load into one table therefore loads every
-other table in the database.
-
-**Runtime verification.** On a database with only `events`, this is invisible. The code path is
-unconditional; no runtime measurement with multiple tables was performed (see Limitations). Rated
-PARTIAL from source evidence only.
-
-**Test coverage.** No test asserts that bulk load touches only the target table.
-
-**Decent Bench impact.** Importing into a multi-table database can unexpectedly load unrelated large
-tables.
-
-## ENG-018 — documentation overstates capabilities (P2)
-
-**Status: NEW.**
-
-**Evidence**
-
-- `docs/user-guide/performance.md:348-350` says "External merge sort can spill to disk". The sort
-  implementation is an in-memory `Vec::sort_by` with an optional `max_temp_rows` error
-  (`crates/decentdb/src/exec/runtime_eval.rs:198-240`); no external merge sort or spill file exists in
-  `crates/decentdb/src/exec`.
-- `docs/user-guide/performance.md:371-373` documents `--disableIndexes` as skipping index updates; it
-  is ignored (ENG-003).
-- `docs/user-guide/performance.md:374-376` documents `--batchSize` as controlling rows per batch; it is
-  never used by the engine (ENG-002).
-- Published first-page/point-read numbers are not representative of ordered/aggregate queries
-  (`docs/user-guide/performance.md:506-521` reports read p95 ~0.001 ms, measured as point lookups).
-
-**Test coverage.** Not applicable (documentation/implementation mismatch). A documentation test does
-not exist that would catch the claim drift.
-
-**Decent Bench impact.** Do not derive architecture from the performance guide's sort/bulk claims;
-treat them as unimplemented.
-
-## ENG-019 — `verify_index` compares entry counts only (P2)
-
-**Status: NEW.**
-
-**Evidence.** `Db::verify_index` rebuilds the index and compares `runtime_index_entry_count`
-(`crates/decentdb/src/db.rs:4350-4373`). An index with the right number of wrong keys would pass.
-
-**Test coverage.** `verify_index` tests assert count equality only; there is no test that corrupts a
-key while preserving the entry count.
-
-**Decent Bench impact.** Post-import integrity checks should combine `PRAGMA integrity_check`,
-`verify_index`, and a sampled data comparison; count equality alone is weak.
+Decent Bench impact: write a small ingest library over the public engine APIs;
+do not depend on the CLI.
 
 ---
 
-## Status summary
+## 12. Positive verifications (not deficiencies)
 
-| ID | Status | Primary evidence |
-|---|---|---|
-| ENG-001 | NOT FIXED | `db.rs:3876`; 6.7 KB/row measured |
-| ENG-002 | NOT FIXED | `exec/bulk_load.rs:71`; 118 s vs 2.65 s at 1M |
-| ENG-003 | NOT FIXED | field never read; 1.58 s vs 1.58 s |
-| ENG-004 | NOT FIXED | `exec/bulk_load.rs:34-39` |
-| ENG-005 | NOT FIXED | `exec/ddl.rs:1617-1623` |
-| ENG-006 | NOT FIXED | `exec/indexes.rs:5-120`, `:471`; 428 MB at 1M/3 indexes |
-| ENG-007 | NOT FIXED | sequential loops; no rayon |
-| ENG-008 | NOT FIXED | CLI `mod.rs:6976-6991`; 2.0 GB RSS at 5M rows |
-| ENG-009 | SUPERSEDED | `SqlTransaction::prepared_batch` `db.rs:852`; 844k rows/s |
-| ENG-010 | PARTIALLY FIXED | paged storage default; write paths still materialize |
-| ENG-011 | NEW (P0) | `exec/mod.rs:10665-10697`; 3.28 s vs 0.37 ms |
-| ENG-012 | NEW (P1) | `constraints.rs:548-566`; 32 s at 10k rows |
-| ENG-013 | NEW (P1) | `exec/row.rs:34-117`; C ABI `c_api.rs:3568` |
-| ENG-014 | NEW (P2) | no read-only open |
-| ENG-015 | NEW (P1) | `wal/checkpoint.rs:68-88`; checkpoint no-op under reader |
-| ENG-016 | NEW (P0) | 30.2 GB RSS for 15 GB source |
-| ENG-017 | NEW (P1) | `db.rs:3894-3900` |
-| ENG-018 | NEW (P2) | docs vs `runtime_eval.rs` |
-| ENG-019 | NEW (P2) | `db.rs:4350-4373` |
+- **Atomic import journal:** a journal row inserted in the same transaction as
+  100k data rows survives SIGKILL after commit; `journal_rows=1` and
+  `row_count=100000` on reopen, `integrity_check=ok`, writable. This removes
+  the need for an external durable job journal for resume.
+- **Crash recovery:** SIGKILL during transaction, commit, checkpoint, index
+  build, and FK validation all reopen with correct committed counts,
+  `integrity_check=ok`, and writable databases; recovery 0.4–96 ms.
+- **One writer / many readers:** 1/2/4 reader processes run concurrently with a
+  50k-row/50-commit writer with zero errors; readers see row counts grow from
+  100k to 150k; writer wall time is unchanged (1.15–1.18 s).
+- **Schema refresh:** readers observe a new column after `ALTER TABLE` without
+  reconnect (columns 5→6), though DDL briefly blocks readers (max 176 ms).
+- **Index build under readers:** a 100k-row `CREATE INDEX` (73–75 ms) does not
+  measurably block readers (max 1.1 ms).
+- **Failed validation consistency:** a failed FK validation leaves the database
+  consistent (`integrity_check=ok`), constraints absent, and subsequent writes
+  successful.
 
-**Totals for the ten historical findings:** 0 FIXED, 1 PARTIALLY FIXED (ENG-010), 8 NOT FIXED,
-1 SUPERSEDED (ENG-009), 0 UNVERIFIED.
-
-## Audit limitations
-
-- All performance numbers are from one host (AMD Ryzen 9 3900X, btrfs, 62 GiB RAM). Absolute values
-  will differ; the ratios and asymptotic shapes are the transferable evidence.
-- The 15 GB run was a single observation, not three repetitions.
-- ENG-017 is source-derived, not measured with multiple large tables.
-- OS-crash/power-loss durability was **not** tested; crash tests used SIGKILL of a process while the
-  OS stayed up.
-- The working tree is dirty and HEAD is ten commits past the release. Hot paths for ENG-001..010 were
-  diffed against the tag and are unchanged; new features (backup/quota/JSONB/vector) are excluded from
-  the capability claims.

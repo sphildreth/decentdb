@@ -1,24 +1,22 @@
 {
-  "method": "bash -c 'ulimit -v <limit>; exec audit-harness ingest ...' on an otherwise idle host",
-  "probes": [
-    {
-      "schema": "wide",
-      "rows": 1000000,
-      "source_mb": 805,
-      "address_space_limit_mb": 1024,
-      "result": "failed",
-      "exit_code": 101,
-      "error": "batch insert: Internal { message: \"failed to reserve 1 entries for dense chunk ranges: memory allocation failed because the memory allocator returned an error\" }"
-    },
-    {
-      "schema": "wide",
-      "rows": 3500000,
-      "source_mb": 2950,
-      "address_space_limit_mb": 3072,
-      "result": "aborted",
-      "exit_code": 134,
-      "error": "memory allocation of 65536 bytes failed"
-    }
-  ],
-  "conclusion": "The engine cannot process a dataset of roughly its own size under a memory limit of that size; peak RSS is ~2x source bytes."
+  "method": "ulimit -v 2097152 (2 GiB virtual address space), 3.5M wide rows (~2.95 GiB source), txn_batches 100k, checkpoint after each batch",
+  "v3.0.0": {
+    "result": "failed",
+    "exit_code": 101,
+    "error": "failed to reserve 2200000 entries for dense row locators: memory allocation failed because the memory allocator returned an error",
+    "rows_reached_approx": 2200000,
+    "evidence_file": "results/v3.0.0/limit_3_5m_wide.err"
+  },
+  "head": {
+    "result": "failed",
+    "exit_code": 101,
+    "error": "failed to reserve 2200000 entries for dense row locators: memory allocation failed because the memory allocator returned an error",
+    "rows_reached_approx": 2200000,
+    "evidence_file": "results/head/limit_3_5m_wide.err"
+  },
+  "unconstrained_peak_rss_mb": {
+    "v3.0.0": 3073.6,
+    "head": 3072.4
+  },
+  "interpretation": "The write path materializes the paged table row source; a 3 GB table needs about 3 GB of process RSS even with per-batch checkpoints. The 2 GiB limit fails before the load completes."
 }

@@ -1,0 +1,4 @@
+
+thread 'main' (3011384) panicked at src/ingest.rs:176:30:
+commit: Internal { message: "failed to reserve 2200000 entries for dense row locators: memory allocation failed because the memory allocator returned an error" }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace

@@ -107,7 +107,10 @@ pub fn db_config(args: &Args) -> DbConfig {
     }
     if let Some(dir) = args.get("temp_dir") {
         config.temp_dir = PathBuf::from(dir);
+    } else if let Ok(dir) = std::env::var("AUDIT_TMP_DIR") {
+        config.temp_dir = PathBuf::from(dir);
     }
+    let _ = std::fs::create_dir_all(&config.temp_dir);
     config
 }
 

@@ -8,6 +8,7 @@ mod concurrency;
 mod crash;
 mod indexbench;
 mod ingest;
+mod probe;
 mod lifecycle;
 mod querybench;
 mod rowgen;
@@ -24,6 +25,7 @@ fn main() {
         "writer-child" => concurrency::writer_child(&args),
         "crash" => crash::run(&args),
         "crash-child" => crash::child_entry(&args),
+        "probe" => probe::run(&args),
         other => {
             eprintln!("unknown command: {other}");
             std::process::exit(2);

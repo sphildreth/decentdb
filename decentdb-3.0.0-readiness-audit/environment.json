@@ -1,76 +1,84 @@
 {
-  "audit_date_utc": "2026-12-09T18:36:04.190592+00:00",
-  "repository": "https://github.com/sphildreth/decentdb.git",
-  "branch": "work/ddb-2026-12-sprint",
-  "head_commit": "5d7db4c5e1251489941fe9909ea4e114fae61ed6",
-  "head_describe": "v3.0.0-10-g5d7db4c-dirty",
-  "release_tag": "v3.0.0",
-  "release_commit": "8290ddb3c265761dd4662d149fd49022d855fb7c",
-  "previous_baseline_tag": "v2.18.0",
-  "previous_baseline_commit": "38649b0d6cefb34195f902e80706a97a150608ed",
-  "working_tree_dirty": true,
-  "working_tree_entries": [
-    "M .github/workflows/ci.yml",
-    " M .github/workflows/release.yml",
-    " M Cargo.lock",
-    " M crates/decentdb-cli/Cargo.toml",
-    " M crates/decentdb-cli/src/commands/mod.rs",
-    " M crates/decentdb-cli/src/main.rs",
-    " M crates/decentdb/src/db.rs",
-    " M design/adr/README.md",
-    " M docs/about/changelog.md",
-    " M docs/api/cli-reference.md",
-    " M docs/development/releases.md",
-    " M mkdocs.yml",
-    "?? bindings/orm-certification.json",
-    "?? crates/decentdb-cli/src/rekey.rs",
-    "?? crates/decentdb-cli/tests/rekey_cli_tests.rs",
-    "?? crates/decentdb/tests/rekey_tests.rs",
-    "?? decentdb-3.0.0-readiness-audit/",
-    "?? design/adr/0232-tde-key-rotation.md",
-    "?? docs/development/orm-certification.md",
-    "?? docs/development/release-matrix.md",
-    "?? docs/user-guide/key-management.md",
-    "?? docs/user-guide/runtime-tracing.md",
-    "?? scripts/release_artifacts.py",
-    "?? scripts/release_native_smoke.sh",
-    "?? scripts/validate_orm_certification.py"
-  ],
-  "engine_version": "3.0.0",
-  "rust_version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
-  "cargo_version": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
-  "rust_toolchain": "[toolchain]\nchannel = \"1.100.1\"\ncomponents = [\"clippy\", \"rustfmt\"]\nprofile = \"minimal\"",
-  "build_profile": "release (opt-level=3, debug=1, no LTO, codegen-units=16, workspace default)",
-  "os": "NAME=\"Fedora Linux\" VERSION=\"45 (Cinnamon)\" RELEASE_TYPE=stable ID=fedora VERSION_ID=45 VERSION_CODENAME=\"\" PRETTY_NAME=\"Fedora Linux 45 (Cinnamon)\" ANSI_COLOR=\"0;38;2;60;110;180\" LOGO=fedora-logo-icon CPE_NAME=\"cpe:/o:fedoraproject:fedora:45\" DEFAULT_HOSTNAME=\"fedora\" HOME_URL=\"https://fedoraproject.org/\" DOCUMENTATION_URL=\"https://docs.fedoraproject.org/en-US/fedora/f45/\" SUPPORT_URL=\"https://ask.fedoraproject.org/\" BUG_REPORT_URL=\"https://bugzilla.redhat.com/\" REDHAT_BUGZILLA_PRODUCT=\"Fedora\" REDHAT_BUGZILLA_PRODUCT_VERSION=45 REDHAT_SUPPORT_PRODUCT=\"Fedora\" REDHAT_SUPPORT_PRODUCT_VERSION=45 SUPPORT_END=2027-12-08 VARIANT=\"Cinnamon\" VARIANT_ID=cinnamon",
-  "kernel": "Linux 7.3.8-300.fc45.x86_64 x86_64 GNU/Linux",
-  "filesystem": "btrfs",
-  "cpu": {
-    "model": "AMD Ryzen 9 3900X 12-Core Processor",
-    "logical_cores": "24",
-    "physical_cores": "12",
-    "max_mhz": "4673.8232",
-    "l1d": "384 KiB (12 instances)",
-    "l2": "6 MiB (12 instances)",
-    "l3": "64 MiB (4 instances)"
+  "audit": {
+    "name": "DecentDB 3.0.0 engine performance and architecture readiness audit",
+    "date_local": "2026-12-09",
+    "time_zone": "America/Chicago",
+    "purpose": "Assess whether DecentDB 3.0.0 can support a performance-first Decent Bench rewrite"
   },
-  "memory_total_kb": 65727448,
-  "swap_total_kb": 8388604,
-  "storage": {
-    "device": "/dev/nvme1n1p1",
-    "size": "1.9T",
-    "available": "553G",
-    "mount": "/home/steven/src/github/decentdb"
+  "repository": {
+    "path": "/home/steven/src/github/decentdb",
+    "branch": "work/ddb-2026-12-sprint",
+    "head_commit": "e460f6dd4749e22ed5f1ce505705ac8e0581bfe1",
+    "head_describe": "v3.0.0-12-ge460f6d",
+    "working_tree": "clean at the start of the audit; this tracked audit directory is the only changed path; no production files were modified",
+    "release_tag": "v3.0.0",
+    "release_tag_object": "b68278ba83e6162fad40dccdd570dd87c67aabeb",
+    "release_commit": "8290ddb3c265761dd4662d149fd49022d855fb7c",
+    "release_commit_date": "2026-12-08T13:41:16-06:00",
+    "release_commit_subject": "Merge pull request #78 from sphildreth/work/ddb-52-crates-io",
+    "commits_after_release": 12,
+    "database_format": {
+      "v3.0.0": 14,
+      "head": 16
+    }
   },
-  "page_size_bytes": 4096,
-  "harness": {
-    "path": "decentdb-3.0.0-readiness-audit/scripts/harness",
-    "build_command": "CCACHE_DISABLE=1 CARGO_TARGET_DIR=<repo>/target cargo build --release --offline",
-    "dependencies": "decentdb (path ../../../crates/decentdb, default features incl. lua-extensions), serde, serde_json, libc",
-    "durability_default": "WalSyncMode::Full; DbConfig::default() cache_size_mb=4, paged_row_storage=true, defer_table_materialization=true"
+  "toolchain": {
+    "rustc": "1.100.1 (20ddd0171 2026-11-25)",
+    "cargo": "1.100.1 (3acc79c0c 2026-11-05)",
+    "rust_toolchain_file": "1.100.1 with clippy and rustfmt",
+    "edition": "2024",
+    "release_profile": {
+      "opt_level": 3,
+      "debug": "0 for workspace/CLI builds; 1 for the audit harness dependency build",
+      "lto": "off (Cargo default)",
+      "codegen_units": "default (16)",
+      "panic": "unwind"
+    },
+    "build_commands": [
+      "CARGO_TARGET_DIR=target cargo build --release --offline -p decentdb-cli",
+      "cd decentdb-3.0.0-readiness-audit/scripts/harness && CARGO_TARGET_DIR=../../../target cargo build --release --offline --features head",
+      "cd .tmp/audit/engine-v3.0.0 && CARGO_TARGET_DIR=.tmp/target-v3.0.0 cargo build --release --offline",
+      "cd .tmp/audit/harness-v3.0.0 && CARGO_TARGET_DIR=.tmp/target-v3.0.0 cargo build --release --offline"
+    ]
   },
-  "previous_published_benchmarks": {
-    "source": "docs/user-guide/performance.md (post-3.0.0 snapshot)",
-    "machine": "AMD Ryzen 9 3900X (same class as audit host)",
-    "claims": "2,553,816 rows/s balanced 100k prepared txn; commit p95 7.62 ms; read p95 0.00104 ms"
+  "host": {
+    "cpu": "AMD Ryzen 9 3900X 12-Core Processor",
+    "cpu_threads": 24,
+    "cpu_cores": 12,
+    "cpu_max_mhz": 4673.8,
+    "cpu_governor": "powersave",
+    "l3_cache": "64 MiB",
+    "memory_total_gib": 62,
+    "memory_available_at_start_gib": 42,
+    "swap_gib": 8,
+    "os": "Fedora Linux 45 (Cinnamon)",
+    "kernel": "7.3.8-300.fc45.x86_64",
+    "storage": "Patriot M.2 P400 2048GB NVMe (/dev/nvme1n1p1), btrfs with zstd:1 compression, ssd, discard=async",
+    "filesystem_free_at_start": "about 522 GiB",
+    "perf": "available (used for representative profiles)"
+  },
+  "engine_configuration": {
+    "profile": "DbConfig::default() for benchmarks unless stated",
+    "cache_size_mb": 4,
+    "wal_sync_mode": "Full",
+    "process_coordination": "Auto",
+    "paged_row_storage": true,
+    "defer_table_materialization": true,
+    "wal_checkpoint_threshold_pages": 4096,
+    "wal_checkpoint_threshold_bytes": 67108864,
+    "background_checkpoint_worker": true,
+    "page_size": 4096,
+    "temp_dir": "per-run directory under .tmp/audit, measured separately",
+    "relaxed_durability_runs": "none for the headline matrix; all ingest uses WalSyncMode::Full"
+  },
+  "method": {
+    "harness": "decentdb-3.0.0-readiness-audit/scripts/harness (detached workspace, public Rust API only)",
+    "synthetic_generator": "deterministic splitmix64 seed 42; records generated one at a time, never materialized in full by the generator",
+    "rss": "VmRSS sampled every 20 ms plus VmHWM high-water mark",
+    "cpu": "getrusage(RUSAGE_SELF) user+sys over wall time",
+    "cli_rss": "/usr/bin/time -f %M (maximum resident set size of the CLI child)",
+    "repetitions": "3 for 10k/100k/1M prepared-batch and 100k index builds; single observations for the largest wide/15GB runs as documented",
+    "cold_vs_warm": "fresh database per run; source files and database pages were warm in the OS page cache unless stated. No deliberate cache drop was performed.",
+    "engine_under_test": "v3.0.0 measurements use an archived tag tree and a separately built harness/CLI; head measurements use the checked-out tree"
   }
 }

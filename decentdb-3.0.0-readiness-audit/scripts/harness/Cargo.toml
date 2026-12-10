@@ -8,6 +8,12 @@ publish = false
 # harness and must not become a workspace member or change production builds.
 [workspace]
 
+[features]
+default = []
+# Select the post-3.0.0 (HEAD) BulkLoadOptions shape. The released 3.0.0 API
+# still exposes batch_size/sync_interval/disable_indexes.
+head = []
+
 [dependencies]
 decentdb = { path = "../../../crates/decentdb" }
 serde = { version = "=1.0.229", features = ["derive"] }

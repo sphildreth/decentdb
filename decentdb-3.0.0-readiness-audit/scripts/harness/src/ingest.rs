@@ -18,6 +18,25 @@ fn count_rows(db: &Db, table: &str) -> u64 {
     }
 }
 
+fn bulk_options(args: &Args) -> BulkLoadOptions {
+    #[cfg(feature = "head")]
+    {
+        let _ = args;
+        BulkLoadOptions {
+            checkpoint_on_complete: args.has("checkpoint_each"),
+        }
+    }
+    #[cfg(not(feature = "head"))]
+    {
+        BulkLoadOptions {
+            batch_size: args.u("batch", 1000).max(1) as usize,
+            sync_interval: args.u("sync_interval", 1000) as usize,
+            disable_indexes: args.has("disable_indexes"),
+            checkpoint_on_complete: args.has("checkpoint_each"),
+        }
+    }
+}
+
 pub fn run(args: &Args) {
     let db_path = PathBuf::from(args.required("db"));
     if let Some(parent) = db_path.parent() {
@@ -70,6 +89,16 @@ pub fn run(args: &Args) {
         db.execute("COMMIT").expect("commit parents");
     }
     db.execute(create_schema_sql(schema)).expect("create table");
+    if args.has("enforce_fk") {
+        db.execute(
+            "ALTER TABLE child ADD CONSTRAINT ingest_fk FOREIGN KEY (parent_id) REFERENCES parent(id)",
+        )
+        .expect("enforce fk");
+    }
+    if args.has("enforce_check") {
+        db.execute("ALTER TABLE events ADD CONSTRAINT ingest_check CHECK (score >= 0)")
+            .expect("enforce check");
+    }
     if indexes == "pre" {
         for sql in create_index_sql(schema) {
             db.execute(sql).expect("create index");
@@ -89,12 +118,7 @@ pub fn run(args: &Args) {
         ],
         Schema::Fk => vec!["id", "parent_id", "payload"],
     };
-    let options = BulkLoadOptions {
-        batch_size: batch as usize,
-        sync_interval: args.u("sync_interval", 1000) as usize,
-        disable_indexes: args.has("disable_indexes"),
-        checkpoint_on_complete: checkpoint != "never",
-    };
+    let options = bulk_options(args);
 
     let t = Instant::now();
     let mut rowgen = Gen::new(args.u("seed", 42));

@@ -1,28 +1,66 @@
 {
-  "tool": "official CLI (crates/decentdb-cli) vs direct Rust harness",
-  "config": "WalSyncMode::Full, default DbConfig (4 MiB cache), CSV, bulk-load --batchSize 10000",
-  "runs": [
-    {"rows": 100000, "csv_bytes": 4300000, "command": "bulk-load", "wall_s": 0.33, "max_rss_mb": 59, "rows_per_s": 303030, "db_mb": 6.2},
-    {"rows": 1000000, "csv_bytes": 44000000, "command": "bulk-load", "wall_s": 3.19, "max_rss_mb": 415, "rows_per_s": 313480, "db_mb": 62},
-    {"rows": 5000000, "csv_bytes": 227000000, "command": "bulk-load", "wall_s": 16.52, "max_rss_mb": 2014, "rows_per_s": 302663, "db_mb": 316},
-    {"rows": 100000, "csv_bytes": 4300000, "command": "import", "wall_s": 0.34, "max_rss_mb": 59, "note": "always checkpoints; CSV only"}
+  "v3.0.0": [
+    {
+      "engine": "v3.0.0",
+      "rows": 100000,
+      "label": "rows100k",
+      "wall_s": 0.47,
+      "maxrss_kb": 59436,
+      "db_bytes": 6377472,
+      "wal_bytes": 32
+    },
+    {
+      "engine": "v3.0.0",
+      "rows": 1000000,
+      "label": "rows1m",
+      "wall_s": 4.38,
+      "maxrss_kb": 415060,
+      "db_bytes": 64577536,
+      "wal_bytes": 32
+    },
+    {
+      "engine": "v3.0.0",
+      "rows": 5000000,
+      "label": "rows5m",
+      "wall_s": 16.78,
+      "maxrss_kb": 2011112,
+      "db_bytes": 330895360,
+      "wal_bytes": 32
+    }
   ],
-  "disable_indexes_comparison": {
-    "table": "events with UNIQUE INDEX events_name_uq(name)",
-    "rows": 100000,
-    "without_flag_s": 0.46,
-    "with_flag_s": 0.46,
-    "conclusion": "no effect; flag is accepted but not read by the engine"
-  },
-  "parser": {
-    "materializes_file": true,
-    "evidence": "crates/decentdb-cli/src/commands/mod.rs:6976-6991 (fs::read_to_string then Vec<Vec<Value>>)",
-    "formats": ["csv"],
-    "quoted_multiline_fields": false,
-    "bom_handling": false,
-    "delimiter_configurable": false,
-    "progress_output": false,
-    "cancellation": false,
-    "library_reusable": false
+  "head": [
+    {
+      "engine": "head",
+      "rows": 100000,
+      "label": "rows100k",
+      "wall_s": 0.47,
+      "maxrss_kb": 33700,
+      "db_bytes": 6377472,
+      "wal_bytes": 32
+    },
+    {
+      "engine": "head",
+      "rows": 1000000,
+      "label": "rows1m",
+      "wall_s": 9.04,
+      "maxrss_kb": 129348,
+      "db_bytes": 64577536,
+      "wal_bytes": 32
+    },
+    {
+      "engine": "head",
+      "rows": 5000000,
+      "label": "rows5m",
+      "wall_s": 163.0,
+      "maxrss_kb": 795584,
+      "db_bytes": 330895360,
+      "wal_bytes": 32
+    }
+  ],
+  "notes": {
+    "source": "official decentdb bulk-load CLI, 5-column CSV (id,name,flag,score,note)",
+    "v3.0.0": "bulk-load --batchSize 10000; parse_csv_file materializes the whole file and calls bulk_load_rows once",
+    "head": "bulk-load --progress-every N; stream_csv_into_table reads incrementally and calls bulk_load_rows per 10k rows",
+    "durability": "WalSyncMode::Full for both"
   }
 }

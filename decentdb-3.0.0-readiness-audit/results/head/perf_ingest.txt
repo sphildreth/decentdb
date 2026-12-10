@@ -1,0 +1,29 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 936  of event 'cycles:u'
+# Event count (approx.): 4864911767
+#
+# Overhead  Symbol                                                                                                                                                                                                                               IPC   [IPC Coverage]
+# ........  ...................................................................................................................................................................................................................................  ....................
+#
+    13.29%  [k] 0000000000000000                                                                                                                                                                                                                 -      -            
+     8.11%  [.] __memmove_avx_unaligned_erms                                                                                                                                                                                                     -      -            
+     6.75%  [.] decentdb::storage::checksum::crc32c_hw                                                                                                                                                                                           -      -            
+     4.41%  [.] decentdb::exec::dml::cast_prepared_owned_value                                                                                                                                                                                   -      -            
+     4.31%  [.] <decentdb::exec::EngineRuntime>::apply_prepared_simple_insert_candidate_with_next_row_id_mode                                                                                                                                    -      -            
+     3.82%  [.] decentdb::exec::try_build_dense_paged_row_directory                                                                                                                                                                              -      -            
+     3.02%  [.] <decentdb::record::row::Row>::decode                                                                                                                                                                                             -      -            
+     2.66%  [.] <decentdb::exec::Cursor>::read_i64                                                                                                                                                                                               -      -            
+     2.58%  [.] malloc                                                                                                                                                                                                                           -      -            
+     2.51%  [.] <decentdb::exec::manifest::DensePagedRowDirectory>::entry_at                                                                                                                                                                     -      -            
+     2.32%  [.] __memcmp_avx2_movbe                                                                                                                                                                                                              -      -            
+     2.32%  [.] <decentdb::record::value::Value>::text_from_bytes                                                                                                                                                                                -      -            
+     2.27%  [.] audit_harness::rowgen::seeded_text                                                                                                                                                                                               -      -            
+
+
+#
+# (Tip: To show context switches in perf report sample context add --switch-events to perf record.)
+#
