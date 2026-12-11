@@ -12,16 +12,18 @@ use anyhow::{Context, Result, anyhow};
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use decentdb::{
     BranchDiffReport, BranchInfo, BranchLogEntry, BranchMergeOperation, BranchMergeReport,
-    BranchRestoreReport, BranchTableDiffStatus, BulkLoadOptions, ColumnInfo, Db, DbConfig, DbError,
-    DoctorCategory, DoctorCheckSelection, DoctorIndexVerification, DoctorOptions, DoctorPathMode,
-    DoctorReport, DoctorSeverity, ExtensionTrustAnchor, ExtensionValidationOptions, ForeignKeyInfo,
-    HeaderInfo, IndexVerification, NamedSnapshot, QueryResult, ShapeAckOptions, StorageInfo,
-    SyncChangeBatch, SyncChangeset, SyncChangesetSource, SyncConflict, SyncConflictPolicy,
-    SyncHandshake, SyncImportSummary, SyncPeer, SyncPeerScopeBinding, SyncPrincipal,
-    SyncRelayHello, SyncRunDirection, SyncRunSummary, SyncScope, SyncShape, SyncSubjectKind,
-    TableInfo, Value, evict_shared_wal, render_markdown, run_doctor,
+    BranchRestoreReport, BranchTableDiffStatus, BulkLoadOptions, BulkLoadSession,
+    BulkLoadStreamOptions, ColumnInfo, Db, DbConfig, DbError, DoctorCategory, DoctorCheckSelection,
+    DoctorIndexVerification, DoctorOptions, DoctorPathMode, DoctorReport, DoctorSeverity,
+    ExtensionTrustAnchor, ExtensionValidationOptions, ForeignKeyInfo, HeaderInfo,
+    IndexVerification, NamedSnapshot, QueryResult, ShapeAckOptions, StorageInfo, SyncChangeBatch,
+    SyncChangeset, SyncChangesetSource, SyncConflict, SyncConflictPolicy, SyncHandshake,
+    SyncImportSummary, SyncPeer, SyncPeerScopeBinding, SyncPrincipal, SyncRelayHello,
+    SyncRunDirection, SyncRunSummary, SyncScope, SyncShape, SyncSubjectKind, TableInfo, Value,
+    evict_shared_wal, render_markdown, run_doctor,
 };
 
+use crate::csv_stream::{ReadOptions, read_records};
 use crate::output::{
     OutputFormat, render_error_json_for_error, render_exec_success_json, render_key_value_rows,
     render_rows, rows_from_query_result, stringify_value,
@@ -52,11 +54,11 @@ pub enum Commands {
     Exec(ExecCommand),
     /// Interactive REPL mode
     Repl(ReplCommand),
-    /// Import data from CSV or JSON
+    /// Import data from CSV, TSV, or PostgreSQL COPY text
     Import(ImportCommand),
     /// Export table data to CSV or JSON
     Export(ExportCommand),
-    /// Bulk load data from CSV
+    /// Bulk load CSV, TSV, or PostgreSQL COPY text
     BulkLoad(BulkLoadCommand),
     /// Force a WAL checkpoint
     Checkpoint(DbCommand),
@@ -508,22 +510,52 @@ pub enum DataFormat {
     Json,
 }
 
+/// Input encoding for `import`/`bulk-load`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum ImportFormat {
+    /// Comma-separated fields with optional CSV quoting.
+    Csv,
+    /// Tab-separated fields with optional CSV quoting.
+    Tsv,
+    /// PostgreSQL `COPY ... WITH (FORMAT text)` TSV semantics: tab-delimited,
+    /// `\N` means NULL, and backslash escapes are decoded.
+    PgCopy,
+}
+
 #[derive(Clone, Debug, Parser)]
 pub struct ImportCommand {
     #[arg(long)]
     pub db: String,
     #[arg(long)]
     pub table: String,
+    /// Input file, or `-` to read from stdin
     #[arg(long)]
     pub input: PathBuf,
-    #[arg(long, value_enum, default_value_t = DataFormat::Csv)]
-    pub format: DataFormat,
-    /// CSV delimiter (default comma)
+    #[arg(long, value_enum, default_value_t = ImportFormat::Csv)]
+    pub format: ImportFormat,
+    /// CSV delimiter (default comma); ignored for `tsv` and `pg-copy`
     #[arg(long, default_value_t = ',')]
     pub delimiter: char,
+    /// Field value that represents SQL NULL (default: empty values are NULL
+    /// only for non-text columns)
+    #[arg(long, default_value = None)]
+    pub null_string: Option<String>,
     /// Emit a JSON progress record every N rows (0 disables)
     #[arg(long, default_value_t = 0)]
     pub progress_every: usize,
+    /// Treat the first record as data instead of a header row
+    #[arg(long = "no-header", default_value_t = false)]
+    pub no_header: bool,
+    /// Explicit field-to-column order (comma-separated). When omitted the
+    /// header names, or the table's schema order for `--no-header`, are used.
+    #[arg(long, value_delimiter = ',')]
+    pub columns: Vec<String>,
+    /// Page-cache budget in MiB (0 uses the engine default)
+    #[arg(long = "cacheMb", default_value_t = 0)]
+    pub cache_mb: usize,
+    /// Rows per bulk-load batch (must be greater than 0)
+    #[arg(long = "batch-size", default_value_t = 10_000)]
+    pub batch_size: usize,
 }
 
 #[derive(Clone, Debug, Parser)]
@@ -544,16 +576,41 @@ pub struct BulkLoadCommand {
     pub db: String,
     #[arg(long)]
     pub table: String,
+    /// Input file, or `-` to read from stdin
     #[arg(long)]
     pub input: PathBuf,
     #[arg(long = "noCheckpoint", default_value_t = false)]
     pub no_checkpoint: bool,
-    /// CSV delimiter (default comma)
+    #[arg(long, value_enum, default_value_t = ImportFormat::Csv)]
+    pub format: ImportFormat,
+    /// CSV delimiter (default comma); ignored for `tsv` and `pg-copy`
     #[arg(long, default_value_t = ',')]
     pub delimiter: char,
+    /// Field value that represents SQL NULL (default: empty values are NULL
+    /// only for non-text columns)
+    #[arg(long, default_value = None)]
+    pub null_string: Option<String>,
     /// Emit a JSON progress record every N rows (0 disables)
     #[arg(long, default_value_t = 0)]
     pub progress_every: usize,
+    /// Treat the first record as data instead of a header row
+    #[arg(long = "no-header", default_value_t = false)]
+    pub no_header: bool,
+    /// Explicit field-to-column order (comma-separated). When omitted the
+    /// header names, or the table's schema order for `--no-header`, are used.
+    #[arg(long, value_delimiter = ',')]
+    pub columns: Vec<String>,
+    /// Page-cache budget in MiB (0 uses the engine default)
+    #[arg(long = "cacheMb", default_value_t = 0)]
+    pub cache_mb: usize,
+    /// Rows per bulk-load batch (must be greater than 0)
+    #[arg(long = "batch-size", default_value_t = 10_000)]
+    pub batch_size: usize,
+    /// Drop supported secondary indexes before loading and recreate them once
+    /// the load finishes. Unique, partial, expression, full-text, and covering
+    /// indexes are left in place.
+    #[arg(long = "defer-indexes", default_value_t = false)]
+    pub defer_indexes: bool,
 }
 
 #[derive(Clone, Debug, Parser)]
@@ -2545,18 +2602,20 @@ fn branch_diff_status_name(status: &BranchTableDiffStatus) -> &'static str {
 }
 
 fn run_import(command: ImportCommand) -> Result<()> {
-    if command.format != DataFormat::Csv {
-        return Err(anyhow!("JSON import is not supported by the Rust CLI yet"));
-    }
-    let db = open_db(&command.db, true, 0, 0)?;
-    let inserted = stream_csv_into_table(
-        &db,
-        &command.table,
-        &command.input,
-        command.delimiter,
-        command.progress_every,
-        true,
-    )?;
+    let db = open_db(&command.db, true, 0, command.cache_mb)?;
+    let options = ImportStreamOptions {
+        table: &command.table,
+        input: &command.input,
+        format: command.format,
+        delimiter: command.delimiter,
+        null_string: command.null_string.as_deref(),
+        progress_every: command.progress_every,
+        no_header: command.no_header,
+        columns: &command.columns,
+        batch_size: command.batch_size,
+    };
+    let inserted = stream_import_into_table(&db, &options)?;
+    db.checkpoint_wal()?;
     println!("{inserted}");
     Ok(())
 }
@@ -2574,74 +2633,599 @@ fn run_export(command: ExportCommand) -> Result<()> {
 }
 
 fn run_bulk_load(command: BulkLoadCommand) -> Result<()> {
-    let db = open_db(&command.db, true, 0, 0)?;
-    let inserted = stream_csv_into_table(
-        &db,
-        &command.table,
-        &command.input,
-        command.delimiter,
-        command.progress_every,
-        !command.no_checkpoint,
-    )?;
+    let db = open_db(&command.db, true, 0, command.cache_mb)?;
+    let options = ImportStreamOptions {
+        table: &command.table,
+        input: &command.input,
+        format: command.format,
+        delimiter: command.delimiter,
+        null_string: command.null_string.as_deref(),
+        progress_every: command.progress_every,
+        no_header: command.no_header,
+        columns: &command.columns,
+        batch_size: command.batch_size,
+    };
+
+    let deferred = if command.defer_indexes {
+        plan_deferred_indexes(&db, &command.table)?
+    } else {
+        Vec::new()
+    };
+    let mut dropped = Vec::new();
+    for index in &deferred {
+        let drop_result = db.execute(&format!("DROP INDEX {}", sql_identifier(&index.name)));
+        if let Err(error) = drop_result {
+            let restore = recreate_deferred_indexes(&db, &deferred, &dropped);
+            return Err(match restore {
+                Ok(()) => anyhow!("drop index {} before bulk load: {error}", index.name),
+                Err(restore_error) => anyhow!(
+                    "drop index {} before bulk load: {error}; also failed to restore deferred indexes: {restore_error:#}",
+                    index.name
+                ),
+            });
+        }
+        dropped.push(index.name.clone());
+    }
+
+    let load_result = stream_import_into_table(&db, &options);
+    let recreate_result = recreate_deferred_indexes(&db, &deferred, &dropped);
+    let inserted = match (load_result, recreate_result) {
+        (Ok(inserted), Ok(())) => inserted,
+        (Err(load_error), Ok(())) => return Err(load_error),
+        (Ok(_), Err(recreate_error)) => return Err(recreate_error),
+        (Err(load_error), Err(recreate_error)) => {
+            return Err(load_error.context(format!(
+                "also failed to recreate deferred indexes: {recreate_error:#}"
+            )));
+        }
+    };
+    if !command.no_checkpoint {
+        db.checkpoint_wal()?;
+    }
     println!("{inserted}");
     Ok(())
 }
 
-fn stream_csv_into_table(
-    db: &Db,
-    table: &str,
-    path: &Path,
+/// Column categories used by schema-driven delimited-import parsing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ImportColumnKind {
+    Text,
+    Int64,
+    Float64,
+    Bool,
+    Decimal,
+    Other,
+}
+
+impl ImportColumnKind {
+    fn from_column_type(column_type: &str) -> Self {
+        match column_type.to_ascii_uppercase().as_str() {
+            "TEXT" | "VARCHAR" | "CHAR" | "CLOB" => Self::Text,
+            "INT64" | "INTEGER" | "BIGINT" | "INT" | "SMALLINT" => Self::Int64,
+            "FLOAT64" | "FLOAT" | "DOUBLE" | "REAL" => Self::Float64,
+            "BOOL" | "BOOLEAN" => Self::Bool,
+            "DECIMAL" | "NUMERIC" => Self::Decimal,
+            _ => Self::Other,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Text => "TEXT",
+            Self::Int64 => "INT64",
+            Self::Float64 => "FLOAT64",
+            Self::Bool => "BOOLEAN",
+            Self::Decimal => "DECIMAL",
+            Self::Other => "value",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ImportColumn {
+    name: String,
+    kind: ImportColumnKind,
+    nullable: bool,
+}
+
+fn import_columns_for_header(db: &Db, table: &str, header: &[String]) -> Result<Vec<ImportColumn>> {
+    let table_info = db
+        .describe_table(table)
+        .with_context(|| format!("describe table {table}"))?;
+    header
+        .iter()
+        .map(|header_name| {
+            let header_name = header_name.trim();
+            let column = table_info
+                .columns
+                .iter()
+                .find(|column| column.name.eq_ignore_ascii_case(header_name))
+                .ok_or_else(|| anyhow!("column {header_name:?} does not exist in table {table}"))?;
+            Ok(ImportColumn {
+                name: column.name.clone(),
+                kind: ImportColumnKind::from_column_type(&column.column_type),
+                nullable: column.nullable,
+            })
+        })
+        .collect()
+}
+
+fn is_decimal_literal(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut index = 0usize;
+    if matches!(bytes.first(), Some(b'+' | b'-')) {
+        index += 1;
+    }
+    let mut digits = 0usize;
+    let mut dots = 0usize;
+    for byte in &bytes[index..] {
+        match byte {
+            b'0'..=b'9' => digits += 1,
+            b'.' if dots == 0 => dots += 1,
+            _ => return false,
+        }
+    }
+    digits > 0
+}
+
+fn parse_import_value(
+    raw: &str,
+    column: &ImportColumn,
+    null_string: Option<&str>,
+    row_number: u64,
+) -> Result<Value> {
+    if let Some(marker) = null_string
+        && raw == marker
+    {
+        return Ok(Value::Null);
+    }
+    if raw.is_empty() {
+        return match column.kind {
+            // Empty strings are valid text (including NOT NULL text columns).
+            ImportColumnKind::Text => Ok(Value::Text(String::new())),
+            _ if column.nullable => Ok(Value::Null),
+            _ => Err(anyhow!(
+                "row {row_number} column {:?}: empty value for NOT NULL {} column",
+                column.name,
+                column.kind.name()
+            )),
+        };
+    }
+    let invalid = |expected: &str| {
+        anyhow!(
+            "row {row_number} column {:?}: invalid {expected} value {raw:?}",
+            column.name
+        )
+    };
+    match column.kind {
+        ImportColumnKind::Text => Ok(Value::Text(raw.to_string())),
+        ImportColumnKind::Int64 => raw
+            .parse::<i64>()
+            .map(Value::Int64)
+            .map_err(|_| invalid("INT64")),
+        ImportColumnKind::Float64 => raw
+            .parse::<f64>()
+            .map(Value::Float64)
+            .map_err(|_| invalid("FLOAT64")),
+        ImportColumnKind::Bool => match raw.to_ascii_lowercase().as_str() {
+            "true" | "t" | "1" => Ok(Value::Bool(true)),
+            "false" | "f" | "0" => Ok(Value::Bool(false)),
+            _ => Err(invalid("BOOLEAN")),
+        },
+        ImportColumnKind::Decimal => {
+            if is_decimal_literal(raw) {
+                // Let the engine's DECIMAL cast apply the exact scale.
+                Ok(Value::Text(raw.to_string()))
+            } else {
+                Err(invalid("DECIMAL"))
+            }
+        }
+        // Dates, timestamps, UUIDs, JSONB, and other native types accept text
+        // and are validated by the engine's schema cast.
+        ImportColumnKind::Other => Ok(Value::Text(raw.to_string())),
+    }
+}
+
+struct ImportStreamOptions<'a> {
+    table: &'a str,
+    input: &'a Path,
+    format: ImportFormat,
     delimiter: char,
+    null_string: Option<&'a str>,
     progress_every: usize,
-    checkpoint: bool,
-) -> Result<u64> {
-    let file = fs::File::open(path)?;
-    let reader = BufReader::new(file);
+    no_header: bool,
+    columns: &'a [String],
+    batch_size: usize,
+}
+
+fn stream_import_into_table(db: &Db, options: &ImportStreamOptions<'_>) -> Result<u64> {
+    if options.batch_size == 0 {
+        return Err(anyhow!("--batch-size must be greater than 0"));
+    }
+    let delimiter = import_delimiter(options.format, options.delimiter)?;
+    let read_options = ReadOptions {
+        delimiter,
+        has_header: !options.no_header,
+        quoting: options.format != ImportFormat::PgCopy,
+    };
+
+    let reader: Box<dyn BufRead> = if options.input == Path::new("-") {
+        Box::new(BufReader::new(std::io::stdin()))
+    } else {
+        let file = fs::File::open(options.input)
+            .with_context(|| format!("open input {}", options.input.display()))?;
+        Box::new(BufReader::new(file))
+    };
+
+    let explicit_columns = explicit_import_columns(options.columns)?;
+    let mut import_columns = match &explicit_columns {
+        Some(columns) => Some(import_columns_for_header(db, options.table, columns)?),
+        None if options.no_header => Some(default_import_columns(db, options.table)?),
+        None => None,
+    };
+
     let mut batch: Vec<Vec<Value>> = Vec::new();
     let mut inserted = 0_u64;
-    let batch_size = 10_000usize;
-    let delimiter = u8::try_from(delimiter).map_err(|_| anyhow!("CSV delimiter must be ASCII"))?;
-    let header = crate::csv_stream::read_csv(reader, delimiter, |header, record| {
-        if record.len() != header.len() {
+    let mut streaming_rows = 0_u64;
+    let mut stream_loader: Option<BulkLoadSession<'_>> = None;
+    let mut streaming_disabled = false;
+    let mut row_number = 0_u64;
+    let progress_every = options.progress_every;
+    let mut next_progress_target = if progress_every > 0 {
+        progress_every as u64
+    } else {
+        0
+    };
+    let started = Instant::now();
+
+    let header = read_records(reader, read_options, |header, fields| {
+        if import_columns.is_none() {
+            if header.is_empty() {
+                return Err(anyhow!("CSV input has no header row"));
+            }
+            import_columns = Some(import_columns_for_header(db, options.table, header)?);
+        }
+        let columns = import_columns.as_ref().expect("columns resolved above");
+        if fields.len() != columns.len() {
             return Err(anyhow!(
-                "CSV record has {} fields, expected {}",
-                record.len(),
-                header.len()
+                "input record has {} fields, expected {} for table {}",
+                fields.len(),
+                columns.len(),
+                options.table
             ));
         }
-        batch.push(record.iter().map(|value| infer_value(value)).collect());
-        if batch.len() >= batch_size {
-            let refs = header.iter().map(String::as_str).collect::<Vec<_>>();
-            inserted += db.bulk_load_rows(
-                table,
+        row_number += 1;
+        let mut values = Vec::with_capacity(fields.len());
+        for (raw, column) in fields.iter().zip(columns.iter()) {
+            values.push(parse_import_field(
+                raw.as_ref(),
+                column,
+                options.format,
+                options.null_string,
+                row_number,
+            )?);
+        }
+        if stream_loader.is_none() && !streaming_disabled && !options.no_header {
+            let refs = columns
+                .iter()
+                .map(|column| column.name.as_str())
+                .collect::<Vec<_>>();
+            match db.begin_bulk_load(
+                options.table,
                 &refs,
-                &batch,
-                BulkLoadOptions {
-                    checkpoint_on_complete: false,
+                BulkLoadStreamOptions {
+                    batch_size: options.batch_size,
+                    checkpoint_every_batches: 0,
                 },
-            )?;
-            batch.clear();
-            if progress_every > 0 && inserted as usize % progress_every < batch_size {
-                eprintln!("{}", serde_json::json!({"table": table, "rows": inserted}));
+            ) {
+                Ok(loader) => stream_loader = Some(loader),
+                Err(_) => streaming_disabled = true,
             }
+        }
+        if let Some(loader) = stream_loader.as_mut() {
+            loader.push_row(&values)?;
+            streaming_rows += 1;
+        } else {
+            batch.push(values);
+        }
+        let buffered = batch.len() as u64 + streaming_rows;
+        let progress_due = progress_every > 0 && inserted + buffered >= next_progress_target;
+        if (stream_loader.is_none() && batch.len() >= options.batch_size) || progress_due {
+            if stream_loader.is_none() {
+                flush_import_batch(db, options.table, columns, &mut batch, &mut inserted)?;
+            }
+            emit_import_progress(
+                options.table,
+                inserted + streaming_rows,
+                started,
+                &mut next_progress_target,
+                progress_every,
+            );
         }
         Ok(())
     })?;
-    if !batch.is_empty() {
-        let refs = header.iter().map(String::as_str).collect::<Vec<_>>();
-        inserted += db.bulk_load_rows(
-            table,
-            &refs,
-            &batch,
-            BulkLoadOptions {
-                checkpoint_on_complete: false,
-            },
-        )?;
+
+    if import_columns.is_none() {
+        let header = header.ok_or_else(|| anyhow!("CSV input is empty"))?;
+        // Header-only input: still validate that every header maps to a column.
+        import_columns = Some(import_columns_for_header(db, options.table, &header)?);
     }
-    if checkpoint {
-        db.checkpoint_wal()?;
+    let columns = import_columns.as_ref().expect("columns resolved above");
+    if let Some(loader) = stream_loader {
+        inserted += loader.finish()?;
+    } else if !batch.is_empty() {
+        flush_import_batch(db, options.table, columns, &mut batch, &mut inserted)?;
+    }
+    if progress_every > 0 && inserted > 0 {
+        emit_import_progress(
+            options.table,
+            inserted,
+            started,
+            &mut next_progress_target,
+            progress_every,
+        );
     }
     Ok(inserted)
+}
+
+fn flush_import_batch(
+    db: &Db,
+    table: &str,
+    columns: &[ImportColumn],
+    batch: &mut Vec<Vec<Value>>,
+    inserted: &mut u64,
+) -> Result<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let refs = columns
+        .iter()
+        .map(|column| column.name.as_str())
+        .collect::<Vec<_>>();
+    *inserted += db.bulk_load_rows(
+        table,
+        &refs,
+        batch,
+        BulkLoadOptions {
+            checkpoint_on_complete: false,
+        },
+    )?;
+    batch.clear();
+    Ok(())
+}
+
+fn emit_import_progress(
+    table: &str,
+    inserted: u64,
+    started: Instant,
+    next_progress_target: &mut u64,
+    progress_every: usize,
+) {
+    if progress_every == 0 {
+        return;
+    }
+    while inserted >= *next_progress_target {
+        let elapsed = started.elapsed();
+        let seconds = elapsed.as_secs_f64();
+        let rows_per_sec = if seconds > 0.0 {
+            inserted as f64 / seconds
+        } else {
+            0.0
+        };
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "table": table,
+                "rows": inserted,
+                "elapsed_ms": elapsed.as_millis() as u64,
+                "rows_per_sec": rows_per_sec,
+            })
+        );
+        *next_progress_target = (*next_progress_target).saturating_add(progress_every as u64);
+    }
+}
+
+fn import_delimiter(format: ImportFormat, configured: char) -> Result<u8> {
+    if format == ImportFormat::Csv {
+        u8::try_from(configured).map_err(|_| anyhow!("CSV delimiter must be ASCII"))
+    } else {
+        Ok(b'\t')
+    }
+}
+
+fn explicit_import_columns(columns: &[String]) -> Result<Option<Vec<String>>> {
+    if columns.is_empty() {
+        return Ok(None);
+    }
+    let names = columns
+        .iter()
+        .map(|name| name.trim())
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    if names.is_empty() {
+        return Err(anyhow!("--columns must name at least one column"));
+    }
+    Ok(Some(names))
+}
+
+fn default_import_columns(db: &Db, table: &str) -> Result<Vec<ImportColumn>> {
+    let table_info = db
+        .describe_table(table)
+        .with_context(|| format!("describe table {table}"))?;
+    if table_info.columns.is_empty() {
+        return Err(anyhow!("table {table} has no columns"));
+    }
+    Ok(table_info
+        .columns
+        .into_iter()
+        .map(|column| ImportColumn {
+            name: column.name,
+            kind: ImportColumnKind::from_column_type(&column.column_type),
+            nullable: column.nullable,
+        })
+        .collect())
+}
+
+fn parse_import_field(
+    raw: &[u8],
+    column: &ImportColumn,
+    format: ImportFormat,
+    null_string: Option<&str>,
+    row_number: u64,
+) -> Result<Value> {
+    match format {
+        ImportFormat::PgCopy => {
+            if raw == b"\\N" {
+                return Ok(Value::Null);
+            }
+            let decoded = decode_pg_copy_field(raw, column, row_number)?;
+            parse_import_value(&decoded, column, null_string, row_number)
+        }
+        ImportFormat::Csv | ImportFormat::Tsv => {
+            let raw = std::str::from_utf8(raw).map_err(|error| {
+                anyhow!(
+                    "row {row_number} column {:?}: field is not valid UTF-8: {error}",
+                    column.name
+                )
+            })?;
+            parse_import_value(raw, column, null_string, row_number)
+        }
+    }
+}
+
+fn decode_pg_copy_field(raw: &[u8], column: &ImportColumn, row_number: u64) -> Result<String> {
+    let mut decoded = Vec::with_capacity(raw.len());
+    let mut index = 0usize;
+    while index < raw.len() {
+        let byte = raw[index];
+        index += 1;
+        if byte != b'\\' {
+            decoded.push(byte);
+            continue;
+        }
+        let Some(escaped) = raw.get(index).copied() else {
+            return Err(anyhow!(
+                "row {row_number} column {:?}: trailing backslash in PostgreSQL COPY field",
+                column.name
+            ));
+        };
+        index += 1;
+        let value = match escaped {
+            b't' => b'\t',
+            b'n' => b'\n',
+            b'r' => b'\r',
+            b'b' => 0x08,
+            b'f' => 0x0C,
+            b'v' => 0x0B,
+            b'\\' => b'\\',
+            other => {
+                return Err(anyhow!(
+                    "row {row_number} column {:?}: unsupported PostgreSQL COPY escape \\{}",
+                    column.name,
+                    other.escape_ascii()
+                ));
+            }
+        };
+        decoded.push(value);
+    }
+    String::from_utf8(decoded).map_err(|error| {
+        anyhow!(
+            "row {row_number} column {:?}: field is not valid UTF-8: {error}",
+            column.name
+        )
+    })
+}
+
+struct DeferredIndex {
+    name: String,
+    create_sql: String,
+}
+
+fn plan_deferred_indexes(db: &Db, table: &str) -> Result<Vec<DeferredIndex>> {
+    let table_info = db
+        .describe_table(table)
+        .with_context(|| format!("describe table {table}"))?;
+    let table_columns = table_info
+        .columns
+        .iter()
+        .map(|column| column.name.as_str())
+        .collect::<Vec<_>>();
+    let mut indexes = db.list_indexes()?;
+    indexes.sort_by(|left, right| left.name.cmp(&right.name));
+
+    let mut planned = Vec::new();
+    for index in indexes
+        .into_iter()
+        .filter(|index| index.table_name.eq_ignore_ascii_case(table))
+    {
+        let skip_reason = if !index.kind.eq_ignore_ascii_case("btree") {
+            Some(format!("{} index", index.kind))
+        } else if index.unique {
+            // The engine does not support DROP INDEX for unique indexes, so
+            // they stay in place and continue validating during the load.
+            Some("unique index".to_string())
+        } else if index.predicate_sql.is_some() {
+            Some("partial index".to_string())
+        } else if index.full_text_options_json.is_some() {
+            Some("full-text index".to_string())
+        } else if !index.include_columns.is_empty() {
+            Some("covering index".to_string())
+        } else if index.columns.is_empty()
+            || index.columns.iter().any(|column| {
+                !table_columns
+                    .iter()
+                    .any(|table_column| table_column.eq_ignore_ascii_case(column))
+            })
+        {
+            Some("expression index".to_string())
+        } else {
+            None
+        };
+        if let Some(reason) = skip_reason {
+            eprintln!(
+                "warning: --defer-indexes leaves {reason} {} in place",
+                index.name
+            );
+            continue;
+        }
+        let create_sql = format!(
+            "CREATE INDEX {} ON {} ({})",
+            sql_identifier(&index.name),
+            sql_identifier(&index.table_name),
+            index
+                .columns
+                .iter()
+                .map(|column| sql_identifier(column))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        planned.push(DeferredIndex {
+            name: index.name,
+            create_sql,
+        });
+    }
+    Ok(planned)
+}
+
+fn recreate_deferred_indexes(db: &Db, indexes: &[DeferredIndex], dropped: &[String]) -> Result<()> {
+    let mut failures = Vec::new();
+    for index in indexes {
+        if !dropped.iter().any(|name| name == &index.name) {
+            continue;
+        }
+        if let Err(error) = db.execute(&index.create_sql) {
+            failures.push(format!("{}: {error}", index.name));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "failed to recreate deferred indexes: {}",
+            failures.join("; ")
+        ))
+    }
 }
 
 fn run_info(command: InfoCommand) -> Result<()> {
@@ -7059,20 +7643,6 @@ fn parse_param(raw: &str) -> Result<Value> {
     }
 }
 
-fn infer_value(raw: &str) -> Value {
-    if raw.is_empty() {
-        Value::Null
-    } else if let Ok(value) = raw.parse::<i64>() {
-        Value::Int64(value)
-    } else if let Ok(value) = raw.parse::<f64>() {
-        Value::Float64(value)
-    } else if raw.eq_ignore_ascii_case("true") || raw.eq_ignore_ascii_case("false") {
-        Value::Bool(raw.eq_ignore_ascii_case("true"))
-    } else {
-        Value::Text(raw.to_string())
-    }
-}
-
 fn completion_script(shell: ShellKind) -> &'static str {
     match shell {
         ShellKind::Bash => {
@@ -7328,5 +7898,33 @@ mod tests {
         assert_eq!(base64_encode(b"f"), "Zg==");
         assert_eq!(base64_encode(b"fo"), "Zm8=");
         assert_eq!(base64_encode(b"foo"), "Zm9v");
+    }
+
+    #[test]
+    fn pg_copy_decoder_handles_supported_escapes() {
+        let column = ImportColumn {
+            name: "note".to_string(),
+            kind: ImportColumnKind::Text,
+            nullable: true,
+        };
+        let decoded = decode_pg_copy_field(br"a\tb\nc\rd\be\ff\vg\\h", &column, 1).expect("decode");
+        assert_eq!(decoded, "a\tb\nc\rd\u{8}e\u{c}f\u{b}g\\h");
+
+        let error = decode_pg_copy_field(br"bad\qvalue", &column, 7).expect_err("escape error");
+        let message = error.to_string();
+        assert!(message.contains("row 7"));
+        assert!(message.contains("column \"note\""));
+        assert!(message.contains("unsupported PostgreSQL COPY escape \\q"));
+    }
+
+    #[test]
+    fn pg_copy_decoder_rejects_trailing_backslash() {
+        let column = ImportColumn {
+            name: "note".to_string(),
+            kind: ImportColumnKind::Text,
+            nullable: true,
+        };
+        let error = decode_pg_copy_field(br"value\", &column, 2).expect_err("escape error");
+        assert!(error.to_string().contains("trailing backslash"));
     }
 }

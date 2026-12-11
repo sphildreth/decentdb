@@ -22,7 +22,7 @@ use super::EngineRuntime;
 /// aliased expressions and never need to run the body just to learn the
 /// column names. Resolving syntactically also avoids triggering side effects
 /// that the SELECT would otherwise execute as a side effect of DDL.
-fn try_resolve_query_column_names_syntactic(query: &Query) -> Option<Vec<String>> {
+pub(super) fn try_resolve_query_column_names_syntactic(query: &Query) -> Option<Vec<String>> {
     resolve_body_columns_syntactic(&query.body)
 }
 

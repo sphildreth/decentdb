@@ -4933,67 +4933,79 @@ pub(super) fn truthy(value: &Value) -> Option<bool> {
 /// comparison. Generic execution receives raw literals (for example a TEXT
 /// timestamp bound) while table columns carry native TIMESTAMP/DATE/TIME
 /// values; without this, indexed and generic plans disagree on the same SQL.
-pub(super) fn coerce_comparison_pair(left: &Value, right: &Value) -> (Value, Value) {
+pub(super) fn coerce_comparison_pair<'a>(
+    left: &'a Value,
+    right: &'a Value,
+) -> (Cow<'a, Value>, Cow<'a, Value>) {
+    // Borrowing the common (no-coercion) case avoids two Value clones per
+    // comparison, which dominated ORDER BY ... LIMIT top-K heap comparisons and
+    // every equality/range predicate (DDB-81).
     match (left, right) {
         (Value::TimestampMicros(_), Value::Text(text)) => {
             if let Ok(value) = parse_datetime_text("timestamp comparison", text) {
                 return (
-                    left.clone(),
-                    Value::TimestampMicros(value.timestamp_micros()),
+                    Cow::Borrowed(left),
+                    Cow::Owned(Value::TimestampMicros(value.timestamp_micros())),
                 );
             }
         }
         (Value::Text(text), Value::TimestampMicros(_)) => {
             if let Ok(value) = parse_datetime_text("timestamp comparison", text) {
                 return (
-                    Value::TimestampMicros(value.timestamp_micros()),
-                    right.clone(),
+                    Cow::Owned(Value::TimestampMicros(value.timestamp_micros())),
+                    Cow::Borrowed(right),
                 );
             }
         }
         (Value::TimestampTzMicros(_), Value::Text(text)) => {
             if let Ok(value) = parse_timestamp_tz_micros(text) {
-                return (left.clone(), Value::TimestampTzMicros(value));
+                return (
+                    Cow::Borrowed(left),
+                    Cow::Owned(Value::TimestampTzMicros(value)),
+                );
             }
         }
         (Value::Text(text), Value::TimestampTzMicros(_)) => {
             if let Ok(value) = parse_timestamp_tz_micros(text) {
-                return (Value::TimestampTzMicros(value), right.clone());
+                return (
+                    Cow::Owned(Value::TimestampTzMicros(value)),
+                    Cow::Borrowed(right),
+                );
             }
         }
         (Value::DateDays(_), Value::Text(text)) => {
             if let Ok(value) = parse_date_days(text) {
-                return (left.clone(), Value::DateDays(value));
+                return (Cow::Borrowed(left), Cow::Owned(Value::DateDays(value)));
             }
         }
         (Value::Text(text), Value::DateDays(_)) => {
             if let Ok(value) = parse_date_days(text) {
-                return (Value::DateDays(value), right.clone());
+                return (Cow::Owned(Value::DateDays(value)), Cow::Borrowed(right));
             }
         }
         (Value::TimeMicros(_), Value::Text(text)) => {
             if let Ok(value) = parse_time_micros(text) {
-                return (left.clone(), Value::TimeMicros(value));
+                return (Cow::Borrowed(left), Cow::Owned(Value::TimeMicros(value)));
             }
         }
         (Value::Text(text), Value::TimeMicros(_)) => {
             if let Ok(value) = parse_time_micros(text) {
-                return (Value::TimeMicros(value), right.clone());
+                return (Cow::Owned(Value::TimeMicros(value)), Cow::Borrowed(right));
             }
         }
         (Value::Uuid(_), Value::Text(text)) => {
             if let Ok(value) = parse_uuid_text(text) {
-                return (left.clone(), Value::Uuid(value));
+                return (Cow::Borrowed(left), Cow::Owned(Value::Uuid(value)));
             }
         }
         (Value::Text(text), Value::Uuid(_)) => {
             if let Ok(value) = parse_uuid_text(text) {
-                return (Value::Uuid(value), right.clone());
+                return (Cow::Owned(Value::Uuid(value)), Cow::Borrowed(right));
             }
         }
         _ => {}
     }
-    (left.clone(), right.clone())
+    (Cow::Borrowed(left), Cow::Borrowed(right))
 }
 
 pub(super) fn eval_binary(op: &BinaryOp, left: Value, right: Value) -> Result<Value> {
@@ -5071,7 +5083,8 @@ pub(super) fn compare_values_with_runtime_collation(
     collation: Option<Collation>,
 ) -> Result<std::cmp::Ordering> {
     let (coerced_left, coerced_right) = coerce_comparison_pair(left, right);
-    let (left, right) = (&coerced_left, &coerced_right);
+    let left = coerced_left.as_ref();
+    let right = coerced_right.as_ref();
     match (&collation, left, right) {
         (Some(Collation::Extension(name)), Value::Text(left), Value::Text(right)) => {
             let Some(runtime) = runtime else {

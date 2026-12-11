@@ -119,6 +119,262 @@ pub(crate) fn simple_btree_lookup_value_expr(expr: &Expr) -> bool {
     }
 }
 
+/// Returns the expression side of an expression-index predicate.
+///
+/// Deliberately limited to immutable function expressions such as `LOWER(col)`;
+/// arbitrary subqueries or volatile functions never use expression indexes.
+fn expr_contains_column(expr: &Expr) -> bool {
+    match expr {
+        Expr::Column { .. } => true,
+        Expr::Function { args, .. } | Expr::Aggregate { args, .. } => {
+            args.iter().any(expr_contains_column)
+        }
+        Expr::Cast { expr, .. }
+        | Expr::Unary { expr, .. }
+        | Expr::Collate { expr, .. }
+        | Expr::IsNull { expr, .. } => expr_contains_column(expr),
+        Expr::Binary { left, right, .. } => {
+            expr_contains_column(left) || expr_contains_column(right)
+        }
+        _ => false,
+    }
+}
+
+fn expression_index_candidate(expr: &Expr) -> Option<&Expr> {
+    match expr {
+        Expr::Function { args, .. } if args.iter().any(expr_contains_column) => Some(expr),
+        _ => None,
+    }
+}
+
+/// Conservative implication check: does `filter` guarantee that every matching
+/// row satisfies `predicate_sql`?
+///
+/// Partial indexes only contain rows that satisfy their predicate, so they are
+/// safe to use for a query when the query filter implies that predicate. Only
+/// basic, clearly sound implications are recognized; anything else returns
+/// `false` and falls back to a full scan (DDB-99).
+pub(crate) fn partial_index_predicate_implied(predicate_sql: &str, filter: &Expr) -> bool {
+    let Ok(predicate) = crate::sql::parser::parse_expression_sql(predicate_sql) else {
+        return false;
+    };
+    let mut predicate_terms = Vec::new();
+    flatten_and_conjuncts(&predicate, &mut predicate_terms);
+    if predicate_terms.is_empty() {
+        return false;
+    }
+    let mut filter_terms = Vec::new();
+    flatten_and_conjuncts(filter, &mut filter_terms);
+    predicate_terms.iter().all(|predicate_term| {
+        filter_terms
+            .iter()
+            .any(|filter_term| conjunct_implies_predicate(filter_term, predicate_term))
+    })
+}
+
+fn flatten_and_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    match expr {
+        Expr::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => {
+            flatten_and_conjuncts(left, out);
+            flatten_and_conjuncts(right, out);
+        }
+        _ => out.push(expr),
+    }
+}
+
+fn same_column_reference(
+    left_table: Option<&str>,
+    left: &str,
+    right_table: Option<&str>,
+    right: &str,
+) -> bool {
+    if !identifiers_equal(left, right) {
+        return false;
+    }
+    match (left_table, right_table) {
+        (Some(left), Some(right)) => identifiers_equal(left, right),
+        _ => true,
+    }
+}
+
+fn literal_value(expr: &Expr) -> Option<&Value> {
+    match expr {
+        Expr::Literal(value) => Some(value),
+        _ => None,
+    }
+}
+
+fn value_compare(left: &Value, right: &Value) -> Option<std::cmp::Ordering> {
+    crate::exec::expressions::compare_values(left, right).ok()
+}
+
+fn column_comparison_term(expr: &Expr) -> Option<(Option<&str>, &str, BinaryOp, &Expr)> {
+    let Expr::Binary { left, op, right } = expr else {
+        return None;
+    };
+    match (&**left, &**right) {
+        (Expr::Column { table, column }, value) if simple_bound_value_expr_is_constant(value) => {
+            Some((table.as_deref(), column.as_str(), *op, value))
+        }
+        (value, Expr::Column { table, column }) if simple_bound_value_expr_is_constant(value) => {
+            let reversed = match op {
+                BinaryOp::Eq => BinaryOp::Eq,
+                BinaryOp::NotEq => BinaryOp::NotEq,
+                BinaryOp::Gt => BinaryOp::Lt,
+                BinaryOp::GtEq => BinaryOp::LtEq,
+                BinaryOp::Lt => BinaryOp::Gt,
+                BinaryOp::LtEq => BinaryOp::GtEq,
+                _ => return None,
+            };
+            Some((table.as_deref(), column.as_str(), reversed, value))
+        }
+        _ => None,
+    }
+}
+
+fn comparison_is_truthy_for_column(
+    term: &(Option<&str>, &str, BinaryOp, &Expr),
+    column_table: Option<&str>,
+    column: &str,
+) -> bool {
+    same_column_reference(term.0, term.1, column_table, column)
+        && matches!(
+            term.2,
+            BinaryOp::Eq
+                | BinaryOp::NotEq
+                | BinaryOp::Gt
+                | BinaryOp::GtEq
+                | BinaryOp::Lt
+                | BinaryOp::LtEq
+        )
+}
+
+fn conjunct_implies_predicate(filter: &Expr, predicate: &Expr) -> bool {
+    if filter.to_sql().eq_ignore_ascii_case(&predicate.to_sql()) {
+        return true;
+    }
+    // Any true comparison involving a column implies that column IS NOT NULL.
+    if let Expr::IsNull {
+        expr,
+        negated: true,
+    } = predicate
+        && let Expr::Column { table, column } = &**expr
+    {
+        let table = table.as_deref();
+        if let Some(term) = column_comparison_term(filter) {
+            return comparison_is_truthy_for_column(&term, table, column);
+        }
+        if let Expr::Between {
+            expr,
+            low,
+            high,
+            negated: false,
+        } = filter
+            && let Expr::Column {
+                table: filter_table,
+                column: filter_column,
+            } = &**expr
+            && simple_bound_value_expr_is_constant(low)
+            && simple_bound_value_expr_is_constant(high)
+        {
+            return same_column_reference(filter_table.as_deref(), filter_column, table, column);
+        }
+        if let Expr::Like {
+            expr,
+            negated: false,
+            ..
+        } = filter
+            && let Expr::Column {
+                table: filter_table,
+                column: filter_column,
+            } = &**expr
+        {
+            return same_column_reference(filter_table.as_deref(), filter_column, table, column);
+        }
+        if let Expr::InList {
+            expr,
+            negated: false,
+            ..
+        } = filter
+            && let Expr::Column {
+                table: filter_table,
+                column: filter_column,
+            } = &**expr
+        {
+            return same_column_reference(filter_table.as_deref(), filter_column, table, column);
+        }
+        return false;
+    }
+    // `col <op> literal` implication for comparison predicates.
+    let Some((predicate_table, predicate_column, predicate_op, predicate_value)) =
+        column_comparison_term(predicate)
+    else {
+        return false;
+    };
+    let predicate_literal = literal_value(predicate_value);
+    let Some(filter_term) = column_comparison_term(filter) else {
+        return false;
+    };
+    if !same_column_reference(
+        filter_term.0,
+        filter_term.1,
+        predicate_table,
+        predicate_column,
+    ) {
+        return false;
+    }
+    let filter_literal = literal_value(filter_term.3);
+    let (Some(predicate_literal), Some(filter_literal)) = (predicate_literal, filter_literal)
+    else {
+        // Parameters cannot be compared at plan time; only the IS NOT NULL
+        // implication above is safe for them.
+        return false;
+    };
+    if predicate_literal == filter_literal && predicate_op == filter_term.2 {
+        return true;
+    }
+    let Some(ordering) = value_compare(filter_literal, predicate_literal) else {
+        return false;
+    };
+    match predicate_op {
+        BinaryOp::NotEq => ordering != std::cmp::Ordering::Equal,
+        BinaryOp::Eq => ordering == std::cmp::Ordering::Equal,
+        BinaryOp::Gt => matches!(
+            (filter_term.2, ordering),
+            (
+                BinaryOp::Eq | BinaryOp::GtEq | BinaryOp::Gt,
+                std::cmp::Ordering::Greater
+            ) | (BinaryOp::Gt, std::cmp::Ordering::Equal)
+        ),
+        BinaryOp::GtEq => matches!(
+            (filter_term.2, ordering),
+            (
+                BinaryOp::Eq | BinaryOp::GtEq | BinaryOp::Gt,
+                std::cmp::Ordering::Greater | std::cmp::Ordering::Equal
+            )
+        ),
+        BinaryOp::Lt => matches!(
+            (filter_term.2, ordering),
+            (
+                BinaryOp::Eq | BinaryOp::LtEq | BinaryOp::Lt,
+                std::cmp::Ordering::Less
+            ) | (BinaryOp::Lt, std::cmp::Ordering::Equal)
+        ),
+        BinaryOp::LtEq => matches!(
+            (filter_term.2, ordering),
+            (
+                BinaryOp::Eq | BinaryOp::LtEq | BinaryOp::Lt,
+                std::cmp::Ordering::Less | std::cmp::Ordering::Equal
+            )
+        ),
+        _ => false,
+    }
+}
+
 pub(crate) fn simple_btree_lookup_terms(filter: &Expr) -> Option<Vec<(Option<&str>, &str, &Expr)>> {
     fn collect<'a>(
         expr: &'a Expr,
@@ -695,6 +951,72 @@ pub(crate) fn collect_simple_range_projection_terms<'a>(
             Some(())
         }
         Expr::Binary { left, op, right } => {
+            // Treat `col = <constant>` as an inclusive lower+upper bound so the
+            // filtered-projection index path can use a B-tree seek and apply
+            // any remaining AND conjuncts as a residual filter (DDB-99).
+            if *op == BinaryOp::Eq {
+                let eq = match (&**left, &**right) {
+                    (Expr::Column { table, column }, value)
+                        if simple_bound_value_expr_is_constant(value) =>
+                    {
+                        Some((table.as_deref(), column.as_str(), value))
+                    }
+                    (value, Expr::Column { table, column })
+                        if simple_bound_value_expr_is_constant(value) =>
+                    {
+                        Some((table.as_deref(), column.as_str(), value))
+                    }
+                    _ => None,
+                };
+                if let Some((table, column, value_expr)) = eq {
+                    let same_as_range_column = state
+                        .column
+                        .is_some_and(|existing| identifiers_equal(existing, column));
+                    if !same_as_range_column && state.column.is_some() {
+                        // Equality on a different column: capture as residual.
+                        if let Some(existing_table) = state.table
+                            && Some(existing_table) != table
+                            && table.is_some()
+                        {
+                            return None;
+                        }
+                        if state
+                            .residual
+                            .iter()
+                            .any(|existing| identifiers_equal(existing.column, column))
+                        {
+                            return None;
+                        }
+                        state.residual.push(SimpleResidualFilterTerm {
+                            table,
+                            column,
+                            op: BinaryOp::Eq,
+                            value_expr,
+                        });
+                        return Some(());
+                    }
+                    if let Some(existing_table) = state.table {
+                        if Some(existing_table) != table {
+                            return None;
+                        }
+                    } else {
+                        state.table = table;
+                    }
+                    if state.lower.is_some() || state.upper.is_some() {
+                        return None;
+                    }
+                    state.column = Some(column);
+                    state.lower = Some(SimpleRangeBound {
+                        inclusive: true,
+                        value_expr,
+                    });
+                    state.upper = Some(SimpleRangeBound {
+                        inclusive: true,
+                        value_expr,
+                    });
+                    return Some(());
+                }
+            }
             let bound = simple_range_projection_bound(left, *op, right)
                 .or_else(|| simple_range_projection_bound(right, reverse_binary_op(*op)?, left));
             if let Some((table, column, bound_kind, value_expr)) = bound {
@@ -2712,7 +3034,7 @@ impl EngineRuntime {
         })?;
         Ok(Some(QueryResult::with_rows(
             vec![plan.column_name],
-            vec![QueryRow::new(vec![Value::Int64(row_count)])],
+            vec![QueryRow::new(vec![Value::Int64(row_count as i64)])],
         )))
     }
     fn analyze_simple_min_max_query<'a>(
@@ -2891,47 +3213,21 @@ impl EngineRuntime {
         let Some(state) = self.persisted_table_state(plan.table_name) else {
             return Ok(None);
         };
-        let row_count = if state.pointer.is_table_paged_manifest()
-            && state.pointer.head_page_id != 0
-            && state.pointer.logical_len != 0
-        {
+        let row_count = if state.row_count > 0 {
+            state.row_count
+        } else if state.pointer.head_page_id != 0 && state.pointer.logical_len != 0 {
             let store = SnapshotPageStore {
                 pager,
                 wal,
                 snapshot_lsn,
             };
-            read_persisted_table_row_count(&store, state)
-                .ok()
-                .and_then(|count| i64::try_from(count).ok())
-                .unwrap_or(0)
+            read_persisted_table_row_count(&store, state).unwrap_or(0)
         } else {
-            self.catalog
-                .table_stats
-                .iter()
-                .find(|(name, _)| identifiers_equal(name, plan.table_name))
-                .map(|(_, stats)| stats.row_count)
-                .or_else(|| {
-                    if state.row_count == 0
-                        && state.pointer.head_page_id != 0
-                        && state.pointer.logical_len != 0
-                    {
-                        let store = SnapshotPageStore {
-                            pager,
-                            wal,
-                            snapshot_lsn,
-                        };
-                        read_persisted_table_row_count(&store, state)
-                            .ok()
-                            .and_then(|count| i64::try_from(count).ok())
-                    } else {
-                        i64::try_from(state.row_count).ok()
-                    }
-                })
-                .unwrap_or(0)
+            0
         };
         Ok(Some(QueryResult::with_rows(
             vec![plan.column_name],
-            vec![QueryRow::new(vec![Value::Int64(row_count)])],
+            vec![QueryRow::new(vec![Value::Int64(row_count as i64)])],
         )))
     }
     pub(crate) fn try_execute_simple_deferred_min_max_query(
@@ -6424,6 +6720,25 @@ impl EngineRuntime {
         };
 
         if !select.distinct
+            && !order_by_requires_rowid_range
+            && let Some(result) = self.try_simple_expression_index_projection_result(
+                row_source,
+                name,
+                table_schema,
+                binding_name,
+                filter,
+                &projection_indexes,
+                column_names.clone(),
+                order_by.as_deref(),
+                params,
+                limit,
+                offset,
+            )?
+        {
+            return Ok(Some(result));
+        }
+
+        if !select.distinct
             && query.order_by.is_empty()
             && limit.is_none()
             && offset == 0
@@ -6558,6 +6873,7 @@ impl EngineRuntime {
                 row_source,
                 name,
                 table_schema,
+                filter,
                 filter_column_index,
                 filter_column,
                 lower_bound.as_ref(),
@@ -6575,6 +6891,7 @@ impl EngineRuntime {
             row_source,
             name,
             table_schema,
+            filter,
             filter_column_index,
             lower_bound.as_ref(),
             upper_bound.as_ref(),
@@ -7311,6 +7628,50 @@ impl EngineRuntime {
             .collect();
         Ok(Some(Dataset::with_rows(columns, rows)))
     }
+    /// Compute the ORDER BY key values for one projected expression-projection
+    /// row. When the order expression is a plain column, read it directly from
+    /// the evaluated source row instead of running the generic expression
+    /// evaluator per input row.
+    #[allow(clippy::too_many_arguments)]
+    fn simple_order_values_for_row(
+        &self,
+        dataset: &Dataset,
+        eval_values: &[Value],
+        output: &[Value],
+        order_by: &[crate::sql::ast::OrderBy],
+        projection_order_by: Option<&[SimpleOrderByPlan]>,
+        order_source_indexes: &[Option<usize>],
+        params: &[Value],
+    ) -> Result<Vec<Value>> {
+        let mut order_values = Vec::with_capacity(order_by.len());
+        if let Some(order_by_plan) = projection_order_by {
+            for order in order_by_plan {
+                order_values.push(output[order.projection_index].clone());
+            }
+            return Ok(order_values);
+        }
+        for (index, order) in order_by.iter().enumerate() {
+            if let Some(source_index) = order_source_indexes.get(index).copied().flatten() {
+                order_values.push(
+                    eval_values
+                        .get(source_index)
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                );
+            } else {
+                order_values.push(self.eval_expr(
+                    &order.expr,
+                    dataset,
+                    eval_values,
+                    params,
+                    &BTreeMap::new(),
+                    None,
+                )?);
+            }
+        }
+        Ok(order_values)
+    }
+
     pub(crate) fn try_execute_simple_expression_projection_query(
         &self,
         query: &Query,
@@ -7633,6 +7994,14 @@ impl EngineRuntime {
             Vec::new(),
         );
         let projection_order_by = projection_order_by_plan(order_by, projection);
+        let order_source_indexes = if projection_order_by.is_none() {
+            order_by
+                .iter()
+                .map(|order| projected_dataset_order_column_index(&dataset, &order.expr))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let bounded_row_count = limit.map(|limit| limit.saturating_add(offset));
         let mut rows = Vec::with_capacity(bounded_row_count.unwrap_or(state.row_count));
         let mut seen = BTreeSet::new();
@@ -7664,23 +8033,15 @@ impl EngineRuntime {
                 return Ok(());
             }
 
-            let mut order_values = Vec::with_capacity(order_by.len());
-            if let Some(order_by_plan) = projection_order_by.as_deref() {
-                for order in order_by_plan {
-                    order_values.push(output[order.projection_index].clone());
-                }
-            } else {
-                for order in order_by {
-                    order_values.push(self.eval_expr(
-                        &order.expr,
-                        &dataset,
-                        &eval_values,
-                        params,
-                        &BTreeMap::new(),
-                        None,
-                    )?);
-                }
-            }
+            let order_values = self.simple_order_values_for_row(
+                &dataset,
+                &eval_values,
+                &output,
+                order_by,
+                projection_order_by.as_deref(),
+                &order_source_indexes,
+                params,
+            )?;
             let row = (QueryRow::new(output), order_values);
             if let Some(bounded_row_count) = bounded_row_count {
                 if order_by.is_empty() {
@@ -7741,6 +8102,14 @@ impl EngineRuntime {
             Vec::new(),
         );
         let projection_order_by = projection_order_by_plan(order_by, projection);
+        let order_source_indexes = if projection_order_by.is_none() {
+            order_by
+                .iter()
+                .map(|order| projected_dataset_order_column_index(&dataset, &order.expr))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let bounded_row_count = limit.map(|limit| limit.saturating_add(offset));
         let mut rows = Vec::with_capacity(bounded_row_count.unwrap_or(row_ids.len()));
         let mut seen = BTreeSet::new();
@@ -7783,23 +8152,15 @@ impl EngineRuntime {
                 continue;
             }
 
-            let mut order_values = Vec::with_capacity(order_by.len());
-            if let Some(order_by_plan) = projection_order_by.as_deref() {
-                for order in order_by_plan {
-                    order_values.push(output[order.projection_index].clone());
-                }
-            } else {
-                for order in order_by {
-                    order_values.push(self.eval_expr(
-                        &order.expr,
-                        &dataset,
-                        &eval_values,
-                        params,
-                        &BTreeMap::new(),
-                        None,
-                    )?);
-                }
-            }
+            let order_values = self.simple_order_values_for_row(
+                &dataset,
+                &eval_values,
+                &output,
+                order_by,
+                projection_order_by.as_deref(),
+                &order_source_indexes,
+                params,
+            )?;
             let row = (QueryRow::new(output), order_values);
             if let Some(bounded_row_count) = bounded_row_count {
                 if order_by.is_empty() {
@@ -7857,6 +8218,14 @@ impl EngineRuntime {
             Vec::new(),
         );
         let projection_order_by = projection_order_by_plan(order_by, projection);
+        let order_source_indexes = if projection_order_by.is_none() {
+            order_by
+                .iter()
+                .map(|order| projected_dataset_order_column_index(&dataset, &order.expr))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let bounded_row_count = limit.map(|limit| limit.saturating_add(offset));
         let mut rows = Vec::with_capacity(bounded_row_count.unwrap_or(row_source.row_count()));
         let mut seen = BTreeSet::new();
@@ -7879,23 +8248,15 @@ impl EngineRuntime {
                 continue;
             }
 
-            let mut order_values = Vec::with_capacity(order_by.len());
-            if let Some(order_by_plan) = projection_order_by.as_deref() {
-                for order in order_by_plan {
-                    order_values.push(output[order.projection_index].clone());
-                }
-            } else {
-                for order in order_by {
-                    order_values.push(self.eval_expr(
-                        &order.expr,
-                        &dataset,
-                        &values,
-                        params,
-                        &BTreeMap::new(),
-                        None,
-                    )?);
-                }
-            }
+            let order_values = self.simple_order_values_for_row(
+                &dataset,
+                &values,
+                &output,
+                order_by,
+                projection_order_by.as_deref(),
+                &order_source_indexes,
+                params,
+            )?;
             let row = (QueryRow::new(output), order_values);
             if let Some(bounded_row_count) = bounded_row_count {
                 if order_by.is_empty() {
@@ -7954,6 +8315,14 @@ impl EngineRuntime {
             Vec::new(),
         );
         let projection_order_by = projection_order_by_plan(order_by, projection);
+        let order_source_indexes = if projection_order_by.is_none() {
+            order_by
+                .iter()
+                .map(|order| projected_dataset_order_column_index(&dataset, &order.expr))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let bounded_row_count = limit.map(|limit| limit.saturating_add(offset));
         let mut rows = Vec::with_capacity(bounded_row_count.unwrap_or(row_ids.len()));
         let mut seen = BTreeSet::new();
@@ -7978,23 +8347,15 @@ impl EngineRuntime {
                 continue;
             }
 
-            let mut order_values = Vec::with_capacity(order_by.len());
-            if let Some(order_by_plan) = projection_order_by.as_deref() {
-                for order in order_by_plan {
-                    order_values.push(output[order.projection_index].clone());
-                }
-            } else {
-                for order in order_by {
-                    order_values.push(self.eval_expr(
-                        &order.expr,
-                        &dataset,
-                        &values,
-                        params,
-                        &BTreeMap::new(),
-                        None,
-                    )?);
-                }
-            }
+            let order_values = self.simple_order_values_for_row(
+                &dataset,
+                &values,
+                &output,
+                order_by,
+                projection_order_by.as_deref(),
+                &order_source_indexes,
+                params,
+            )?;
             let row = (QueryRow::new(output), order_values);
             if let Some(bounded_row_count) = bounded_row_count {
                 if order_by.is_empty() {
@@ -8062,6 +8423,213 @@ impl EngineRuntime {
         }
         Ok(output)
     }
+    /// Try an equality/IN/prefix-LIKE predicate whose left side matches a
+    /// single-column expression index, e.g. `LOWER(name) = $1` against
+    /// `CREATE INDEX ... ((lower(name)))` (DDB-99).
+    #[allow(clippy::too_many_arguments)]
+    fn try_simple_expression_index_projection_result(
+        &self,
+        row_source: VisibleTableRowSource<'_>,
+        table_name: &str,
+        table_schema: &TableSchema,
+        binding_name: &str,
+        filter: &Expr,
+        projection_indexes: &[usize],
+        column_names: Vec<String>,
+        order_by: Option<&[SimpleOrderByPlan]>,
+        params: &[Value],
+        limit: Option<usize>,
+        offset: usize,
+    ) -> Result<Option<QueryResult>> {
+        if limit == Some(0) {
+            return Ok(Some(QueryResult::with_rows(column_names, Vec::new())));
+        }
+        enum ExpressionLookup<'a> {
+            Values(&'a Expr, Vec<Value>),
+            Prefix(&'a Expr, String),
+        }
+        let lookup = match filter {
+            Expr::Binary {
+                left,
+                op: BinaryOp::Eq,
+                right,
+            } => {
+                let (expr, value_expr) = if expression_index_candidate(left).is_some() {
+                    (left.as_ref(), right.as_ref())
+                } else if expression_index_candidate(right).is_some() {
+                    (right.as_ref(), left.as_ref())
+                } else {
+                    return Ok(None);
+                };
+                let value = self.eval_expr(
+                    value_expr,
+                    &Dataset::empty(),
+                    &[],
+                    params,
+                    &BTreeMap::new(),
+                    None,
+                )?;
+                ExpressionLookup::Values(expr, vec![value])
+            }
+            Expr::InList {
+                expr,
+                items,
+                negated: false,
+            } => {
+                if expression_index_candidate(expr).is_none() {
+                    return Ok(None);
+                }
+                let mut values = Vec::with_capacity(items.len());
+                for item in items {
+                    if expr_contains_column(item) {
+                        return Ok(None);
+                    }
+                    values.push(self.eval_expr(
+                        item,
+                        &Dataset::empty(),
+                        &[],
+                        params,
+                        &BTreeMap::new(),
+                        None,
+                    )?);
+                }
+                ExpressionLookup::Values(expr.as_ref(), values)
+            }
+            Expr::Like {
+                expr,
+                pattern,
+                escape: None,
+                case_insensitive: false,
+                negated: false,
+            } => {
+                if expression_index_candidate(expr).is_none() {
+                    return Ok(None);
+                }
+                let pattern = self.eval_expr(
+                    pattern,
+                    &Dataset::empty(),
+                    &[],
+                    params,
+                    &BTreeMap::new(),
+                    None,
+                )?;
+                let Value::Text(pattern) = pattern else {
+                    return Ok(None);
+                };
+                let Some(prefix) = pattern.strip_suffix('%') else {
+                    return Ok(None);
+                };
+                if prefix.is_empty() || prefix.contains('%') || prefix.contains('_') {
+                    return Ok(None);
+                }
+                ExpressionLookup::Prefix(expr.as_ref(), prefix.to_string())
+            }
+            _ => return Ok(None),
+        };
+
+        let lookup_expr = match &lookup {
+            ExpressionLookup::Values(expr, _) | ExpressionLookup::Prefix(expr, _) => *expr,
+        };
+        let Some(index) = self.catalog.indexes.values().find(|index| {
+            identifiers_equal(&index.table_name, table_name)
+                && index.fresh
+                && index.kind == IndexKind::Btree
+                && index.columns.len() == 1
+                && index.columns[0].column_name.as_deref().is_none()
+                && index.columns[0]
+                    .expression_sql
+                    .as_deref()
+                    .is_some_and(|sql| sql.eq_ignore_ascii_case(&lookup_expr.to_sql()))
+                && index
+                    .predicate_sql
+                    .as_deref()
+                    .is_none_or(|predicate| partial_index_predicate_implied(predicate, filter))
+        }) else {
+            return Ok(None);
+        };
+        let Some(RuntimeIndex::Btree { keys, .. }) = self.index(&index.name) else {
+            return Ok(None);
+        };
+
+        let mut row_ids = match lookup {
+            ExpressionLookup::Values(_, values) => {
+                // NULL values simply match no encoded key.
+                let refs = values.iter().collect::<Vec<_>>();
+                keys.row_ids_for_values(&refs)?
+            }
+            ExpressionLookup::Prefix(_, prefix) => {
+                let start = encode_runtime_index_key(&Value::Text(prefix))?;
+                let mut row_ids = Vec::new();
+                match keys {
+                    RuntimeBtreeKeys::UniqueEncoded(entries, deleted) => {
+                        for (key, row_id) in entries
+                            .range::<[u8], _>((Bound::Included(start.as_slice()), Bound::Unbounded))
+                        {
+                            if !key.as_slice().starts_with(start.as_slice()) {
+                                break;
+                            }
+                            if !deleted.contains(row_id) {
+                                row_ids.push(*row_id);
+                            }
+                        }
+                    }
+                    RuntimeBtreeKeys::NonUniqueEncoded(entries, deleted) => {
+                        for (key, ids) in entries
+                            .range::<[u8], _>((Bound::Included(start.as_slice()), Bound::Unbounded))
+                        {
+                            if !key.as_slice().starts_with(start.as_slice()) {
+                                break;
+                            }
+                            row_ids.extend(ids.iter().copied().filter(|id| !deleted.contains(id)));
+                        }
+                    }
+                    _ => return Ok(None),
+                }
+                row_ids
+            }
+        };
+        row_ids.sort_unstable();
+        row_ids.dedup();
+
+        let dataset = Dataset::with_rows(
+            table_bindings_with_hidden_row_id(table_schema, binding_name),
+            Vec::new(),
+        );
+        let mut rows = Vec::with_capacity(row_ids.len().min(limit.unwrap_or(usize::MAX)).min(128));
+        for row_id in row_ids {
+            let Some(stored_row) = row_source.row_by_id(row_id)? else {
+                continue;
+            };
+            let mut eval_values = stored_row.values().to_vec();
+            eval_values.push(Value::Int64(row_id));
+            if !matches!(
+                self.eval_expr(
+                    filter,
+                    &dataset,
+                    &eval_values,
+                    params,
+                    &BTreeMap::new(),
+                    None
+                )?,
+                Value::Bool(true)
+            ) {
+                continue;
+            }
+            rows.push(project_simple_projection_values(
+                &eval_values,
+                projection_indexes,
+            ));
+        }
+        Ok(Some(apply_simple_projection_postprocessing_with_order(
+            Some(self),
+            rows,
+            column_names,
+            order_by,
+            limit,
+            offset,
+        )?))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn try_simple_filtered_projection_exact_index_result(
         &self,
@@ -8126,7 +8694,8 @@ impl EngineRuntime {
             )?));
         }
 
-        let Some(index) = self.single_column_btree_index(table_name, filter_column) else {
+        let Some(index) = self.btree_index_for_filtered_column(table_name, filter_column, filter)
+        else {
             return Ok(None);
         };
         let Some(RuntimeIndex::Btree { keys, .. }) = self.index(&index.name) else {
@@ -8191,6 +8760,7 @@ impl EngineRuntime {
         row_source: VisibleTableRowSource<'_>,
         table_name: &str,
         table_schema: &TableSchema,
+        filter: &Expr,
         filter_column_index: usize,
         filter_column_name: &str,
         lower_bound: Option<&SimpleRangeBoundValue>,
@@ -8214,7 +8784,9 @@ impl EngineRuntime {
         ) {
             return Ok(None);
         }
-        let Some(index) = self.single_column_btree_index(table_name, filter_column_name) else {
+        let Some(index) =
+            self.btree_index_for_filtered_column(table_name, filter_column_name, filter)
+        else {
             return Ok(None);
         };
         let Some(RuntimeIndex::Btree { keys, .. }) = self.index(&index.name) else {
@@ -8302,6 +8874,7 @@ impl EngineRuntime {
         row_source: VisibleTableRowSource<'_>,
         table_name: &str,
         table_schema: &TableSchema,
+        filter: &Expr,
         filter_column_index: usize,
         lower_bound: Option<&SimpleRangeBoundValue>,
         upper_bound: Option<&SimpleRangeBoundValue>,
@@ -8335,7 +8908,9 @@ impl EngineRuntime {
         ) {
             return Ok(None);
         }
-        let Some(index) = self.single_column_btree_index(table_name, &order_column.name) else {
+        let Some(index) =
+            self.btree_index_for_filtered_column(table_name, &order_column.name, filter)
+        else {
             return Ok(None);
         };
         let Some(RuntimeIndex::Btree { keys, .. }) = self.index(&index.name) else {
@@ -11048,6 +11623,16 @@ impl EngineRuntime {
         snapshot_lsn: u64,
         use_persistent_pk_index: bool,
     ) -> Result<Option<QueryResult>> {
+        if let Some(result) = self.try_execute_persisted_index_point_lookup(
+            query,
+            params,
+            pager,
+            wal,
+            snapshot_lsn,
+            use_persistent_pk_index,
+        )? {
+            return Ok(Some(result));
+        }
         if let Some(result) = self.try_execute_simple_deferred_view_projection_limit_query(
             query,
             params,
@@ -11789,6 +12374,276 @@ impl EngineRuntime {
             )?,
         ))
     }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_execute_persisted_index_point_lookup(
+        &self,
+        query: &Query,
+        params: &[Value],
+        pager: &PagerHandle,
+        wal: &WalHandle,
+        snapshot_lsn: u64,
+        use_persistent_pk_index: bool,
+    ) -> Result<Option<QueryResult>> {
+        let Some(plan) = self.analyze_simple_indexed_projection_query(query, params)? else {
+            return Ok(None);
+        };
+        if !plan.extra_lookup_terms.is_empty()
+            || self.visible_table_row_source(plan.table_name).is_some()
+            || !self.has_deferred_tables()
+            || !self
+                .deferred_table_names()
+                .any(|candidate| identifiers_equal(candidate, plan.table_name))
+        {
+            return Ok(None);
+        }
+        let Some(index) = self.btree_index_for_simple_indexed_projection_plan(&plan) else {
+            return Ok(None);
+        };
+        if matches!(self.index(&index.name), Some(RuntimeIndex::Btree { .. })) {
+            return Ok(None);
+        }
+        let Some(root) = self.catalog.index_roots.get(&index.name).copied() else {
+            return Ok(None);
+        };
+        let Some(state) = self.persisted_table_state(plan.table_name) else {
+            return Ok(None);
+        };
+        let key = encode_runtime_index_key(&plan.lookup_value)?;
+        let store = SnapshotPageStore {
+            pager,
+            wal,
+            snapshot_lsn,
+        };
+        let table_row_count = if state.row_count > 0 {
+            state.row_count as u64
+        } else if state.pointer.head_page_id != 0 && state.pointer.logical_len != 0 {
+            read_persisted_table_row_count(&store, state)? as u64
+        } else {
+            0
+        };
+        if !persisted_indexes::snapshot_matches_table(
+            &store,
+            root,
+            table_row_count,
+            state.checksum,
+        )? {
+            return Ok(None);
+        }
+        let row_ids = persisted_indexes::lookup_index_row_ids(&store, root, key.as_slice())?;
+        if row_ids.is_empty() {
+            return Ok(Some(QueryResult::with_rows(plan.column_names, Vec::new())));
+        }
+        let paged_locator_cache = self
+            .catalog
+            .table(plan.table_name)
+            .and_then(|table| self.deferred_paged_row_locator_caches.get(&table.name))
+            .map(|cache| cache.as_ref());
+        let mut rows = Vec::with_capacity(row_ids.len().min(plan.limit.unwrap_or(usize::MAX)));
+        for row_id in row_ids {
+            let Some(stored_row) = read_deferred_stored_row_by_id(
+                &store,
+                state,
+                plan.table_schema,
+                row_id,
+                use_persistent_pk_index,
+                paged_locator_cache,
+            )?
+            else {
+                continue;
+            };
+            rows.push(project_simple_projection_row(
+                &stored_row,
+                &plan.projection_indexes,
+            ));
+        }
+        Ok(Some(apply_simple_projection_postprocessing_with_order(
+            Some(self),
+            rows,
+            plan.column_names,
+            plan.order_by.as_deref(),
+            plan.limit,
+            plan.offset,
+        )?))
+    }
+
+    fn try_execute_simple_deferred_filter_index_projection(
+        &self,
+        query: &Query,
+        params: &[Value],
+        pager: &PagerHandle,
+        wal: &WalHandle,
+        snapshot_lsn: u64,
+        use_persistent_pk_index: bool,
+    ) -> Result<Option<QueryResult>> {
+        let Some(plan) = self.analyze_simple_filter_index_query(query, params)? else {
+            return Ok(None);
+        };
+        if self.visible_table_row_source(plan.table_name).is_some() {
+            return Ok(None);
+        }
+        if !self
+            .deferred_table_names()
+            .any(|candidate| identifiers_equal(candidate, plan.table_name))
+        {
+            return Ok(None);
+        }
+        if plan.limit == Some(0) {
+            return Ok(Some(QueryResult::with_rows(plan.column_names, Vec::new())));
+        }
+        let Some(state) = self.persisted_table_state(plan.table_name) else {
+            return Ok(None);
+        };
+        let store = SnapshotPageStore {
+            pager,
+            wal,
+            snapshot_lsn,
+        };
+        let paged_locator_cache = self
+            .catalog
+            .table(plan.table_name)
+            .and_then(|table| self.deferred_paged_row_locator_caches.get(&table.name))
+            .map(|cache| cache.as_ref());
+        let Some(RuntimeIndex::Btree { keys, .. }) = self.index(&plan.index_name) else {
+            return Ok(None);
+        };
+
+        let mut row_ids = match &plan.lookup {
+            SimpleFilterIndexLookup::Values(values) => {
+                let refs = values.iter().collect::<Vec<_>>();
+                keys.row_ids_for_values(&refs)?
+            }
+            SimpleFilterIndexLookup::Prefix(prefix) => {
+                let start = encode_runtime_index_key(&Value::Text(prefix.clone()))?;
+                let mut row_ids = Vec::new();
+                match keys {
+                    RuntimeBtreeKeys::UniqueEncoded(entries, deleted) => {
+                        for (key, row_id) in entries
+                            .range::<[u8], _>((Bound::Included(start.as_slice()), Bound::Unbounded))
+                        {
+                            if !key.as_slice().starts_with(start.as_slice()) {
+                                break;
+                            }
+                            if !deleted.contains(row_id) {
+                                row_ids.push(*row_id);
+                            }
+                        }
+                    }
+                    RuntimeBtreeKeys::NonUniqueEncoded(entries, deleted) => {
+                        for (key, ids) in entries
+                            .range::<[u8], _>((Bound::Included(start.as_slice()), Bound::Unbounded))
+                        {
+                            if !key.as_slice().starts_with(start.as_slice()) {
+                                break;
+                            }
+                            row_ids.extend(ids.iter().copied().filter(|id| !deleted.contains(id)));
+                        }
+                    }
+                    _ => return Ok(None),
+                }
+                row_ids
+            }
+            SimpleFilterIndexLookup::Range { lower, upper } => {
+                let lower_key = lower
+                    .as_ref()
+                    .map(|(value, inclusive)| {
+                        encode_runtime_index_key(value).map(|key| (key, *inclusive))
+                    })
+                    .transpose()?;
+                let upper_key = upper
+                    .as_ref()
+                    .map(|(value, inclusive)| {
+                        encode_runtime_index_key(value).map(|key| (key, *inclusive))
+                    })
+                    .transpose()?;
+                let lower_range: Bound<&[u8]> = match lower_key.as_ref() {
+                    Some((key, true)) => Bound::Included(key.as_slice()),
+                    Some((key, false)) => Bound::Excluded(key.as_slice()),
+                    None => Bound::Unbounded,
+                };
+                let upper_range: Bound<&[u8]> = match upper_key.as_ref() {
+                    Some((key, true)) => Bound::Included(key.as_slice()),
+                    Some((key, false)) => Bound::Excluded(key.as_slice()),
+                    None => Bound::Unbounded,
+                };
+                let mut row_ids = Vec::new();
+                match keys {
+                    RuntimeBtreeKeys::UniqueEncoded(entries, deleted) => {
+                        row_ids.extend(
+                            entries
+                                .range::<[u8], _>((lower_range, upper_range))
+                                .filter_map(|(_, row_id)| {
+                                    (!deleted.contains(row_id)).then_some(*row_id)
+                                }),
+                        );
+                    }
+                    RuntimeBtreeKeys::NonUniqueEncoded(entries, deleted) => {
+                        for ids in entries
+                            .range::<[u8], _>((lower_range, upper_range))
+                            .map(|(_, ids)| ids)
+                        {
+                            row_ids.extend(ids.iter().copied().filter(|id| !deleted.contains(id)));
+                        }
+                    }
+                    _ => return Ok(None),
+                }
+                row_ids
+            }
+        };
+        row_ids.sort_unstable();
+        row_ids.dedup();
+        if state.row_count > 0 && row_ids.len().saturating_mul(2) > state.row_count {
+            // The index is not selective enough; the persisted scan path is
+            // cheaper and avoids reading rows one by one.
+            return Ok(None);
+        }
+
+        let dataset = Dataset::with_rows(
+            table_bindings_with_hidden_row_id(plan.table_schema, plan.binding_name),
+            Vec::new(),
+        );
+        let mut rows = Vec::with_capacity(row_ids.len().min(plan.limit.unwrap_or(usize::MAX)));
+        for row_id in row_ids {
+            let Some(stored_row) = read_deferred_stored_row_by_id(
+                &store,
+                state,
+                plan.table_schema,
+                row_id,
+                use_persistent_pk_index,
+                paged_locator_cache,
+            )?
+            else {
+                continue;
+            };
+            let mut eval_values = stored_row.values.clone();
+            eval_values.push(Value::Int64(row_id));
+            if !matches!(
+                self.eval_expr(
+                    &plan.filter,
+                    &dataset,
+                    &eval_values,
+                    params,
+                    &BTreeMap::new(),
+                    None
+                )?,
+                Value::Bool(true)
+            ) {
+                continue;
+            }
+            rows.push(project_simple_projection_row(
+                &stored_row,
+                &plan.projection_indexes,
+            ));
+        }
+        Ok(Some(apply_simple_projection_postprocessing_with_order(
+            Some(self),
+            rows,
+            plan.column_names,
+            plan.order_by.as_deref(),
+            plan.limit,
+            plan.offset,
+        )?))
+    }
+
     fn try_execute_simple_deferred_filtered_projection_query(
         &self,
         query: &Query,
@@ -11840,6 +12695,17 @@ impl EngineRuntime {
             return Ok(None);
         };
         let binding_name = alias.as_deref().unwrap_or(name);
+
+        if let Some(result) = self.try_execute_simple_deferred_filter_index_projection(
+            query,
+            params,
+            pager,
+            wal,
+            snapshot_lsn,
+            use_persistent_pk_index,
+        )? {
+            return Ok(Some(result));
+        }
 
         let Some(range_filter) = simple_range_projection_filter(filter) else {
             return Ok(None);
@@ -11990,6 +12856,274 @@ impl EngineRuntime {
             )?,
         ))
     }
+    fn expression_index_lookup<'a>(
+        &self,
+        filter: &'a Expr,
+        params: &[Value],
+    ) -> Result<Option<(&'a Expr, SimpleFilterIndexLookup)>> {
+        match filter {
+            Expr::Binary {
+                left,
+                op: BinaryOp::Eq,
+                right,
+            } => {
+                let (expr, value_expr) = match (
+                    expression_index_candidate(left),
+                    expression_index_candidate(right),
+                ) {
+                    (Some(expr), _) => (expr, right.as_ref()),
+                    (None, Some(expr)) => (expr, left.as_ref()),
+                    _ => return Ok(None),
+                };
+                let value = self.eval_expr(
+                    value_expr,
+                    &Dataset::empty(),
+                    &[],
+                    params,
+                    &BTreeMap::new(),
+                    None,
+                )?;
+                Ok(Some((expr, SimpleFilterIndexLookup::Values(vec![value]))))
+            }
+            Expr::InList {
+                expr,
+                items,
+                negated: false,
+            } if expression_index_candidate(expr).is_some() => {
+                let mut values = Vec::with_capacity(items.len());
+                for item in items {
+                    if expr_contains_column(item) {
+                        return Ok(None);
+                    }
+                    values.push(self.eval_expr(
+                        item,
+                        &Dataset::empty(),
+                        &[],
+                        params,
+                        &BTreeMap::new(),
+                        None,
+                    )?);
+                }
+                Ok(Some((
+                    expr.as_ref(),
+                    SimpleFilterIndexLookup::Values(values),
+                )))
+            }
+            Expr::Like {
+                expr,
+                pattern,
+                escape: None,
+                case_insensitive: false,
+                negated: false,
+            } if expression_index_candidate(expr).is_some() => {
+                if expr_contains_column(pattern) {
+                    return Ok(None);
+                }
+                let pattern = self.eval_expr(
+                    pattern,
+                    &Dataset::empty(),
+                    &[],
+                    params,
+                    &BTreeMap::new(),
+                    None,
+                )?;
+                let Value::Text(pattern) = pattern else {
+                    return Ok(None);
+                };
+                let Some(prefix) = pattern.strip_suffix('%') else {
+                    return Ok(None);
+                };
+                if prefix.is_empty() || prefix.contains('%') || prefix.contains('_') {
+                    return Ok(None);
+                }
+                Ok(Some((
+                    expr.as_ref(),
+                    SimpleFilterIndexLookup::Prefix(prefix.to_string()),
+                )))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn analyze_simple_filter_index_query<'a>(
+        &'a self,
+        query: &'a Query,
+        params: &[Value],
+    ) -> Result<Option<SimpleFilterIndexPlan<'a>>> {
+        if !query.ctes.is_empty() {
+            return Ok(None);
+        }
+        let QueryBody::Select(select) = &query.body else {
+            return Ok(None);
+        };
+        if !select.group_by.is_empty()
+            || select.having.is_some()
+            || select.distinct
+            || !select.distinct_on.is_empty()
+            || select.from.len() != 1
+        {
+            return Ok(None);
+        }
+        let Some(filter) = select.filter.as_ref() else {
+            return Ok(None);
+        };
+        let FromItem::Table { name, alias } = &select.from[0] else {
+            return Ok(None);
+        };
+        if self
+            .visible_view(name, NameResolutionScope::Session)
+            .is_some()
+            || self.visible_table_is_temporary(name)
+        {
+            return Ok(None);
+        }
+        let table_schema = match self.table_schema(name) {
+            Some(table) => table,
+            None => return Ok(None),
+        };
+        if !generated_columns_are_stored(table_schema) {
+            return Ok(None);
+        }
+        let binding_name = alias.as_deref().unwrap_or(name);
+        let Some((projection_indexes, column_names)) =
+            self.simple_projection_plan(select, name, alias, table_schema)
+        else {
+            return Ok(None);
+        };
+        let order_by = self.simple_projection_order_by_plan(
+            query,
+            table_schema,
+            name,
+            binding_name,
+            &projection_indexes,
+        )?;
+        if !query.order_by.is_empty() && order_by.is_none() {
+            return Ok(None);
+        }
+        let limit = query
+            .limit
+            .as_ref()
+            .map(|expr| self.eval_constant_i64(expr, params, &BTreeMap::new()))
+            .transpose()?
+            .map(|value| usize::try_from(value.max(0)).unwrap_or(usize::MAX));
+        let offset = query
+            .offset
+            .as_ref()
+            .map(|expr| self.eval_constant_i64(expr, params, &BTreeMap::new()))
+            .transpose()?
+            .map(|value| usize::try_from(value.max(0)).unwrap_or(usize::MAX))
+            .unwrap_or(0);
+
+        // Expression index: `LOWER(col) = ...`, `IN (...)`, or prefix `LIKE`.
+        let expression_lookup = self.expression_index_lookup(filter, params)?;
+        if let Some((lookup_expr, lookup)) = expression_lookup {
+            let expression_sql = lookup_expr.to_sql();
+            let Some(index) = self.catalog.indexes.values().find(|index| {
+                identifiers_equal(&index.table_name, table_schema.name.as_str())
+                    && index.fresh
+                    && index.kind == IndexKind::Btree
+                    && index.columns.len() == 1
+                    && index.columns[0].column_name.is_none()
+                    && index.columns[0]
+                        .expression_sql
+                        .as_deref()
+                        .is_some_and(|sql| sql.eq_ignore_ascii_case(&expression_sql))
+                    && index
+                        .predicate_sql
+                        .as_deref()
+                        .is_none_or(|predicate| partial_index_predicate_implied(predicate, filter))
+            }) else {
+                return Ok(None);
+            };
+            return Ok(Some(SimpleFilterIndexPlan {
+                table_name: name,
+                binding_name,
+                table_schema,
+                index_name: index.name.clone(),
+                filter: filter.clone(),
+                lookup,
+                projection_indexes,
+                column_names,
+                order_by,
+                limit,
+                offset,
+            }));
+        }
+
+        // Plain-column equality/range, including partial indexes whose
+        // predicate the filter implies and residual AND terms.
+        let Some(range_filter) = simple_range_projection_filter(filter) else {
+            return Ok(None);
+        };
+        if range_filter.lower.is_none() && range_filter.upper.is_none() {
+            return Ok(None);
+        }
+        if let Some(table_name) = range_filter.table
+            && !identifiers_equal(table_name, name)
+            && !identifiers_equal(table_name, binding_name)
+        {
+            return Ok(None);
+        }
+        let Some(filter_column) = table_schema
+            .columns
+            .iter()
+            .find(|column| identifiers_equal(&column.name, range_filter.column))
+        else {
+            return Ok(None);
+        };
+        let evaluate_bound = |bound: Option<&SimpleRangeBound>| -> Result<Option<(Value, bool)>> {
+            bound
+                .map(|bound| {
+                    let value = self.eval_expr(
+                        bound.value_expr,
+                        &Dataset::empty(),
+                        &[],
+                        params,
+                        &BTreeMap::new(),
+                        None,
+                    )?;
+                    Ok((
+                        coerce_lookup_literal(
+                            table_schema,
+                            &filter_column.name,
+                            bound.value_expr,
+                            value,
+                        )?,
+                        bound.inclusive,
+                    ))
+                })
+                .transpose()
+        };
+        let lower = evaluate_bound(range_filter.lower.as_ref())?;
+        let upper = evaluate_bound(range_filter.upper.as_ref())?;
+        let Some(index) = self.btree_index_for_filtered_column(name, &filter_column.name, filter)
+        else {
+            return Ok(None);
+        };
+        let lookup = match (&lower, &upper) {
+            (Some((lower_value, true)), Some((upper_value, true)))
+                if lower_value == upper_value =>
+            {
+                SimpleFilterIndexLookup::Values(vec![lower_value.clone()])
+            }
+            _ => SimpleFilterIndexLookup::Range { lower, upper },
+        };
+        Ok(Some(SimpleFilterIndexPlan {
+            table_name: name,
+            binding_name,
+            table_schema,
+            index_name: index.name.clone(),
+            filter: filter.clone(),
+            lookup,
+            projection_indexes,
+            column_names,
+            order_by,
+            limit,
+            offset,
+        }))
+    }
+
     fn analyze_simple_indexed_projection_query<'a>(
         &'a self,
         query: &'a Query,
@@ -12120,7 +13254,26 @@ impl EngineRuntime {
             offset,
         }))
     }
-    pub(crate) fn simple_indexed_projection_missing_runtime_btree<'a>(
+    pub(crate) fn simple_indexed_projection_missing_runtime_btree(
+        &self,
+        query: &Query,
+        params: &[Value],
+    ) -> Result<Option<(String, String)>> {
+        if let Some((table_name, index_name)) =
+            self.simple_indexed_projection_missing_runtime_btree_legacy(query, params)?
+        {
+            return Ok(Some((table_name.to_string(), index_name.to_string())));
+        }
+        let Some(plan) = self.analyze_simple_filter_index_query(query, params)? else {
+            return Ok(None);
+        };
+        if self.index(&plan.index_name).is_some() {
+            return Ok(None);
+        }
+        Ok(Some((plan.table_name.to_string(), plan.index_name)))
+    }
+
+    fn simple_indexed_projection_missing_runtime_btree_legacy<'a>(
         &'a self,
         query: &'a Query,
         params: &[Value],
@@ -12275,6 +13428,31 @@ impl EngineRuntime {
                     .as_deref()
                     .is_some_and(|index_column| identifiers_equal(index_column, column_name))
                 && index.columns[0].expression_sql.is_none()
+        })
+    }
+
+    /// Single-column B-tree lookup that also accepts a partial index whose
+    /// predicate is implied by `filter`.
+    fn btree_index_for_filtered_column(
+        &self,
+        table_name: &str,
+        column_name: &str,
+        filter: &Expr,
+    ) -> Option<&IndexSchema> {
+        self.catalog.indexes.values().find(|index| {
+            identifiers_equal(&index.table_name, table_name)
+                && index.fresh
+                && index.kind == IndexKind::Btree
+                && index.columns.len() == 1
+                && index.columns[0]
+                    .column_name
+                    .as_deref()
+                    .is_some_and(|index_column| identifiers_equal(index_column, column_name))
+                && index.columns[0].expression_sql.is_none()
+                && index
+                    .predicate_sql
+                    .as_deref()
+                    .is_none_or(|predicate| partial_index_predicate_implied(predicate, filter))
         })
     }
     fn compound_btree_index_for_lookup_terms(

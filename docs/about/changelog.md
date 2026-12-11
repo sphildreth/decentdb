@@ -33,6 +33,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `sys.staged_rewrites` progress.
 - Application migration workflow (ADR 0222) with `sys.migrations`, planning,
   branch rehearsal/promotion, checksums, and rollback.
+- **PostgreSQL COPY and headerless streaming imports**: `decentdb import` and
+  `decentdb bulk-load` accept `--format csv|tsv|pg-copy`, `--no-header`,
+  `--columns`, `--input -` (stdin), `--cacheMb`, and `--batch-size`;
+  `bulk-load` also accepts `--defer-indexes` to drop and recreate supported
+  secondary indexes around the load. PostgreSQL `COPY` text input decodes `\N`
+  NULLs, backslash escapes, and `t`/`f` booleans. The CSV parser now scans
+  buffered slices, and `--progress-every` reports exact milestones with elapsed
+  time and rows/sec.
 
 ### Changed
 
@@ -51,6 +59,76 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - TDE v2 replaces the unauthenticated v1 block format with authenticated
   encryption and adds tamper tests for bit flips, truncation, block swaps, and
   cross-file splicing.
+
+### Fixed
+
+- Fixed `DELETE FROM <table>` leaving a truncated persisted table state for
+  tables that became empty (for example after deleting every row from a paged
+  table and running `checkpoint`). Checkpoint compaction no longer persists
+  zero-row paged chunks, empty chunk payloads are treated as zero rows, and
+  legacy manifests containing empty chunk placeholders are healed on the next
+  write. `decentdb doctor` now validates every catalog table's persisted row
+  state and reports `storage.table_state_corrupt` as an error instead of
+  `Overall status: OK`. Regression coverage exercises both single-row SQL and
+  `ddb_stmt_execute_batch_typed` across checkpoint and reopen.
+- Stopped `CREATE VIEW`, `CREATE TRIGGER`, `DROP VIEW`, `DROP TRIGGER`,
+  `ALTER VIEW ... RENAME`, `DROP INDEX`, and `DROP TABLE` from rebuilding every
+  runtime index in the database. Drop DDL now removes only the dropped object's
+  runtime indexes, and catalog-only DDL no longer materializes every deferred
+  table before running. This turns minutes-long DDL on large indexed databases
+  into sub-millisecond catalog updates.
+- Fixed Python `Cursor.executemany` typed-batch inference: integer-only rows are
+  never matched to a `FLOAT64` signature (preventing silent int-to-float
+  coercion), and mixed-`NULL` batches fall back to generic bound execution
+  instead of raising `TypeError` and aborting the batch. The bindings README and
+  API docs now document autocommit behavior and the explicit-transaction pattern
+  for bulk inserts.
+- Fixed `decentdb import` and `decentdb bulk-load` CSV loading to parse values
+  from the target table's schema instead of blind inference. TEXT values are
+  preserved verbatim (no trimming or numeric/boolean coercion), empty strings
+  work in `NOT NULL` text columns, and INT64/BOOLEAN/FLOAT64/DECIMAL parsing is
+  strict with row/column errors. Added `--null-string` for explicit NULL markers.
+- Fixed O(N^2) paged-table inserts for out-of-order `INTEGER PRIMARY KEY`
+  values. The sparse row directory now buffers out-of-order append entries and
+  merges them into sorted order in batches (and at persist/commit) instead of
+  shifting the sorted row vector on every insert, so descending-key bulk loads
+  keep flat per-chunk throughput.
+- Fixed `ORDER BY ... LIMIT` execution complexity: bounded ordered queries now
+  keep a max-heap of the top-K rows (O(n log k)) instead of rescanning all K
+  buffered rows for every input row, and the generic projection/source-sort
+  paths bound their heap before the final K-row sort. Order comparisons borrow
+  their values instead of cloning both sides per comparison, and expression
+  projections read plain-column ORDER BY keys directly from the source row.
+  `ORDER BY <primary key> LIMIT 100` on a 1M-row table is ~40 µs; unindexed
+  ordered pages stay near full-scan cost instead of several times slower.
+- Added bounded-memory streaming bulk ingestion (`Db::begin_bulk_load` and
+  `BulkLoadSession`). Batches are validated and appended as paged table chunks
+  without materializing the table, so peak RSS follows `batch_size` rather than
+  dataset size. Each batch is a normal WAL transaction; the API documents its
+  phase-1 schema restrictions (empty table, no secondary indexes/FKs/checks/
+  triggers/generated columns). ADR 0234 covers the design.
+- Secondary plain-column B-tree indexes now persist immutable sorted-index
+  snapshots (pager-backed directory plus overflow chunks) so a cold point
+  lookup reads only the matching chunk instead of rebuilding the whole index
+  in memory. Snapshots are validated against the table payload checksum and
+  invalidated by DML; `verify-index`/`doctor` validate the stored pages.
+  See ADR 0233.
+- Query planning now pushes single-table `WHERE` predicates below inner and
+  outer joins so selective filters execute as leaf `IndexSeek`s before the
+  join, uses indexed nested-loop probes at every hop of multi-table join
+  chains (including `INTEGER PRIMARY KEY` row-id probes), and clamps
+  multiplicative cardinality estimates to a finite bound instead of
+  saturating at `u64::MAX`. `EXPLAIN` also uses live per-table row counts
+  instead of the fixed 1,000-row heuristic, and `ANALYZE` continues to
+  populate distinct-key index statistics.
+- Fixed missing B-tree index usage for expression predicates, partial indexes,
+  and compound residual filters. `LOWER(col)` equality/`IN`/prefix `LIKE`
+  predicates match expression indexes, basic predicate implication enables
+  partial indexes (`col = <non-null>` implies `IS NOT NULL`, equality implies
+  `<>`/range predicates), and single-index equality/range predicates keep the
+  remaining AND conjuncts as a residual `Filter`. Deferred paged tables read
+  only the index's candidate rows from persisted state, so point lookups no
+  longer scan the full table.
 
 ## [3.0.0] - 2026-12-08
 

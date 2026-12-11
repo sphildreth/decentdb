@@ -1648,3 +1648,219 @@ fn general_grouped_mixed_aggregates() {
     );
 }
 
+
+fn runtime_index_arc(db: &Db, name: &str) -> Arc<RuntimeIndex> {
+    db.debug_engine_snapshot()
+        .expect("engine snapshot")
+        .indexes
+        .get(name)
+        .cloned()
+        .unwrap_or_else(|| panic!("missing runtime index {name}"))
+}
+
+#[test]
+fn view_and_trigger_ddl_do_not_rebuild_unrelated_runtime_indexes() {
+    let db = Db::open_or_create(":memory:", DbConfig::default()).expect("open db");
+    db.execute("CREATE TABLE a(id INTEGER PRIMARY KEY, v TEXT)")
+        .expect("create a");
+    db.execute("CREATE TABLE b(id INTEGER PRIMARY KEY, v TEXT, w INT64)")
+        .expect("create b");
+    db.execute("CREATE INDEX a_v_idx ON a(v)")
+        .expect("index a");
+    db.execute("CREATE INDEX b_v_idx ON b(v)")
+        .expect("index b.v");
+    db.execute("CREATE INDEX b_w_idx ON b(w)")
+        .expect("index b.w");
+    db.execute("INSERT INTO a VALUES (1, 'one'), (2, 'two')")
+        .expect("seed a");
+    db.execute("INSERT INTO b VALUES (1, 'one', 10), (2, 'two', 20)")
+        .expect("seed b");
+
+    let a_idx = runtime_index_arc(&db, "a_v_idx");
+    let b_v_idx = runtime_index_arc(&db, "b_v_idx");
+    let b_w_idx = runtime_index_arc(&db, "b_w_idx");
+    let epoch_before = db
+        .debug_engine_snapshot()
+        .expect("snapshot")
+        .index_state_epoch;
+
+    db.execute("CREATE VIEW a_view AS SELECT id, v FROM a")
+        .expect("create view");
+    db.execute(
+        "CREATE TRIGGER a_trg AFTER INSERT ON a FOR EACH ROW \
+         EXECUTE FUNCTION decentdb_exec_sql('UPDATE b SET w = w')",
+    )
+    .expect("create trigger");
+    db.execute("ALTER VIEW a_view RENAME TO a_view_2")
+        .expect("rename view");
+    db.execute("DROP VIEW a_view_2").expect("drop view");
+    db.execute("DROP TRIGGER a_trg ON a").expect("drop trigger");
+
+    assert!(
+        Arc::ptr_eq(&a_idx, &runtime_index_arc(&db, "a_v_idx")),
+        "CREATE VIEW / TRIGGER / DROP VIEW / DROP TRIGGER must not rebuild a_v_idx"
+    );
+    assert!(
+        Arc::ptr_eq(&b_v_idx, &runtime_index_arc(&db, "b_v_idx")),
+        "view/trigger DDL must not rebuild b_v_idx"
+    );
+    assert!(
+        Arc::ptr_eq(&b_w_idx, &runtime_index_arc(&db, "b_w_idx")),
+        "view/trigger DDL must not rebuild b_w_idx"
+    );
+    assert_eq!(
+        epoch_before,
+        db.debug_engine_snapshot()
+            .expect("snapshot")
+            .index_state_epoch,
+        "view/trigger DDL must not invalidate compiled index state"
+    );
+}
+
+#[test]
+fn drop_table_and_drop_index_remove_only_affected_runtime_indexes() {
+    let db = Db::open_or_create(":memory:", DbConfig::default()).expect("open db");
+    db.execute("CREATE TABLE a(id INTEGER PRIMARY KEY, v TEXT, w INT64)")
+        .expect("create a");
+    db.execute("CREATE TABLE b(id INTEGER PRIMARY KEY, v TEXT)")
+        .expect("create b");
+    db.execute("CREATE INDEX a_v_idx ON a(v)")
+        .expect("index a.v");
+    db.execute("CREATE INDEX a_w_idx ON a(w)")
+        .expect("index a.w");
+    db.execute("CREATE INDEX b_v_idx ON b(v)")
+        .expect("index b.v");
+    db.execute("INSERT INTO a VALUES (1, 'one', 10), (2, 'two', 20)")
+        .expect("seed a");
+    db.execute("INSERT INTO b VALUES (1, 'one')")
+        .expect("seed b");
+
+    let a_w_idx = runtime_index_arc(&db, "a_w_idx");
+    let b_v_idx = runtime_index_arc(&db, "b_v_idx");
+    let epoch_before = db
+        .debug_engine_snapshot()
+        .expect("snapshot")
+        .index_state_epoch;
+
+    db.execute("DROP INDEX a_v_idx").expect("drop index");
+    let after_drop_index = db.debug_engine_snapshot().expect("snapshot");
+    assert!(!after_drop_index.catalog.indexes.contains_key("a_v_idx"));
+    assert!(!after_drop_index.indexes.contains_key("a_v_idx"));
+    assert!(
+        Arc::ptr_eq(&a_w_idx, &runtime_index_arc(&db, "a_w_idx")),
+        "DROP INDEX must not rebuild an unrelated index on the same table"
+    );
+    assert!(
+        Arc::ptr_eq(&b_v_idx, &runtime_index_arc(&db, "b_v_idx")),
+        "DROP INDEX must not rebuild an index on another table"
+    );
+    assert_ne!(
+        epoch_before,
+        after_drop_index.index_state_epoch,
+        "DROP INDEX must invalidate compiled index state"
+    );
+
+    db.execute("DROP TABLE b").expect("drop table");
+    let after_drop_table = db.debug_engine_snapshot().expect("snapshot");
+    assert!(!after_drop_table.catalog.tables.contains_key("b"));
+    assert!(!after_drop_table.indexes.contains_key("b_v_idx"));
+    assert!(
+        Arc::ptr_eq(&a_w_idx, &runtime_index_arc(&db, "a_w_idx")),
+        "DROP TABLE must not rebuild indexes on unrelated tables"
+    );
+    assert!(
+        db.execute("SELECT id FROM a WHERE w = 20")
+            .expect("indexed select after drops")
+            .rows()
+            .len()
+            == 1,
+        "unrelated index must remain usable"
+    );
+}
+
+#[test]
+fn catalog_only_ddl_after_reopen_keeps_deferred_tables_deferred() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("ddl-deferred.ddb");
+    {
+        let db = Db::open_or_create(&path, DbConfig::default()).expect("create db");
+        db.execute("CREATE TABLE a(id INTEGER PRIMARY KEY, v TEXT)")
+            .expect("create a");
+        db.execute("CREATE TABLE b(id INTEGER PRIMARY KEY, v TEXT)")
+            .expect("create b");
+        db.execute("CREATE INDEX a_v_idx ON a(v)")
+            .expect("index a");
+        db.execute("INSERT INTO a VALUES (1, 'one'), (2, 'two')")
+            .expect("seed a");
+        db.execute("INSERT INTO b VALUES (1, 'one')")
+            .expect("seed b");
+        db.checkpoint().expect("checkpoint");
+    }
+
+    let db = Db::open(&path, DbConfig::default()).expect("reopen");
+    let deferred_before = db
+        .debug_engine_snapshot()
+        .expect("snapshot")
+        .deferred_tables
+        .clone();
+    assert!(
+        deferred_before.iter().any(|name| name.eq_ignore_ascii_case("a")),
+        "reopened paged table a should be deferred: {deferred_before:?}"
+    );
+
+    db.execute("CREATE VIEW a_view AS SELECT id, v FROM a")
+        .expect("create view");
+    db.execute(
+        "CREATE TRIGGER a_trg AFTER INSERT ON a FOR EACH ROW \
+         EXECUTE FUNCTION decentdb_exec_sql('UPDATE b SET v = v')",
+    )
+    .expect("create trigger");
+    db.execute("DROP INDEX a_v_idx").expect("drop index");
+    db.execute("DROP TABLE b").expect("drop table");
+
+    let deferred_after = db
+        .debug_engine_snapshot()
+        .expect("snapshot")
+        .deferred_tables
+        .clone();
+    assert!(
+        deferred_after.iter().any(|name| name.eq_ignore_ascii_case("a")),
+        "catalog-only DDL must not materialize table a: {deferred_after:?}"
+    );
+    assert_eq!(
+        db.execute("SELECT COUNT(*) FROM a")
+            .expect("count a")
+            .rows()[0]
+            .values(),
+        &[Value::Int64(2)]
+    );
+    db.execute("DROP VIEW a_view").expect("drop view");
+    db.execute("DROP TRIGGER a_trg ON a").expect("drop trigger");
+
+    // Wildcard projections still take the execution-fallback path so their
+    // column names resolve correctly; that path may materialize row sources.
+    db.execute("CREATE VIEW a_star AS SELECT * FROM a")
+        .expect("create wildcard view");
+    let star = db.execute("SELECT * FROM a_star").expect("query wildcard view");
+    assert_eq!(star.columns(), &["id".to_string(), "v".to_string()]);
+    assert_eq!(star.rows().len(), 2);
+    db.execute("DROP VIEW a_star").expect("drop wildcard view");
+
+    drop(db);
+    let reopened = Db::open(&path, DbConfig::default()).expect("reopen after DDL");
+    assert_eq!(
+        reopened
+            .execute("SELECT COUNT(*) FROM a")
+            .expect("count a after reopen")
+            .rows()[0]
+            .values(),
+        &[Value::Int64(2)]
+    );
+    assert!(
+        reopened
+            .execute("SELECT COUNT(*) FROM b")
+            .expect_err("b was dropped")
+            .to_string()
+            .contains("unknown table")
+    );
+}

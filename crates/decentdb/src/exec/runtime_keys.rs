@@ -1651,3 +1651,64 @@ impl RuntimeBtreeKeys {
         }
     }
 }
+
+impl RuntimeBtreeKeys {
+    /// Stream every `(encoded_key, row_ids)` pair in key order. Used to build
+    /// the on-disk secondary-index snapshot without materializing the index.
+    pub(crate) fn for_each_persistent_entry<F>(&self, f: &mut F) -> crate::error::Result<()>
+    where
+        F: FnMut(Vec<u8>, Vec<i64>) -> crate::error::Result<()>,
+    {
+        use crate::record::key::encode_runtime_index_key;
+        use crate::record::value::Value;
+        match self {
+            Self::UniqueEncoded(entries, _) => {
+                for (key, row_id) in entries.iter() {
+                    f(key.to_vec(), vec![*row_id])?;
+                }
+            }
+            Self::NonUniqueEncoded(postings, _) => {
+                for (key, row_ids) in postings.entries.iter() {
+                    f(key.to_vec(), row_ids.as_slice().to_vec())?;
+                }
+            }
+            Self::UniqueInt64(keys, _) => {
+                for (key, row_id) in keys.iter() {
+                    f(
+                        encode_runtime_index_key(&Value::Int64(key))?.to_vec(),
+                        vec![row_id],
+                    )?;
+                }
+            }
+            Self::NonUniqueInt64(keys, _) => {
+                for (key, row_ids) in keys.iter() {
+                    let ids = match &row_ids {
+                        RuntimeInt64RowIds::One(id) => vec![*id],
+                        RuntimeInt64RowIds::Contiguous { start, len } => (0..*len)
+                            .filter_map(|offset| RuntimeInt64RowIds::value_at(*start, offset))
+                            .collect(),
+                        RuntimeInt64RowIds::Many(ids) => ids.clone(),
+                    };
+                    f(encode_runtime_index_key(&Value::Int64(key))?.to_vec(), ids)?;
+                }
+            }
+            Self::UniqueUuid(entries, _) => {
+                for (key, row_id) in entries.iter() {
+                    f(
+                        encode_runtime_index_key(&Value::Uuid(*key))?.to_vec(),
+                        vec![*row_id],
+                    )?;
+                }
+            }
+            Self::NonUniqueUuid(entries, _) => {
+                for (key, row_ids) in entries.iter() {
+                    f(
+                        encode_runtime_index_key(&Value::Uuid(*key))?.to_vec(),
+                        row_ids.clone(),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+}

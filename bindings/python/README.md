@@ -24,6 +24,27 @@ with engine.connect() as conn:
         print(row)
 ```
 
+## Transactions and bulk inserts
+
+The Python driver is in autocommit mode by default, so every statement (and
+every row executed by `Cursor.executemany`) is committed by its own implicit
+transaction. For bulk inserts, wrap the batch in an explicit transaction so the
+commit/WAL sync cost is amortized:
+
+```python
+conn = decentdb.connect("data.ddb")
+cur = conn.cursor()
+cur.execute("CREATE TABLE IF NOT EXISTS t (id INTEGER, val TEXT)")
+cur.execute("BEGIN")
+cur.executemany("INSERT INTO t VALUES (?, ?)", [(i, f"v{i}") for i in range(100_000)])
+conn.commit()
+```
+
+`executemany` chooses native typed batches only after validating every row
+against the batch signature. Rows with `None` or mixed types fall back to
+generic bound execution rather than raising `TypeError`, and integer-only rows
+are never coerced to `FLOAT64`.
+
 ## Semantic result values
 
 The DB-API driver decodes semantic native types directly:

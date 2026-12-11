@@ -284,6 +284,11 @@ inference.
 Maintenance helpers:
 
 - `Db::checkpoint()`
+- `Db::begin_bulk_load(...)` / `BulkLoadSession::push_row` / `BulkLoadSession::finish`
+  for bounded-memory streaming ingestion. Each batch is committed as paged
+  chunks; see the example below. The target table must be empty and have no
+  secondary indexes, foreign keys, CHECK constraints, triggers, or generated
+  columns.
 - `Db::bulk_load_rows(...)`
 - `Db::rebuild_index(name)`
 - `Db::rebuild_indexes()`
@@ -329,3 +334,28 @@ All fallible operations return `decentdb::Result<T>`, which aliases `std::result
 
 - [C/C++ ABI](c-cpp.md) documents the stable `include/decentdb.h` surface for
   C callers and C++ callers that want to consume DecentDB through C linkage.
+
+### Streaming bulk ingestion
+
+```rust
+use decentdb::{BulkLoadStreamOptions, Db, DbConfig, Value};
+
+let db = Db::open_or_create("import.ddb", DbConfig::default())?;
+db.execute("CREATE TABLE events(id INT64 PRIMARY KEY, payload TEXT)")?;
+let mut loader = db.begin_bulk_load(
+    "events",
+    &["id", "payload"],
+    BulkLoadStreamOptions { batch_size: 10_000, checkpoint_every_batches: 10 },
+)?;
+for id in 1..=1_000_000i64 {
+    loader.push_row(&[Value::Int64(id), Value::Text(format!("event-{id}"))])?;
+}
+let inserted = loader.finish()?;
+# Ok::<(), decentdb::DbError>(())
+```
+
+`push_row` buffers at most `batch_size` rows; each full batch commits one
+transaction and appends new paged chunks without loading earlier chunks. Peak
+memory therefore follows the batch size, not the table size. `finish` flushes
+the final batch, checkpoints when requested, and returns the committed row
+count. Every batch is covered by the normal WAL/crash-recovery path.

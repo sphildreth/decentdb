@@ -275,7 +275,9 @@ pub(crate) fn try_apply_paged_row_deletions_to_manifest_without_base_decode(
         }
         rebuilt_rows.push(entry);
     }
-    updated_manifest.rows = Arc::new(TablePageDirectory::Sparse(rebuilt_rows));
+    updated_manifest.rows = Arc::new(TablePageDirectory::Sparse(SparsePagedRows::from_sorted(
+        rebuilt_rows,
+    )));
 
     for &(_, chunk_index, row_id) in &planned_deletions {
         let chunk = chunks.get_mut(chunk_index).ok_or_else(|| {
@@ -478,7 +480,9 @@ pub(crate) fn rebuild_table_page_manifest_after_sparse_chunk_changes(
 
     Ok(TablePageManifest {
         chunks: Arc::new(new_chunks),
-        rows: Arc::new(TablePageDirectory::Sparse(rows)),
+        rows: Arc::new(TablePageDirectory::Sparse(SparsePagedRows::from_sorted(
+            rows,
+        ))),
         tombstoned_row_ids: Arc::new(tombstoned_row_ids),
     })
 }
@@ -513,8 +517,9 @@ pub(crate) fn table_page_manifest_chunk_visible_row_count(
     let base_physical = read_table_payload_row_count_from_bytes(&chunk.payload)?;
     let overlay_physical = chunk
         .overlay_payload
-        .as_ref()
-        .map(|payload| read_table_payload_row_count_from_bytes(payload))
+        .as_deref()
+        .filter(|payload| !payload.is_empty())
+        .map(|payload| read_table_payload_row_count_from_bytes(payload.as_slice()))
         .transpose()?
         .unwrap_or(0);
     Ok(base_physical
@@ -522,13 +527,45 @@ pub(crate) fn table_page_manifest_chunk_visible_row_count(
         .saturating_add(overlay_physical))
 }
 
+/// Returns true when a manifest chunk carries no persisted row data at all.
+///
+/// Checkpoint compaction must never persist such chunks: an empty payload is
+/// not a decodable chunk payload, and older checkpoints that left them behind
+/// made the next INSERT fail with `truncated catalog state`.
+pub(crate) fn table_page_manifest_chunk_is_empty_entry(chunk: &TablePageManifestChunk) -> bool {
+    chunk.row_count == 0
+        && chunk.payload.is_empty()
+        && chunk
+            .overlay_payload
+            .as_deref()
+            .is_none_or(|payload| payload.is_empty())
+        && chunk.tombstoned_row_ids.is_empty()
+        && chunk.pointer.head_page_id == 0
+        && chunk
+            .overlay_pointer
+            .is_none_or(|pointer| pointer.head_page_id == 0)
+}
+
+/// Same as [`table_page_manifest_chunk_is_empty_entry`] for a chunk entry that
+/// has already been read from a persisted manifest.
+pub(crate) fn persisted_table_chunk_is_empty_entry(chunk: &PersistedTableChunkState) -> bool {
+    chunk.row_count == 0
+        && chunk.tombstoned_row_ids.is_empty()
+        && chunk.pointer.head_page_id == 0
+        && chunk
+            .overlay_pointer
+            .is_none_or(|pointer| pointer.head_page_id == 0)
+}
+
 pub(crate) fn table_page_manifest_with_persisted_chunks(
     current: &TablePageManifest,
     persisted_chunks: &[TablePageManifestChunk],
 ) -> TablePageManifest {
+    let mut rows = Arc::clone(&current.rows);
+    Arc::make_mut(&mut rows).flush_pending_rows();
     TablePageManifest {
         chunks: Arc::new(persisted_chunks.to_vec()),
-        rows: Arc::clone(&current.rows),
+        rows,
         tombstoned_row_ids: Arc::clone(&current.tombstoned_row_ids),
     }
 }
@@ -553,7 +590,12 @@ pub(crate) fn try_append_only_paged_table_from_manifest<S: PageStore>(
         ));
     }
     let previous_manifest = decode_paged_table_manifest_payload(&manifest_payload)?;
-    if previous_manifest.chunks.is_empty() || manifest.chunks.len() < previous_manifest.chunks.len()
+    if previous_manifest.chunks.is_empty()
+        || manifest.chunks.len() < previous_manifest.chunks.len()
+        || previous_manifest
+            .chunks
+            .iter()
+            .any(persisted_table_chunk_is_empty_entry)
     {
         return Ok(None);
     }
@@ -741,6 +783,10 @@ pub(crate) fn rewrite_paged_table_from_resident<S: PageStore>(
     let mut changed = false;
 
     for chunk in manifest.chunks {
+        if persisted_table_chunk_is_empty_entry(&chunk) {
+            changed = true;
+            continue;
+        }
         let payload = read_overflow(store, chunk.pointer)?;
         if crc32c_parts(&[payload.as_slice()]) != chunk.checksum {
             return Err(DbError::corruption("paged table chunk checksum mismatch"));
@@ -887,6 +933,10 @@ pub(crate) fn rewrite_paged_table_from_resident_delete_only<S: PageStore>(
     let mut changed = false;
 
     for chunk in manifest.chunks {
+        if persisted_table_chunk_is_empty_entry(&chunk) {
+            changed = true;
+            continue;
+        }
         let payload = read_overflow(store, chunk.pointer)?;
         if crc32c_parts(&[payload.as_slice()]) != chunk.checksum {
             return Err(DbError::corruption("paged table chunk checksum mismatch"));
@@ -1014,6 +1064,12 @@ pub(crate) fn rewrite_paged_table_from_manifest<S: PageStore>(
     let mut persisted_chunks = Vec::with_capacity(manifest.chunks.len());
 
     for (current_index, current_chunk) in manifest.chunks.iter().enumerate() {
+        if table_page_manifest_chunk_is_empty_entry(current_chunk) {
+            // Legacy manifests may contain zero-row chunk entries produced by
+            // an older checkpoint compactor. Drop them rather than persisting
+            // an undecodable empty payload again.
+            continue;
+        }
         if let Some(chunk_state) = previous_chunks.get(current_index) {
             if persisted_chunk_metadata_matches_current(chunk_state, current_chunk) {
                 reused_previous[current_index] = true;
@@ -2153,5 +2209,237 @@ impl EngineRuntime {
             patch_manifest_table_pk_index_root(&mut template.bytes, *offset, pk_index_root)?;
         }
         Ok(template.bytes.as_slice())
+    }
+}
+
+/// Result of validating one table's persisted row state.
+///
+/// `error` is `None` when the state decoded cleanly and `Some` with a
+/// human-readable corruption reason otherwise. `visible_rows` is the number of
+/// live rows discovered in the persisted rows (0 when the state is invalid).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct TableStateVerification {
+    pub(crate) table_name: String,
+    pub(crate) visible_rows: usize,
+    pub(crate) error: Option<String>,
+}
+
+fn verify_persisted_table_state<S: PageStore>(
+    store: &S,
+    state: PersistedTableState,
+) -> Result<usize> {
+    if state.pointer.head_page_id == 0 {
+        if state.pointer.logical_len != 0 {
+            return Err(DbError::corruption(
+                "stored table state has no data pages but a nonzero logical length",
+            ));
+        }
+        if state.checksum != 0 {
+            return Err(DbError::corruption(
+                "stored table state has no data pages but a nonzero checksum",
+            ));
+        }
+        return Ok(0);
+    }
+
+    if state.pointer.is_table_paged_manifest() {
+        let manifest_payload = read_overflow(store, state.pointer)?;
+        if crc32c_parts(&[manifest_payload.as_slice()]) != state.checksum {
+            return Err(DbError::corruption(
+                "paged table manifest checksum mismatch",
+            ));
+        }
+        let manifest = decode_paged_table_manifest_payload(&manifest_payload)?;
+        if manifest.chunks.is_empty() {
+            return Err(DbError::corruption(
+                "paged table manifest has no row chunks",
+            ));
+        }
+        let mut total_visible = 0usize;
+        for (index, chunk) in manifest.chunks.iter().enumerate() {
+            if persisted_table_chunk_is_empty_entry(chunk) {
+                return Err(DbError::corruption(format!(
+                    "paged table chunk {index} is an empty placeholder"
+                )));
+            }
+            let payload = read_overflow(store, chunk.pointer)?;
+            if payload.is_empty() {
+                return Err(DbError::corruption(format!(
+                    "paged table chunk {index} payload is empty"
+                )));
+            }
+            if crc32c_parts(&[payload.as_slice()]) != chunk.checksum {
+                return Err(DbError::corruption(format!(
+                    "paged table chunk {index} checksum mismatch"
+                )));
+            }
+            let physical_rows = read_table_payload_row_count_from_bytes(&payload)?;
+            let mut decoded_rows = 0usize;
+            visit_table_payload_rows_from_bytes(&payload, &mut |_row_id, _values| {
+                decoded_rows += 1;
+                Ok(())
+            })?;
+            if decoded_rows != physical_rows {
+                return Err(DbError::corruption(format!(
+                    "paged table chunk {index} declares {physical_rows} rows but decoded {decoded_rows}"
+                )));
+            }
+            let overlay_rows = if let Some(overlay_pointer) = chunk.overlay_pointer {
+                let overlay = read_overflow(store, overlay_pointer)?;
+                if Some(crc32c_parts(&[overlay.as_slice()])) != chunk.overlay_checksum {
+                    return Err(DbError::corruption(format!(
+                        "paged table chunk {index} overlay checksum mismatch"
+                    )));
+                }
+                let mut overlay_decoded = 0usize;
+                visit_table_payload_rows_from_bytes(&overlay, &mut |_row_id, _values| {
+                    overlay_decoded += 1;
+                    Ok(())
+                })?;
+                overlay_decoded
+            } else {
+                0
+            };
+            let visible = physical_rows
+                .saturating_sub(chunk.tombstoned_row_ids.len())
+                .saturating_add(overlay_rows);
+            if visible != chunk.row_count {
+                return Err(DbError::corruption(format!(
+                    "paged table chunk {index} declares {} visible rows but encodes {visible}",
+                    chunk.row_count
+                )));
+            }
+            total_visible += visible;
+        }
+        if state.row_count != 0 && total_visible != state.row_count {
+            return Err(DbError::corruption(format!(
+                "paged table state declares {} rows but chunks encode {total_visible}",
+                state.row_count
+            )));
+        }
+        return Ok(total_visible);
+    }
+
+    let payload = read_overflow(store, state.pointer)?;
+    if payload.is_empty() {
+        return Err(DbError::corruption(
+            "stored table state points at an empty table payload",
+        ));
+    }
+    if crc32c_parts(&[payload.as_slice()]) != state.checksum {
+        return Err(DbError::corruption("table payload checksum mismatch"));
+    }
+    let physical_rows = read_table_payload_row_count_from_bytes(&payload)?;
+    let mut decoded_rows = 0usize;
+    visit_table_payload_rows_from_bytes(&payload, &mut |_row_id, _values| {
+        decoded_rows += 1;
+        Ok(())
+    })?;
+    if decoded_rows != physical_rows {
+        return Err(DbError::corruption(format!(
+            "table payload declares {physical_rows} rows but decoded {decoded_rows}"
+        )));
+    }
+    let visible_rows = read_table_payload_live_row_count_from_bytes(&payload)?;
+    if state.row_count != 0 && visible_rows != state.row_count {
+        return Err(DbError::corruption(format!(
+            "table state declares {} rows but payload encodes {visible_rows}",
+            state.row_count
+        )));
+    }
+    Ok(visible_rows)
+}
+
+impl EngineRuntime {
+    /// Validate every persisted table row state against the pages visible at
+    /// `snapshot_lsn`.
+    ///
+    /// This is a read-only integrity check used by `decentdb doctor`. It reads
+    /// each table state's overflow chain, verifies checksums, and fully decodes
+    /// the row payloads so truncated or otherwise unreadable state is reported
+    /// instead of appearing healthy.
+    pub(crate) fn verify_persisted_table_states_at_snapshot(
+        &self,
+        pager: &PagerHandle,
+        wal: &WalHandle,
+        snapshot_lsn: u64,
+    ) -> Vec<TableStateVerification> {
+        let store = SnapshotPageStore {
+            pager,
+            wal,
+            snapshot_lsn,
+        };
+        let mut verifications = Vec::with_capacity(self.persisted_tables.len());
+        for (table_name, state) in self.persisted_tables.iter() {
+            verifications.push(match verify_persisted_table_state(&store, *state) {
+                Ok(visible_rows) => TableStateVerification {
+                    table_name: table_name.clone(),
+                    visible_rows,
+                    error: None,
+                },
+                Err(error) => TableStateVerification {
+                    table_name: table_name.clone(),
+                    visible_rows: 0,
+                    error: Some(error.to_string()),
+                },
+            });
+        }
+        verifications.sort_by(|a, b| a.table_name.cmp(&b.table_name));
+        verifications
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::page::InMemoryPageStore;
+
+    #[test]
+    fn verify_persisted_table_state_rejects_empty_chunk_placeholders() {
+        let mut store = InMemoryPageStore::new(4096);
+        let manifest = PersistedPagedTableManifest {
+            chunks: vec![PersistedTableChunkState {
+                pointer: OverflowPointer {
+                    head_page_id: 0,
+                    logical_len: 0,
+                    flags: 0,
+                },
+                checksum: 0,
+                row_count: 0,
+                tombstoned_row_ids: Vec::new(),
+                overlay_pointer: None,
+                overlay_checksum: None,
+            }],
+        };
+        let manifest_payload = encode_paged_table_manifest_payload(&manifest).expect("manifest");
+        let pointer = write_overflow(&mut store, &manifest_payload, CompressionMode::Never)
+            .expect("write manifest")
+            .with_table_paged_manifest(true);
+        let state = PersistedTableState {
+            pointer,
+            checksum: crc32c_parts(&[manifest_payload.as_slice()]),
+            row_count: 0,
+            tail: OverflowTailInfo::default(),
+            pk_index_root: None,
+        };
+
+        let error = verify_persisted_table_state(&store, state)
+            .expect_err("empty chunk placeholders must be rejected");
+        assert!(
+            error.to_string().contains("empty placeholder"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn verify_persisted_table_state_accepts_canonical_empty_state() {
+        let store = InMemoryPageStore::new(4096);
+        assert!(
+            matches!(
+                verify_persisted_table_state(&store, PersistedTableState::default()),
+                Ok(0)
+            ),
+            "canonical empty state must verify"
+        );
     }
 }

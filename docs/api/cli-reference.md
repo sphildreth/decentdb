@@ -128,13 +128,69 @@ guide and HTTP API routes.
 
 ### import
 
-Import CSV data into a table using the bulk-load path.
+Import delimited data into a table using the bulk-load path. CSV, tab-separated
+(TSV), and PostgreSQL `COPY ... (FORMAT text)` input are supported.
 
 ```bash
-decentdb import --db=<path> --table=<name> --input=<file.csv> [--delimiter=<char>] [--progress-every=<n>]
+decentdb import --db=<path> --table=<name> --input=<file|-> [options]
 ```
 
-Current Rust CLI scope: CSV import only.
+Supported options:
+
+- `--format=<csv|tsv|pg-copy>` (default `csv`). `tsv` is tab-delimited with CSV
+  quoting; `pg-copy` uses PostgreSQL `COPY` text semantics.
+- `--input=-` reads the input stream from stdin.
+- `--delimiter=<char>` sets the CSV delimiter (default `,`). It is ignored for
+  `tsv` and `pg-copy`, which always use a tab delimiter.
+- `--no-header` treats the first record as data instead of a header row.
+- `--columns=<col1,col2,...>` sets the explicit field-to-column order. When
+  omitted, a header row supplies the names; with `--no-header` the table's
+  columns in schema order are used.
+- `--null-string=<value>` treats that exact field as `NULL` for every column
+  type, including `TEXT`.
+- `--cacheMb=<MB>` sets the page-cache budget (0 uses the engine default).
+- `--batch-size=<N>` sets rows per bulk-load batch (default 10000; must be
+  greater than 0).
+- `--progress-every=<N>` emits a JSON progress record every N rows. Records
+  contain `table`, `rows`, `elapsed_ms`, and `rows_per_sec`.
+
+Values are parsed using the target table's schema:
+
+- `TEXT`/`VARCHAR` fields are preserved verbatim, including empty strings,
+  leading zeros, numeric-looking text (`030`, `2.0`, `0.`), and leading or
+  trailing whitespace.
+- `INT64`, `FLOAT64`, `BOOLEAN` (`true`/`false`/`t`/`f`/`1`/`0`), and `DECIMAL`
+  fields are parsed strictly; invalid values fail with a row/column error instead
+  of being silently coerced.
+- Empty fields become `NULL` for nullable non-text columns and are rejected for
+  `NOT NULL` non-text columns. Empty `TEXT` fields remain empty strings.
+
+With `--format=pg-copy`:
+
+- Fields are tab-delimited and are not CSV-quoted.
+- `\N` is `NULL`.
+- PostgreSQL backslash escapes `\t`, `\n`, `\r`, `\b`, `\f`, `\v`, and `\\` are
+  decoded. Any other escape is rejected with a row/column error.
+- `t`/`f` (and `true`/`false`) are parsed as booleans for `BOOLEAN` columns;
+  other columns keep the schema-driven parsing described above. An empty
+  pg-copy field follows the same empty-field rules (empty `TEXT` stays an empty
+  string; an empty nullable non-text field becomes `NULL`). `--null-string` is
+  matched against the unescaped field value.
+
+Examples:
+
+```bash
+# Headerless PostgreSQL COPY TSV streamed from stdin.
+tar -xOjf musicbrainz-artist.tar.bz2 \
+  | decentdb bulk-load --db=music.ddb --table=artist --input=- \
+      --format=pg-copy --no-header \
+      --columns=id,name,sort_name,type,area,begin_date,end_date \
+      --cacheMb=256 --batch-size=50000 --defer-indexes
+
+# CSV with an explicit column order and a headerless input file.
+decentdb import --db=app.ddb --table=events --input=events.csv \
+  --no-header --columns=id,name,occurred_at
+```
 
 ### export
 
@@ -146,14 +202,24 @@ decentdb export --db=<path> --table=<name> --output=<path> [--format=<csv|json>]
 
 ### bulk-load
 
-Bulk load CSV data with explicit bulk-load options.
+Bulk load delimited data with explicit bulk-load options.
 
 ```bash
-decentdb bulk-load --db=<path> --table=<name> --input=<file.csv> [options]
+decentdb bulk-load --db=<path> --table=<name> --input=<file|-> [options]
 ```
 
-Supported options:
-- `--noCheckpoint`
+`bulk-load` accepts the same input flags as `import` (`--format`, `--input`,
+`--delimiter`, `--no-header`, `--columns`, `--null-string`, `--cacheMb`,
+`--batch-size`, `--progress-every`) plus:
+
+- `--noCheckpoint` skips the final WAL checkpoint.
+- `--defer-indexes` drops supported secondary indexes before loading and
+  recreates them once after the load. This is useful for large imports where
+  maintaining indexes during the load dominates runtime. Unique, partial,
+  expression, full-text, and covering indexes are left in place (the engine does
+  not support `DROP INDEX` for unique indexes); a warning is printed for each
+  index that is not deferred. The final checkpoint runs after the indexes are
+  recreated.
 
 ### checkpoint
 
@@ -565,6 +631,10 @@ decentdb tracing --db=my.ddb --view=fix_plan --format=table
 
 - `header.unreadable`
 - `database.open_failed`
+- `storage.table_state_corrupt` — a catalog table's persisted row payload is
+  truncated, its checksum does not match, or it contains an empty paged chunk.
+  Doctor reports this as an error instead of `OK`, because `Db::open` can
+  succeed while the next `INSERT` fails with `truncated catalog state`.
 - `compatibility.format_version_unknown`
 - `wal.many_versions`
 - `wal.long_readers_present`

@@ -197,6 +197,36 @@ pub(super) fn compute_index_values(
         .collect()
 }
 
+fn compare_sort_key_rows(
+    runtime: Option<&EngineRuntime>,
+    sort_keys: &[Vec<Value>],
+    left_index: usize,
+    right_index: usize,
+    order_by: &[crate::sql::ast::OrderBy],
+) -> Result<std::cmp::Ordering> {
+    let Some(left_key) = sort_keys.get(left_index) else {
+        return Err(DbError::internal("sort key index is invalid"));
+    };
+    let Some(right_key) = sort_keys.get(right_index) else {
+        return Err(DbError::internal("sort key index is invalid"));
+    };
+    for (order, (left_value, right_value)) in order_by.iter().zip(left_key.iter().zip(right_key)) {
+        let ordering = compare_order_values(
+            runtime,
+            left_value,
+            right_value,
+            order.collation.clone(),
+            order.descending,
+            order.nulls_first,
+        )?;
+        if ordering != std::cmp::Ordering::Equal {
+            return Ok(ordering);
+        }
+    }
+    // Match `sort_dataset`'s deterministic tie-break by original row index.
+    Ok(left_index.cmp(&right_index))
+}
+
 pub(crate) fn sort_dataset_by_projection_order(
     runtime: Option<&EngineRuntime>,
     dataset: &mut Dataset,
@@ -1836,8 +1866,27 @@ impl EngineRuntime {
         params: &[Value],
         ctes: &BTreeMap<String, Dataset>,
     ) -> Result<()> {
+        self.sort_dataset_with_bounded_rows(dataset, order_by, params, ctes, None)
+    }
+
+    /// Like [`Self::sort_dataset`] but keeps only the first `max_rows` rows when
+    /// a `LIMIT`/`OFFSET` bound is present, using an O(n log k) heap instead of
+    /// sorting the whole dataset (DDB-81).
+    pub(crate) fn sort_dataset_with_bounded_rows(
+        &self,
+        dataset: &mut Dataset,
+        order_by: &[crate::sql::ast::OrderBy],
+        params: &[Value],
+        ctes: &BTreeMap<String, Dataset>,
+        max_rows: Option<usize>,
+    ) -> Result<()> {
         if order_by.is_empty() || dataset.rows.len() <= 1 {
             return Ok(());
+        }
+        if let Some(max_rows) = max_rows
+            && dataset.rows.len() > max_rows
+        {
+            return self.sort_dataset_top_k(dataset, order_by, params, ctes, max_rows);
         }
         let eval_dataset = Dataset::with_rows(dataset.columns.clone(), Vec::new());
         let projected_order_indexes = order_by
@@ -1914,6 +1963,139 @@ impl EngineRuntime {
         );
         Ok(())
     }
+
+    fn sort_dataset_top_k(
+        &self,
+        dataset: &mut Dataset,
+        order_by: &[crate::sql::ast::OrderBy],
+        params: &[Value],
+        ctes: &BTreeMap<String, Dataset>,
+        max_rows: usize,
+    ) -> Result<()> {
+        if max_rows == 0 {
+            dataset.set_rows(Vec::new());
+            return Ok(());
+        }
+        let eval_dataset = Dataset::with_rows(dataset.columns.clone(), Vec::new());
+        let projected_order_indexes = order_by
+            .iter()
+            .map(|order| projected_dataset_order_column_index(dataset, &order.expr))
+            .collect::<Vec<_>>();
+        let sort_keys = dataset
+            .rows
+            .iter()
+            .map(|row| {
+                order_by
+                    .iter()
+                    .zip(&projected_order_indexes)
+                    .map(|(order, projected_index)| {
+                        if let Some(index) = projected_index {
+                            row.get(*index).cloned().unwrap_or(Value::Null)
+                        } else {
+                            self.eval_expr(&order.expr, &eval_dataset, row, params, ctes, None)
+                                .unwrap_or(Value::Null)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+
+        let mut heap: Vec<usize> = Vec::with_capacity(max_rows.min(sort_keys.len()));
+        for row_index in 0..sort_keys.len() {
+            if heap.len() < max_rows {
+                heap.push(row_index);
+                let mut index = heap.len() - 1;
+                while index > 0 {
+                    let parent = (index - 1) / 2;
+                    if compare_sort_key_rows(
+                        Some(self),
+                        &sort_keys,
+                        heap[index],
+                        heap[parent],
+                        order_by,
+                    )? == std::cmp::Ordering::Greater
+                    {
+                        heap.swap(index, parent);
+                        index = parent;
+                    } else {
+                        break;
+                    }
+                }
+            } else if compare_sort_key_rows(Some(self), &sort_keys, row_index, heap[0], order_by)?
+                == std::cmp::Ordering::Less
+            {
+                heap[0] = row_index;
+                let mut index = 0usize;
+                loop {
+                    let left = index.saturating_mul(2).saturating_add(1);
+                    if left >= heap.len() {
+                        break;
+                    }
+                    let right = left + 1;
+                    let mut largest = left;
+                    if right < heap.len()
+                        && compare_sort_key_rows(
+                            Some(self),
+                            &sort_keys,
+                            heap[right],
+                            heap[left],
+                            order_by,
+                        )? == std::cmp::Ordering::Greater
+                    {
+                        largest = right;
+                    }
+                    if compare_sort_key_rows(
+                        Some(self),
+                        &sort_keys,
+                        heap[largest],
+                        heap[index],
+                        order_by,
+                    )? == std::cmp::Ordering::Greater
+                    {
+                        heap.swap(largest, index);
+                        index = largest;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut sort_error = None;
+        heap.sort_by(|left_index, right_index| {
+            match compare_sort_key_rows(Some(self), &sort_keys, *left_index, *right_index, order_by)
+            {
+                Ok(ordering) if ordering != std::cmp::Ordering::Equal => ordering,
+                Ok(_) => left_index.cmp(right_index),
+                Err(error) => {
+                    if sort_error.is_none() {
+                        sort_error = Some(error);
+                    }
+                    std::cmp::Ordering::Equal
+                }
+            }
+        });
+        if let Some(error) = sort_error {
+            return Err(error);
+        }
+
+        let mut rows = dataset
+            .take_rows()
+            .into_iter()
+            .map(Some)
+            .collect::<Vec<_>>();
+        dataset.set_rows(
+            heap.into_iter()
+                .map(|row_index| {
+                    rows.get_mut(row_index)
+                        .and_then(Option::take)
+                        .ok_or_else(|| DbError::internal("sorted row index is invalid"))
+                })
+                .collect::<Result<Vec<_>>>()?,
+        );
+        Ok(())
+    }
+
     pub(crate) fn eval_constant_i64(
         &self,
         expr: &Expr,

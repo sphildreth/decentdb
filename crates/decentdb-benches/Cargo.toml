@@ -45,3 +45,7 @@ required-features = ["bench-internals"]
 [[bench]]
 name = "plan_cache"
 harness = false
+
+[[bench]]
+name = "ordered_top_k"
+harness = false

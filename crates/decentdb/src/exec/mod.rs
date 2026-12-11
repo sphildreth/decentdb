@@ -35,6 +35,7 @@ pub(crate) mod indexes;
 pub(crate) mod joins;
 pub(crate) mod manifest;
 pub(crate) mod paged_tables;
+pub(crate) mod persisted_indexes;
 pub(crate) mod runtime_keys;
 pub(crate) mod simple_queries;
 pub(crate) mod table_data;
@@ -552,10 +553,248 @@ pub(crate) struct TablePageEntry {
     locator: RowLocatorV1,
 }
 
+/// Sorted sparse row directory with a small out-of-order append buffer.
+///
+/// Loaded row directories are sorted by row ID, but bulk inserts frequently
+/// arrive with arbitrary (for example descending) INTEGER PRIMARY KEY values.
+/// Inserting each row into a sorted `Vec` shifts every later entry, turning a
+/// bulk load into O(N^2) memmoves (DDB-96). Out-of-order rows are buffered in a
+/// sorted map and merged back into the vector once the buffer reaches
+/// [`SPARSE_PENDING_ROWS_MERGE_THRESHOLD`], keeping insertion amortized
+/// O(log N) while preserving sorted positional access.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SparsePagedRows {
+    sorted: Vec<TablePageEntry>,
+    pending: BTreeMap<i64, TablePageEntry>,
+}
+
+const SPARSE_PENDING_ROWS_MERGE_THRESHOLD: usize = 65536;
+
+impl SparsePagedRows {
+    fn from_sorted(sorted: Vec<TablePageEntry>) -> Self {
+        Self {
+            sorted,
+            pending: BTreeMap::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.sorted.len().saturating_add(self.pending.len())
+    }
+
+    fn iter(&self) -> SparsePagedRowsIter<'_> {
+        SparsePagedRowsIter {
+            sorted: self.sorted.iter(),
+            pending: self.pending.values(),
+            pending_next: None,
+        }
+    }
+
+    fn entry_at(&self, position: usize) -> Option<TablePageEntry> {
+        if self.pending.is_empty() {
+            return self.sorted.get(position).copied();
+        }
+        self.iter().nth(position)
+    }
+
+    fn entry_for_row_id(&self, row_id: i64) -> Option<(usize, TablePageEntry)> {
+        if let Ok(index) = self
+            .sorted
+            .binary_search_by_key(&row_id, |entry| entry.row_id)
+        {
+            let position = index.saturating_add(self.pending.range(..row_id).count());
+            return Some((position, self.sorted[index]));
+        }
+        let (_, entry) = self.pending.get_key_value(&row_id)?;
+        let position = self
+            .sorted
+            .partition_point(|existing| existing.row_id < row_id)
+            .saturating_add(self.pending.range(..row_id).count());
+        Some((position, *entry))
+    }
+
+    fn position_for_row_id(&self, row_id: i64) -> Option<usize> {
+        self.entry_for_row_id(row_id).map(|(position, _)| position)
+    }
+
+    fn row_ids_in_range(&self, low: i64, high: i64) -> Vec<i64> {
+        if low > high {
+            return Vec::new();
+        }
+        let mut row_ids = self
+            .sorted
+            .iter()
+            .skip_while(|entry| entry.row_id < low)
+            .take_while(|entry| entry.row_id <= high)
+            .map(|entry| entry.row_id)
+            .collect::<Vec<_>>();
+        row_ids.extend(self.pending.range(low..=high).map(|(row_id, _)| *row_id));
+        row_ids.sort_unstable();
+        row_ids
+    }
+
+    fn row_ids_window(&self, offset: usize, take: usize, descending: bool) -> Vec<i64> {
+        if take == 0 {
+            return Vec::new();
+        }
+        let len = self.len();
+        let start = offset.min(len);
+        let end = start.saturating_add(take).min(len);
+        if start >= end {
+            return Vec::new();
+        }
+        if descending {
+            let mut row_ids = self
+                .iter()
+                .skip(len.saturating_sub(end))
+                .take(end - start)
+                .map(|entry| entry.row_id)
+                .collect::<Vec<_>>();
+            row_ids.reverse();
+            row_ids
+        } else {
+            self.iter()
+                .skip(start)
+                .take(end - start)
+                .map(|entry| entry.row_id)
+                .collect()
+        }
+    }
+
+    fn insert_entry(&mut self, entry: TablePageEntry) -> Result<()> {
+        if let Some(last) = self.sorted.last() {
+            if entry.row_id > last.row_id {
+                self.sorted.push(entry);
+                return Ok(());
+            }
+            if entry.row_id == last.row_id {
+                return Err(DbError::constraint(
+                    "duplicate row id in paged table append",
+                ));
+            }
+            if self
+                .sorted
+                .binary_search_by_key(&entry.row_id, |existing| existing.row_id)
+                .is_ok()
+                || self.pending.contains_key(&entry.row_id)
+            {
+                return Err(DbError::constraint(
+                    "duplicate row id in paged table append",
+                ));
+            }
+        } else if self.pending.contains_key(&entry.row_id) {
+            return Err(DbError::constraint(
+                "duplicate row id in paged table append",
+            ));
+        }
+        self.pending.insert(entry.row_id, entry);
+        if self.pending.len() >= SPARSE_PENDING_ROWS_MERGE_THRESHOLD {
+            self.flush_pending();
+        }
+        Ok(())
+    }
+
+    fn flush_pending(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending);
+        let sorted_entries = std::mem::take(&mut self.sorted);
+        let mut merged = Vec::with_capacity(sorted_entries.len().saturating_add(pending.len()));
+        let mut sorted = sorted_entries.into_iter().peekable();
+        let mut pending = pending.into_values().peekable();
+        loop {
+            match (sorted.peek(), pending.peek()) {
+                (Some(left), Some(right)) => {
+                    if left.row_id <= right.row_id {
+                        if let Some(entry) = sorted.next() {
+                            merged.push(entry);
+                        }
+                    } else if let Some(entry) = pending.next() {
+                        merged.push(entry);
+                    }
+                }
+                (Some(_), None) => merged.extend(sorted.by_ref()),
+                (None, Some(_)) => merged.extend(pending.by_ref()),
+                (None, None) => break,
+            }
+        }
+        self.sorted = merged;
+    }
+
+    fn approximate_heap_bytes(&self) -> usize {
+        self.sorted
+            .capacity()
+            .saturating_mul(std::mem::size_of::<TablePageEntry>())
+            .saturating_add(
+                self.pending
+                    .len()
+                    .saturating_mul(std::mem::size_of::<(i64, TablePageEntry)>()),
+            )
+    }
+}
+
+impl TablePageDirectory {
+    /// Merge any out-of-order append buffer into the sorted directory.
+    ///
+    /// Called at commit/checkpoint so later positional scans see a fully sorted
+    /// directory without paying merge costs during the bulk insert itself.
+    pub(crate) fn flush_pending_rows(&mut self) {
+        if let Self::Sparse(rows) = self {
+            rows.flush_pending();
+        }
+    }
+}
+
+struct SparsePagedRowsIter<'a> {
+    sorted: std::slice::Iter<'a, TablePageEntry>,
+    pending: std::collections::btree_map::Values<'a, i64, TablePageEntry>,
+    pending_next: Option<TablePageEntry>,
+}
+
+impl Iterator for SparsePagedRowsIter<'_> {
+    type Item = TablePageEntry;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.pending_next.is_none() {
+            self.pending_next = self.pending.next().copied();
+        }
+        match (self.sorted.as_slice().first().copied(), self.pending_next) {
+            (Some(sorted), Some(pending)) => {
+                if sorted.row_id <= pending.row_id {
+                    self.sorted.next();
+                    Some(sorted)
+                } else {
+                    self.pending_next = None;
+                    Some(pending)
+                }
+            }
+            (Some(sorted), None) => {
+                self.sorted.next();
+                Some(sorted)
+            }
+            (None, Some(pending)) => {
+                self.pending_next = None;
+                Some(pending)
+            }
+            (None, None) => None,
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self.sorted.as_slice().len()
+            + self.pending.len()
+            + usize::from(self.pending_next.is_some());
+        (remaining, Some(remaining))
+    }
+}
+
+impl ExactSizeIterator for SparsePagedRowsIter<'_> {}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum TablePageDirectory {
     Dense(DensePagedRowDirectory),
-    Sparse(Vec<TablePageEntry>),
+    Sparse(SparsePagedRows),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -583,17 +822,14 @@ impl TablePageDirectory {
     fn entry_at(&self, position: usize) -> Result<Option<TablePageEntry>> {
         match self {
             Self::Dense(directory) => directory.entry_at(position),
-            Self::Sparse(entries) => Ok(entries.get(position).copied()),
+            Self::Sparse(entries) => Ok(entries.entry_at(position)),
         }
     }
 
     fn position_for_row_id(&self, row_id: i64) -> Option<usize> {
         match self {
             Self::Dense(directory) => directory.position_for_row_id(row_id),
-            Self::Sparse(entries) => entries
-                .binary_search_by_key(&row_id, |entry| entry.row_id)
-                .ok()
-                .or_else(|| entries.iter().position(|entry| entry.row_id == row_id)),
+            Self::Sparse(entries) => entries.position_for_row_id(row_id),
         }
     }
 
@@ -624,14 +860,7 @@ impl TablePageDirectory {
                 }
                 (start..=end).collect()
             }
-            Self::Sparse(entries) => {
-                let start = entries.partition_point(|entry| entry.row_id < low);
-                let end = start + entries[start..].partition_point(|entry| entry.row_id <= high);
-                entries[start..end]
-                    .iter()
-                    .map(|entry| entry.row_id)
-                    .collect()
-            }
+            Self::Sparse(entries) => entries.row_ids_in_range(low, high),
         }
     }
 
@@ -658,37 +887,21 @@ impl TablePageDirectory {
                         .collect()
                 }
             }
-            Self::Sparse(entries) => {
-                if descending {
-                    entries
-                        .iter()
-                        .rev()
-                        .skip(offset)
-                        .take(take)
-                        .map(|entry| entry.row_id)
-                        .collect()
-                } else {
-                    entries
-                        .iter()
-                        .skip(offset)
-                        .take(take)
-                        .map(|entry| entry.row_id)
-                        .collect()
-                }
-            }
+            Self::Sparse(entries) => entries.row_ids_window(offset, take, descending),
         }
     }
 
     fn sparse_mut(&mut self) -> Result<&mut Vec<TablePageEntry>> {
         if let Self::Dense(directory) = self {
-            *self = Self::Sparse(directory.to_sparse()?);
+            *self = Self::Sparse(SparsePagedRows::from_sorted(directory.to_sparse()?));
         }
         let Self::Sparse(entries) = self else {
             return Err(DbError::internal(
                 "paged row directory did not convert to sparse storage",
             ));
         };
-        Ok(entries)
+        entries.flush_pending();
+        Ok(&mut entries.sorted)
     }
 
     fn try_prepare_append(
@@ -703,9 +916,8 @@ impl TablePageDirectory {
         {
             return Ok(PreparedTablePageDirectoryAppend::Dense { add_chunk });
         }
-        let entries = self.sparse_mut()?;
-        if entries.len() == entries.capacity() {
-            try_reserve_paged_directory_amortized(entries, 1, "sparse paged row entries")?;
+        if !matches!(self, Self::Sparse(_)) {
+            self.sparse_mut()?;
         }
         Ok(PreparedTablePageDirectoryAppend::Sparse)
     }
@@ -723,9 +935,7 @@ impl TablePageDirectory {
     fn approximate_heap_bytes(&self) -> usize {
         match self {
             Self::Dense(directory) => directory.approximate_heap_bytes(),
-            Self::Sparse(entries) => entries
-                .capacity()
-                .saturating_mul(std::mem::size_of::<TablePageEntry>()),
+            Self::Sparse(entries) => entries.approximate_heap_bytes(),
         }
     }
 
@@ -740,7 +950,7 @@ enum TablePageEntryIter<'a> {
         directory: &'a DensePagedRowDirectory,
         position: usize,
     },
-    Sparse(std::slice::Iter<'a, TablePageEntry>),
+    Sparse(SparsePagedRowsIter<'a>),
 }
 
 impl Iterator for TablePageEntryIter<'_> {
@@ -765,7 +975,7 @@ impl Iterator for TablePageEntryIter<'_> {
                     })
                 }))
             }
-            Self::Sparse(entries) => entries.next().copied().map(Ok),
+            Self::Sparse(entries) => entries.next().map(Ok),
         }
     }
 }
@@ -845,6 +1055,12 @@ pub(crate) struct TablePageManifestChunk {
     pub(crate) overlay_pointer: Option<OverflowPointer>,
     pub(crate) overlay_checksum: Option<u32>,
     pub(crate) overlay_payload: Option<Arc<Vec<u8>>>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PendingBulkChunks {
+    pub(crate) chunks: Vec<EncodedPagedTableChunk>,
+    pub(crate) rows: usize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1053,6 +1269,10 @@ fn append_encoded_table_payload_row(
     row_id: i64,
     encoded_values: &[u8],
 ) -> Result<RowLocatorV1> {
+    if payload.is_empty() {
+        payload.extend_from_slice(TABLE_PAYLOAD_MAGIC);
+        payload.extend_from_slice(&0_u32.to_le_bytes());
+    }
     let physical_row_count = read_table_payload_row_count_from_bytes(payload)?;
     encode_i64(payload, row_id);
     encode_u32(
@@ -1717,7 +1937,11 @@ pub(crate) struct EngineRuntime {
     /// `load_deferred_tables`.
     pub(crate) deferred_tables: Arc<BTreeSet<String>>,
     pub(crate) dirty_tables: Arc<BTreeSet<String>>,
+    /// Secondary indexes whose on-disk snapshot must be (re)written at the
+    /// next checkpoint/persist.
+    pub(crate) dirty_indexes: BTreeSet<String>,
     pub(crate) paged_mutations: BTreeMap<String, PagedMutationDelta>,
+    pub(crate) pending_bulk_chunks: BTreeMap<String, PendingBulkChunks>,
     /// Per-session cache; capped at `cached_payloads_max_entries`. Eviction is LRU.
     payload_cache: Arc<Mutex<PayloadCache>>,
     root_state: Option<RootHeader>,
@@ -1888,6 +2112,24 @@ pub struct BulkLoadOptions {
     pub checkpoint_on_complete: bool,
 }
 
+/// Options for `Db::begin_bulk_load`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BulkLoadStreamOptions {
+    /// Maximum rows buffered before one chunk-append commit.
+    pub batch_size: usize,
+    /// Checkpoint the WAL after this many batches (0 uses the engine policy).
+    pub checkpoint_every_batches: usize,
+}
+
+impl Default for BulkLoadStreamOptions {
+    fn default() -> Self {
+        Self {
+            batch_size: 10_000,
+            checkpoint_every_batches: 0,
+        }
+    }
+}
+
 impl Default for BulkLoadOptions {
     fn default() -> Self {
         Self {
@@ -1917,10 +2159,12 @@ impl Clone for EngineRuntime {
             // statements.  `persist_to_db` clears dirty state after a
             // successful persist, so autocommit paths are unaffected.
             dirty_tables: Arc::clone(&self.dirty_tables),
+            dirty_indexes: self.dirty_indexes.clone(),
             // Escalate paged_mutations to full dirty on clone: the
             // subsequent generic execution path may modify the same rows
             // in ways that invalidate the splice assumption.
             paged_mutations: BTreeMap::new(),
+            pending_bulk_chunks: BTreeMap::new(),
             payload_cache: Arc::clone(&self.payload_cache),
             root_state: self.root_state,
             index_state_epoch: self.index_state_epoch,
@@ -2057,7 +2301,9 @@ impl EngineRuntime {
             resident_tombstone_locators: Arc::new(BTreeMap::new()),
             deferred_tables: Arc::new(BTreeSet::new()),
             dirty_tables: Arc::new(BTreeSet::new()),
+            dirty_indexes: BTreeSet::new(),
             paged_mutations: BTreeMap::new(),
+            pending_bulk_chunks: BTreeMap::new(),
             payload_cache: Arc::new(Mutex::new(PayloadCache::new(
                 config.cached_payloads_max_entries,
             ))),
@@ -2409,6 +2655,37 @@ impl EngineRuntime {
 
         {
             let mut store = DbTxnPageStore { db };
+            if !self.pending_bulk_chunks.is_empty() {
+                let pending = std::mem::take(&mut self.pending_bulk_chunks);
+                for (table_name, pending) in pending {
+                    let state = self
+                        .persisted_tables
+                        .get(&table_name)
+                        .copied()
+                        .unwrap_or_default();
+                    let existing_rows = if state.row_count > 0 {
+                        state.row_count
+                    } else if state.pointer.is_table_paged_manifest()
+                        && state.pointer.head_page_id != 0
+                    {
+                        let payload = read_overflow(&store, state.pointer)?;
+                        decode_paged_table_manifest_payload(&payload)?
+                            .chunks
+                            .iter()
+                            .map(|chunk| chunk.row_count)
+                            .sum()
+                    } else {
+                        0
+                    };
+                    let total_rows = existing_rows.saturating_add(pending.rows);
+                    let new_state =
+                        append_paged_table_chunks(&mut store, state, &pending.chunks, total_rows)?;
+                    self.persisted_tables_mut()
+                        .insert(table_name.clone(), new_state);
+                    self.cache_payload_remove(&table_name);
+                    self.overflow_chain_caches.remove(&table_name);
+                }
+            }
             for table_name in dirty_tables {
                 let Some(table) = self.catalog.table(&table_name) else {
                     continue;
@@ -3219,6 +3496,58 @@ impl EngineRuntime {
             }
         }
 
+        if !self.dirty_indexes.is_empty() {
+            let mut store = DbTxnPageStore { db };
+            let dirty_indexes = self.dirty_indexes.clone();
+            for index_name in dirty_indexes {
+                let Some(index) = self.catalog.index(&index_name).cloned() else {
+                    self.catalog_mut().index_roots.remove(&index_name);
+                    continue;
+                };
+                if self.tables.contains_key(&index.table_name) {
+                    // Small indexes are refreshed synchronously so their
+                    // snapshots always reflect the committed row source.
+                    self.rebuild_index(&index.name, db.config().page_size)?;
+                }
+                if index.kind != crate::catalog::IndexKind::Btree {
+                    continue;
+                }
+                let Some(RuntimeIndex::Btree { keys, .. }) = self.index(&index.name) else {
+                    continue;
+                };
+                let keys = keys.clone();
+                let Some(source) = self.tables.get(&index.table_name) else {
+                    continue;
+                };
+                let table_row_count = source.row_count() as u64;
+                let signature = self
+                    .index(&index.name)
+                    .map(RuntimeIndex::content_signature)
+                    .unwrap_or_default();
+                let table_checksum = self
+                    .persisted_tables
+                    .get(&index.table_name)
+                    .map_or(0, |state| state.checksum);
+                let old_root = self.catalog.index_roots.get(&index.name).copied();
+                if let Some(old_root) = old_root {
+                    persisted_indexes::free_index_snapshot(&mut store, old_root)?;
+                }
+                let root = persisted_indexes::build_index_snapshot(
+                    &mut store,
+                    &index.table_name,
+                    &index.name,
+                    table_row_count,
+                    table_checksum,
+                    signature,
+                    &keys,
+                )?;
+                self.catalog_mut()
+                    .index_roots
+                    .insert(index.name.clone(), root);
+            }
+            self.dirty_indexes.clear();
+        }
+
         let (checksum, pointer) = {
             // Take the chain cache to avoid overlapping borrows with
             // manifest_payload (which mutates self.manifest_template).
@@ -3334,6 +3663,28 @@ impl EngineRuntime {
             catalog
                 .triggers
                 .retain(|_, trigger| !identifiers_equal(&trigger.target_name, name));
+        }
+        // Expose live row counts to the planner without mutating the
+        // persisted catalog. Resident row sources are exact; deferred tables
+        // fall back to the last known persisted row count.
+        for table_name in catalog.tables.keys() {
+            if let Some(source) = self.tables.get(table_name) {
+                catalog.table_stats.insert(
+                    table_name.clone(),
+                    TableStats {
+                        row_count: source.row_count() as i64,
+                    },
+                );
+            } else if let Some(state) = self.persisted_tables.get(table_name)
+                && state.row_count > 0
+            {
+                catalog.table_stats.insert(
+                    table_name.clone(),
+                    TableStats {
+                        row_count: state.row_count as i64,
+                    },
+                );
+            }
         }
         catalog
     }
@@ -3632,8 +3983,28 @@ impl EngineRuntime {
             return;
         };
         self.catalog_mut().table_stats.remove(&table_name);
+        self.invalidate_index_snapshots_for_table(&table_name);
         self.paged_mutations.remove(&table_name);
         self.dirty_tables_mut().insert(table_name);
+    }
+
+    fn invalidate_index_snapshots_for_table(&mut self, table_name: &str) {
+        let stale_indexes = self
+            .catalog
+            .indexes
+            .values()
+            .filter(|index| {
+                identifiers_equal(&index.table_name, table_name)
+                    && self.catalog.index_roots.contains_key(&index.name)
+            })
+            .map(|index| index.name.clone())
+            .collect::<Vec<_>>();
+        for index_name in stale_indexes {
+            // Invalidate only. Rewriting snapshots on every DML commit writes
+            // too many WAL pages and can evict hot table pages on concurrent
+            // handles; the next CREATE INDEX/ANALYZE refreshes the snapshot.
+            self.catalog_mut().index_roots.remove(&index_name);
+        }
     }
 
     pub(super) fn mark_table_row_dirty(
@@ -3649,6 +4020,7 @@ impl EngineRuntime {
         let Some(table_name) = self.canonical_catalog_table_name(table_name) else {
             return;
         };
+        self.invalidate_index_snapshots_for_table(&table_name);
         self.catalog_mut().table_stats.remove(&table_name);
         if self.dirty_tables.contains(&table_name)
             && !self.paged_mutations.contains_key(&table_name)
@@ -3677,6 +4049,7 @@ impl EngineRuntime {
         let Some(table_name) = self.canonical_catalog_table_name(table_name) else {
             return;
         };
+        self.invalidate_index_snapshots_for_table(&table_name);
         self.catalog_mut().table_stats.remove(&table_name);
         if self.dirty_tables.contains(&table_name)
             && !self.paged_mutations.contains_key(&table_name)
@@ -3721,6 +4094,7 @@ impl EngineRuntime {
         let Some(table_name) = self.canonical_catalog_table_name(table_name) else {
             return;
         };
+        self.invalidate_index_snapshots_for_table(&table_name);
         self.catalog_mut().table_stats.remove(&table_name);
         if self.dirty_tables.contains(&table_name)
             && !self.paged_mutations.contains_key(&table_name)
@@ -3742,6 +4116,7 @@ impl EngineRuntime {
         let Some(table_name) = self.canonical_catalog_table_name(table_name) else {
             return;
         };
+        self.invalidate_index_snapshots_for_table(&table_name);
         self.catalog_mut().table_stats.remove(&table_name);
         if self.dirty_tables.contains(&table_name)
             && !self.paged_mutations.contains_key(&table_name)
@@ -3764,6 +4139,9 @@ impl EngineRuntime {
     pub(super) fn mark_table_row_appended(&mut self, table_name: &str) {
         if self.visible_table_is_temporary(table_name) {
             return;
+        }
+        if let Some(canonical) = self.canonical_catalog_table_name(table_name) {
+            self.invalidate_index_snapshots_for_table(&canonical);
         }
         if let Some(delta) = self.paged_mutations.get_mut(table_name) {
             delta.append_count += 1;
@@ -3859,36 +4237,31 @@ impl EngineRuntime {
                 Ok(QueryResult::with_affected_rows(0))
             }
             Statement::CreateView(statement) => {
+                // Views do not change base-table rows or indexes; rebuilding
+                // every runtime index here was pure O(all rows) overhead.
                 self.execute_create_view(statement)?;
-                if !statement.temporary {
-                    self.rebuild_indexes(page_size)?;
-                }
                 Ok(QueryResult::with_affected_rows(0))
             }
             Statement::CreateTrigger(statement) => {
+                // Triggers never invalidate base-table indexes.
                 self.execute_create_trigger(statement)?;
-                self.rebuild_indexes(page_size)?;
                 Ok(QueryResult::with_affected_rows(0))
             }
             Statement::DropTable { name, if_exists } => {
-                let temporary = self.temp_table_schema(name).is_some();
+                // `execute_drop_table` removes only the runtime indexes owned by
+                // the dropped table; unrelated indexes stay intact.
                 self.execute_drop_table(name, *if_exists, page_size)?;
-                if !temporary {
-                    self.rebuild_indexes(page_size)?;
-                }
                 Ok(QueryResult::with_affected_rows(0))
             }
             Statement::DropIndex { name, if_exists } => {
+                // `execute_drop_index` removes the one runtime index; no other
+                // index depends on it.
                 self.execute_drop_index(name, *if_exists)?;
-                self.rebuild_indexes(page_size)?;
                 Ok(QueryResult::with_affected_rows(0))
             }
             Statement::DropView { name, if_exists } => {
-                let temporary = self.temp_view(name).is_some();
+                // Views never invalidate base-table indexes.
                 self.execute_drop_view(name, *if_exists)?;
-                if !temporary {
-                    self.rebuild_indexes(page_size)?;
-                }
                 Ok(QueryResult::with_affected_rows(0))
             }
             Statement::DropTrigger {
@@ -3896,16 +4269,16 @@ impl EngineRuntime {
                 table_name,
                 if_exists,
             } => {
+                // Triggers never invalidate base-table indexes.
                 self.execute_drop_trigger(name, table_name, *if_exists)?;
-                self.rebuild_indexes(page_size)?;
                 Ok(QueryResult::with_affected_rows(0))
             }
             Statement::AlterViewRename {
                 view_name,
                 new_name,
             } => {
+                // Renaming a view never invalidates base-table indexes.
                 self.execute_alter_view_rename(view_name, new_name)?;
-                self.rebuild_indexes(page_size)?;
                 Ok(QueryResult::with_affected_rows(0))
             }
             Statement::AlterTable {
@@ -4374,6 +4747,13 @@ impl EngineRuntime {
         self.catalog_mut()
             .table_stats
             .insert(table_name.to_string(), TableStats { row_count });
+        for index in self.catalog.indexes.values() {
+            if identifiers_equal(&index.table_name, table_name)
+                && index.kind == crate::catalog::IndexKind::Btree
+            {
+                self.dirty_indexes.insert(index.name.clone());
+            }
+        }
 
         let index_names = self
             .catalog
@@ -4616,6 +4996,22 @@ impl EngineRuntime {
             return Ok(dataset);
         }
 
+        let offset = query
+            .offset
+            .as_ref()
+            .map(|expr| self.eval_constant_i64(expr, params, &ctes))
+            .transpose()?
+            .unwrap_or(0);
+        let limit = query
+            .limit
+            .as_ref()
+            .map(|expr| self.eval_constant_i64(expr, params, &ctes))
+            .transpose()?;
+        let offset_usize = usize::try_from(offset.max(0)).unwrap_or(usize::MAX);
+        let bounded_row_count = limit
+            .and_then(|limit| usize::try_from(limit.max(0)).ok())
+            .map(|limit| limit.saturating_add(offset_usize));
+
         let mut sorted_during_select = false;
         let mut dataset = match &query.body {
             QueryBody::Select(select) => {
@@ -4636,12 +5032,32 @@ impl EngineRuntime {
                         projection_order_by_plan(&query.order_by, &select.projection);
                     let mut source = self.build_select_dataset(select, params, &ctes)?;
                     if !query.order_by.is_empty() && projection_order_by.is_none() {
-                        self.sort_dataset(&mut source, &query.order_by, params, &ctes)?;
+                        let bounded_top_k = bounded_row_count.filter(|bounded| {
+                            *bounded > 0 && source.rows.len() > bounded.saturating_mul(4)
+                        });
+                        self.sort_dataset_with_bounded_rows(
+                            &mut source,
+                            &query.order_by,
+                            params,
+                            &ctes,
+                            bounded_top_k,
+                        )?;
                         sorted_during_select = true;
                     }
                     let mut projected =
                         self.project_dataset(&source, &select.projection, params, &ctes, None)?;
                     if let Some(order_by_plan) = projection_order_by.as_deref() {
+                        if let Some(bounded_row_count) = bounded_row_count
+                            && bounded_row_count > 0
+                            && projected.rows.len() > bounded_row_count.saturating_mul(4)
+                        {
+                            retain_bounded_top_k_rows_by_projection_order(
+                                Some(self),
+                                projected.rows_mut(),
+                                order_by_plan,
+                                bounded_row_count,
+                            )?;
+                        }
                         sort_dataset_by_projection_order(
                             Some(self),
                             &mut projected,
@@ -4666,19 +5082,8 @@ impl EngineRuntime {
         if !query.order_by.is_empty() && !sorted_during_select {
             self.sort_dataset(&mut dataset, &query.order_by, params, &ctes)?;
         }
-        let offset = query
-            .offset
-            .as_ref()
-            .map(|expr| self.eval_constant_i64(expr, params, &ctes))
-            .transpose()?
-            .unwrap_or(0);
-        let limit = query
-            .limit
-            .as_ref()
-            .map(|expr| self.eval_constant_i64(expr, params, &ctes))
-            .transpose()?;
         if offset > 0 || limit.is_some() {
-            let start = usize::try_from(offset.max(0)).unwrap_or(usize::MAX);
+            let start = offset_usize;
             let rows = if start >= dataset.rows.len() {
                 Vec::new()
             } else {
@@ -4871,6 +5276,22 @@ impl EngineRuntime {
             ctes.insert(cte.name.clone(), dataset);
         }
 
+        let offset = query
+            .offset
+            .as_ref()
+            .map(|expr| self.eval_constant_i64(expr, params, &ctes))
+            .transpose()?
+            .unwrap_or(0);
+        let limit = query
+            .limit
+            .as_ref()
+            .map(|expr| self.eval_constant_i64(expr, params, &ctes))
+            .transpose()?;
+        let offset_usize = usize::try_from(offset.max(0)).unwrap_or(usize::MAX);
+        let bounded_row_count = limit
+            .and_then(|limit| usize::try_from(limit.max(0)).ok())
+            .map(|limit| limit.saturating_add(offset_usize));
+
         let mut sorted_during_select = false;
         let mut dataset = match &query.body {
             QueryBody::Select(select) => {
@@ -4903,12 +5324,32 @@ impl EngineRuntime {
                         outer_row,
                     )?;
                     if !query.order_by.is_empty() && projection_order_by.is_none() {
-                        self.sort_dataset(&mut source, &query.order_by, params, &ctes)?;
+                        let bounded_top_k = bounded_row_count.filter(|bounded| {
+                            *bounded > 0 && source.rows.len() > bounded.saturating_mul(4)
+                        });
+                        self.sort_dataset_with_bounded_rows(
+                            &mut source,
+                            &query.order_by,
+                            params,
+                            &ctes,
+                            bounded_top_k,
+                        )?;
                         sorted_during_select = true;
                     }
                     let mut projected =
                         self.project_dataset(&source, &select.projection, params, &ctes, None)?;
                     if let Some(order_by_plan) = projection_order_by.as_deref() {
+                        if let Some(bounded_row_count) = bounded_row_count
+                            && bounded_row_count > 0
+                            && projected.rows.len() > bounded_row_count.saturating_mul(4)
+                        {
+                            retain_bounded_top_k_rows_by_projection_order(
+                                Some(self),
+                                projected.rows_mut(),
+                                order_by_plan,
+                                bounded_row_count,
+                            )?;
+                        }
                         sort_dataset_by_projection_order(
                             Some(self),
                             &mut projected,
@@ -4939,19 +5380,8 @@ impl EngineRuntime {
         if !query.order_by.is_empty() && !sorted_during_select {
             self.sort_dataset(&mut dataset, &query.order_by, params, &ctes)?;
         }
-        let offset = query
-            .offset
-            .as_ref()
-            .map(|expr| self.eval_constant_i64(expr, params, &ctes))
-            .transpose()?
-            .unwrap_or(0);
-        let limit = query
-            .limit
-            .as_ref()
-            .map(|expr| self.eval_constant_i64(expr, params, &ctes))
-            .transpose()?;
         if offset > 0 || limit.is_some() {
-            let start = usize::try_from(offset.max(0)).unwrap_or(usize::MAX);
+            let start = offset_usize;
             let rows = if start >= dataset.rows.len() {
                 Vec::new()
             } else {
@@ -5189,6 +5619,29 @@ pub(crate) struct RootHeader {
     schema_cookie: u32,
     payload_checksum: u32,
     pointer: OverflowPointer,
+}
+
+struct SimpleFilterIndexPlan<'a> {
+    table_name: &'a str,
+    binding_name: &'a str,
+    table_schema: &'a TableSchema,
+    index_name: String,
+    filter: Expr,
+    lookup: SimpleFilterIndexLookup,
+    projection_indexes: Vec<usize>,
+    column_names: Vec<String>,
+    order_by: Option<Vec<SimpleOrderByPlan>>,
+    limit: Option<usize>,
+    offset: usize,
+}
+
+enum SimpleFilterIndexLookup {
+    Values(Vec<Value>),
+    Range {
+        lower: Option<(Value, bool)>,
+        upper: Option<(Value, bool)>,
+    },
+    Prefix(String),
 }
 
 struct SimpleIndexedProjectionPlan<'a> {
@@ -5752,6 +6205,12 @@ pub(crate) struct IndexedJoinLimitPlan<'a> {
     projections: Vec<IndexedJoinLimitProjection>,
     limit: usize,
     offset: usize,
+    driving_filter: Option<IndexedJoinDrivingFilter>,
+}
+
+pub(crate) struct IndexedJoinDrivingFilter {
+    column_index: usize,
+    value_expr: Expr,
 }
 
 pub(crate) struct BaseTableJoinPlan<'a> {
@@ -5930,10 +6389,10 @@ pub(crate) struct ManifestEncoding {
 }
 
 #[derive(Debug)]
-struct SnapshotPageStore<'a> {
-    pager: &'a PagerHandle,
-    wal: &'a WalHandle,
-    snapshot_lsn: u64,
+pub(crate) struct SnapshotPageStore<'a> {
+    pub(crate) pager: &'a PagerHandle,
+    pub(crate) wal: &'a WalHandle,
+    pub(crate) snapshot_lsn: u64,
 }
 
 impl PageStore for SnapshotPageStore<'_> {
@@ -6629,6 +7088,9 @@ fn read_paged_table_chunk_payloads<S: PageStore>(
     let mut chunks = Vec::with_capacity(manifest.chunks.len());
     let mut total_row_count = 0usize;
     for chunk in manifest.chunks {
+        if persisted_table_chunk_is_empty_entry(&chunk) {
+            continue;
+        }
         let payload = Arc::new(read_overflow(store, chunk.pointer)?);
         if crc32c_parts(&[payload.as_slice()]) != chunk.checksum {
             return Err(DbError::corruption("paged table chunk checksum mismatch"));
@@ -7376,6 +7838,12 @@ where
 }
 
 pub(crate) fn read_table_payload_row_count_from_bytes(bytes: &[u8]) -> Result<usize> {
+    // An empty payload is the canonical encoding of a table with no rows.
+    // Treating it as a zero-row header rather than a truncation keeps callers
+    // that inspect freshly emptied tables from misclassifying valid state.
+    if bytes.is_empty() {
+        return Ok(0);
+    }
     let mut cursor = Cursor::new(bytes);
     let magic = cursor.read_slice(TABLE_PAYLOAD_MAGIC.len())?;
     if magic != TABLE_PAYLOAD_MAGIC {
@@ -10301,42 +10769,6 @@ where
     Ok(false)
 }
 
-fn indexed_join_limit_rows_for_value(
-    source: VisibleTableRowSource<'_>,
-    keys: Option<&RuntimeBtreeKeys>,
-    value: &Value,
-) -> Result<Vec<Vec<Value>>> {
-    if matches!(value, Value::Null) {
-        return Ok(Vec::new());
-    }
-    let Some(keys) = keys else {
-        let Value::Int64(row_id) = value else {
-            return Ok(Vec::new());
-        };
-        return Ok(source
-            .row_by_id(*row_id)?
-            .map(|row| vec![row.values().to_vec()])
-            .unwrap_or_default());
-    };
-    let row_ids = keys.row_ids_for_value_set(value)?;
-    let mut rows = Vec::with_capacity(row_ids.len());
-    let mut row_error = None;
-    row_ids.for_each(|row_id| {
-        if row_error.is_some() {
-            return;
-        }
-        match source.row_by_id(row_id) {
-            Ok(Some(row)) => rows.push(row.values().to_vec()),
-            Ok(None) => {}
-            Err(error) => row_error = Some(error),
-        }
-    });
-    if let Some(error) = row_error {
-        return Err(error);
-    }
-    Ok(rows)
-}
-
 fn indexed_join_row_ids_for_value(
     keys: Option<&RuntimeBtreeKeys>,
     value: &Value,
@@ -10387,27 +10819,6 @@ fn sort_join_row_ids_by_column(
         return Err(error);
     }
     Ok(keyed.into_iter().map(|(row_id, _)| row_id).collect())
-}
-
-fn project_indexed_join_row(
-    current_rows: &[&[Value]],
-    projections: &[IndexedJoinLimitProjection],
-) -> Result<QueryRow> {
-    let mut output = Vec::with_capacity(projections.len());
-    for projection in projections {
-        let Some(row) = current_rows.get(projection.table_index) else {
-            return Err(DbError::internal(
-                "indexed join projection table index is out of range",
-            ));
-        };
-        let Some(value) = row.get(projection.column_index) else {
-            return Err(DbError::internal(
-                "indexed join projection row is shorter than schema",
-            ));
-        };
-        output.push(value.clone());
-    }
-    Ok(QueryRow::new(output))
 }
 
 fn push_indexed_join_limit_projection(
@@ -10555,6 +10966,14 @@ fn apply_simple_projection_postprocessing_with_order(
                 return Ok(QueryResult::with_rows(column_names, Vec::new()));
             }
             let mut bounded_rows = rows;
+            if bounded_rows.len() > bounded_row_count.saturating_mul(4) {
+                retain_bounded_top_k_query_rows_by_projection_order(
+                    runtime,
+                    &mut bounded_rows,
+                    order_by,
+                    bounded_row_count,
+                )?;
+            }
             sort_query_rows_by_projection_order(runtime, &mut bounded_rows, order_by)?;
             bounded_rows.truncate(bounded_row_count);
             let rows = bounded_rows.into_iter().skip(offset).take(limit).collect();
@@ -10639,20 +11058,68 @@ fn push_bounded_ordered_query_row(
     }
     if rows.len() < bounded_row_count {
         rows.push(row);
+        let index = rows.len() - 1;
+        sift_up_bounded_ordered_row_values(runtime, rows, index, order_by)?;
         return Ok(());
     }
-    let mut worst_index = 0;
-    for index in 1..rows.len() {
-        if compare_query_row_order_values(runtime, &rows[index].1, &rows[worst_index].1, order_by)?
-            == std::cmp::Ordering::Greater
-        {
-            worst_index = index;
-        }
-    }
-    if compare_query_row_order_values(runtime, &row.1, &rows[worst_index].1, order_by)?
+    // Maintain a max-heap of the retained rows so replacing the worst row is
+    // O(log k) rather than an O(k) rescan for every input row (DDB-81).
+    if compare_query_row_order_values(runtime, &row.1, &rows[0].1, order_by)?
         == std::cmp::Ordering::Less
     {
-        rows[worst_index] = row;
+        rows[0] = row;
+        sift_down_bounded_ordered_row_values(runtime, rows, order_by)?;
+    }
+    Ok(())
+}
+
+fn sift_up_bounded_ordered_row_values(
+    runtime: Option<&EngineRuntime>,
+    rows: &mut [(QueryRow, Vec<Value>)],
+    mut index: usize,
+    order_by: &[crate::sql::ast::OrderBy],
+) -> Result<()> {
+    while index > 0 {
+        let parent = (index - 1) / 2;
+        if compare_query_row_order_values(runtime, &rows[index].1, &rows[parent].1, order_by)?
+            == std::cmp::Ordering::Greater
+        {
+            rows.swap(index, parent);
+            index = parent;
+        } else {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn sift_down_bounded_ordered_row_values(
+    runtime: Option<&EngineRuntime>,
+    rows: &mut [(QueryRow, Vec<Value>)],
+    order_by: &[crate::sql::ast::OrderBy],
+) -> Result<()> {
+    let mut index = 0usize;
+    loop {
+        let left = index.saturating_mul(2).saturating_add(1);
+        if left >= rows.len() {
+            break;
+        }
+        let right = left + 1;
+        let mut largest = left;
+        if right < rows.len()
+            && compare_query_row_order_values(runtime, &rows[right].1, &rows[left].1, order_by)?
+                == std::cmp::Ordering::Greater
+        {
+            largest = right;
+        }
+        if compare_query_row_order_values(runtime, &rows[largest].1, &rows[index].1, order_by)?
+            == std::cmp::Ordering::Greater
+        {
+            rows.swap(largest, index);
+            index = largest;
+        } else {
+            break;
+        }
     }
     Ok(())
 }
@@ -10700,11 +11167,20 @@ fn compare_query_rows_by_projection_order(
     right: &QueryRow,
     order_by: &[SimpleOrderByPlan],
 ) -> Result<std::cmp::Ordering> {
+    compare_value_rows_by_projection_order(runtime, left.values(), right.values(), order_by)
+}
+
+fn compare_value_rows_by_projection_order(
+    runtime: Option<&EngineRuntime>,
+    left: &[Value],
+    right: &[Value],
+    order_by: &[SimpleOrderByPlan],
+) -> Result<std::cmp::Ordering> {
     for order in order_by {
         let ordering = compare_order_values(
             runtime,
-            &left.values()[order.projection_index],
-            &right.values()[order.projection_index],
+            &left[order.projection_index],
+            &right[order.projection_index],
             order.collation.clone(),
             order.descending,
             order.nulls_first,
@@ -10715,6 +11191,144 @@ fn compare_query_rows_by_projection_order(
         return Ok(ordering);
     }
     Ok(std::cmp::Ordering::Equal)
+}
+
+fn retain_bounded_top_k_query_rows_by_projection_order(
+    runtime: Option<&EngineRuntime>,
+    rows: &mut Vec<QueryRow>,
+    order_by: &[SimpleOrderByPlan],
+    bounded_row_count: usize,
+) -> Result<()> {
+    if bounded_row_count == 0 {
+        rows.clear();
+        return Ok(());
+    }
+    if rows.len() <= bounded_row_count {
+        return Ok(());
+    }
+    let mut heap: Vec<QueryRow> = Vec::with_capacity(bounded_row_count);
+    for row in rows.drain(..) {
+        if heap.len() < bounded_row_count {
+            heap.push(row);
+            let index = heap.len() - 1;
+            let mut index = index;
+            while index > 0 {
+                let parent = (index - 1) / 2;
+                if compare_query_rows_by_projection_order(
+                    runtime,
+                    &heap[index],
+                    &heap[parent],
+                    order_by,
+                )? == std::cmp::Ordering::Greater
+                {
+                    heap.swap(index, parent);
+                    index = parent;
+                } else {
+                    break;
+                }
+            }
+        } else if compare_query_rows_by_projection_order(runtime, &row, &heap[0], order_by)?
+            == std::cmp::Ordering::Less
+        {
+            heap[0] = row;
+            sift_down_bounded_ordered_query_row(runtime, &mut heap, order_by)?;
+        }
+    }
+    *rows = heap;
+    Ok(())
+}
+
+/// Keep only the first `bounded_row_count` rows in projection order for the
+/// generic evaluator's already-materialized dataset.
+///
+/// The generic path previously sorted every projected row even when a small
+/// `LIMIT` was present. This builds a max-heap of the retained rows (O(n log k))
+/// before the final k-row sort (DDB-81).
+fn retain_bounded_top_k_rows_by_projection_order(
+    runtime: Option<&EngineRuntime>,
+    rows: &mut Vec<Vec<Value>>,
+    order_by: &[SimpleOrderByPlan],
+    bounded_row_count: usize,
+) -> Result<()> {
+    if std::env::var_os("DDB81_DEBUG").is_some() {
+        eprintln!(
+            "DDB81 dataset top-k rows={} k={bounded_row_count}",
+            rows.len()
+        );
+    }
+    if bounded_row_count == 0 {
+        rows.clear();
+        return Ok(());
+    }
+    if rows.len() <= bounded_row_count {
+        return Ok(());
+    }
+    let mut heap: Vec<Vec<Value>> = Vec::with_capacity(bounded_row_count);
+    for row in rows.drain(..) {
+        if heap.len() < bounded_row_count {
+            heap.push(row);
+            let index = heap.len() - 1;
+            sift_up_bounded_value_rows(runtime, &mut heap, index, order_by)?;
+        } else if compare_value_rows_by_projection_order(runtime, &row, &heap[0], order_by)?
+            == std::cmp::Ordering::Less
+        {
+            heap[0] = row;
+            sift_down_bounded_value_rows(runtime, &mut heap, order_by)?;
+        }
+    }
+    *rows = heap;
+    Ok(())
+}
+
+fn sift_up_bounded_value_rows(
+    runtime: Option<&EngineRuntime>,
+    rows: &mut [Vec<Value>],
+    mut index: usize,
+    order_by: &[SimpleOrderByPlan],
+) -> Result<()> {
+    while index > 0 {
+        let parent = (index - 1) / 2;
+        if compare_value_rows_by_projection_order(runtime, &rows[index], &rows[parent], order_by)?
+            == std::cmp::Ordering::Greater
+        {
+            rows.swap(index, parent);
+            index = parent;
+        } else {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn sift_down_bounded_value_rows(
+    runtime: Option<&EngineRuntime>,
+    rows: &mut [Vec<Value>],
+    order_by: &[SimpleOrderByPlan],
+) -> Result<()> {
+    let mut index = 0usize;
+    loop {
+        let left = index.saturating_mul(2).saturating_add(1);
+        if left >= rows.len() {
+            break;
+        }
+        let right = left + 1;
+        let mut largest = left;
+        if right < rows.len()
+            && compare_value_rows_by_projection_order(runtime, &rows[right], &rows[left], order_by)?
+                == std::cmp::Ordering::Greater
+        {
+            largest = right;
+        }
+        if compare_value_rows_by_projection_order(runtime, &rows[largest], &rows[index], order_by)?
+            == std::cmp::Ordering::Greater
+        {
+            rows.swap(largest, index);
+            index = largest;
+        } else {
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn push_bounded_projection_ordered_query_row(
@@ -10729,24 +11343,70 @@ fn push_bounded_projection_ordered_query_row(
     }
     if rows.len() < bounded_row_count {
         rows.push(row);
+        let index = rows.len() - 1;
+        sift_up_bounded_ordered_query_row(runtime, rows, index, order_by)?;
         return Ok(());
     }
-    let mut worst_index = 0;
-    for index in 1..rows.len() {
-        if compare_query_rows_by_projection_order(
-            runtime,
-            &rows[index],
-            &rows[worst_index],
-            order_by,
-        )? == std::cmp::Ordering::Greater
-        {
-            worst_index = index;
-        }
-    }
-    if compare_query_rows_by_projection_order(runtime, &row, &rows[worst_index], order_by)?
+    // `rows` is a max-heap by the requested ORDER BY: rows[0] is the worst row
+    // currently retained. A new candidate only enters when it sorts before the
+    // worst row, replacing it in O(log k) instead of rescanning all k rows
+    // (the previous O(n * limit) behaviour).
+    if compare_query_rows_by_projection_order(runtime, &row, &rows[0], order_by)?
         == std::cmp::Ordering::Less
     {
-        rows[worst_index] = row;
+        rows[0] = row;
+        sift_down_bounded_ordered_query_row(runtime, rows, order_by)?;
+    }
+    Ok(())
+}
+
+fn sift_up_bounded_ordered_query_row(
+    runtime: Option<&EngineRuntime>,
+    rows: &mut [QueryRow],
+    mut index: usize,
+    order_by: &[SimpleOrderByPlan],
+) -> Result<()> {
+    while index > 0 {
+        let parent = (index - 1) / 2;
+        if compare_query_rows_by_projection_order(runtime, &rows[index], &rows[parent], order_by)?
+            == std::cmp::Ordering::Greater
+        {
+            rows.swap(index, parent);
+            index = parent;
+        } else {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn sift_down_bounded_ordered_query_row(
+    runtime: Option<&EngineRuntime>,
+    rows: &mut [QueryRow],
+    order_by: &[SimpleOrderByPlan],
+) -> Result<()> {
+    let mut index = 0usize;
+    loop {
+        let left = index.saturating_mul(2).saturating_add(1);
+        if left >= rows.len() {
+            break;
+        }
+        let right = left + 1;
+        let mut largest = left;
+        if right < rows.len()
+            && compare_query_rows_by_projection_order(runtime, &rows[right], &rows[left], order_by)?
+                == std::cmp::Ordering::Greater
+        {
+            largest = right;
+        }
+        if compare_query_rows_by_projection_order(runtime, &rows[largest], &rows[index], order_by)?
+            == std::cmp::Ordering::Greater
+        {
+            rows.swap(largest, index);
+            index = largest;
+        } else {
+            break;
+        }
     }
     Ok(())
 }

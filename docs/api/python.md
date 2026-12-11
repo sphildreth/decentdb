@@ -154,13 +154,20 @@ cur.execute("SELECT id, name FROM users WHERE id = ?", [1])
 row = cur.fetchone()  # (1, "Alice")
 rows = cur.fetchall() # [(1, "Alice"), ...]
 
-# Many inserts
+# Many inserts (autocommit by default: wrap in a transaction for bulk loads)
 cur.executemany(
     "INSERT INTO users (name) VALUES (?)",
     [["Bob"], ["Carol"], ["Dave"]]
 )
 conn.commit()
 ```
+
+`executemany` runs in the driver's default autocommit mode, so each row is its
+own implicit transaction. For large batches start an explicit transaction
+(`conn.begin_transaction()` / `BEGIN`) and commit once at the end. Typed fast
+paths validate each row first: rows with `None` or mixed types fall back to
+generic bound execution instead of raising `TypeError`, and integer-only rows
+are never bound as `FLOAT64`.
 
 For sqlite3-style convenience, `Connection.execute(...)` creates and returns a
 fresh cursor on each call. Keeping multiple returned cursors alive at once is

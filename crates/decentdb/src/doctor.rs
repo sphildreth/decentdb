@@ -775,6 +775,62 @@ fn evaluate_rules(data: &CollectedData) -> Vec<DoctorFinding> {
 }
 
 // ---------------------------------------------------------------------------
+// Persisted table-state integrity
+// ---------------------------------------------------------------------------
+
+/// Validate every persisted table row state and report unreadable/truncated
+/// state as an error finding.
+///
+/// `Db::open` already succeeds when a table's row payload is malformed (the
+/// catalog itself is intact), so without this check `doctor` reported `OK` for
+/// databases whose next INSERT failed with `truncated catalog state`.
+fn run_table_state_verification(db: &Db) -> Vec<DoctorFinding> {
+    let Ok(verifications) = db.verify_persisted_table_states() else {
+        // A failure to build the verification snapshot is reported by the
+        // other open/header checks; do not duplicate it here.
+        return Vec::new();
+    };
+
+    verifications
+        .into_iter()
+        .filter_map(|verification| {
+            let error = verification.error?;
+            Some(DoctorFinding {
+                id: "storage.table_state_corrupt".into(),
+                severity: DoctorSeverity::Error,
+                category: DoctorCategory::Storage,
+                title: format!(
+                    "Persisted table state for \"{}\" is unreadable",
+                    verification.table_name
+                ),
+                message: format!(
+                    "Table \"{}\" has an unreadable persisted row state: {error}",
+                    verification.table_name
+                ),
+                evidence: vec![
+                    DoctorEvidence {
+                        field: "table".into(),
+                        value: DoctorEvidenceValue::String(verification.table_name),
+                        unit: None,
+                    },
+                    DoctorEvidence {
+                        field: "error".into(),
+                        value: DoctorEvidenceValue::String(error),
+                        unit: None,
+                    },
+                ],
+                recommendation: Some(DoctorRecommendation {
+                    summary: "Export readable data to a new database (`decentdb dump`) and restore from a backup; do not continue writing to this file."
+                        .into(),
+                    commands: vec!["decentdb dump --db <path>".into()],
+                    safe_to_automate: false,
+                }),
+            })
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
 // DR-04: Opt-in Index Verification
 // ---------------------------------------------------------------------------
 
@@ -1141,8 +1197,11 @@ pub fn run_doctor(path: impl AsRef<Path>, options: DoctorOptions) -> Result<Doct
     // Step 3: collect facts from opened database.
     let data = collect_facts(&db, path)?;
 
-    // Step 4: evaluate rules.
+    // Step 4: evaluate rules and validate persisted table row state.
     let mut raw_findings = evaluate_rules(&data);
+    if checked_categories.contains(&DoctorCategory::Storage) {
+        raw_findings.extend(run_table_state_verification(&db));
+    }
     if let Ok(usage) = db.quota_usage()
         && let Some(limit) = usage.max_database_bytes
         && usage.usage_percent >= 80
@@ -1172,6 +1231,9 @@ pub fn run_doctor(path: impl AsRef<Path>, options: DoctorOptions) -> Result<Doct
         // Re-collect facts after fixes.
         let data2 = collect_facts(&db, path)?;
         let mut post_findings = evaluate_rules(&data2);
+        if checked_categories.contains(&DoctorCategory::Storage) {
+            post_findings.extend(run_table_state_verification(&db));
+        }
         // Re-run index verification on post-fix state.
         let verif2 = run_index_verification(&db, &options, &data2.indexes);
         post_findings.extend(verif2.findings);
@@ -2421,6 +2483,87 @@ mod tests {
             before_storage.schema_cookie, after_storage.schema_cookie,
             "doctor must not change schema_cookie"
         );
+    }
+
+    #[test]
+    fn run_doctor_reports_corrupt_persisted_table_state() {
+        use crate::{Db, DbConfig};
+        use std::io::{Read, Seek, SeekFrom, Write};
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().expect("temp dir");
+        let path = dir.path().join("corrupt-table-state.ddb");
+        let db = Db::create(&path, DbConfig::default()).expect("create db");
+        db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, payload TEXT)")
+            .expect("create table");
+        let mut txn = db.transaction().expect("transaction");
+        let stmt = txn
+            .prepare("INSERT INTO t VALUES ($1, $2)")
+            .expect("prepare insert");
+        for id in 0_i64..64 {
+            stmt.execute_in(
+                &mut txn,
+                &[
+                    crate::Value::Int64(id),
+                    crate::Value::Text("payload".repeat(8)),
+                ],
+            )
+            .expect("insert row");
+        }
+        txn.commit().expect("commit");
+        db.checkpoint().expect("checkpoint");
+
+        let clean = run_doctor(&path, DoctorOptions::default()).expect("clean report");
+        assert!(
+            !clean
+                .findings
+                .iter()
+                .any(|finding| finding.id == "storage.table_state_corrupt"),
+            "healthy database must not report corrupt table state"
+        );
+
+        let snapshot = db.debug_engine_snapshot().expect("engine snapshot");
+        let state = snapshot
+            .persisted_tables
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("t"))
+            .map(|(_, state)| *state)
+            .expect("table state");
+        assert_ne!(state.pointer.head_page_id, 0, "table should have data");
+        let page_id = state.pointer.head_page_id;
+        drop(db);
+
+        // Fold any WAL residue first: checkpoint above should have done that,
+        // but remove the sidecar so the corrupt main-file page is authoritative.
+        let wal_path = format!("{}.wal", path.display());
+        let _ = std::fs::remove_file(wal_path);
+
+        // Flip a byte inside the first overflow page's row payload (past the
+        // 8-byte overflow page header) so the table payload checksum mismatches.
+        let offset = u64::from(page_id) * 4096 + 8 + 16;
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("open database file");
+        file.seek(SeekFrom::Start(offset)).expect("seek payload");
+        let mut byte = [0_u8; 1];
+        file.read_exact(&mut byte).expect("read payload byte");
+        byte[0] ^= 0xFF;
+        file.seek(SeekFrom::Start(offset)).expect("seek payload");
+        file.write_all(&byte).expect("write corrupt byte");
+        drop(file);
+
+        let report = run_doctor(&path, DoctorOptions::default()).expect("corrupt report");
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.id == "storage.table_state_corrupt"),
+            "doctor must report corrupt persisted table state: {:?}",
+            report.findings
+        );
+        assert_eq!(report.status, DoctorStatus::Error);
     }
 
     // ---- DR-03: rule engine unit tests ---------------------------------

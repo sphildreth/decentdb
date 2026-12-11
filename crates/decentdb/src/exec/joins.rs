@@ -223,6 +223,65 @@ pub(crate) fn nested_loop_join(
     Ok(Dataset::with_rows(columns, rows))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn walk_indexed_join_limit_rows(
+    sources: &[VisibleTableRowSource<'_>],
+    keys: &[Option<&RuntimeBtreeKeys>],
+    plan: &IndexedJoinLimitPlan<'_>,
+    level: usize,
+    current: &mut Vec<Vec<Value>>,
+    second_table_order_column: Option<usize>,
+    offset_remaining: &mut usize,
+    limit_remaining: &mut usize,
+    rows: &mut Vec<QueryRow>,
+) -> Result<bool> {
+    if level == plan.tables.len() {
+        let current_refs = current.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        return Ok(push_indexed_join_limit_projection(
+            &current_refs,
+            &plan.projections,
+            offset_remaining,
+            limit_remaining,
+            rows,
+        ));
+    }
+    let step = &plan.steps[level - 1];
+    let Some(probe_value) = current
+        .get(step.previous_table_index)
+        .and_then(|row| row.get(step.previous_column_index))
+    else {
+        return Err(DbError::internal("join probe row is shorter than schema"));
+    };
+    let mut row_ids = indexed_join_row_ids_for_value(keys[level - 1], probe_value)?;
+    if level == 1
+        && let Some(column_index) = second_table_order_column
+    {
+        row_ids = sort_join_row_ids_by_column(sources[1], row_ids, column_index)?;
+    }
+    for row_id in row_ids {
+        let Some(row) = sources[level].row_by_id(row_id)? else {
+            continue;
+        };
+        current.push(row.values().to_vec());
+        let stop = walk_indexed_join_limit_rows(
+            sources,
+            keys,
+            plan,
+            level + 1,
+            current,
+            second_table_order_column,
+            offset_remaining,
+            limit_remaining,
+            rows,
+        )?;
+        current.pop();
+        if stop {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl EngineRuntime {
     pub(crate) fn try_execute_left_join_aggregate_query(
         &self,
@@ -402,53 +461,19 @@ impl EngineRuntime {
         let mut limit_remaining = plan.limit;
         for root_row in sources[0].rows() {
             let root_row = root_row?;
-            let current0 = root_row.values().to_vec();
-            if plan.tables.len() == 2 {
-                let step0 = &plan.steps[0];
-                let Some(probe_value) = current0.get(step0.previous_column_index) else {
-                    return Err(DbError::internal("join probe row is shorter than schema"));
-                };
-                for row1 in indexed_join_limit_rows_for_value(sources[1], keys[0], probe_value)? {
-                    let current = [&current0[..], &row1[..]];
-                    if push_indexed_join_limit_projection(
-                        &current,
-                        &plan.projections,
-                        &mut offset_remaining,
-                        &mut limit_remaining,
-                        &mut rows,
-                    ) {
-                        return Ok(indexed_join_limit_result(plan, rows));
-                    }
-                }
-            } else {
-                let step0 = &plan.steps[0];
-                let Some(probe_value0) = current0.get(step0.previous_column_index) else {
-                    return Err(DbError::internal("join probe row is shorter than schema"));
-                };
-                for row1 in indexed_join_limit_rows_for_value(sources[1], keys[0], probe_value0)? {
-                    let current01 = [&current0[..], &row1[..]];
-                    let step1 = &plan.steps[1];
-                    let Some(probe_value1) = current01
-                        .get(step1.previous_table_index)
-                        .and_then(|row| row.get(step1.previous_column_index))
-                    else {
-                        return Err(DbError::internal("join probe row is shorter than schema"));
-                    };
-                    for row2 in
-                        indexed_join_limit_rows_for_value(sources[2], keys[1], probe_value1)?
-                    {
-                        let current = [&current0[..], &row1[..], &row2[..]];
-                        if push_indexed_join_limit_projection(
-                            &current,
-                            &plan.projections,
-                            &mut offset_remaining,
-                            &mut limit_remaining,
-                            &mut rows,
-                        ) {
-                            return Ok(indexed_join_limit_result(plan, rows));
-                        }
-                    }
-                }
+            let mut current = vec![root_row.values().to_vec()];
+            if walk_indexed_join_limit_rows(
+                &sources,
+                &keys,
+                plan,
+                1,
+                &mut current,
+                None,
+                &mut offset_remaining,
+                &mut limit_remaining,
+                &mut rows,
+            )? {
+                break;
             }
         }
         Ok(indexed_join_limit_result(plan, rows))
@@ -515,61 +540,18 @@ impl EngineRuntime {
                 return Ok(false);
             }
 
-            if plan.tables.len() == 2 {
-                let step0 = &plan.steps[0];
-                let Some(probe_value) = root_row.values().get(step0.previous_column_index) else {
-                    return Err(DbError::internal("join probe row is shorter than schema"));
-                };
-                for row1_id in indexed_join_row_ids_for_value(keys[0], probe_value)? {
-                    let Some(row1) = sources[1].row_by_id(row1_id)? else {
-                        continue;
-                    };
-                    let current = [root_row.values(), row1.values()];
-                    if push_indexed_join_limit_projection(
-                        &current,
-                        &plan.projections,
-                        &mut offset_remaining,
-                        &mut limit_remaining,
-                        &mut rows,
-                    ) {
-                        return Ok(true);
-                    }
-                }
-            } else {
-                let step0 = &plan.steps[0];
-                let Some(probe_value0) = root_row.values().get(step0.previous_column_index) else {
-                    return Err(DbError::internal("join probe row is shorter than schema"));
-                };
-                for row1_id in indexed_join_row_ids_for_value(keys[0], probe_value0)? {
-                    let Some(row1) = sources[1].row_by_id(row1_id)? else {
-                        continue;
-                    };
-                    let current01 = [root_row.values(), row1.values()];
-                    let step1 = &plan.steps[1];
-                    let Some(probe_value1) = current01
-                        .get(step1.previous_table_index)
-                        .and_then(|row| row.get(step1.previous_column_index))
-                    else {
-                        return Err(DbError::internal("join probe row is shorter than schema"));
-                    };
-                    for row2_id in indexed_join_row_ids_for_value(keys[1], probe_value1)? {
-                        let Some(row2) = sources[2].row_by_id(row2_id)? else {
-                            continue;
-                        };
-                        let current = [root_row.values(), row1.values(), row2.values()];
-                        if push_indexed_join_limit_projection(
-                            &current,
-                            &plan.projections,
-                            &mut offset_remaining,
-                            &mut limit_remaining,
-                            &mut rows,
-                        ) {
-                            return Ok(true);
-                        }
-                    }
-                }
-            }
-            Ok(false)
+            let mut current = vec![root_row.values().to_vec()];
+            walk_indexed_join_limit_rows(
+                &sources,
+                &keys,
+                plan,
+                1,
+                &mut current,
+                None,
+                &mut offset_remaining,
+                &mut limit_remaining,
+                &mut rows,
+            )
         })?;
 
         Ok(indexed_join_limit_result(plan, rows))
@@ -579,12 +561,8 @@ impl EngineRuntime {
         plan: &IndexedJoinLimitPlan<'_>,
         enforce_root_rowid_order: bool,
         second_table_order_column: Option<usize>,
+        params: &[Value],
     ) -> Result<Vec<QueryRow>> {
-        if plan.tables.len() != 3 || plan.steps.len() != 2 {
-            return Err(DbError::internal(
-                "indexed join projection rows path expects a three-table chain",
-            ));
-        }
         let sources = plan
             .tables
             .iter()
@@ -610,10 +588,57 @@ impl EngineRuntime {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let mut root_row_ids = Vec::with_capacity(sources[0].row_count());
-        for root_row in sources[0].rows() {
-            root_row_ids.push(root_row?.row_id());
-        }
+        let root_row_ids = if let Some(driving_filter) = plan.driving_filter.as_ref() {
+            let root_schema = self
+                .table_schema(plan.tables[0].name)
+                .ok_or_else(|| DbError::internal("indexed join root table schema is missing"))?;
+            let value = self.eval_expr(
+                &driving_filter.value_expr,
+                &Dataset::empty(),
+                &[],
+                params,
+                &BTreeMap::new(),
+                None,
+            )?;
+            let column = root_schema
+                .columns
+                .get(driving_filter.column_index)
+                .ok_or_else(|| DbError::internal("indexed join driving column is invalid"))?;
+            let value = coerce_lookup_literal(
+                root_schema,
+                &column.name,
+                &driving_filter.value_expr,
+                value,
+            )?;
+            let Some(index) = self.catalog.indexes.values().find(|index| {
+                identifiers_equal(&index.table_name, plan.tables[0].name)
+                    && index.fresh
+                    && index.kind == IndexKind::Btree
+                    && index.columns.len() == 1
+                    && index.columns[0].expression_sql.is_none()
+                    && index.columns[0]
+                        .column_name
+                        .as_deref()
+                        .is_some_and(|indexed| identifiers_equal(indexed, &column.name))
+                    && index.predicate_sql.is_none()
+            }) else {
+                return Ok(Vec::new());
+            };
+            let Some(RuntimeIndex::Btree { keys, .. }) = self.index(&index.name) else {
+                return Ok(Vec::new());
+            };
+            let row_ids = keys.row_ids_for_value_set(&value)?;
+            let mut ids = Vec::new();
+            row_ids.for_each(|row_id| ids.push(row_id));
+            ids
+        } else {
+            let mut ids = Vec::with_capacity(sources[0].row_count());
+            for root_row in sources[0].rows() {
+                ids.push(root_row?.row_id());
+            }
+            ids
+        };
+        let mut root_row_ids = root_row_ids;
         if enforce_root_rowid_order {
             root_row_ids.sort_unstable();
         }
@@ -623,37 +648,24 @@ impl EngineRuntime {
             let Some(root_row) = sources[0].row_by_id(root_row_id)? else {
                 continue;
             };
-            let step0 = &plan.steps[0];
-            let Some(probe_value0) = root_row.values().get(step0.previous_column_index) else {
-                return Err(DbError::internal("join probe row is shorter than schema"));
-            };
-            let mut row1_ids = indexed_join_row_ids_for_value(keys[0], probe_value0)?;
-            if let Some(column_index) = second_table_order_column {
-                row1_ids = sort_join_row_ids_by_column(sources[1], row1_ids, column_index)?;
-            }
-            for row1_id in row1_ids {
-                let Some(row1) = sources[1].row_by_id(row1_id)? else {
-                    continue;
-                };
-                let current01 = [root_row.values(), row1.values()];
-                let step1 = &plan.steps[1];
-                let Some(probe_value1) = current01
-                    .get(step1.previous_table_index)
-                    .and_then(|row| row.get(step1.previous_column_index))
-                else {
-                    return Err(DbError::internal("join probe row is shorter than schema"));
-                };
-                for row2_id in indexed_join_row_ids_for_value(keys[1], probe_value1)? {
-                    let Some(row2) = sources[2].row_by_id(row2_id)? else {
-                        continue;
-                    };
-                    let current = [root_row.values(), row1.values(), row2.values()];
-                    rows.push(project_indexed_join_row(&current, &plan.projections)?);
-                }
-            }
+            let mut current = vec![root_row.values().to_vec()];
+            let mut offset_remaining = 0usize;
+            let mut limit_remaining = usize::MAX;
+            walk_indexed_join_limit_rows(
+                &sources,
+                &keys,
+                plan,
+                1,
+                &mut current,
+                second_table_order_column,
+                &mut offset_remaining,
+                &mut limit_remaining,
+                &mut rows,
+            )?;
         }
         Ok(rows)
     }
+
     pub(crate) fn execute_base_table_join_from_sources(
         &self,
         left_source: VisibleTableRowSource<'_>,

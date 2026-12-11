@@ -300,7 +300,7 @@ pub(crate) fn decode_runtime_payload(bytes: &[u8]) -> Result<EngineRuntime> {
         decode_enum_columns_section(&mut cursor, &mut runtime.catalog_mut().tables)?;
     }
     if cursor.offset < cursor.bytes.len() {
-        decode_pk_index_roots_section(&mut cursor, &mut runtime.catalog_mut().tables)?;
+        decode_pk_index_roots_section(&mut cursor, runtime.catalog_mut())?;
     }
     Ok(runtime)
 }
@@ -430,6 +430,7 @@ pub(crate) fn encode_manifest_payload_with_offsets(
     encode_pk_index_roots_section(
         &mut output,
         &runtime.catalog.tables,
+        &runtime.catalog.index_roots,
         Some(&mut table_pk_index_root_offsets),
     )?;
     Ok(ManifestEncoding {
@@ -647,7 +648,7 @@ pub(crate) fn decode_manifest_payload<S: PageStore>(
         decode_enum_columns_section(&mut cursor, &mut runtime.catalog_mut().tables)?;
     }
     if cursor.offset < cursor.bytes.len() {
-        decode_pk_index_roots_section(&mut cursor, &mut runtime.catalog_mut().tables)?;
+        decode_pk_index_roots_section(&mut cursor, runtime.catalog_mut())?;
     }
     let table_pk_roots = runtime
         .catalog
@@ -1212,16 +1213,19 @@ pub(crate) fn encode_schemas_section(
     Ok(())
 }
 
+pub(crate) const PERSISTED_INDEX_ROOT_PREFIX: &str = "__decentdb_index__:";
+
 pub(crate) fn encode_pk_index_roots_section(
     output: &mut Vec<u8>,
     tables: &BTreeMap<String, TableSchema>,
+    index_roots: &BTreeMap<String, crate::storage::page::PageId>,
     mut offsets: Option<&mut BTreeMap<String, usize>>,
 ) -> Result<()> {
     output.extend_from_slice(PK_INDEX_ROOTS_SECTION_MAGIC);
     output.push(1);
     encode_u32(
         output,
-        u32::try_from(tables.len())
+        u32::try_from(tables.len() + index_roots.len())
             .map_err(|_| DbError::constraint("pk index root entry count exceeds u32"))?,
     );
     for table in tables.values() {
@@ -1230,6 +1234,13 @@ pub(crate) fn encode_pk_index_roots_section(
             offsets.insert(table.name.clone(), output.len());
         }
         encode_u32(output, table.pk_index_root.unwrap_or(0));
+    }
+    for (index_name, root) in index_roots {
+        encode_string(
+            output,
+            &format!("{PERSISTED_INDEX_ROOT_PREFIX}{index_name}"),
+        )?;
+        encode_u32(output, *root);
     }
     Ok(())
 }
@@ -1483,7 +1494,7 @@ pub(crate) fn decode_enum_columns_section(
 
 pub(crate) fn decode_pk_index_roots_section(
     cursor: &mut Cursor<'_>,
-    tables: &mut BTreeMap<String, TableSchema>,
+    catalog: &mut crate::catalog::CatalogState,
 ) -> Result<()> {
     let section_is_present = cursor
         .bytes
@@ -1502,11 +1513,18 @@ pub(crate) fn decode_pk_index_roots_section(
     let entry_count = cursor.read_u32()?;
     for _ in 0..entry_count {
         let table_name = cursor.read_string()?;
-        let pk_index_root = match cursor.read_u32()? {
+        let root = cursor.read_u32()?;
+        if let Some(index_name) = table_name.strip_prefix(PERSISTED_INDEX_ROOT_PREFIX) {
+            if root != 0 {
+                catalog.index_roots.insert(index_name.to_string(), root);
+            }
+            continue;
+        }
+        let pk_index_root = match root {
             0 => None,
             page_id => Some(page_id),
         };
-        let table = tables.get_mut(&table_name).ok_or_else(|| {
+        let table = catalog.tables.get_mut(&table_name).ok_or_else(|| {
             DbError::corruption(format!(
                 "pk index root metadata referenced unknown table {table_name}"
             ))

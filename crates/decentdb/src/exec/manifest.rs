@@ -214,6 +214,14 @@ impl TablePageManifest {
     }
 
     pub(crate) fn from_chunks(chunks: Vec<TablePageManifestChunk>) -> Result<Self> {
+        // A chunk with no payload, no overlay, no tombstones and no rows is an
+        // empty placeholder left behind by older checkpoint compaction. Runtime
+        // manifests must not contain them: appending a row to an empty chunk
+        // payload would write row bytes without the table payload header.
+        let chunks: Vec<TablePageManifestChunk> = chunks
+            .into_iter()
+            .filter(|chunk| !table_page_manifest_chunk_is_empty_entry(chunk))
+            .collect();
         let tombstoned_row_ids = chunks
             .iter()
             .flat_map(|chunk| chunk.tombstoned_row_ids.iter().copied())
@@ -391,7 +399,9 @@ impl TablePageManifest {
 
         Ok(Self {
             chunks: Arc::new(chunks),
-            rows: Arc::new(TablePageDirectory::Sparse(rows)),
+            rows: Arc::new(TablePageDirectory::Sparse(SparsePagedRows::from_sorted(
+                rows,
+            ))),
             tombstoned_row_ids: Arc::new(tombstoned_row_ids),
         })
     }
@@ -582,37 +592,21 @@ impl TablePageManifest {
             locator,
         };
         let directory = Arc::make_mut(&mut self.rows);
-        let rows = match (directory, prepared.directory) {
+        match (directory, prepared.directory) {
             (
                 TablePageDirectory::Dense(rows),
                 PreparedTablePageDirectoryAppend::Dense { add_chunk },
             ) => {
                 debug_assert!(!prepared.is_overlay);
                 rows.append_prepared(row.row_id, prepared.chunk_index, add_chunk, locator)?;
-                return Ok(());
-            }
-            (TablePageDirectory::Sparse(rows), PreparedTablePageDirectoryAppend::Sparse) => rows,
-            _ => {
-                return Err(DbError::corruption(
-                    "paged row directory changed after append preparation",
-                ));
-            }
-        };
-        if rows
-            .last()
-            .is_none_or(|existing| existing.row_id < entry.row_id)
-        {
-            rows.push(entry);
-            return Ok(());
-        }
-        match rows.binary_search_by_key(&entry.row_id, |existing| existing.row_id) {
-            Ok(_) => Err(DbError::constraint(
-                "duplicate row id in paged table append",
-            )),
-            Err(position) => {
-                rows.insert(position, entry);
                 Ok(())
             }
+            (TablePageDirectory::Sparse(rows), PreparedTablePageDirectoryAppend::Sparse) => {
+                rows.insert_entry(entry)
+            }
+            _ => Err(DbError::corruption(
+                "paged row directory changed after append preparation",
+            )),
         }
     }
 

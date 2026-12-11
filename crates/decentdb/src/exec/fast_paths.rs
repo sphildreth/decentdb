@@ -1320,6 +1320,12 @@ impl EngineRuntime {
                 .collect();
             return Ok(Some(QueryResult::with_rows(column_names, Vec::new())));
         }
+        // This path only handles unconditional join chains; filtered queries
+        // are dispatched to the simple-indexed-join path, which applies the
+        // filter while probing the driving table.
+        if select.filter.is_some() {
+            return Ok(None);
+        }
         let Some(plan) =
             self.analyze_indexed_join_limit_projection_select(select, projection, limit, offset)?
         else {
@@ -1337,7 +1343,6 @@ impl EngineRuntime {
     ) -> Result<Option<IndexedJoinLimitPlan<'a>>> {
         if select.distinct
             || !select.distinct_on.is_empty()
-            || select.filter.is_some()
             || !select.group_by.is_empty()
             || select.having.is_some()
             || projection_has_aggregate_items(projection)
@@ -1350,9 +1355,81 @@ impl EngineRuntime {
         if !flatten_left_deep_inner_join_tables(&select.from[0], &mut tables, &mut constraints) {
             return Ok(None);
         }
-        if !(2..=3).contains(&tables.len()) || constraints.len() + 1 != tables.len() {
+        if !(2..=9).contains(&tables.len()) || constraints.len() + 1 != tables.len() {
             return Ok(None);
         }
+        let driving_filter = match select.filter.as_ref() {
+            None => None,
+            Some(filter) => {
+                let mut conjuncts = Vec::new();
+                crate::planner::flatten_conjuncts_for_driving_filter(filter, &mut conjuncts);
+                if conjuncts.len() != 1 {
+                    return Ok(None);
+                }
+                let conjunct = conjuncts[0];
+                let Expr::Binary {
+                    left,
+                    op: BinaryOp::Eq,
+                    right,
+                } = conjunct
+                else {
+                    return Ok(None);
+                };
+                let (column_expr, value_expr) = match (left.as_ref(), right.as_ref()) {
+                    (Expr::Column { .. }, value)
+                        if crate::planner::is_constant_lookup_expr(value) =>
+                    {
+                        (left.as_ref(), value)
+                    }
+                    (value, Expr::Column { .. })
+                        if crate::planner::is_constant_lookup_expr(value) =>
+                    {
+                        (right.as_ref(), value)
+                    }
+                    _ => return Ok(None),
+                };
+                let Expr::Column {
+                    table: column_table,
+                    column,
+                } = column_expr
+                else {
+                    return Ok(None);
+                };
+                let root = &tables[0];
+                let root_binding = root.alias.as_deref().unwrap_or(root.name);
+                if column_table.as_deref().is_some_and(|qualifier| {
+                    !identifiers_equal(qualifier, root.name)
+                        && !identifiers_equal(qualifier, root_binding)
+                }) {
+                    return Ok(None);
+                }
+                let Some(schema) = self.table_schema(root.name) else {
+                    return Ok(None);
+                };
+                let Some(column_index) = schema_column_index(schema, column) else {
+                    return Ok(None);
+                };
+                let has_index = self.catalog.indexes.values().any(|index| {
+                    identifiers_equal(&index.table_name, root.name)
+                        && index.fresh
+                        && index.kind == IndexKind::Btree
+                        && index.predicate_sql.is_none()
+                        && index.columns.len() == 1
+                        && index.columns[0].expression_sql.is_none()
+                        && index.columns[0]
+                            .column_name
+                            .as_deref()
+                            .is_some_and(|indexed| identifiers_equal(indexed, column))
+                });
+                if !has_index {
+                    return Ok(None);
+                }
+                Some(IndexedJoinDrivingFilter {
+                    column_index,
+                    value_expr: value_expr.clone(),
+                })
+            }
+        };
         for table in &tables {
             if self
                 .visible_view(table.name, NameResolutionScope::Session)
@@ -1411,6 +1488,7 @@ impl EngineRuntime {
             projections,
             limit,
             offset,
+            driving_filter,
         }))
     }
     fn indexed_join_limit_step_for_constraint(
@@ -1550,12 +1628,12 @@ impl EngineRuntime {
         let mut tables = Vec::new();
         let mut constraints = Vec::new();
         if !flatten_left_deep_inner_join_tables(&select.from[0], &mut tables, &mut constraints)
-            || tables.len() != 3
-            || constraints.len() != 2
+            || !(3..=9).contains(&tables.len())
+            || constraints.len() + 1 != tables.len()
         {
             return Ok(None);
         }
-        let natural_order = if query.order_by.is_empty() {
+        let natural_order = if query.order_by.is_empty() || tables.len() != 3 {
             None
         } else {
             self.three_table_join_natural_order(query, &tables)
@@ -1578,7 +1656,7 @@ impl EngineRuntime {
         else {
             return Ok(None);
         };
-        if plan.tables.len() != 3 {
+        if plan.tables.len() != tables.len() {
             return Ok(None);
         }
 
@@ -1586,6 +1664,7 @@ impl EngineRuntime {
             &plan,
             natural_order.is_some(),
             natural_order.flatten(),
+            params,
         )?;
         if let Some(order_by) = order_by.as_deref() {
             sort_query_rows_by_projection_order(Some(self), &mut rows, order_by)?;

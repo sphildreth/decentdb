@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::storage::page::PageId;
+
 #[must_use]
 pub(crate) fn identifiers_equal(left: &str, right: &str) -> bool {
     left.eq_ignore_ascii_case(right)
@@ -262,6 +264,9 @@ pub(crate) struct CatalogState {
     pub(crate) triggers: BTreeMap<String, TriggerSchema>,
     pub(crate) table_stats: BTreeMap<String, TableStats>,
     pub(crate) index_stats: BTreeMap<String, IndexStats>,
+    /// Root pages for persisted secondary-index snapshots. Kept separate from
+    /// `indexes` so the catalog layout stays backward-compatible.
+    pub(crate) index_roots: BTreeMap<String, PageId>,
 }
 
 impl CatalogState {
@@ -276,6 +281,7 @@ impl CatalogState {
             triggers: BTreeMap::new(),
             table_stats: BTreeMap::new(),
             index_stats: BTreeMap::new(),
+            index_roots: BTreeMap::new(),
         }
     }
 

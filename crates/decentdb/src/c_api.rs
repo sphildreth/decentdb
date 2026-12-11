@@ -5550,6 +5550,154 @@ mod tests {
     }
 
     #[test]
+    fn ffi_stmt_execute_batch_typed_after_empty_table_delete_checkpoint_reopen() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let path = dir.path().join("typed-empty-delete.ddb");
+        let path_c = CString::new(path.to_str().expect("utf8 path")).expect("path");
+        let mut db = ptr::null_mut();
+        assert_eq!(
+            ddb_db_open_or_create(path_c.as_ptr(), &mut db),
+            DDB_OK,
+            "create database"
+        );
+        run_sql(
+            db,
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, year INT64)",
+        );
+        run_sql(db, "DELETE FROM t");
+        assert_eq!(ddb_db_checkpoint(db), DDB_OK);
+        assert_eq!(ddb_db_free(&mut db), DDB_OK);
+
+        assert_eq!(ddb_db_open(path_c.as_ptr(), &mut db), DDB_OK);
+        let insert = CString::new("INSERT INTO t VALUES ($1, $2, $3)").expect("insert");
+        let mut stmt = ptr::null_mut();
+        assert_eq!(ddb_db_prepare(db, insert.as_ptr(), &mut stmt), DDB_OK);
+        // `values_i64` packs every INT64/BOOLEAN parameter in row order, so
+        // the id and year columns both live in this array.
+        let i64_values = [1372866_i64, 1998_i64];
+        let name = CString::new("").expect("name");
+        let name_ptrs = [name.as_ptr()];
+        let name_lens = [0_usize];
+        let signature = CString::new("iti").expect("signature");
+        let mut affected_rows = 0_u64;
+        assert_eq!(
+            ddb_stmt_execute_batch_typed(
+                stmt,
+                1,
+                signature.as_ptr(),
+                i64_values.as_ptr(),
+                ptr::null(),
+                name_ptrs.as_ptr(),
+                name_lens.as_ptr(),
+                &mut affected_rows,
+            ),
+            DDB_OK,
+            "typed batch insert after empty-table delete + checkpoint + reopen"
+        );
+        assert_eq!(affected_rows, 1);
+        assert_eq!(run_count(db, "t"), 1);
+        assert_eq!(ddb_stmt_free(&mut stmt), DDB_OK);
+        assert_eq!(ddb_db_free(&mut db), DDB_OK);
+    }
+
+    #[test]
+    fn ffi_stmt_execute_batch_typed_after_delete_all_paged_rows_checkpoint_reopen() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let path = dir.path().join("typed-delete-all.ddb");
+        let path_c = CString::new(path.to_str().expect("utf8 path")).expect("path");
+        let mut db = ptr::null_mut();
+        assert_eq!(ddb_db_open_or_create(path_c.as_ptr(), &mut db), DDB_OK);
+        run_sql(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, payload TEXT)");
+
+        // Seed several paged row chunks so the delete-all checkpoint must
+        // compact (and previously persisted) multiple chunks.
+        let insert = CString::new("INSERT INTO t VALUES ($1, $2)").expect("insert");
+        let mut stmt = ptr::null_mut();
+        assert_eq!(ddb_db_prepare(db, insert.as_ptr(), &mut stmt), DDB_OK);
+        let seed_rows = 800usize;
+        let payload = "x".repeat(192);
+        let ids: Vec<i64> = (0..seed_rows as i64).collect();
+        let payloads: Vec<CString> = (0..seed_rows)
+            .map(|_| CString::new(payload.as_str()).expect("payload"))
+            .collect();
+        let payload_ptrs: Vec<*const c_char> = payloads.iter().map(|p| p.as_ptr()).collect();
+        let payload_lens: Vec<usize> = payloads.iter().map(|_| payload.len()).collect();
+        let signature = CString::new("it").expect("signature");
+        let mut affected_rows = 0_u64;
+        assert_eq!(
+            ddb_stmt_execute_batch_typed(
+                stmt,
+                seed_rows,
+                signature.as_ptr(),
+                ids.as_ptr(),
+                ptr::null(),
+                payload_ptrs.as_ptr(),
+                payload_lens.as_ptr(),
+                &mut affected_rows,
+            ),
+            DDB_OK
+        );
+        assert_eq!(affected_rows as usize, seed_rows);
+        assert_eq!(ddb_stmt_free(&mut stmt), DDB_OK);
+        assert_eq!(ddb_db_checkpoint(db), DDB_OK);
+        run_sql(db, "DELETE FROM t");
+        assert_eq!(ddb_db_checkpoint(db), DDB_OK);
+        assert_eq!(run_count(db, "t"), 0);
+        assert_eq!(ddb_db_free(&mut db), DDB_OK);
+
+        assert_eq!(ddb_db_open(path_c.as_ptr(), &mut db), DDB_OK);
+        assert_eq!(ddb_db_prepare(db, insert.as_ptr(), &mut stmt), DDB_OK);
+        let ids = [9001_i64];
+        let payload = CString::new("after-delete").expect("payload");
+        let payload_ptrs = [payload.as_ptr()];
+        let payload_lens = [payload.as_bytes().len()];
+        assert_eq!(
+            ddb_stmt_execute_batch_typed(
+                stmt,
+                ids.len(),
+                signature.as_ptr(),
+                ids.as_ptr(),
+                ptr::null(),
+                payload_ptrs.as_ptr(),
+                payload_lens.as_ptr(),
+                &mut affected_rows,
+            ),
+            DDB_OK,
+            "typed batch insert after delete-all + checkpoint + reopen"
+        );
+        assert_eq!(affected_rows, 1);
+        assert_eq!(run_count(db, "t"), 1);
+        assert_eq!(ddb_stmt_free(&mut stmt), DDB_OK);
+        assert_eq!(ddb_db_free(&mut db), DDB_OK);
+    }
+
+    fn run_sql(db: *mut DbHandle, sql: &str) {
+        let sql = CString::new(sql).expect("sql");
+        let mut result = ptr::null_mut();
+        assert_eq!(
+            ddb_db_execute(db, sql.as_ptr(), ptr::null(), 0, &mut result),
+            DDB_OK,
+            "execute {sql:?}"
+        );
+        assert_eq!(ddb_result_free(&mut result), DDB_OK);
+    }
+
+    fn run_count(db: *mut DbHandle, table: &str) -> i64 {
+        let sql = CString::new(format!("SELECT COUNT(*) FROM {table}")).expect("count sql");
+        let mut result = ptr::null_mut();
+        assert_eq!(
+            ddb_db_execute(db, sql.as_ptr(), ptr::null(), 0, &mut result),
+            DDB_OK
+        );
+        let mut value = DdbValue::default();
+        assert_eq!(ddb_result_value_copy(result, 0, 0, &mut value), DDB_OK);
+        let count = value.int64_value;
+        assert_eq!(ddb_value_dispose(&mut value), DDB_OK);
+        assert_eq!(ddb_result_free(&mut result), DDB_OK);
+        count
+    }
+
+    #[test]
     fn ffi_stmt_bind_uuid_round_trips_through_uuid_predicate() {
         let mut db = ptr::null_mut();
         let path = CString::new(":memory:").expect("path");

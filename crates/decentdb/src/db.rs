@@ -26,11 +26,12 @@ use crate::exec::dml::{
     PreparedSimpleValueSource, resolve_prepared_simple_value, row_id_alias_column_name,
 };
 use crate::exec::{
-    BulkLoadOptions, EngineRuntime, QueryResult, QueryRow, ResolvedSimpleJoinProjection,
-    ResolvedSimpleOrderedRowIdProjectionRequest, ResolvedSimpleRowIdJoinProjectionRequest,
-    ResolvedSimpleRowIdProjectionRequest, ResolvedSimpleRowIdRangeProjectionRequest, RuntimeIndex,
-    RuntimeRowIdSet, SimpleJoinProjectionSide, SimpleRangeBoundValue, SimpleRowIdProjectionRequest,
-    TableData, contiguous_row_ids, read_persisted_table_row_count,
+    BulkLoadOptions, BulkLoadStreamOptions, EngineRuntime, QueryResult, QueryRow,
+    ResolvedSimpleJoinProjection, ResolvedSimpleOrderedRowIdProjectionRequest,
+    ResolvedSimpleRowIdJoinProjectionRequest, ResolvedSimpleRowIdProjectionRequest,
+    ResolvedSimpleRowIdRangeProjectionRequest, RuntimeIndex, RuntimeRowIdSet,
+    SimpleJoinProjectionSide, SimpleRangeBoundValue, SimpleRowIdProjectionRequest, TableData,
+    contiguous_row_ids, read_persisted_table_row_count,
     read_table_payload_live_row_count_from_bytes, row_satisfies_expression, statement_is_read_only,
 };
 use crate::metadata::{
@@ -1419,6 +1420,196 @@ fn simple_row_id_range_delete_statement(request: &SimpleRowIdRangeDeleteSql) -> 
         }),
         returning: Vec::new(),
     })
+}
+
+/// Incremental, bounded-memory bulk loader returned by [`Db::begin_bulk_load`].
+///
+/// Rows are buffered in batches; each full batch commits one transaction that
+/// appends paged chunks without materializing the table. Call [`finish`] to
+/// flush the final partial batch and obtain the committed row count.
+///
+/// [`finish`]: BulkLoadSession::finish
+pub struct BulkLoadSession<'a> {
+    db: &'a Db,
+    table: String,
+    columns: Vec<String>,
+    options: BulkLoadStreamOptions,
+    batch: Vec<Vec<Value>>,
+    inserted: u64,
+    batches: usize,
+    finished: bool,
+    pk_column_index: Option<usize>,
+    seen_primary_keys: std::collections::BTreeSet<i64>,
+}
+
+impl<'a> BulkLoadSession<'a> {
+    /// Buffer one row. The row must contain exactly the values for the
+    /// columns passed to [`Db::begin_bulk_load`].
+    pub fn push_row(&mut self, values: &[Value]) -> Result<()> {
+        if self.finished {
+            return Err(DbError::sql("bulk load session is already finished"));
+        }
+        if values.len() != self.columns.len() {
+            return Err(DbError::sql(format!(
+                "bulk load row has {} values but {} columns were requested",
+                values.len(),
+                self.columns.len()
+            )));
+        }
+        if let Some(pk_index) = self.pk_column_index
+            && let Some(Value::Int64(pk)) = values.get(pk_index)
+            && !self.seen_primary_keys.insert(*pk)
+        {
+            return Err(DbError::constraint(format!(
+                "streaming bulk load received duplicate primary key {pk}"
+            )));
+        }
+        self.batch.push(values.to_vec());
+        if self.batch.len() >= self.options.batch_size {
+            self.flush_batch()?;
+        }
+        Ok(())
+    }
+
+    /// Flush the final batch and return the number of committed rows.
+    pub fn finish(mut self) -> Result<u64> {
+        if self.finished {
+            return Ok(self.inserted);
+        }
+        self.flush_batch()?;
+        self.finished = true;
+        if self.options.checkpoint_every_batches == 0 {
+            self.db.checkpoint_wal()?;
+        }
+        Ok(self.inserted)
+    }
+
+    fn flush_batch(&mut self) -> Result<()> {
+        if self.batch.is_empty() {
+            return Ok(());
+        }
+        let rows = std::mem::take(&mut self.batch);
+        let inserted = self
+            .db
+            .bulk_load_stream_batch(&self.table, &self.columns, &rows)?;
+        self.inserted += inserted;
+        self.batches += 1;
+        if self.options.checkpoint_every_batches > 0
+            && self
+                .batches
+                .is_multiple_of(self.options.checkpoint_every_batches)
+        {
+            self.db.checkpoint_wal()?;
+        }
+        Ok(())
+    }
+}
+
+impl Db {
+    /// Starts a bounded-memory streaming bulk load.
+    ///
+    /// Each `batch_size` rows are committed as paged chunks without loading
+    /// the target table. The table must have no secondary indexes, foreign
+    /// keys, CHECK constraints, triggers, or generated columns, and must start
+    /// empty or deferred. See `BulkLoadStreamOptions` for checkpoint cadence.
+    pub fn begin_bulk_load(
+        &self,
+        table: &str,
+        columns: &[&str],
+        options: BulkLoadStreamOptions,
+    ) -> Result<BulkLoadSession<'_>> {
+        self.ensure_writable()?;
+        if options.batch_size == 0 {
+            return Err(DbError::sql("bulk load batch size must be greater than 0"));
+        }
+        if columns.is_empty() {
+            return Err(DbError::sql("bulk load requires at least one column"));
+        }
+        let runtime = self.engine_snapshot()?;
+        runtime.validate_streaming_bulk_table(table)?;
+        let table_schema = runtime
+            .catalog
+            .table(table)
+            .ok_or_else(|| DbError::sql(format!("unknown table {}", table)))?;
+        if runtime
+            .persisted_tables
+            .get(&table_schema.name)
+            .is_some_and(|state| state.pointer.head_page_id != 0)
+            || runtime
+                .tables
+                .get(&table_schema.name)
+                .is_some_and(|source| source.row_count() > 0)
+        {
+            return Err(DbError::sql(
+                "streaming bulk load requires an empty target table",
+            ));
+        }
+        let pk_column_index = if table_schema.primary_key_columns.is_empty() {
+            None
+        } else if table_schema.primary_key_columns.len() == 1 {
+            let pk = &table_schema.primary_key_columns[0];
+            let index = table_schema
+                .columns
+                .iter()
+                .position(|column| crate::catalog::identifiers_equal(&column.name, pk))
+                .ok_or_else(|| DbError::internal("primary key column is missing from schema"))?;
+            if table_schema.columns[index].column_type != crate::catalog::ColumnType::Int64 {
+                return Err(DbError::sql(
+                    "streaming bulk load supports only a single INT64 primary key or no primary key",
+                ));
+            }
+            Some(index)
+        } else {
+            return Err(DbError::sql(
+                "streaming bulk load supports only a single INT64 primary key or no primary key",
+            ));
+        };
+        Ok(BulkLoadSession {
+            db: self,
+            table: table_schema.name.clone(),
+            columns: columns.iter().map(|column| (*column).to_string()).collect(),
+            options,
+            batch: Vec::with_capacity(options.batch_size.min(65_536)),
+            inserted: 0,
+            batches: 0,
+            finished: false,
+            pk_column_index,
+            seen_primary_keys: std::collections::BTreeSet::new(),
+        })
+    }
+
+    fn bulk_load_stream_batch(
+        &self,
+        table: &str,
+        columns: &[String],
+        rows: &[Vec<Value>],
+    ) -> Result<u64> {
+        let lw_start = if self.inner.tracing.config.lock_wait.enabled {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+        let _writer = self
+            .inner
+            .sql_write_lock
+            .lock()
+            .map_err(|_| DbError::internal("SQL writer lock poisoned"))?;
+        self.record_lock_wait(lw_start, "sql_write", "ok");
+        if !self.inner.config.paged_row_storage {
+            return Err(DbError::sql(
+                "streaming bulk load requires paged_row_storage",
+            ));
+        }
+        let reader = self.inner.wal.begin_reader_with_pager(&self.inner.pager)?;
+        let snapshot_lsn = reader.snapshot_lsn();
+        self.refresh_engine_from_snapshot(snapshot_lsn)?;
+        let mut working = self.engine_snapshot()?;
+        let inserted =
+            working.stage_streaming_bulk_rows(table, columns, rows, self.inner.config.page_size)?;
+        drop(reader);
+        self.persist_runtime(working)?;
+        Ok(inserted)
+    }
 }
 
 impl Db {
@@ -4376,6 +4567,17 @@ impl Db {
         self.ensure_inspection_table_row_source(&mut runtime, &table_name, snapshot_lsn)?;
         runtime.rebuild_stale_indexes(self.inner.config.page_size)?;
         let existing = runtime.index(name).map_or(0, runtime_index_entry_count);
+        let snapshot_valid = match (runtime.catalog.index_roots.get(name).copied(), snapshot_lsn) {
+            (Some(root), Some(snapshot_lsn)) => {
+                let store = crate::exec::SnapshotPageStore {
+                    pager: &self.inner.pager,
+                    wal: &self.inner.wal,
+                    snapshot_lsn,
+                };
+                crate::exec::persisted_indexes::validate_index_snapshot(&store, root)?
+            }
+            _ => true,
+        };
 
         let mut rebuilt = runtime.clone();
         rebuilt.rebuild_index(name, self.inner.config.page_size)?;
@@ -4383,7 +4585,7 @@ impl Db {
 
         Ok(IndexVerification {
             name: name.to_string(),
-            valid: existing == actual,
+            valid: snapshot_valid && existing == actual,
             expected_entries: existing,
             actual_entries: actual,
         })
@@ -5072,6 +5274,17 @@ impl Db {
                     .as_ref()
                     .ok_or_else(|| DbError::internal("runtime guard missing"))?;
                 self.validate_prepared_against_runtime(prepared, runtime)?;
+                if let Some(result) = runtime.try_execute_persisted_index_point_lookup(
+                    query,
+                    params,
+                    &self.inner.pager,
+                    &self.inner.wal,
+                    snapshot_lsn,
+                    self.inner.config.persistent_pk_index,
+                )? {
+                    drop(runtime_guard);
+                    return self.finalize_row_source_autocommit_statement(statement, Ok(result));
+                }
                 if let Some(result) = runtime.try_execute_simple_deferred_indexed_projection_query(
                     query,
                     params,
@@ -5106,6 +5319,17 @@ impl Db {
                     .as_ref()
                     .ok_or_else(|| DbError::internal("runtime guard missing"))?;
                 self.validate_prepared_against_runtime(prepared, runtime)?;
+                if let Some(result) = runtime.try_execute_persisted_index_point_lookup(
+                    query,
+                    params,
+                    &self.inner.pager,
+                    &self.inner.wal,
+                    snapshot_lsn,
+                    self.inner.config.persistent_pk_index,
+                )? {
+                    drop(runtime_guard);
+                    return self.finalize_row_source_autocommit_statement(statement, Ok(result));
+                }
                 if let Some(result) = runtime.try_execute_simple_deferred_indexed_projection_query(
                     query,
                     params,
@@ -6087,6 +6311,22 @@ impl Db {
         if temp_only {
             return self.execute_autocommit_temp_only_statement(statement, params);
         }
+        if !EngineRuntime::statement_requires_row_sources(statement) {
+            // Catalog-only DDL must not materialize deferred row sources.
+            // Refresh the catalog from the latest snapshot, then apply the
+            // statement in place against the shared runtime.
+            if self.inner.config.defer_table_materialization {
+                let reader = self.inner.wal.begin_reader_with_pager(&self.inner.pager)?;
+                let snapshot_lsn = reader.snapshot_lsn();
+                self.refresh_engine_from_snapshot(snapshot_lsn)?;
+                drop(reader);
+            }
+            let _savepoint = StatementSavepoint::new(self.inner.wal.latest_snapshot());
+            let result = self.execute_autocommit_in_place(|runtime| {
+                runtime.execute_statement(statement, params, self.inner.config.page_size)
+            });
+            return self.finalize_row_source_autocommit_statement(statement, result);
+        }
         if self.can_execute_statement_with_row_sources_at_latest_snapshot(statement)?
             && self.load_statement_row_sources_at_latest_snapshot(statement)?
         {
@@ -6449,6 +6689,27 @@ impl Db {
     #[cfg(test)]
     pub(crate) fn debug_engine_snapshot(&self) -> Result<EngineRuntime> {
         self.engine_snapshot()
+    }
+
+    /// Validate every persisted table row state against the latest WAL snapshot.
+    ///
+    /// The returned entries include one row per catalog table that has persisted
+    /// state, with `error` set when the state's checksum, manifest, or row
+    /// payload cannot be decoded. Intended for read-only integrity checks such
+    /// as `decentdb doctor`; no pages are allocated or freed.
+    pub(crate) fn verify_persisted_table_states(
+        &self,
+    ) -> Result<Vec<crate::exec::TableStateVerification>> {
+        let runtime = self.engine_snapshot_without_index_rebuild()?;
+        let reader = self.inner.wal.begin_reader_with_pager(&self.inner.pager)?;
+        let snapshot_lsn = reader.snapshot_lsn();
+        let verifications = runtime.verify_persisted_table_states_at_snapshot(
+            &self.inner.pager,
+            &self.inner.wal,
+            snapshot_lsn,
+        );
+        drop(reader);
+        Ok(verifications)
     }
 
     fn apply_temp_state_to_runtime(&self, runtime: &mut EngineRuntime) -> Result<()> {
@@ -9016,6 +9277,14 @@ impl Db {
                 }
             }
             _ => {}
+        }
+
+        if !EngineRuntime::statement_requires_row_sources(statement) {
+            // Catalog-only DDL must not materialize deferred row sources.
+            let result =
+                runtime.execute_statement(statement, params, self.inner.config.page_size)?;
+            *persistent_changed |= !temp_only;
+            return Ok(result);
         }
 
         if runtime.can_execute_statement_in_state_without_clone(statement) {

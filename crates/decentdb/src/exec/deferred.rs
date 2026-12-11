@@ -87,6 +87,49 @@ pub(crate) fn compact_paged_table_state_for_checkpoint<S: PageStore>(
         changed = true;
     }
 
+    // A chunk that has been fully deleted has no persisted payload and no
+    // overlay: persisting it would leave a zero-length chunk entry in the
+    // manifest. Such entries cannot be represented by the runtime reader (an
+    // empty payload is not a decodable chunk) and previously caused
+    // `truncated catalog state` errors on the next INSERT after a checkpoint.
+    let chunks_before_retain = manifest.chunks.len();
+    manifest.chunks.retain(|chunk| {
+        chunk.pointer.head_page_id != 0
+            || chunk
+                .overlay_pointer
+                .is_some_and(|pointer| pointer.head_page_id != 0)
+            || !chunk.tombstoned_row_ids.is_empty()
+            || chunk.row_count != 0
+    });
+    if manifest.chunks.len() != chunks_before_retain {
+        changed = true;
+    }
+
+    if manifest.chunks.is_empty() {
+        for old_pointer in freed_pointers {
+            if old_pointer.head_page_id != 0 {
+                free_overflow(store, old_pointer.head_page_id)?;
+            }
+        }
+        if state.pointer.head_page_id != 0 {
+            free_overflow(store, state.pointer.head_page_id)?;
+        }
+        return Ok((
+            PersistedTableState {
+                pointer: OverflowPointer {
+                    head_page_id: 0,
+                    logical_len: 0,
+                    flags: 0,
+                },
+                checksum: 0,
+                row_count: 0,
+                tail: OverflowTailInfo::default(),
+                pk_index_root: state.pk_index_root,
+            },
+            true,
+        ));
+    }
+
     let should_rewrite_manifest = changed
         || (!state.pointer.is_compressed()
             && usize::try_from(state.pointer.logical_len)
@@ -110,10 +153,11 @@ pub(crate) fn compact_paged_table_state_for_checkpoint<S: PageStore>(
     } else {
         read_uncompressed_overflow_tail(store, pointer)?.unwrap_or_default()
     };
+    let row_count = manifest.chunks.iter().map(|chunk| chunk.row_count).sum();
     let new_state = PersistedTableState {
         pointer,
         checksum,
-        row_count: state.row_count,
+        row_count,
         tail,
         pk_index_root: state.pk_index_root,
     };

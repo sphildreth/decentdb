@@ -405,6 +405,28 @@ impl EngineRuntime {
         }
     }
 
+    /// Returns true when executing `statement` needs table row sources loaded.
+    ///
+    /// Catalog-only DDL (views, triggers, and drops that never read rows) can
+    /// run directly against a runtime whose row sources are still deferred,
+    /// avoiding an O(all rows) materialization before a catalog-only change.
+    pub(crate) fn statement_requires_row_sources(statement: &crate::sql::ast::Statement) -> bool {
+        match statement {
+            // Views created with wildcard projections resolve their output
+            // columns by executing the query body, which needs row data.
+            crate::sql::ast::Statement::CreateView(view) => {
+                super::views::try_resolve_query_column_names_syntactic(&view.query).is_none()
+            }
+            crate::sql::ast::Statement::DropView { .. }
+            | crate::sql::ast::Statement::CreateTrigger(_)
+            | crate::sql::ast::Statement::DropTrigger { .. }
+            | crate::sql::ast::Statement::AlterViewRename { .. }
+            | crate::sql::ast::Statement::DropIndex { .. }
+            | crate::sql::ast::Statement::DropTable { .. } => false,
+            _ => true,
+        }
+    }
+
     pub(crate) fn delete_row_source_dependency_tables(
         &self,
         statement: &DeleteStatement,

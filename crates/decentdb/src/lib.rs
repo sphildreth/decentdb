@@ -276,6 +276,7 @@ pub use crate::branch::{
 pub use crate::config::{
     DbConfig, DbEncryptionConfig, EncryptionKey, ProcessCoordinationMode, WalSyncMode,
 };
+pub use crate::db::BulkLoadSession;
 pub use crate::db::{
     Db, PreparedAggregateCacheMetrics, PreparedStatement, PreparedStatementBatch,
     SearchIndexWarmupReport, SqlTransaction, evict_shared_wal,
@@ -293,7 +294,7 @@ pub use crate::error::{
     DbDiagnosticRedaction, DbDiagnosticSyncToken, DbDoctorHandoff, DbDoctorHandoffKind, DbError,
     DbErrorCode, Result,
 };
-pub use crate::exec::{BulkLoadOptions, QueryResult, QueryRow};
+pub use crate::exec::{BulkLoadOptions, BulkLoadStreamOptions, QueryResult, QueryRow};
 pub use crate::extensions::{
     Ed25519SignatureVerifier, ExtensionDependencyRecord, ExtensionFunctionManifest,
     ExtensionManager, ExtensionManifest, ExtensionNullHandling, ExtensionPackageDependency,

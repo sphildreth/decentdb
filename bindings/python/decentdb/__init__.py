@@ -1830,7 +1830,9 @@ class Cursor:
                 if type(value) is not str:
                     return False
             elif code == "f":
-                if type(value) not in (float, int):
+                # Only real floats take the FLOAT64 fast path. Accepting ints
+                # here silently bound an INTEGER column as FLOAT64 (DDB-94).
+                if type(value) is not float:
                     return False
             else:
                 return False
@@ -2038,21 +2040,6 @@ class Cursor:
 
         batch_size = self._batch_rows
 
-        if (
-            self._native_execute_batch_i64_text_f64_iter is not None
-            and self._stmt is not None
-        ):
-            total_affected = int(
-                self._native_execute_batch_i64_text_f64_iter(
-                    self._stmt.value,
-                    first_params,
-                    iterator,
-                    batch_size,
-                )
-            )
-            self._bound_param_count = expected_count
-            return total_affected
-
         total_affected = 0
         fast_batch = [first_params]
 
@@ -2108,78 +2095,93 @@ class Cursor:
         return total_affected
 
     def _executemany_typed_iter(
-        self, expected_count, first_params, iterator, signature, row_predicate
+        self, sql, expected_count, first_params, iterator, signature, row_predicate
     ):
-        if self._stmt is None:
+        if self._stmt is None or len(signature) != expected_count:
             return None
-        if len(signature) != expected_count or not row_predicate(first_params):
+        if not row_predicate(first_params):
+            return None
+        native_batch = self._native_execute_batch_typed_collected
+        if native_batch is None:
             return None
 
-        # Prefer the collected batch path (single FFI crossing).
-        if self._native_execute_batch_typed_collected is not None:
+        step_out = ctypes.c_uint8()
+        step_stmt = self._lib.ddb_stmt_step
+        reset_stmt = self._lib.ddb_stmt_reset
+        bind_param = self._bind_param
+        fetch_affected = self._lib.ddb_stmt_affected_rows
+        affected = ctypes.c_uint64()
+        affected_byref = ctypes.byref(affected)
+        batch_size = self._batch_rows
 
-            def checked_rows():
-                for params in iterator:
-                    params_type = type(params)
-                    if params_type is tuple or params_type is list:
-                        param_len = len(params)
-                    else:
-                        if isinstance(params, Mapping):
-                            raise ProgrammingError(
-                                "Mixed parameter styles are not supported in executemany"
-                            )
-                        try:
-                            param_len = len(params)
-                        except TypeError:
-                            raise ProgrammingError(
-                                "Incorrect number of parameters: "
-                                f"expected {expected_count}, got unknown"
-                            )
-                        if param_len != expected_count:
-                            raise ProgrammingError(
-                                f"Incorrect number of parameters: expected {expected_count}, got {param_len}"
-                            )
-                    yield params
+        def checked_len(params):
+            params_type = type(params)
+            if params_type is tuple or params_type is list:
+                param_len = len(params)
+            else:
+                if isinstance(params, Mapping):
+                    raise ProgrammingError(
+                        "Mixed parameter styles are not supported in executemany"
+                    )
+                try:
+                    param_len = len(params)
+                except TypeError:
+                    raise ProgrammingError(
+                        "Incorrect number of parameters: "
+                        f"expected {expected_count}, got unknown"
+                    )
+            if param_len != expected_count:
+                raise ProgrammingError(
+                    f"Incorrect number of parameters: expected {expected_count}, got {param_len}"
+                )
 
-            total_affected = int(
-                self._native_execute_batch_typed_collected(
-                    self._stmt.value, first_params, checked_rows(), signature
+        total_affected = 0
+        fast_batch = [first_params]
+
+        def flush_fast_batch():
+            nonlocal total_affected
+            if not fast_batch:
+                return
+            total_affected += int(
+                native_batch(
+                    self._stmt.value,
+                    fast_batch[0],
+                    iter(fast_batch[1:]),
+                    signature,
                 )
             )
-            self._bound_param_count = expected_count
-            return total_affected
+            fast_batch.clear()
 
-        if self._native_execute_batch_typed_iter is None:
-            return None
+        def execute_row_generic(params):
+            nonlocal total_affected
+            code = reset_stmt(self._stmt)
+            if code != ERR_OK:
+                _raise_error(code, sql=sql, params=params)
+            for i, param in enumerate(params, start=1):
+                bind_param(i, param, sql, params)
+            code = step_stmt(self._stmt, ctypes.byref(step_out))
+            if code != ERR_OK:
+                _raise_error(code, sql=sql, params=params)
+            code = fetch_affected(self._stmt, affected_byref)
+            if code != ERR_OK:
+                _raise_error(code, sql=sql, params=params)
+            total_affected += int(affected.value)
 
-        def checked_rows():
-            for params in iterator:
-                params_type = type(params)
-                if params_type is tuple or params_type is list:
-                    param_len = len(params)
-                else:
-                    if isinstance(params, Mapping):
-                        raise ProgrammingError(
-                            "Mixed parameter styles are not supported in executemany"
-                        )
-                    try:
-                        param_len = len(params)
-                    except TypeError:
-                        raise ProgrammingError(
-                            "Incorrect number of parameters: "
-                            f"expected {expected_count}, got unknown"
-                        )
-                if param_len != expected_count:
-                    raise ProgrammingError(
-                        f"Incorrect number of parameters: expected {expected_count}, got {param_len}"
-                    )
-                yield params
+        # Validate each row against the chosen fast-path signature before it
+        # reaches the native batch. Rows with NULLs or mismatched types fall
+        # back to generic bound execution instead of raising TypeError from
+        # inside the native typed-batch extractor (DDB-94).
+        for params in iterator:
+            checked_len(params)
+            if row_predicate(params):
+                fast_batch.append(params)
+                if len(fast_batch) >= batch_size:
+                    flush_fast_batch()
+            else:
+                flush_fast_batch()
+                execute_row_generic(params)
 
-        total_affected = int(
-            self._native_execute_batch_typed_iter(
-                self._stmt.value, first_params, checked_rows(), signature
-            )
-        )
+        flush_fast_batch()
         self._bound_param_count = expected_count
         return total_affected
 
@@ -2645,6 +2647,23 @@ class Cursor:
         return self
 
     def executemany(self, operation, seq_of_parameters):
+        """Execute ``operation`` once for every parameter row.
+
+        DecentDB's Python driver runs in autocommit mode: each row is committed
+        by its own implicit transaction, including the WAL sync. For bulk
+        inserts, wrap the call in an explicit transaction so commit cost is
+        amortized across the whole batch (per-row autocommit is typically
+        hundreds of rows/second, while a wrapped batch runs at native ingest
+        speed)::
+
+            cur.execute("BEGIN")
+            cur.executemany("INSERT INTO t VALUES (?, ?)", rows)
+            conn.commit()
+
+        Typed fast paths validate every row before using the native batch
+        helpers; rows containing ``None`` or mixed types fall back to generic
+        bound execution without aborting the batch.
+        """
         self._ensure_open()
         iterator = iter(seq_of_parameters)
         try:
@@ -2694,6 +2713,7 @@ class Cursor:
             return self
 
         fast_rowcount = self._executemany_typed_iter(
+            sql,
             expected_count,
             normalized_first,
             iterator,
@@ -2710,6 +2730,7 @@ class Cursor:
             return self
 
         fast_rowcount = self._executemany_typed_iter(
+            sql,
             expected_count,
             normalized_first,
             iterator,
@@ -2726,6 +2747,7 @@ class Cursor:
             return self
 
         fast_rowcount = self._executemany_typed_iter(
+            sql,
             expected_count,
             normalized_first,
             iterator,
@@ -2742,6 +2764,7 @@ class Cursor:
             return self
 
         fast_rowcount = self._executemany_typed_iter(
+            sql,
             expected_count,
             normalized_first,
             iterator,
@@ -2758,6 +2781,7 @@ class Cursor:
             return self
 
         fast_rowcount = self._executemany_typed_iter(
+            sql,
             expected_count,
             normalized_first,
             iterator,
