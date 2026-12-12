@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Persisted secondary-index snapshots phase 2** (ADR 0233, DDB-106):
+  cold-opened databases now serve expression B-tree equality, `IN (...)`, and
+  prefix `LIKE` lookups (`WHERE lower(name) = $1`), partial-index equality
+  implied by the filter (`WHERE barcode = $1` matching
+  `WHERE barcode IS NOT NULL AND barcode <> ''`), and composite full-key /
+  leading-key equality directly from the persisted index snapshot without
+  rebuilding the runtime index in RAM. Plain-column range lookups use the same
+  snapshot range scan.
 - **Authenticated TDE v2** (ADR 0228): XChaCha20-Poly1305 per 4 KiB block,
   file-bound AAD, authenticated prefix, random file nonces, HKDF for raw keys,
   and Argon2id passphrases. TDE v1 files remain readable; `save-as --key-hex`
@@ -62,6 +70,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed streaming bulk-load storage and checkpoint behaviour. `begin_bulk_load`
+  with `checkpoint_every_batches = 0` no longer defers every checkpoint until
+  `finish`: it now checkpoints whenever the WAL reaches
+  `wal_checkpoint_threshold_bytes`, so superseded page-manifest rewrites are
+  recycled instead of being copied back in one large post-load checkpoint.
+  Checkpoint compaction now re-encodes merged paged chunks with the paged-chunk
+  encoder rather than the legacy whole-table payload encoder, avoiding the
+  per-row locator overhead that inflated merged tables. Streaming bulk loading
+  and prepared batches produce the same storage size (verified byte-for-byte
+  at 8M rows).
+- Fixed multi-table join planning and execution on large persisted databases.
+  A `FROM` tree that mixes `INNER` and `LEFT` joins no longer forces every hop
+  above the first onto `NestedLoopJoin`: `IndexedJoin` is now planned for
+  left-deep levels whose probe table has a matching B-tree index, regardless of
+  `ON` operand order or join kind. Outer `WHERE` predicates on a view's
+  aliased output are rewritten through the view projection and pushed into the
+  expanded join tree (`ExpandedView` `pushedFilter=true`). `EXPLAIN` table and
+  join estimates use exact row counts from persisted table manifests without a
+  separate `ANALYZE`. A new persisted streaming indexed-join executor probes
+  index snapshots and reads rows by id instead of loading every joined table
+  (5-table MusicBrainz-style query on a 200k-row-per-table database: ~2 ms and
+  bounded memory instead of exhausting RAM).
+- Fixed cold keyset paging (`WHERE id > $last [ORDER BY id] LIMIT k`) and
+  prepared point lookups on large paged tables. A first keyset page used to
+  hydrate the whole runtime primary-key index (about 280 ms / 95 MB RSS for
+  1M rows); keyset ranges are now served directly from the paged chunk
+  manifest by jumping to the chunk that contains the lower bound and verifying
+  dense ascending row ids, while prepared `SELECT * WHERE id = $1` lookups no
+  longer fall through to the generic dispatcher. Measured on the readiness
+  audit narrow 1M-row table: implicit and explicit keyset pages ~0.7 ms
+  p50 / ~12 MB RSS (was ~280 ms / ~95 MB), 100k prepared point p50 0.052 ms
+  and 1M p50 0.112 ms.
+- `EXPLAIN ANALYZE` now executes the inner `SELECT` through the same read
+  dispatcher as a normal query instead of the engine-only runtime path that
+  materialized every deferred table and rebuilt every runtime index (a cold
+  point lookup on a 92M-row persisted-index database could consume 14 GiB of
+  RSS). Snapshot-served lookups report
+  `fast-path persisted_secondary_index_snapshot`; lazy runtime-index
+  materialization is limited to the referenced tables, and single-index
+  hydration (`hydrate_deferred_runtime_index_at_snapshot`) builds only the
+  index the query needs. `EXPLAIN ANALYZE` of a cold `WHERE gid = $1` lookup now
+  reports the snapshot path with actual timing instead of rebuilding indexes.
+  Persisted-index point lookups also stop after `LIMIT` rows are projected when
+  there is no `ORDER BY`.
+- Fixed silent empty results for secondary-index equality lookups
+  (`SELECT ... WHERE col = $1`, including `ORDER BY ... LIMIT`) on cold-opened
+  databases with persisted index snapshots. Sparse non-unique and unique
+  `INT64` runtime indexes iterated in hash-map order, so snapshot chunks were
+  not globally sorted and the directory binary search skipped whole key ranges
+  (for example `artist_tag WHERE artist = 66` returned 0 of 42 rows on the
+  MusicBrainz import). Snapshot writes now emit ascending encoded keys and
+  reject non-monotonic streams (ADR 0233 snapshot version 2); legacy version-1
+  snapshots remain readable through a correct linear chunk scan and are
+  rewritten in sorted form by the next `ANALYZE` or `CREATE INDEX`.
 - Fixed `DELETE FROM <table>` leaving a truncated persisted table state for
   tables that became empty (for example after deleting every row from a paged
   table and running `checkpoint`). Checkpoint compaction no longer persists

@@ -1389,6 +1389,11 @@ fn is_safe_statement(
                 .map(|f| is_safe_expr(f, tables, inherited_ctes, &BTreeSet::new()))
                 .unwrap_or(true)
         }
+        // `EXPLAIN [ANALYZE] <query>` only touches the inner query's tables.
+        Statement::Explain(explain) => match explain.statement.as_ref() {
+            Statement::Query(query) => is_safe_query(query, tables, inherited_ctes),
+            _ => false,
+        },
         // DDL / metadata: we conservatively report unsafe so the all-loader
         // runs (CREATE INDEX, ALTER TABLE, etc. need the target table data
         // to rebuild structures, and may touch related catalog tables).

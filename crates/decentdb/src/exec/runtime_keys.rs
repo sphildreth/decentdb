@@ -1652,9 +1652,57 @@ impl RuntimeBtreeKeys {
     }
 }
 
+impl UniqueInt64Keys {
+    /// Keys in ascending order, allocating only the key list for the sparse
+    /// hash-backed representation. The dense identity range already iterates
+    /// in order.
+    fn ascending_keys(&self) -> Option<Vec<i64>> {
+        match self {
+            Self::DenseIdentity { .. } => None,
+            Self::Sparse(keys) => {
+                let mut keys = keys.keys().copied().collect::<Vec<_>>();
+                keys.sort_unstable();
+                Some(keys)
+            }
+        }
+    }
+}
+
+impl NonUniqueInt64Keys {
+    /// Keys in ascending order, allocating only the key list for the sparse
+    /// hash-backed representation. The dense representation already iterates
+    /// its contiguous key range in order.
+    fn ascending_keys(&self) -> Option<Vec<i64>> {
+        match self {
+            Self::Dense { .. } => None,
+            Self::Sparse(keys) => {
+                let mut keys = keys.keys().copied().collect::<Vec<_>>();
+                keys.sort_unstable();
+                Some(keys)
+            }
+        }
+    }
+
+    fn row_ids_for_persistent_key(&self, key: i64) -> Vec<i64> {
+        let Some(row_ids) = self.get(&key) else {
+            return Vec::new();
+        };
+        match row_ids {
+            RuntimeInt64RowIds::One(id) => vec![*id],
+            RuntimeInt64RowIds::Contiguous { start, len } => (0..*len)
+                .filter_map(|offset| RuntimeInt64RowIds::value_at(*start, offset))
+                .collect(),
+            RuntimeInt64RowIds::Many(ids) => ids.clone(),
+        }
+    }
+}
+
 impl RuntimeBtreeKeys {
-    /// Stream every `(encoded_key, row_ids)` pair in key order. Used to build
-    /// the on-disk secondary-index snapshot without materializing the index.
+    /// Stream every `(encoded_key, row_ids)` pair in ascending encoded-key
+    /// order. Used to build the on-disk secondary-index snapshot, whose
+    /// directory binary-searches the first key of each chunk (DDB-101): the
+    /// callback order must therefore be globally sorted, not merely sorted
+    /// within the backing container.
     pub(crate) fn for_each_persistent_entry<F>(&self, f: &mut F) -> crate::error::Result<()>
     where
         F: FnMut(Vec<u8>, Vec<i64>) -> crate::error::Result<()>,
@@ -1672,26 +1720,46 @@ impl RuntimeBtreeKeys {
                     f(key.to_vec(), row_ids.as_slice().to_vec())?;
                 }
             }
-            Self::UniqueInt64(keys, _) => {
-                for (key, row_id) in keys.iter() {
-                    f(
-                        encode_runtime_index_key(&Value::Int64(key))?.to_vec(),
-                        vec![row_id],
-                    )?;
+            Self::UniqueInt64(keys, _) => match keys.ascending_keys() {
+                Some(ascending) => {
+                    for key in ascending {
+                        if let Some(row_id) = keys.get(&key) {
+                            f(
+                                encode_runtime_index_key(&Value::Int64(key))?.to_vec(),
+                                vec![row_id],
+                            )?;
+                        }
+                    }
                 }
-            }
-            Self::NonUniqueInt64(keys, _) => {
-                for (key, row_ids) in keys.iter() {
-                    let ids = match &row_ids {
-                        RuntimeInt64RowIds::One(id) => vec![*id],
-                        RuntimeInt64RowIds::Contiguous { start, len } => (0..*len)
-                            .filter_map(|offset| RuntimeInt64RowIds::value_at(*start, offset))
-                            .collect(),
-                        RuntimeInt64RowIds::Many(ids) => ids.clone(),
-                    };
-                    f(encode_runtime_index_key(&Value::Int64(key))?.to_vec(), ids)?;
+                None => {
+                    for (key, row_id) in keys.iter() {
+                        f(
+                            encode_runtime_index_key(&Value::Int64(key))?.to_vec(),
+                            vec![row_id],
+                        )?;
+                    }
                 }
-            }
+            },
+            Self::NonUniqueInt64(keys, _) => match keys.ascending_keys() {
+                Some(ascending) => {
+                    for key in ascending {
+                        let ids = keys.row_ids_for_persistent_key(key);
+                        f(encode_runtime_index_key(&Value::Int64(key))?.to_vec(), ids)?;
+                    }
+                }
+                None => {
+                    for (key, row_ids) in keys.iter() {
+                        let ids = match &row_ids {
+                            RuntimeInt64RowIds::One(id) => vec![*id],
+                            RuntimeInt64RowIds::Contiguous { start, len } => (0..*len)
+                                .filter_map(|offset| RuntimeInt64RowIds::value_at(*start, offset))
+                                .collect(),
+                            RuntimeInt64RowIds::Many(ids) => ids.clone(),
+                        };
+                        f(encode_runtime_index_key(&Value::Int64(key))?.to_vec(), ids)?;
+                    }
+                }
+            },
             Self::UniqueUuid(entries, _) => {
                 for (key, row_id) in entries.iter() {
                     f(

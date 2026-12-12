@@ -861,6 +861,10 @@ Actual Time: 0.042 ms
 releases; it is not a stable compatibility contract. It names the specialized
 fast path that handled the statement, or `generic` variants such as
 `generic (fast paths disabled)` and `generic (full-text index scan)`.
+Queries that can be served from a persisted secondary-index snapshot report
+`fast-path persisted_secondary_index_snapshot`; `EXPLAIN ANALYZE` itself never
+forces runtime-index materialization, and a query that needs one in-memory
+index builds only that index.
 The parenthesized form `EXPLAIN (ANALYZE) ...` is also supported.
 `EXPLAIN ANALYZE` currently supports `SELECT` queries only.
 

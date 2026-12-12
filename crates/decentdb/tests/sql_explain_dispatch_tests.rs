@@ -145,3 +145,166 @@ fn explain_analyze_matches_fast_paths_disabled_dispatch_label() {
         "unexpected path: {path}"
     );
 }
+
+fn persisted_explain_db(path: &std::path::Path) {
+    // Eager materialization while seeding guarantees the snapshot writer sees
+    // every table, including the small `orgs` table.
+    let db = Db::open_or_create(
+        path,
+        DbConfig {
+            defer_table_materialization: false,
+            ..DbConfig::default()
+        },
+    )
+    .expect("open db");
+    db.execute(
+        "CREATE TABLE people (id INT64 PRIMARY KEY, gid TEXT NOT NULL, bucket INT64 NOT NULL)",
+    )
+    .expect("create people");
+    db.execute("CREATE TABLE orgs (id INT64 PRIMARY KEY, gid TEXT NOT NULL)")
+        .expect("create orgs");
+    let mut txn = db.transaction().expect("txn");
+    let insert_person = txn
+        .prepare("INSERT INTO people VALUES ($1, $2, $3)")
+        .expect("prepare person");
+    let insert_org = txn
+        .prepare("INSERT INTO orgs VALUES ($1, $2)")
+        .expect("prepare org");
+    for id in 1..=30_000_i64 {
+        insert_person
+            .execute_in(
+                &mut txn,
+                &[
+                    Value::Int64(id),
+                    Value::Text(format!("gid-{id}")),
+                    Value::Int64(id % 17),
+                ],
+            )
+            .expect("insert person");
+    }
+    for id in 1..=20_000_i64 {
+        insert_org
+            .execute_in(
+                &mut txn,
+                &[Value::Int64(id), Value::Text(format!("org-{id}"))],
+            )
+            .expect("insert org");
+    }
+    txn.commit().expect("commit");
+    db.execute("CREATE INDEX idx_people_gid ON people(gid)")
+        .expect("people gid index");
+    db.execute("CREATE INDEX idx_people_bucket ON people(bucket)")
+        .expect("people bucket index");
+    db.execute("CREATE INDEX idx_orgs_gid ON orgs(gid)")
+        .expect("orgs gid index");
+    // ANALYZE materializes the tables and marks every B-tree index dirty so
+    // the next checkpoint persists a snapshot for each one.
+    db.execute("ANALYZE people").expect("analyze people");
+    db.execute("ANALYZE orgs").expect("analyze orgs");
+    db.checkpoint_wal().expect("checkpoint");
+}
+
+#[test]
+fn explain_analyze_cold_point_lookup_uses_persisted_index_snapshot() {
+    let dir = tempfile::TempDir::new().expect("temp");
+    let path = dir.path().join("explain_persisted.ddb");
+    persisted_explain_db(&path);
+
+    let db = Db::open_or_create(&path, DbConfig::default()).expect("cold reopen");
+    let direct = db
+        .execute("SELECT id FROM people WHERE gid = 'gid-29999'")
+        .expect("direct");
+    assert_eq!(direct.rows().len(), 1);
+
+    let lines = explain_lines(
+        &db.execute("EXPLAIN ANALYZE SELECT id FROM people WHERE gid = 'gid-29999'")
+            .unwrap(),
+    );
+    let path = path_line(&lines);
+    assert!(
+        path.contains("persisted_secondary_index_snapshot"),
+        "EXPLAIN ANALYZE must use the persisted index snapshot, got {path} in {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|line| line == "Actual Rows: 1"),
+        "{lines:?}"
+    );
+
+    // The point lookup must not rebuild the other index on the same table or
+    // indexes on other tables: both must still be served from snapshots.
+    let same_table = explain_lines(
+        &db.execute("EXPLAIN ANALYZE SELECT id FROM people WHERE bucket = 7 LIMIT 3")
+            .unwrap(),
+    );
+    let same_table_path = path_line(&same_table);
+    assert!(
+        same_table_path.contains("persisted_secondary_index_snapshot"),
+        "unrelated same-table index was materialized: {same_table_path} in {same_table:?}"
+    );
+    let other_table = explain_lines(
+        &db.execute("EXPLAIN ANALYZE SELECT id FROM orgs WHERE gid = 'org-19999'")
+            .unwrap(),
+    );
+    let other_table_path = path_line(&other_table);
+    assert!(
+        other_table_path.contains("persisted_secondary_index_snapshot"),
+        "unrelated table index was materialized: {other_table_path} in {other_table:?}"
+    );
+}
+
+#[test]
+fn explain_analyze_expression_lookup_materializes_only_the_required_index() {
+    let dir = tempfile::TempDir::new().expect("temp");
+    let path = dir.path().join("explain_expression.ddb");
+    {
+        let db = Db::open_or_create(&path, DbConfig::default()).expect("open db");
+        db.execute(
+            "CREATE TABLE docs (id INT64 PRIMARY KEY, title TEXT NOT NULL, tag INT64 NOT NULL)",
+        )
+        .expect("create docs");
+        let mut txn = db.transaction().expect("txn");
+        let insert = txn
+            .prepare("INSERT INTO docs VALUES ($1, $2, $3)")
+            .expect("prepare");
+        for id in 1..=5_000_i64 {
+            insert
+                .execute_in(
+                    &mut txn,
+                    &[
+                        Value::Int64(id),
+                        Value::Text(format!("Title-{id}")),
+                        Value::Int64(id % 11),
+                    ],
+                )
+                .expect("insert");
+        }
+        txn.commit().expect("commit");
+        db.execute("CREATE INDEX idx_docs_lower_title ON docs(lower(title))")
+            .expect("expression index");
+        db.execute("CREATE INDEX idx_docs_tag ON docs(tag)")
+            .expect("tag index");
+        db.checkpoint_wal().expect("checkpoint");
+    }
+
+    let db = Db::open_or_create(&path, DbConfig::default()).expect("cold reopen");
+    let lines = explain_lines(
+        &db.execute("EXPLAIN ANALYZE SELECT id FROM docs WHERE lower(title) = 'title-4321'")
+            .unwrap(),
+    );
+    assert!(
+        lines.iter().any(|line| line == "Actual Rows: 1"),
+        "expression lookup rows: {lines:?}"
+    );
+
+    // Only the expression index may be materialized; the plain tag index must
+    // still answer from its persisted snapshot.
+    let plain = explain_lines(
+        &db.execute("EXPLAIN ANALYZE SELECT id FROM docs WHERE tag = 3 LIMIT 2")
+            .unwrap(),
+    );
+    let plain_path = path_line(&plain);
+    assert!(
+        plain_path.contains("persisted_secondary_index_snapshot"),
+        "unrelated same-table index was materialized: {plain_path} in {plain:?}"
+    );
+}

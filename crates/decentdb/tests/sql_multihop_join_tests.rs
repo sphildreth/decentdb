@@ -202,3 +202,261 @@ fn explain_uses_tracked_row_counts_and_clamps_join_cardinality() {
         "join cardinality overflowed:\n{plan}"
     );
 }
+
+fn seed_discography(db: &Db) {
+    db.execute_batch(
+        "CREATE TABLE artist(id INTEGER PRIMARY KEY, gid TEXT);
+         CREATE UNIQUE INDEX ux_artist_gid ON artist(gid);
+         CREATE TABLE artist_credit(id INTEGER PRIMARY KEY, name TEXT);
+         CREATE TABLE artist_credit_name(artist INT64, artist_credit INT64);
+         CREATE INDEX ix2_acn_artist ON artist_credit_name(artist);
+         CREATE INDEX ix2_acn_credit ON artist_credit_name(artist_credit);
+         CREATE TABLE release(id INTEGER PRIMARY KEY, name TEXT, artist_credit INT64,
+                              release_group INT64, gid TEXT, status INT64, packaging INT64);
+         CREATE INDEX ix2_release_credit ON release(artist_credit);
+         CREATE INDEX ix2_release_group ON release(release_group);
+         CREATE UNIQUE INDEX ux2_release_gid ON release(gid);
+         CREATE TABLE release_group(id INTEGER PRIMARY KEY, name TEXT, primary_type INT64);
+         CREATE TABLE release_group_primary_type(id INTEGER PRIMARY KEY, name TEXT);
+         CREATE TABLE release_group_meta(id INT64 PRIMARY KEY, first_release_date TEXT);
+         CREATE TABLE release_status(id INTEGER PRIMARY KEY, name TEXT);
+         CREATE TABLE release_packaging(id INTEGER PRIMARY KEY, name TEXT);
+         CREATE TABLE release_meta(id INT64 PRIMARY KEY, cover_art_presence TEXT);",
+    )
+    .expect("create discography schema");
+    let mut txn = db.transaction().expect("txn");
+    let artist = txn.prepare("INSERT INTO artist VALUES ($1, $2)").unwrap();
+    let credit = txn
+        .prepare("INSERT INTO artist_credit VALUES ($1, $2)")
+        .unwrap();
+    let acn = txn
+        .prepare("INSERT INTO artist_credit_name VALUES ($1, $2)")
+        .unwrap();
+    let release = txn
+        .prepare("INSERT INTO release VALUES ($1, $2, $3, $4, $5, $6, $7)")
+        .unwrap();
+    let group = txn
+        .prepare("INSERT INTO release_group VALUES ($1, $2, $3)")
+        .unwrap();
+    let group_type = txn
+        .prepare("INSERT INTO release_group_primary_type VALUES ($1, $2)")
+        .unwrap();
+    let group_meta = txn
+        .prepare("INSERT INTO release_group_meta VALUES ($1, $2)")
+        .unwrap();
+    let status = txn
+        .prepare("INSERT INTO release_status VALUES ($1, $2)")
+        .unwrap();
+    let packaging = txn
+        .prepare("INSERT INTO release_packaging VALUES ($1, $2)")
+        .unwrap();
+    let meta = txn
+        .prepare("INSERT INTO release_meta VALUES ($1, $2)")
+        .unwrap();
+    let rows = 5_000_i64;
+    for id in 1..=rows {
+        artist
+            .execute_in(
+                &mut txn,
+                &[Value::Int64(id), Value::Text(format!("artist-gid-{id}"))],
+            )
+            .unwrap();
+        credit
+            .execute_in(
+                &mut txn,
+                &[Value::Int64(id), Value::Text(format!("credit-{id}"))],
+            )
+            .unwrap();
+        acn.execute_in(&mut txn, &[Value::Int64(id), Value::Int64(id)])
+            .unwrap();
+    }
+    group_type
+        .execute_in(&mut txn, &[Value::Int64(1), Value::Text("Album".into())])
+        .unwrap();
+    status
+        .execute_in(&mut txn, &[Value::Int64(1), Value::Text("Official".into())])
+        .unwrap();
+    packaging
+        .execute_in(&mut txn, &[Value::Int64(1), Value::Text("Digipak".into())])
+        .unwrap();
+    for id in 1..=rows {
+        group
+            .execute_in(
+                &mut txn,
+                &[
+                    Value::Int64(id),
+                    Value::Text(format!("group-{id}")),
+                    Value::Int64(1),
+                ],
+            )
+            .unwrap();
+        group_meta
+            .execute_in(
+                &mut txn,
+                &[Value::Int64(id), Value::Text(format!("1990-01-{id:02}"))],
+            )
+            .unwrap();
+        release
+            .execute_in(
+                &mut txn,
+                &[
+                    Value::Int64(id),
+                    Value::Text(format!("release-{id}")),
+                    Value::Int64(id),
+                    Value::Int64(id),
+                    Value::Text(format!("release-gid-{id}")),
+                    Value::Int64(1),
+                    Value::Int64(1),
+                ],
+            )
+            .unwrap();
+        meta.execute_in(&mut txn, &[Value::Int64(id), Value::Text("front".into())])
+            .unwrap();
+    }
+    txn.commit().expect("commit");
+    db.execute("ANALYZE").expect("analyze");
+}
+
+const DISCOGRAPHY_JOIN: &str = "SELECT r.id, r.name, rg.name, rm.cover_art_presence \
+     FROM artist a \
+     JOIN artist_credit_name acn ON acn.artist = a.id \
+     JOIN release r ON r.artist_credit = acn.artist_credit \
+     JOIN release_group rg ON rg.id = r.release_group \
+     LEFT JOIN release_meta rm ON rm.id = r.id \
+     WHERE a.gid = 'artist-gid-42' LIMIT 25";
+
+const DISCOGRAPHY_JOIN_REVERSED: &str = "SELECT r.id, r.name, rg.name, rm.cover_art_presence \
+     FROM artist a \
+     JOIN artist_credit_name acn ON a.id = acn.artist \
+     JOIN release r ON acn.artist_credit = r.artist_credit \
+     JOIN release_group rg ON r.release_group = rg.id \
+     LEFT JOIN release_meta rm ON r.id = rm.id \
+     WHERE a.gid = 'artist-gid-42' LIMIT 25";
+
+#[test]
+fn five_table_inner_and_left_join_uses_indexed_join_at_every_hop() {
+    let dir = TempDir::new().expect("temp");
+    let db = Db::open_or_create(dir.path().join("discography.ddb"), DbConfig::default())
+        .expect("open db");
+    seed_discography(&db);
+
+    for sql in [DISCOGRAPHY_JOIN, DISCOGRAPHY_JOIN_REVERSED] {
+        let plan = explain_text(&db, sql);
+        assert!(
+            plan.contains("IndexSeek") && plan.contains("artist_gid"),
+            "artist filter should become an IndexSeek:\n{plan}"
+        );
+        assert!(
+            !plan.contains("NestedLoopJoin"),
+            "every hop (including LEFT JOIN) must be indexed:\n{plan}"
+        );
+        assert!(
+            plan.matches("IndexedJoin").count() >= 4,
+            "expected IndexedJoin at every hop:\n{plan}"
+        );
+
+        let result = db.execute(sql).expect("discography join");
+        assert_eq!(result.rows().len(), 1, "{sql}");
+        assert_eq!(
+            result.rows()[0].values(),
+            &[
+                Value::Int64(42),
+                Value::Text("release-42".into()),
+                Value::Text("group-42".into()),
+                Value::Text("front".into()),
+            ]
+        );
+    }
+}
+
+const DISCOGRAPHY_VIEW: &str = "CREATE VIEW v_release_overview AS \
+     SELECT r.gid AS release_gid, r.name AS release_name, ac.name AS credit_name, \
+            rg.name AS release_group_name, rgt.name AS group_type_name, \
+            rst.name AS status_name, rp.name AS packaging_name, \
+            rm.cover_art_presence AS cover_art_presence, rgm.first_release_date AS first_date \
+     FROM release r \
+     JOIN artist_credit ac ON ac.id = r.artist_credit \
+     JOIN release_group rg ON rg.id = r.release_group \
+     JOIN release_group_primary_type rgt ON rgt.id = rg.primary_type \
+     LEFT JOIN release_status rst ON rst.id = r.status \
+     LEFT JOIN release_packaging rp ON rp.id = r.packaging \
+     LEFT JOIN release_meta rm ON rm.id = r.id \
+     LEFT JOIN release_group_meta rgm ON rgm.id = rg.id";
+
+#[test]
+fn expanded_view_pushes_aliased_predicate_into_indexed_join_tree() {
+    let dir = TempDir::new().expect("temp");
+    let db = Db::open_or_create(dir.path().join("view_overview.ddb"), DbConfig::default())
+        .expect("open db");
+    seed_discography(&db);
+    db.execute(DISCOGRAPHY_VIEW).expect("create view");
+
+    let sql = "SELECT release_gid, release_name, credit_name, release_group_name, \
+                      group_type_name, status_name, packaging_name, cover_art_presence, first_date \
+               FROM v_release_overview WHERE release_gid = 'release-gid-42'";
+    let plan = explain_text(&db, sql);
+    assert!(
+        plan.contains("ExpandedView") && plan.contains("pushedFilter=true"),
+        "outer predicate must be pushed through the view:\n{plan}"
+    );
+    assert!(
+        plan.contains("IndexSeek(release") || plan.contains("index=ux2_release_gid"),
+        "view predicate must become an IndexSeek on release.gid:\n{plan}"
+    );
+    assert!(
+        !plan.contains("NestedLoopJoin"),
+        "expanded view hops must be indexed:\n{plan}"
+    );
+
+    let result = db.execute(sql).expect("view lookup");
+    assert_eq!(result.rows().len(), 1, "{sql}");
+    assert_eq!(
+        result.rows()[0].values(),
+        &[
+            Value::Text("release-gid-42".into()),
+            Value::Text("release-42".into()),
+            Value::Text("credit-42".into()),
+            Value::Text("group-42".into()),
+            Value::Text("Album".into()),
+            Value::Text("Official".into()),
+            Value::Text("Digipak".into()),
+            Value::Text("front".into()),
+            Value::Text("1990-01-42".into()),
+        ]
+    );
+}
+
+#[test]
+fn explain_uses_persisted_row_counts_without_analyze() {
+    let dir = TempDir::new().expect("temp");
+    let path = dir.path().join("rowcounts.ddb");
+    {
+        let db = Db::open_or_create(&path, DbConfig::default()).expect("open db");
+        db.execute("CREATE TABLE events(id INTEGER PRIMARY KEY, payload TEXT)")
+            .expect("create");
+        let mut txn = db.transaction().expect("txn");
+        let insert = txn
+            .prepare("INSERT INTO events VALUES ($1, $2)")
+            .expect("prepare");
+        for id in 1..=5_000_i64 {
+            insert
+                .execute_in(
+                    &mut txn,
+                    &[Value::Int64(id), Value::Text(format!("payload-{id}"))],
+                )
+                .expect("insert");
+        }
+        txn.commit().expect("commit");
+        db.checkpoint().expect("checkpoint");
+    }
+    let db = Db::open_or_create(&path, DbConfig::default()).expect("reopen");
+    let plan = explain_text(&db, "SELECT * FROM events");
+    assert!(
+        plan.contains("TableScan(table=events, estRows=5000,"),
+        "EXPLAIN should use the persisted row count, not 1000:\n{plan}"
+    );
+    assert!(
+        !plan.contains("estRows=1000,"),
+        "EXPLAIN fell back to the hardcoded estimate:\n{plan}"
+    );
+}

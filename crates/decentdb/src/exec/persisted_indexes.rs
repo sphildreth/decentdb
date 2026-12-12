@@ -15,7 +15,13 @@ use crate::storage::page::{PageId, PageStore};
 use super::runtime_keys::RuntimeBtreeKeys;
 
 const SNAPSHOT_MAGIC: &[u8; 8] = b"DDBSIDX1";
-const SNAPSHOT_VERSION: u8 = 1;
+/// Snapshot format version. Version 2 (DDB-101) guarantees that chunk entries
+/// are stored in ascending encoded-key order so the directory can be
+/// binary-searched. Version 1 snapshots streamed keys in runtime-container
+/// order, which is hash-map order for sparse INT64 indexes; they are still
+/// readable but need a linear chunk scan.
+const SNAPSHOT_VERSION: u8 = 2;
+const LEGACY_SNAPSHOT_VERSION: u8 = 1;
 const CHUNK_MAGIC: &[u8; 8] = b"DDBSCHK1";
 const CHUNK_TARGET_ENTRIES: usize = 4096;
 
@@ -29,6 +35,8 @@ pub(crate) struct PersistedIndexChunk {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PersistedIndexDirectory {
     pub(crate) chunks: Vec<PersistedIndexChunk>,
+    /// Whether `chunks` (and each chunk's key run) are in ascending key order.
+    pub(crate) keys_sorted: bool,
 }
 
 pub(crate) fn build_index_snapshot<S: PageStore>(
@@ -72,7 +80,19 @@ pub(crate) fn build_index_snapshot<S: PageStore>(
         pending.clear();
         Ok(())
     };
+    let mut last_key: Vec<u8> = Vec::new();
+    let mut has_last_key = false;
     keys.for_each_persistent_entry(&mut |key, row_ids| {
+        // The snapshot directory binary-searches each chunk's first key, so a
+        // non-monotonic stream would silently hide whole key ranges (DDB-101).
+        if has_last_key && key.as_slice() <= last_key.as_slice() {
+            return Err(DbError::internal(
+                "persisted index snapshot keys must be strictly increasing",
+            ));
+        }
+        has_last_key = true;
+        last_key.clear();
+        last_key.extend_from_slice(&key);
         if pending_entries >= CHUNK_TARGET_ENTRIES
             && pending
                 .last()
@@ -117,6 +137,8 @@ pub(crate) fn build_index_snapshot<S: PageStore>(
 pub(crate) struct IndexSnapshotMetadata {
     pub(crate) table_row_count: u64,
     pub(crate) table_checksum: u32,
+    /// Version-2 snapshots store keys in ascending order.
+    pub(crate) keys_sorted: bool,
 }
 
 pub(crate) fn load_index_metadata<S: PageStore>(
@@ -136,7 +158,8 @@ pub(crate) fn load_index_metadata<S: PageStore>(
     if cursor.read_exact(8)? != SNAPSHOT_MAGIC {
         return Err(DbError::corruption("invalid persisted index magic"));
     }
-    if cursor.read_u8()? != SNAPSHOT_VERSION {
+    let version = cursor.read_u8()?;
+    if version != SNAPSHOT_VERSION && version != LEGACY_SNAPSHOT_VERSION {
         return Err(DbError::corruption("unsupported persisted index version"));
     }
     let _table_name = cursor.read_bytes()?;
@@ -163,6 +186,7 @@ pub(crate) fn load_index_metadata<S: PageStore>(
     Ok(IndexSnapshotMetadata {
         table_row_count,
         table_checksum,
+        keys_sorted: version >= SNAPSHOT_VERSION,
     })
 }
 
@@ -180,8 +204,12 @@ pub(crate) fn load_index_directory<S: PageStore>(
     store: &S,
     root_page_id: PageId,
 ) -> Result<PersistedIndexDirectory> {
+    let metadata = load_index_metadata(store, root_page_id)?;
     let view = TableBtreeView::new(store, Some(root_page_id));
-    let mut directory = PersistedIndexDirectory::default();
+    let mut directory = PersistedIndexDirectory {
+        chunks: Vec::new(),
+        keys_sorted: metadata.keys_sorted,
+    };
     let mut cursor = view.cursor_from_start()?;
     let mut first = true;
     while let Some(row) = cursor.next()? {
@@ -208,28 +236,178 @@ pub(crate) fn lookup_index_row_ids<S: PageStore>(
     if directory.chunks.is_empty() {
         return Ok(Vec::new());
     }
-    let position = directory
+    if !directory.keys_sorted {
+        // Legacy (version 1) snapshots streamed keys in runtime-container
+        // order, which is hash-map order for sparse INT64 indexes. Try the
+        // chunk the directory points at first: for the many version-1
+        // snapshots that happened to be sorted (encoded TEXT/UUID and dense
+        // INT64 indexes) this stays a single-chunk lookup. If the key is not
+        // there, scan every other chunk so unsorted snapshots stay correct;
+        // the next ANALYZE/CREATE INDEX rewrites them in version-2 order.
+        // A writer never splits one key's postings across chunks, so a match
+        // in any chunk is complete.
+        let candidate = directory
+            .chunks
+            .partition_point(|chunk| chunk.first_key.as_slice() <= key)
+            .saturating_sub(1);
+        if let Some(chunk) = directory.chunks.get(candidate)
+            && let Some(row_ids) = lookup_key_in_chunk(store, chunk, key)?
+        {
+            return Ok(row_ids);
+        }
+        let mut row_ids = Vec::new();
+        for (index, chunk) in directory.chunks.iter().enumerate() {
+            if index == candidate {
+                continue;
+            }
+            if let Some(ids) = lookup_key_in_chunk(store, chunk, key)? {
+                row_ids.extend(ids);
+            }
+        }
+        return Ok(row_ids);
+    }
+    // The key lives in the last chunk whose first key is <= `key`. Several
+    // chunks may share that first key (a posting list larger than the chunk
+    // target stays in one chunk today, but a future writer may split them), so
+    // scan every chunk that starts at or before the key and stop at the first
+    // chunk that starts after it.
+    let mut index = directory
         .chunks
-        .partition_point(|chunk| chunk.first_key.as_slice() <= key);
+        .partition_point(|chunk| chunk.first_key.as_slice() < key)
+        .saturating_sub(1);
     let mut row_ids = Vec::new();
-    let mut index = position.saturating_sub(1);
     while index < directory.chunks.len() {
         let chunk = &directory.chunks[index];
+        if chunk.first_key.as_slice() > key {
+            break;
+        }
         let payload = read_overflow(store, chunk.pointer)?;
         let entries = decode_chunk(&payload)?;
         for (entry_key, ids) in entries {
-            if entry_key == key {
-                row_ids.extend(ids);
-            } else if entry_key.as_slice() > key {
-                return Ok(row_ids);
+            match entry_key.as_slice().cmp(key) {
+                std::cmp::Ordering::Equal => row_ids.extend(ids),
+                std::cmp::Ordering::Greater => break,
+                std::cmp::Ordering::Less => {}
             }
         }
         index += 1;
-        if index >= directory.chunks.len() || directory.chunks[index].first_key.as_slice() > key {
+    }
+    Ok(row_ids)
+}
+
+/// Return the row ids for every snapshot entry whose encoded key falls inside
+/// `[lower, upper]`, with each bound's inclusivity supplied by the caller.
+pub(crate) fn lookup_index_row_ids_in_range<S: PageStore>(
+    store: &S,
+    root_page_id: PageId,
+    lower: Option<(&[u8], bool)>,
+    upper: Option<(&[u8], bool)>,
+) -> Result<Vec<i64>> {
+    let directory = load_index_directory(store, root_page_id)?;
+    let mut row_ids = Vec::new();
+    if directory.chunks.is_empty() {
+        return Ok(row_ids);
+    }
+    let in_lower = |key: &[u8]| match lower {
+        Some((bound, inclusive)) => {
+            if inclusive {
+                key >= bound
+            } else {
+                key > bound
+            }
+        }
+        None => true,
+    };
+    let below_upper = |key: &[u8]| match upper {
+        Some((bound, inclusive)) => {
+            if inclusive {
+                key <= bound
+            } else {
+                key < bound
+            }
+        }
+        None => true,
+    };
+    if !directory.keys_sorted {
+        // Legacy version 1 snapshots have no reliable global ordering.
+        for chunk in &directory.chunks {
+            let payload = read_overflow(store, chunk.pointer)?;
+            for (entry_key, ids) in decode_chunk(&payload)? {
+                if in_lower(entry_key.as_slice()) && below_upper(entry_key.as_slice()) {
+                    row_ids.extend(ids);
+                }
+            }
+        }
+        return Ok(row_ids);
+    }
+    let start = match lower {
+        Some((bound, _)) => directory
+            .chunks
+            .partition_point(|chunk| chunk.first_key.as_slice() < bound)
+            .saturating_sub(1),
+        None => 0,
+    };
+    for chunk in &directory.chunks[start..] {
+        if let Some((bound, inclusive)) = upper {
+            let beyond = if inclusive {
+                chunk.first_key.as_slice() > bound
+            } else {
+                chunk.first_key.as_slice() >= bound
+            };
+            if beyond {
+                break;
+            }
+        }
+        let payload = read_overflow(store, chunk.pointer)?;
+        let mut passed_upper = false;
+        for (entry_key, ids) in decode_chunk(&payload)? {
+            if !below_upper(entry_key.as_slice()) {
+                passed_upper = true;
+                break;
+            }
+            if in_lower(entry_key.as_slice()) {
+                row_ids.extend(ids);
+            }
+        }
+        if passed_upper {
             break;
         }
     }
     Ok(row_ids)
+}
+
+/// Return the row ids for every snapshot entry whose encoded key starts with
+/// `prefix`. Used for expression/text prefix `LIKE` and composite leading-key
+/// equality.
+pub(crate) fn lookup_index_row_ids_with_prefix<S: PageStore>(
+    store: &S,
+    root_page_id: PageId,
+    prefix: &[u8],
+) -> Result<Vec<i64>> {
+    match prefix_successor(prefix) {
+        Some(upper) => lookup_index_row_ids_in_range(
+            store,
+            root_page_id,
+            Some((prefix, true)),
+            Some((upper.as_slice(), false)),
+        ),
+        None => lookup_index_row_ids_in_range(store, root_page_id, Some((prefix, true)), None),
+    }
+}
+
+/// Lexicographic successor of a byte prefix: the smallest byte string greater
+/// than every string that starts with `prefix`.
+fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut end = prefix.to_vec();
+    while let Some(last) = end.last_mut() {
+        if *last == u8::MAX {
+            end.pop();
+        } else {
+            *last = last.saturating_add(1);
+            return Some(end);
+        }
+    }
+    None
 }
 
 pub(crate) fn free_index_snapshot<S: PageStore>(store: &mut S, root_page_id: PageId) -> Result<()> {
@@ -241,6 +419,21 @@ pub(crate) fn free_index_snapshot<S: PageStore>(store: &mut S, root_page_id: Pag
         }
     }
     free_table_btree(store, Some(root_page_id))
+}
+
+fn lookup_key_in_chunk<S: PageStore>(
+    store: &S,
+    chunk: &PersistedIndexChunk,
+    key: &[u8],
+) -> Result<Option<Vec<i64>>> {
+    let payload = read_overflow(store, chunk.pointer)?;
+    let mut row_ids = Vec::new();
+    for (entry_key, ids) in decode_chunk(&payload)? {
+        if entry_key.as_slice() == key {
+            row_ids.extend(ids);
+        }
+    }
+    Ok((!row_ids.is_empty()).then_some(row_ids))
 }
 
 fn encode_metadata(
@@ -328,7 +521,8 @@ fn decode_chunk(bytes: &[u8]) -> Result<Vec<(Vec<u8>, Vec<i64>)>> {
     if cursor.read_exact(8)? != CHUNK_MAGIC {
         return Err(DbError::corruption("invalid persisted index chunk magic"));
     }
-    if cursor.read_u8()? != SNAPSHOT_VERSION {
+    let version = cursor.read_u8()?;
+    if version != SNAPSHOT_VERSION && version != LEGACY_SNAPSHOT_VERSION {
         return Err(DbError::corruption(
             "unsupported persisted index chunk version",
         ));

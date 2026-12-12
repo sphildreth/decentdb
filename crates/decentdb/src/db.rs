@@ -1494,11 +1494,25 @@ impl<'a> BulkLoadSession<'a> {
             .bulk_load_stream_batch(&self.table, &self.columns, &rows)?;
         self.inserted += inserted;
         self.batches += 1;
-        if self.options.checkpoint_every_batches > 0
-            && self
-                .batches
+        let checkpoint = if self.options.checkpoint_every_batches > 0 {
+            self.batches
                 .is_multiple_of(self.options.checkpoint_every_batches)
-        {
+        } else {
+            // `checkpoint_every_batches == 0` historically deferred every
+            // checkpoint until `finish`, leaving the whole load's WAL (and
+            // every superseded page-manifest rewrite) to be copied back at
+            // once. Bound that by the configured WAL threshold instead so
+            // freed pages are recycled and the post-load checkpoint is small.
+            let threshold = self.db.inner.config.wal_checkpoint_threshold_bytes;
+            threshold > 0
+                && self
+                    .db
+                    .inner
+                    .wal
+                    .file_size()
+                    .is_ok_and(|size| size >= threshold)
+        };
+        if checkpoint {
             self.db.checkpoint_wal()?;
         }
         Ok(())
@@ -5090,6 +5104,12 @@ impl Db {
         statement: &crate::sql::ast::Statement,
         params: &[Value],
     ) -> Result<QueryResult> {
+        if let SqlStatement::Explain(explain) = statement
+            && explain.analyze
+            && matches!(explain.statement.as_ref(), SqlStatement::Query(_))
+        {
+            return self.execute_explain_analyze_query(explain, params);
+        }
         if self.inner.sql_txn_active.load(Ordering::Acquire) {
             let mut txn = self
                 .inner
@@ -5113,6 +5133,57 @@ impl Db {
         }
 
         self.execute_nontransaction_read_statement(statement, params, None)
+    }
+
+    /// Executes `EXPLAIN ANALYZE <query>` through the same read dispatcher a
+    /// plain query uses, including the persisted secondary-index snapshot fast
+    /// path, instead of the engine-only runtime dispatch that materialized
+    /// every runtime index in the database (DDB-103).
+    fn execute_explain_analyze_query(
+        &self,
+        explain: &crate::sql::ast::ExplainStatement,
+        params: &[Value],
+    ) -> Result<QueryResult> {
+        let plan_only = SqlStatement::Explain(crate::sql::ast::ExplainStatement {
+            analyze: false,
+            statement: explain.statement.clone(),
+        });
+        let mut lines = {
+            let runtime = self
+                .inner
+                .engine
+                .read()
+                .map_err(|_| DbError::internal("engine runtime lock poisoned"))?;
+            let result =
+                runtime.execute_read_statement(&plan_only, params, self.inner.config.page_size)?;
+            let mut lines = result.explain_lines().to_vec();
+            if lines
+                .last()
+                .is_some_and(|line| line.starts_with("Execution: planner"))
+            {
+                lines.pop();
+            }
+            lines
+        };
+        lines.insert(0, "ANALYZE true".to_string());
+
+        let started = std::time::Instant::now();
+        crate::exec::begin_execution_path_capture();
+        let result = self.execute_read_statement(explain.statement.as_ref(), params);
+        crate::exec::end_execution_path_capture();
+        let execution_path = crate::exec::take_execution_path();
+        let result = result?;
+        let elapsed = started.elapsed();
+        lines.push(format!(
+            "Execution Path: {}",
+            execution_path.unwrap_or_else(|| "generic (unreported)".to_string())
+        ));
+        lines.push(format!("Actual Rows: {}", result.rows().len()));
+        lines.push(format!(
+            "Actual Time: {:.3} ms",
+            elapsed.as_secs_f64() * 1_000.0
+        ));
+        Ok(QueryResult::with_explain(lines))
     }
 
     fn execute_nontransaction_read_statement(
@@ -5230,6 +5301,7 @@ impl Db {
                     &self.inner.wal,
                     snapshot_lsn,
                 )? {
+                    crate::exec::record_execution_path("fast-path simple_deferred_count");
                     drop(runtime_guard);
                     return self.finalize_row_source_autocommit_statement(statement, Ok(result));
                 }
@@ -5239,6 +5311,7 @@ impl Db {
                     &self.inner.wal,
                     snapshot_lsn,
                 )? {
+                    crate::exec::record_execution_path("fast-path simple_deferred_min_max");
                     drop(runtime_guard);
                     return self.finalize_row_source_autocommit_statement(statement, Ok(result));
                 }
@@ -5282,6 +5355,22 @@ impl Db {
                     snapshot_lsn,
                     self.inner.config.persistent_pk_index,
                 )? {
+                    crate::exec::record_execution_path(
+                        "fast-path persisted_secondary_index_snapshot",
+                    );
+                    drop(runtime_guard);
+                    return self.finalize_row_source_autocommit_statement(statement, Ok(result));
+                }
+                if let Some(result) = runtime.try_execute_persisted_indexed_join_projection(
+                    query,
+                    params,
+                    &self.inner.pager,
+                    &self.inner.wal,
+                    snapshot_lsn,
+                )? {
+                    crate::exec::record_execution_path(
+                        "fast-path persisted_indexed_join_projection",
+                    );
                     drop(runtime_guard);
                     return self.finalize_row_source_autocommit_statement(statement, Ok(result));
                 }
@@ -5293,6 +5382,7 @@ impl Db {
                     snapshot_lsn,
                     self.inner.config.persistent_pk_index,
                 )? {
+                    crate::exec::record_execution_path("fast-path deferred_indexed_projection");
                     drop(runtime_guard);
                     return self.finalize_row_source_autocommit_statement(statement, Ok(result));
                 }
@@ -5327,6 +5417,9 @@ impl Db {
                     snapshot_lsn,
                     self.inner.config.persistent_pk_index,
                 )? {
+                    crate::exec::record_execution_path(
+                        "fast-path persisted_secondary_index_snapshot",
+                    );
                     drop(runtime_guard);
                     return self.finalize_row_source_autocommit_statement(statement, Ok(result));
                 }
@@ -5338,6 +5431,7 @@ impl Db {
                     snapshot_lsn,
                     self.inner.config.persistent_pk_index,
                 )? {
+                    crate::exec::record_execution_path("fast-path deferred_indexed_projection");
                     drop(runtime_guard);
                     return self.finalize_row_source_autocommit_statement(statement, Ok(result));
                 }
@@ -5355,6 +5449,7 @@ impl Db {
                 snapshot_lsn,
                 self.inner.config.persistent_pk_index,
             )? {
+                crate::exec::record_execution_path("fast-path simple_deferred_paged");
                 drop(runtime_guard);
                 return self.finalize_row_source_autocommit_statement(statement, Ok(result));
             }
@@ -5367,6 +5462,7 @@ impl Db {
                         snapshot_lsn,
                     )?
                 {
+                    crate::exec::record_execution_path("fast-path indexed_join_grouped_count");
                     drop(runtime_guard);
                     return self.finalize_row_source_autocommit_statement(statement, Ok(result));
                 }
@@ -5379,6 +5475,7 @@ impl Db {
                         snapshot_lsn,
                     )?
                 {
+                    crate::exec::record_execution_path("fast-path simple_indexed_join_projection");
                     drop(runtime_guard);
                     return self.finalize_row_source_autocommit_statement(statement, Ok(result));
                 }

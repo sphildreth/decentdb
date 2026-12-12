@@ -35,6 +35,16 @@ The current executor materializes result datasets in reusable row buffers. Query
 
 Mutating statements execute against a cloned `EngineRuntime`. If a statement fails partway through, the working runtime is dropped and nothing is persisted, which gives statement-level rollback semantics.
 
+## Join planning and persisted joins
+
+`FROM` trees that mix `INNER` and `LEFT` joins are planned left-deep: each
+level probes the next table through an `IndexedJoin` when that table has a
+matching B-tree index on the join column, whatever the `ON` operand order.
+Outer predicates on a view's aliased columns are rewritten through the view
+projection and pushed into the expanded tree. For deferred tables, a
+persisted streaming executor walks the same chain using index snapshots and
+row-id reads, so a multi-table query does not materialize every joined table.
+
 ## Snapshot isolation and WAL overlay
 
 DecentDB uses snapshot isolation:
@@ -46,3 +56,5 @@ DecentDB uses snapshot isolation:
 ## EXPLAIN
 
 `EXPLAIN` and `EXPLAIN ANALYZE` render the planner's `PhysicalPlan` tree directly from `crates/decentdb/src/planner/physical.rs`.
+
+`EXPLAIN ANALYZE` then executes the inner `SELECT` through the same read dispatcher as a normal query, including the persisted secondary-index snapshot fast path, and appends `Execution Path`, `Actual Rows`, and `Actual Time` lines. Observability must not change the storage work a query performs: an `EXPLAIN ANALYZE` point lookup that can be served from a snapshot stays a directory plus single-chunk read, and a query that genuinely needs one in-memory index materializes only that index rather than rebuilding every index on the table or database.

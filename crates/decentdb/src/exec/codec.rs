@@ -442,7 +442,7 @@ pub(crate) fn encode_manifest_payload_with_offsets(
 }
 
 pub(crate) fn decode_manifest_payload<S: PageStore>(
-    _store: &S,
+    store: &S,
     bytes: &[u8],
 ) -> Result<EngineRuntime> {
     let mut cursor = Cursor::new(bytes);
@@ -649,6 +649,48 @@ pub(crate) fn decode_manifest_payload<S: PageStore>(
     }
     if cursor.offset < cursor.bytes.len() {
         decode_pk_index_roots_section(&mut cursor, runtime.catalog_mut())?;
+    }
+    // Planner-only estimates for paged tables whose manifest predates
+    // `ANALYZE` statistics. Derive from plain chunks (no tombstones/overlays)
+    // so query-result count paths keep their existing semantics.
+    let paged_tables_missing_counts = runtime
+        .persisted_tables
+        .iter()
+        .filter(|(name, state)| {
+            !runtime.catalog.table_stats.contains_key(*name)
+                && state.row_count == 0
+                && state.pointer.is_table_paged_manifest()
+                && state.pointer.head_page_id != 0
+                && state.pointer.logical_len != 0
+        })
+        .map(|(name, state)| (name.clone(), *state))
+        .collect::<Vec<_>>();
+    for (table_name, state) in paged_tables_missing_counts {
+        let payload = read_overflow(store, state.pointer)?;
+        if crc32c_parts(&[payload.as_slice()]) != state.checksum {
+            return Err(DbError::corruption(
+                "paged table manifest checksum mismatch",
+            ));
+        }
+        let manifest = decode_paged_table_manifest_payload(&payload)?;
+        if manifest
+            .chunks
+            .iter()
+            .any(|chunk| !chunk.tombstoned_row_ids.is_empty() || chunk.overlay_pointer.is_some())
+        {
+            continue;
+        }
+        let row_count = manifest
+            .chunks
+            .iter()
+            .map(|chunk| chunk.row_count)
+            .sum::<usize>();
+        if row_count > 0 {
+            runtime
+                .catalog_mut()
+                .estimated_row_counts
+                .insert(table_name, i64::try_from(row_count).unwrap_or(i64::MAX));
+        }
     }
     let table_pk_roots = runtime
         .catalog

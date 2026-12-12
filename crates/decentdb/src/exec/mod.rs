@@ -1065,9 +1065,9 @@ pub(crate) struct PendingBulkChunks {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct EncodedPagedTableChunk {
-    payload: Vec<u8>,
-    checksum: u32,
-    row_count: usize,
+    pub(crate) payload: Vec<u8>,
+    pub(crate) checksum: u32,
+    pub(crate) row_count: usize,
 }
 
 fn try_build_dense_paged_row_directory(
@@ -3496,6 +3496,8 @@ impl EngineRuntime {
             }
         }
 
+        self.refresh_planner_row_count_estimates();
+
         if !self.dirty_indexes.is_empty() {
             let mut store = DbTxnPageStore { db };
             let dirty_indexes = self.dirty_indexes.clone();
@@ -3940,6 +3942,39 @@ impl EngineRuntime {
         })
     }
 
+    /// Rebuild only the stale/non-resident indexes that belong to the given
+    /// tables. Used after per-table deferred row-source materialization so a
+    /// query never rebuilds every index in the database (DDB-103).
+    pub(crate) fn rebuild_stale_indexes_for_tables(
+        &mut self,
+        table_names: &[String],
+        page_size: u32,
+    ) -> Result<()> {
+        if table_names.is_empty() {
+            return Ok(());
+        }
+        let names = self
+            .catalog
+            .indexes
+            .iter()
+            .filter(|(name, index)| {
+                (!index.fresh || !self.indexes.contains_key(*name))
+                    && table_names
+                        .iter()
+                        .any(|table_name| identifiers_equal(table_name, &index.table_name))
+                    && !self
+                        .deferred_tables
+                        .iter()
+                        .any(|deferred| identifiers_equal(deferred, &index.table_name))
+            })
+            .map(|(name, _)| name.clone())
+            .collect::<Vec<_>>();
+        for name in names {
+            self.rebuild_index(&name, page_size)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn rebuild_stale_indexes(&mut self, page_size: u32) -> Result<()> {
         if self
             .catalog
@@ -3975,6 +4010,31 @@ impl EngineRuntime {
         Ok(())
     }
 
+    fn refresh_planner_row_count_estimates(&mut self) {
+        let estimates = self
+            .catalog
+            .tables
+            .keys()
+            .filter_map(|table_name| {
+                let resident = self
+                    .tables
+                    .get(table_name)
+                    .map_or(0, |source| source.row_count());
+                let persisted = self
+                    .persisted_tables
+                    .get(table_name)
+                    .map_or(0, |state| state.row_count);
+                let rows = resident.max(persisted);
+                (rows > 0).then(|| (table_name.clone(), i64::try_from(rows).unwrap_or(i64::MAX)))
+            })
+            .collect::<Vec<_>>();
+        for (table_name, rows) in estimates {
+            self.catalog_mut()
+                .estimated_row_counts
+                .insert(table_name, rows);
+        }
+    }
+
     pub(super) fn mark_table_dirty(&mut self, table_name: &str) {
         if self.visible_table_is_temporary(table_name) {
             return;
@@ -3983,6 +4043,7 @@ impl EngineRuntime {
             return;
         };
         self.catalog_mut().table_stats.remove(&table_name);
+        self.catalog_mut().estimated_row_counts.remove(&table_name);
         self.invalidate_index_snapshots_for_table(&table_name);
         self.paged_mutations.remove(&table_name);
         self.dirty_tables_mut().insert(table_name);

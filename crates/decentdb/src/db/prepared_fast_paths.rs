@@ -1317,13 +1317,20 @@ impl Db {
 
         let mut projection_indexes = Vec::with_capacity(plan.projection_columns.len());
         let mut column_names = Vec::with_capacity(plan.projection_columns.len());
-        for projection_column in plan.projection_columns {
-            let index = table
-                .columns
-                .iter()
-                .position(|column| identifiers_equal(&column.name, projection_column))?;
-            projection_indexes.push(index);
-            column_names.push(projection_column.to_string());
+        if plan.projection_columns.len() == 1 && plan.projection_columns[0] == "*" {
+            for (index, column) in table.columns.iter().enumerate() {
+                projection_indexes.push(index);
+                column_names.push(column.name.clone());
+            }
+        } else {
+            for projection_column in plan.projection_columns {
+                let index = table
+                    .columns
+                    .iter()
+                    .position(|column| identifiers_equal(&column.name, projection_column))?;
+                projection_indexes.push(index);
+                column_names.push(projection_column.to_string());
+            }
         }
 
         Some(PreparedSimpleRowIdProjection {

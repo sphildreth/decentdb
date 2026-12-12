@@ -204,12 +204,16 @@ pub(super) fn parse_simple_row_id_projection_sql(
         return None;
     }
     let mut projection_columns = Vec::new();
-    for column in projection_sql.split(',') {
-        let column = column.trim();
-        if !is_simple_sql_identifier(column) {
-            return None;
+    if projection_sql == "*" {
+        projection_columns.push("*");
+    } else {
+        for column in projection_sql.split(',') {
+            let column = column.trim();
+            if !is_simple_sql_identifier(column) {
+                return None;
+            }
+            projection_columns.push(column);
         }
-        projection_columns.push(column);
     }
     let (left, right) = filter_sql.split_once('=')?;
     let left = left.trim();

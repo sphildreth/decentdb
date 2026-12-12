@@ -504,6 +504,97 @@ pub(crate) fn read_table_page_manifest_from_state<S: PageStore>(
     TablePageManifest::from_payload(payload)
 }
 
+/// Visit rows in `[start_row_id, end_exclusive)` by jumping straight to the
+/// paged chunk that holds the start row id, without materializing the table
+/// or a row locator cache.
+///
+/// The fast path is only valid when row ids are dense and ascending across
+/// chunks (`INTEGER PRIMARY KEY` append shape). Every visited chunk is
+/// verified against the expected row id, and tombstones/overlays or gaps make
+/// the function return `Ok(false)` so the caller can fall back to a full scan
+/// instead of returning a wrong keyset page.
+pub(crate) fn visit_dense_paged_manifest_rows_in_rowid_range<S, F>(
+    store: &S,
+    state: PersistedTableState,
+    start_row_id: i64,
+    end_exclusive: i64,
+    mut visit: F,
+) -> Result<bool>
+where
+    S: PageStore,
+    F: FnMut(i64, &[Value]) -> Result<bool>,
+{
+    if start_row_id >= end_exclusive {
+        return Ok(true);
+    }
+    // Row ids start at 1; a lower bound at or below zero (for example the
+    // first keyset page's `id > -1`) still starts at the first row.
+    let start_row_id = start_row_id.max(1);
+    if start_row_id >= end_exclusive {
+        return Ok(true);
+    }
+    if !state.pointer.is_table_paged_manifest()
+        || state.pointer.head_page_id == 0
+        || state.pointer.logical_len == 0
+    {
+        return Ok(false);
+    }
+    let manifest_payload = read_overflow(store, state.pointer)?;
+    if crc32c_parts(&[manifest_payload.as_slice()]) != state.checksum {
+        return Err(DbError::corruption(
+            "paged table manifest checksum mismatch",
+        ));
+    }
+    let manifest = decode_paged_table_manifest_payload(&manifest_payload)?;
+    if manifest.chunks.is_empty() {
+        return Ok(state.row_count == 0);
+    }
+    let target_position = usize::try_from(start_row_id - 1)
+        .map_err(|_| DbError::internal("row id position exceeds usize"))?;
+    let mut visible_before = 0usize;
+    let mut start_chunk = None;
+    for (index, chunk) in manifest.chunks.iter().enumerate() {
+        let visible = chunk
+            .row_count
+            .saturating_sub(chunk.tombstoned_row_ids.len());
+        let end = visible_before.saturating_add(visible);
+        if target_position < end {
+            start_chunk = Some(index);
+            break;
+        }
+        visible_before = end;
+    }
+    let Some(start_chunk) = start_chunk else {
+        return Ok(true);
+    };
+    let mut expected_row_id = i64::try_from(visible_before)
+        .ok()
+        .and_then(|position| position.checked_add(1))
+        .ok_or_else(|| DbError::internal("row id position exceeds i64"))?;
+    for chunk in &manifest.chunks[start_chunk..] {
+        if !chunk.tombstoned_row_ids.is_empty() || chunk.overlay_pointer.is_some() {
+            return Ok(false);
+        }
+        let payload = read_overflow(store, chunk.pointer)?;
+        for row in decode_table_payload_rows(&payload)? {
+            if row.row_id != expected_row_id {
+                return Ok(false);
+            }
+            expected_row_id = expected_row_id.saturating_add(1);
+            if row.row_id < start_row_id {
+                continue;
+            }
+            if row.row_id >= end_exclusive {
+                return Ok(true);
+            }
+            if visit(row.row_id, &row.values)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(true)
+}
+
 pub(crate) fn table_page_manifest_chunk_is_plain(chunk: &TablePageManifestChunk) -> bool {
     chunk.tombstoned_row_ids.is_empty()
         && chunk.overlay_pointer.is_none()

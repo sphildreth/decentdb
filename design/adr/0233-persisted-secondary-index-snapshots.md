@@ -34,13 +34,24 @@ ordinary pager pages:
   `(encoded_key, row_ids)` entries. A key's postings are never split across
   chunks. Keys use the existing `record::key::encode_runtime_index_key`
   memcomparable encoding, so equality lookups can compare exact encoded bytes.
+  Chunk and metadata payloads carry snapshot version 2 (DDB-101), which
+  guarantees that keys are emitted in ascending encoded-key order across the
+  whole snapshot. Version 1 snapshots were written in runtime-container order,
+  which is hash-map order for sparse `INT64` indexes; readers detect them from
+  the metadata version and fall back to a linear chunk scan, so they stay
+  correct until the next `ANALYZE`/`CREATE INDEX` rewrites them as version 2. The snapshot
+  writer rejects a non-monotonic key stream instead of storing an
+  unsearchable directory.
 - Every B-tree index kind (unique, non-unique, composite, partial, expression)
   is snapshot-capable: the runtime key iterator supplies the encoded keys and
   row ids regardless of how the key was computed. Trigram/full-text/spatial
-  indexes keep their existing in-memory rebuild path. The persisted point-
-  lookup fast path currently handles single-column equality predicates;
-  other index kinds still use the normal runtime-index path until their
-  lookup encodings are wired in.
+  indexes keep their existing in-memory rebuild path. The persisted lookup
+  fast path handles single-column equality, expression equality/`IN`/prefix
+  `LIKE`, partial-index equality implied by the filter, composite full-key
+  equality, and composite leading-key equality (DDB-106). Composite keys are
+  `Row::encode(index_columns)`; a leading-key lookup scans the prefix-free
+  byte range formed by the encoded leading fields. Ordered/aggregate scans
+  still use the runtime-index materialization path.
 
 ### Catalog compatibility
 
@@ -54,10 +65,15 @@ migration parser is required; the section remains version 1.
 ### Read path
 
 A cold point lookup first tries the persisted snapshot when the runtime index
-is absent. It reads only the directory and the single chunk that can contain
-the encoded key, then fetches the matching rows from the paged/deferred table
-state. Range, ordered, and non-equality scans continue to use the normal
-runtime-index materialization path.
+is absent. It reads only the directory and the chunk(s) that can contain the
+encoded key (or key prefix/range), then fetches the matching rows from the
+paged/deferred table state and applies the plan's residual filter. Ordered and
+aggregate scans continue to use the normal runtime-index materialization path. `EXPLAIN ANALYZE` executes its inner query
+through this same dispatch path (DDB-103), so observability never widens the
+materialization scope: a snapshot-served lookup performs no index rebuild, and
+a query that needs one runtime index hydrates exactly that index. Legacy
+version-1 snapshots that are globally sorted still resolve from the indexed
+chunk; only a miss falls back to scanning the remaining chunks.
 
 The snapshot metadata records the table payload checksum and row count at
 build time. A lookup rejects a mismatch and falls back to rebuilding the

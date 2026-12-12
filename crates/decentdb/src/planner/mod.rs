@@ -279,9 +279,39 @@ fn push_filters_recursive(
             let mut tree = *input;
             let mut residual = Vec::new();
             for conjunct in flattened_and_predicates(&predicate) {
-                let target = single_table_filter_target(conjunct, aliases);
                 let mut consumed = false;
-                if let Some(table) = target
+                // Push view-output predicates through `ExpandedView` aliases
+                // into the expanded join tree (DDB-102).
+                if let PhysicalPlan::ExpandedView {
+                    name,
+                    input,
+                    pushed_filter,
+                    ..
+                } = &mut tree
+                {
+                    let view_name = name.clone();
+                    let view_alias = aliases
+                        .iter()
+                        .find(|(_, (table, _))| identifiers_equal(table, &view_name))
+                        .map(|(qualifier, _)| qualifier.clone());
+                    let mut bindings = vec![view_name.as_str()];
+                    if let Some(alias) = view_alias.as_deref() {
+                        bindings.push(alias);
+                    }
+                    if let Some((mapping, inner_aliases)) =
+                        expanded_view_predicate_source(catalog, &view_name)
+                        && let Some(rewritten) =
+                            rewrite_expanded_view_predicate(conjunct, &bindings, &mapping)
+                        && let Some(target) = single_table_filter_target(&rewritten, &inner_aliases)
+                        && let Some(pushed) =
+                            push_conjunct_into_tree(input, &target, &rewritten, catalog, false)?
+                    {
+                        *pushed_filter = true;
+                        consumed = pushed;
+                    }
+                }
+                if !consumed
+                    && let Some(table) = single_table_filter_target(conjunct, aliases)
                     && let Some(safe) =
                         push_conjunct_into_tree(&mut tree, &table, conjunct, catalog, false)?
                 {
@@ -391,6 +421,198 @@ fn collect_from_qualifiers(from: &[FromItem]) -> BTreeMap<String, (String, usize
         walk(item, &mut map);
     }
     map
+}
+
+/// Returns the view's output-column → underlying-expression mapping and the
+/// qualifier map of its FROM tree, when the view is simple enough to push an
+/// outer predicate through its projection aliases.
+type ViewPredicateSource = (BTreeMap<String, Expr>, BTreeMap<String, (String, usize)>);
+
+fn expanded_view_predicate_source(
+    catalog: &CatalogState,
+    view_name: &str,
+) -> Option<ViewPredicateSource> {
+    let view = catalog.view(view_name)?;
+    let statement = parse_sql_statement(&view.sql_text).ok()?;
+    let Statement::Query(query) = statement else {
+        return None;
+    };
+    if query.recursive
+        || !query.ctes.is_empty()
+        || !query.order_by.is_empty()
+        || query.limit.is_some()
+        || query.offset.is_some()
+    {
+        return None;
+    }
+    let QueryBody::Select(select) = &query.body else {
+        return None;
+    };
+    if select.distinct
+        || !select.distinct_on.is_empty()
+        || !select.group_by.is_empty()
+        || select.having.is_some()
+        || projection_has_aggregate(select)
+    {
+        return None;
+    }
+    let mut mapping = BTreeMap::new();
+    for item in &select.projection {
+        let (expr, output) = match item {
+            SelectItem::Expr {
+                expr,
+                alias: Some(alias),
+            } => (expr, alias.clone()),
+            SelectItem::Expr {
+                expr: expr @ Expr::Column { column, .. },
+                alias: None,
+            } => (expr, column.clone()),
+            _ => return None,
+        };
+        mapping.insert(output.to_ascii_lowercase(), expr.clone());
+    }
+    Some((mapping, collect_from_qualifiers(&select.from)))
+}
+
+fn rewrite_expanded_view_predicate(
+    expr: &Expr,
+    view_bindings: &[&str],
+    mapping: &BTreeMap<String, Expr>,
+) -> Option<Expr> {
+    Some(match expr {
+        Expr::Column { table, column } => {
+            if table.as_deref().is_some_and(|qualifier| {
+                !view_bindings
+                    .iter()
+                    .any(|binding| identifiers_equal(binding, qualifier))
+            }) {
+                return None;
+            }
+            mapping.get(&column.to_ascii_lowercase())?.clone()
+        }
+        Expr::Literal(value) => Expr::Literal(value.clone()),
+        Expr::Parameter(index) => Expr::Parameter(*index),
+        Expr::Unary { op, expr } => Expr::Unary {
+            op: *op,
+            expr: Box::new(rewrite_expanded_view_predicate(
+                expr,
+                view_bindings,
+                mapping,
+            )?),
+        },
+        Expr::Binary { left, op, right } => Expr::Binary {
+            left: Box::new(rewrite_expanded_view_predicate(
+                left,
+                view_bindings,
+                mapping,
+            )?),
+            op: *op,
+            right: Box::new(rewrite_expanded_view_predicate(
+                right,
+                view_bindings,
+                mapping,
+            )?),
+        },
+        Expr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => Expr::Between {
+            expr: Box::new(rewrite_expanded_view_predicate(
+                expr,
+                view_bindings,
+                mapping,
+            )?),
+            low: Box::new(rewrite_expanded_view_predicate(
+                low,
+                view_bindings,
+                mapping,
+            )?),
+            high: Box::new(rewrite_expanded_view_predicate(
+                high,
+                view_bindings,
+                mapping,
+            )?),
+            negated: *negated,
+        },
+        Expr::InList {
+            expr,
+            items,
+            negated,
+        } => Expr::InList {
+            expr: Box::new(rewrite_expanded_view_predicate(
+                expr,
+                view_bindings,
+                mapping,
+            )?),
+            items: items
+                .iter()
+                .map(|item| rewrite_expanded_view_predicate(item, view_bindings, mapping))
+                .collect::<Option<Vec<_>>>()?,
+            negated: *negated,
+        },
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            case_insensitive,
+            negated,
+        } => Expr::Like {
+            expr: Box::new(rewrite_expanded_view_predicate(
+                expr,
+                view_bindings,
+                mapping,
+            )?),
+            pattern: Box::new(rewrite_expanded_view_predicate(
+                pattern,
+                view_bindings,
+                mapping,
+            )?),
+            escape: match escape.as_ref() {
+                Some(escape) => Some(Box::new(rewrite_expanded_view_predicate(
+                    escape,
+                    view_bindings,
+                    mapping,
+                )?)),
+                None => None,
+            },
+            case_insensitive: *case_insensitive,
+            negated: *negated,
+        },
+        Expr::IsNull { expr, negated } => Expr::IsNull {
+            expr: Box::new(rewrite_expanded_view_predicate(
+                expr,
+                view_bindings,
+                mapping,
+            )?),
+            negated: *negated,
+        },
+        Expr::Function { name, args } => Expr::Function {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|arg| rewrite_expanded_view_predicate(arg, view_bindings, mapping))
+                .collect::<Option<Vec<_>>>()?,
+        },
+        Expr::Collate { expr, collation } => Expr::Collate {
+            expr: Box::new(rewrite_expanded_view_predicate(
+                expr,
+                view_bindings,
+                mapping,
+            )?),
+            collation: collation.clone(),
+        },
+        Expr::Cast { expr, target_type } => Expr::Cast {
+            expr: Box::new(rewrite_expanded_view_predicate(
+                expr,
+                view_bindings,
+                mapping,
+            )?),
+            target_type: *target_type,
+        },
+        _ => return None,
+    })
 }
 
 fn single_table_filter_target(
@@ -733,6 +955,10 @@ fn plan_from_item(item: &FromItem, catalog: &CatalogState) -> Result<PhysicalPla
             if let Some(plan) = maybe_spatial_join_plan(left, right, *kind, constraint, catalog)? {
                 plan
             } else if let Some(plan) = maybe_join_plan(left, right, *kind, constraint, catalog) {
+                plan
+            } else if let Some(plan) =
+                maybe_left_deep_indexed_join_plan(left, right, *kind, constraint, catalog)?
+            {
                 plan
             } else {
                 PhysicalPlan::NestedLoopJoin {
@@ -1337,6 +1563,54 @@ fn maybe_join_plan(
         left_index,
         right_index,
     ))
+}
+
+/// Plans a left-deep join level whose left input is an already-planned join
+/// tree and whose right input is a single table with a B-tree index on the
+/// probe column. `maybe_join_plan` only handles table-on-table joins, so
+/// without this a query with any outer join in its FROM tree keeps every hop
+/// above the first as a `NestedLoopJoin` (DDB-102).
+fn maybe_left_deep_indexed_join_plan(
+    left: &FromItem,
+    right: &FromItem,
+    kind: JoinKind,
+    constraint: &JoinConstraint,
+    catalog: &CatalogState,
+) -> Result<Option<PhysicalPlan>> {
+    if !matches!(kind, JoinKind::Inner | JoinKind::Left) {
+        return Ok(None);
+    }
+    let FromItem::Table {
+        name: right_name,
+        alias: right_alias,
+    } = right
+    else {
+        return Ok(None);
+    };
+    if catalog.view(right_name).is_some() {
+        return Ok(None);
+    }
+    let JoinConstraint::On(on) = constraint else {
+        return Ok(None);
+    };
+    if !is_simple_equi_join(on) {
+        return Ok(None);
+    }
+    let right_binding = TableBindingRef {
+        name: right_name,
+        alias: right_alias,
+    };
+    let Some(index) = join_side_index_name(catalog, right_binding, on) else {
+        return Ok(None);
+    };
+    Ok(Some(PhysicalPlan::IndexedJoin {
+        left: Box::new(plan_from_item(left, catalog)?),
+        right: Box::new(plan_from_item(right, catalog)?),
+        kind,
+        on: on.clone(),
+        index,
+        estimate: PlanEstimate::ZERO,
+    }))
 }
 
 fn join_side_index_name(
@@ -3261,12 +3535,15 @@ fn annotate_plan(plan: PhysicalPlan, catalog: &CatalogState) -> PhysicalPlan {
 }
 
 fn estimate_table_rows(catalog: &CatalogState, table: &str) -> u64 {
+    if let Some(stats) = catalog.table_stats.get(table) {
+        return stats.row_count.max(0) as u64;
+    }
     catalog
-        .table_stats
+        .estimated_row_counts
         .get(table)
-        .map_or(PLANNER_TABLE_ROWS_HEURISTIC, |stats| {
-            stats.row_count.max(0) as u64
-        })
+        .copied()
+        .filter(|rows| *rows > 0)
+        .map_or(PLANNER_TABLE_ROWS_HEURISTIC, |rows| rows as u64)
 }
 
 fn scan_cost_u64(rows: u64) -> f64 {
@@ -3412,6 +3689,115 @@ fn literal_usize_to_rows(expr: Option<&Expr>) -> Option<u64> {
         _ => None,
     }
 }
+/// Expands a simple view-backed `SELECT` into the view's underlying query for
+/// streaming execution. The outer filter and projection are rewritten through
+/// the view's output aliases so the executor can probe the view's base tables
+/// directly (DDB-102).
+pub(crate) fn expand_view_for_execution(
+    query: &Query,
+    catalog: &CatalogState,
+) -> Result<Option<Query>> {
+    let QueryBody::Select(select) = &query.body else {
+        return Ok(None);
+    };
+    let [FromItem::Table { name, alias }] = select.from.as_slice() else {
+        return Ok(None);
+    };
+    let Some(view) = catalog.view(name) else {
+        return Ok(None);
+    };
+    let statement = parse_sql_statement(&view.sql_text)?;
+    let Statement::Query(view_query) = statement else {
+        return Ok(None);
+    };
+    if view_query.recursive
+        || !view_query.ctes.is_empty()
+        || !view_query.order_by.is_empty()
+        || view_query.limit.is_some()
+        || view_query.offset.is_some()
+    {
+        return Ok(None);
+    }
+    let QueryBody::Select(view_select) = &view_query.body else {
+        return Ok(None);
+    };
+    if view_select.distinct
+        || !view_select.distinct_on.is_empty()
+        || !view_select.group_by.is_empty()
+        || view_select.having.is_some()
+        || projection_has_aggregate(view_select)
+    {
+        return Ok(None);
+    }
+    let mut mapping = BTreeMap::new();
+    for item in &view_select.projection {
+        let (expr, output) = match item {
+            SelectItem::Expr {
+                expr,
+                alias: Some(alias),
+            } => (expr, alias.clone()),
+            SelectItem::Expr {
+                expr: expr @ Expr::Column { column, .. },
+                alias: None,
+            } => (expr, column.clone()),
+            _ => return Ok(None),
+        };
+        mapping.insert(output.to_ascii_lowercase(), expr.clone());
+    }
+    let mut bindings = vec![name.as_str()];
+    if let Some(alias) = alias.as_deref() {
+        bindings.push(alias);
+    }
+    let rewritten_filter = match select.filter.as_ref() {
+        Some(filter) => match rewrite_expanded_view_predicate(filter, &bindings, &mapping) {
+            Some(filter) => Some(filter),
+            None => return Ok(None),
+        },
+        None => None,
+    };
+    let mut projection = Vec::with_capacity(select.projection.len());
+    for item in &select.projection {
+        let SelectItem::Expr { expr, alias } = item else {
+            return Ok(None);
+        };
+        let Some(rewritten) = rewrite_expanded_view_predicate(expr, &bindings, &mapping) else {
+            return Ok(None);
+        };
+        projection.push(SelectItem::Expr {
+            expr: rewritten,
+            alias: alias.clone().or_else(|| match expr {
+                Expr::Column { column, .. } => Some(column.clone()),
+                _ => None,
+            }),
+        });
+    }
+    let filter = match (view_select.filter.clone(), rewritten_filter) {
+        (None, None) => None,
+        (Some(filter), None) | (None, Some(filter)) => Some(filter),
+        (Some(left), Some(right)) => Some(Expr::Binary {
+            left: Box::new(left),
+            op: BinaryOp::And,
+            right: Box::new(right),
+        }),
+    };
+    Ok(Some(Query {
+        recursive: false,
+        ctes: Vec::new(),
+        body: QueryBody::Select(Select {
+            projection,
+            from: view_select.from.clone(),
+            filter,
+            group_by: Vec::new(),
+            having: None,
+            distinct: false,
+            distinct_on: Vec::new(),
+        }),
+        order_by: query.order_by.clone(),
+        limit: query.limit.clone(),
+        offset: query.offset.clone(),
+    }))
+}
+
 fn maybe_expand_view(name: &str, catalog: &CatalogState) -> Result<Option<PhysicalPlan>> {
     let Some(view) = catalog.view(name) else {
         return Ok(None);

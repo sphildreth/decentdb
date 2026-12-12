@@ -2920,6 +2920,349 @@ pub(crate) fn simple_spatial_column_value_pair<'a>(
     }
 }
 
+fn composite_index_key(values: &[Value]) -> Result<Vec<u8>> {
+    Row::new(values.to_vec()).encode()
+}
+
+/// Encodes the leading `values.len()` fields of a composite index key for a
+/// prefix range scan. Composite keys are `Row::encode(index_columns)`, whose
+/// field count is followed by prefix-free per-field encodings, so a key prefix
+/// covers exactly the rows whose leading columns equal `values`.
+fn composite_index_key_prefix(column_count: usize, values: &[Value]) -> Result<Vec<u8>> {
+    let mut prefix = Vec::new();
+    crate::record::encode_varint_u64_into(
+        u64::try_from(column_count)
+            .map_err(|_| DbError::constraint("composite index column count exceeds u64"))?,
+        &mut prefix,
+    );
+    for value in values {
+        let encoded = Row::new(vec![value.clone()]).encode()?;
+        let field = encoded.get(1..).ok_or_else(|| {
+            DbError::internal("composite index field encoding is missing its header")
+        })?;
+        prefix.extend_from_slice(field);
+    }
+    Ok(prefix)
+}
+
+fn is_primary_key_btree_index(index: &IndexSchema, table: &TableSchema) -> bool {
+    index.unique
+        && index.predicate_sql.is_none()
+        && index.columns.len() == 1
+        && index.columns[0].expression_sql.is_none()
+        && table.primary_key_columns.len() == 1
+        && index.columns[0]
+            .column_name
+            .as_deref()
+            .is_some_and(|column| identifiers_equal(column, &table.primary_key_columns[0]))
+}
+
+struct PersistedJoinSource<'a> {
+    name: &'a str,
+    alias: Option<&'a str>,
+    kind: JoinKind,
+    on: Option<&'a Expr>,
+}
+
+struct PersistedJoinProbe {
+    left_table: usize,
+    left_column: usize,
+    right_column: usize,
+    index_root: PageId,
+}
+
+struct PersistedJoinRuntimeTable<'a> {
+    schema: &'a TableSchema,
+    state: PersistedTableState,
+    row_count: u64,
+    kind: JoinKind,
+    probe: Option<PersistedJoinProbe>,
+}
+
+fn flatten_persisted_join_sources<'a>(
+    item: &'a FromItem,
+    kind: JoinKind,
+    on: Option<&'a Expr>,
+    out: &mut Vec<PersistedJoinSource<'a>>,
+) -> bool {
+    match item {
+        FromItem::Table { name, alias } => {
+            out.push(PersistedJoinSource {
+                name,
+                alias: alias.as_deref(),
+                kind,
+                on,
+            });
+            true
+        }
+        FromItem::Join {
+            left,
+            right,
+            kind: join_kind,
+            constraint,
+        } if matches!(join_kind, JoinKind::Inner | JoinKind::Left) => {
+            let JoinConstraint::On(join_on) = constraint else {
+                return false;
+            };
+            flatten_persisted_join_sources(left, JoinKind::Inner, None, out)
+                && flatten_persisted_join_sources(right, *join_kind, Some(join_on), out)
+        }
+        _ => false,
+    }
+}
+
+fn persisted_single_equality(expr: &Expr) -> Option<(&Expr, &Expr)> {
+    let Expr::Binary {
+        left,
+        op: BinaryOp::Eq,
+        right,
+    } = expr
+    else {
+        return None;
+    };
+    Some((left.as_ref(), right.as_ref()))
+}
+
+fn persisted_join_driver_equality(filter: &Expr) -> Option<(Option<&str>, &str, &Expr)> {
+    let mut conjuncts = Vec::new();
+    crate::planner::flatten_conjuncts_for_driving_filter(filter, &mut conjuncts);
+    let [conjunct] = conjuncts.as_slice() else {
+        return None;
+    };
+    let (left, right) = persisted_single_equality(conjunct)?;
+    let (column_expr, value_expr) = match (left, right) {
+        (Expr::Column { .. }, value) if crate::planner::is_constant_lookup_expr(value) => {
+            (left, value)
+        }
+        (value, Expr::Column { .. }) if crate::planner::is_constant_lookup_expr(value) => {
+            (right, value)
+        }
+        _ => return None,
+    };
+    let Expr::Column { table, column } = column_expr else {
+        return None;
+    };
+    Some((table.as_deref(), column.as_str(), value_expr))
+}
+
+fn persisted_join_right_column<'a>(
+    expr: &'a Expr,
+    binding: &PersistedJoinSource<'a>,
+) -> Option<&'a str> {
+    let Expr::Column { table, column } = expr else {
+        return None;
+    };
+    let is_right = table.as_deref().is_some_and(|qualifier| {
+        identifiers_equal(qualifier, binding.name)
+            || binding
+                .alias
+                .is_some_and(|alias| identifiers_equal(alias, qualifier))
+    });
+    is_right.then_some(column.as_str())
+}
+
+fn persisted_join_probe_equality<'a>(
+    on: &'a Expr,
+    sources: &[PersistedJoinSource<'a>],
+    right_table: usize,
+) -> Option<(usize, &'a str, &'a str)> {
+    let mut conjuncts = Vec::new();
+    crate::planner::flatten_conjuncts_for_driving_filter(on, &mut conjuncts);
+    let [conjunct] = conjuncts.as_slice() else {
+        return None;
+    };
+    let (left, right) = persisted_single_equality(conjunct)?;
+    let right_binding = &sources[right_table];
+    let right_column_of = |expr: &'a Expr| persisted_join_right_column(expr, right_binding);
+    let (right_column, left_expr) = match (right_column_of(left), right_column_of(right)) {
+        (Some(column), None) => (column, right),
+        (None, Some(column)) => (column, left),
+        _ => return None,
+    };
+    let Expr::Column {
+        table: left_table_qualifier,
+        column: left_column,
+    } = left_expr
+    else {
+        return None;
+    };
+    let left_table = sources[..right_table]
+        .iter()
+        .position(|source| match left_table_qualifier.as_deref() {
+            Some(qualifier) => {
+                identifiers_equal(source.name, qualifier)
+                    || source
+                        .alias
+                        .is_some_and(|alias| identifiers_equal(alias, qualifier))
+            }
+            None => source.name != right_binding.name,
+        })?;
+    Some((left_table, left_column.as_str(), right_column))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_persisted_join_chain(
+    store: &SnapshotPageStore<'_>,
+    tables: &[PersistedJoinRuntimeTable<'_>],
+    projections: &[(usize, usize)],
+    driver_row_ids: &[i64],
+    depth: usize,
+    current: &mut [Option<Vec<Value>>],
+    rows: &mut Vec<QueryRow>,
+    skipped: &mut usize,
+    offset: usize,
+    limit: Option<usize>,
+    driver_column: usize,
+) -> Result<bool> {
+    let emit =
+        |current: &[Option<Vec<Value>>], rows: &mut Vec<QueryRow>, skipped: &mut usize| -> bool {
+            if *skipped < offset {
+                *skipped += 1;
+                return false;
+            }
+            rows.push(QueryRow::new(
+                projections
+                    .iter()
+                    .map(|(table, column)| {
+                        current
+                            .get(*table)
+                            .and_then(|values| values.as_ref())
+                            .and_then(|values| values.get(*column))
+                            .cloned()
+                            .unwrap_or(Value::Null)
+                    })
+                    .collect(),
+            ));
+            limit.is_some_and(|limit| rows.len() >= limit)
+        };
+
+    if depth == 0 {
+        for row_id in driver_row_ids {
+            let Some(stored) = read_deferred_stored_row_by_id(
+                store,
+                tables[0].state,
+                tables[0].schema,
+                *row_id,
+                false,
+                None,
+            )?
+            else {
+                continue;
+            };
+            if stored.values.get(driver_column).is_none() {
+                continue;
+            }
+            current[0] = Some(stored.values);
+            if tables.len() == 1 {
+                if emit(current, rows, skipped) {
+                    return Ok(true);
+                }
+            } else if walk_persisted_join_chain(
+                store,
+                tables,
+                projections,
+                driver_row_ids,
+                1,
+                current,
+                rows,
+                skipped,
+                offset,
+                limit,
+                driver_column,
+            )? {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+
+    let table = &tables[depth];
+    let Some(probe) = table.probe.as_ref() else {
+        return Ok(false);
+    };
+    let mut candidates = Vec::new();
+    if let Some(left_values) = current
+        .get(probe.left_table)
+        .and_then(|values| values.as_ref())
+        && let Some(key_value) = left_values.get(probe.left_column).cloned()
+        && !matches!(key_value, Value::Null)
+    {
+        {
+            let key = encode_runtime_index_key(&key_value)?;
+            for row_id in
+                persisted_indexes::lookup_index_row_ids(store, probe.index_root, key.as_slice())?
+            {
+                let Some(stored) = read_deferred_stored_row_by_id(
+                    store,
+                    table.state,
+                    table.schema,
+                    row_id,
+                    false,
+                    None,
+                )?
+                else {
+                    continue;
+                };
+                if stored
+                    .values
+                    .get(probe.right_column)
+                    .is_some_and(|value| value == &key_value)
+                {
+                    candidates.push(stored.values);
+                }
+            }
+        }
+    }
+    if candidates.is_empty() {
+        if matches!(table.kind, JoinKind::Left) {
+            current[depth] = None;
+            if depth + 1 == tables.len() {
+                if emit(current, rows, skipped) {
+                    return Ok(true);
+                }
+            } else if walk_persisted_join_chain(
+                store,
+                tables,
+                projections,
+                driver_row_ids,
+                depth + 1,
+                current,
+                rows,
+                skipped,
+                offset,
+                limit,
+                driver_column,
+            )? {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    for values in candidates {
+        current[depth] = Some(values);
+        if depth + 1 == tables.len() {
+            if emit(current, rows, skipped) {
+                return Ok(true);
+            }
+        } else if walk_persisted_join_chain(
+            store,
+            tables,
+            projections,
+            driver_row_ids,
+            depth + 1,
+            current,
+            rows,
+            skipped,
+            offset,
+            limit,
+            driver_column,
+        )? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl EngineRuntime {
     fn analyze_simple_count_query<'a>(
         &'a self,
@@ -7087,7 +7430,12 @@ impl EngineRuntime {
         let has_persistent_pk_locator =
             use_persistent_pk_index && table_schema.pk_index_root.is_some();
         let has_compressed_lookup = state.pointer.is_compressed();
-        if !has_matching_locator_cache && !has_persistent_pk_locator && !has_compressed_lookup {
+        let has_paged_manifest_lookup = state.pointer.is_table_paged_manifest();
+        if !has_matching_locator_cache
+            && !has_persistent_pk_locator
+            && !has_compressed_lookup
+            && !has_paged_manifest_lookup
+        {
             return Ok(None);
         }
 
@@ -7102,6 +7450,31 @@ impl EngineRuntime {
         }
 
         let take = limit.unwrap_or(usize::MAX);
+        if !has_matching_locator_cache && !has_persistent_pk_locator && !has_compressed_lookup {
+            // Serve the keyset range straight from the paged chunk manifest:
+            // jump to the chunk holding the start row id instead of
+            // materializing the whole table's PK runtime index (DDB-104).
+            let mut rows = Vec::with_capacity(take.min(64));
+            let mut skipped = 0usize;
+            let completed = crate::exec::visit_dense_paged_manifest_rows_in_rowid_range(
+                store,
+                state,
+                start,
+                end_exclusive,
+                |_, values| {
+                    if skipped < offset {
+                        skipped = skipped.saturating_add(1);
+                        return Ok(false);
+                    }
+                    rows.push(project_simple_projection_values(values, projection_indexes));
+                    Ok(limit.is_some_and(|limit| rows.len() >= limit))
+                },
+            )?;
+            if !completed {
+                return Ok(None);
+            }
+            return Ok(Some(QueryResult::with_rows(column_names, rows)));
+        }
         let max_probe_steps = if upper_bound.is_none() {
             Some(state.row_count.saturating_add(offset).saturating_add(take))
         } else {
@@ -12374,8 +12747,44 @@ impl EngineRuntime {
             )?,
         ))
     }
+    /// Persisted secondary-index lookup fast path (ADR 0233, phases 1 and 2).
+    ///
+    /// Tries plain and composite equality through the indexed-projection plan,
+    /// then falls back to the filter-index plan that covers expression
+    /// indexes, partial indexes implied by the filter, prefix `LIKE`, `IN`,
+    /// and plain ranges.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_execute_persisted_index_point_lookup(
+        &self,
+        query: &Query,
+        params: &[Value],
+        pager: &PagerHandle,
+        wal: &WalHandle,
+        snapshot_lsn: u64,
+        use_persistent_pk_index: bool,
+    ) -> Result<Option<QueryResult>> {
+        if let Some(result) = self.try_execute_persisted_exact_index_lookup(
+            query,
+            params,
+            pager,
+            wal,
+            snapshot_lsn,
+            use_persistent_pk_index,
+        )? {
+            return Ok(Some(result));
+        }
+        self.try_execute_persisted_filter_index_lookup(
+            query,
+            params,
+            pager,
+            wal,
+            snapshot_lsn,
+            use_persistent_pk_index,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_execute_persisted_exact_index_lookup(
         &self,
         query: &Query,
         params: &[Value],
@@ -12387,8 +12796,7 @@ impl EngineRuntime {
         let Some(plan) = self.analyze_simple_indexed_projection_query(query, params)? else {
             return Ok(None);
         };
-        if !plan.extra_lookup_terms.is_empty()
-            || self.visible_table_row_source(plan.table_name).is_some()
+        if self.visible_table_row_source(plan.table_name).is_some()
             || !self.has_deferred_tables()
             || !self
                 .deferred_table_names()
@@ -12396,7 +12804,7 @@ impl EngineRuntime {
         {
             return Ok(None);
         }
-        let Some(index) = self.btree_index_for_simple_indexed_projection_plan(&plan) else {
+        let Some(index) = self.persisted_btree_index_for_projection_plan(&plan) else {
             return Ok(None);
         };
         if matches!(self.index(&index.name), Some(RuntimeIndex::Btree { .. })) {
@@ -12408,7 +12816,30 @@ impl EngineRuntime {
         let Some(state) = self.persisted_table_state(plan.table_name) else {
             return Ok(None);
         };
-        let key = encode_runtime_index_key(&plan.lookup_value)?;
+        let lookup_values = std::iter::once(plan.lookup_value.clone())
+            .chain(
+                plan.extra_lookup_terms
+                    .iter()
+                    .map(|(_, value)| value.clone()),
+            )
+            .collect::<Vec<_>>();
+        let exact_key = if index.columns.len() == lookup_values.len() {
+            Some(if lookup_values.len() == 1 {
+                encode_runtime_index_key(&lookup_values[0])?.to_vec()
+            } else {
+                composite_index_key(&lookup_values)?
+            })
+        } else {
+            None
+        };
+        let prefix_key = if exact_key.is_none() {
+            Some(composite_index_key_prefix(
+                index.columns.len(),
+                &lookup_values,
+            )?)
+        } else {
+            None
+        };
         let store = SnapshotPageStore {
             pager,
             wal,
@@ -12429,7 +12860,17 @@ impl EngineRuntime {
         )? {
             return Ok(None);
         }
-        let row_ids = persisted_indexes::lookup_index_row_ids(&store, root, key.as_slice())?;
+        let row_ids = match (&exact_key, &prefix_key) {
+            (Some(key), _) => {
+                persisted_indexes::lookup_index_row_ids(&store, root, key.as_slice())?
+            }
+            (None, Some(prefix)) => persisted_indexes::lookup_index_row_ids_with_prefix(
+                &store,
+                root,
+                prefix.as_slice(),
+            )?,
+            (None, None) => return Ok(None),
+        };
         if row_ids.is_empty() {
             return Ok(Some(QueryResult::with_rows(plan.column_names, Vec::new())));
         }
@@ -12438,8 +12879,20 @@ impl EngineRuntime {
             .table(plan.table_name)
             .and_then(|table| self.deferred_paged_row_locator_caches.get(&table.name))
             .map(|cache| cache.as_ref());
-        let mut rows = Vec::with_capacity(row_ids.len().min(plan.limit.unwrap_or(usize::MAX)));
+        // Without ORDER BY, projection postprocessing only skips/takes rows in
+        // index order, so stop reading once enough rows were projected. This
+        // keeps `WHERE col = $1 LIMIT k` from materializing every posting of a
+        // high-fan-out key.
+        let max_rows = if plan.order_by.is_none() {
+            plan.offset.saturating_add(plan.limit.unwrap_or(usize::MAX))
+        } else {
+            usize::MAX
+        };
+        let mut rows = Vec::with_capacity(row_ids.len().min(max_rows));
         for row_id in row_ids {
+            if rows.len() >= max_rows {
+                break;
+            }
             let Some(stored_row) = read_deferred_stored_row_by_id(
                 &store,
                 state,
@@ -12451,6 +12904,508 @@ impl EngineRuntime {
             else {
                 continue;
             };
+            rows.push(project_simple_projection_row(
+                &stored_row,
+                &plan.projection_indexes,
+            ));
+        }
+        Ok(Some(apply_simple_projection_postprocessing_with_order(
+            Some(self),
+            rows,
+            plan.column_names,
+            plan.order_by.as_deref(),
+            plan.limit,
+            plan.offset,
+        )?))
+    }
+
+    /// Streams a left-deep `INNER`/`LEFT` join chain directly from persisted
+    /// index snapshots and paged row storage, so a large multi-table query
+    /// never materializes every joined table's row source (DDB-102).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_execute_persisted_indexed_join_projection(
+        &self,
+        query: &Query,
+        params: &[Value],
+        pager: &PagerHandle,
+        wal: &WalHandle,
+        snapshot_lsn: u64,
+    ) -> Result<Option<QueryResult>> {
+        let expanded = crate::planner::expand_view_for_execution(query, &self.catalog)?;
+        let query = expanded.as_ref().unwrap_or(query);
+        let QueryBody::Select(select) = &query.body else {
+            return Ok(None);
+        };
+        if !query.ctes.is_empty()
+            || !query.order_by.is_empty()
+            || select.distinct
+            || !select.distinct_on.is_empty()
+            || !select.group_by.is_empty()
+            || select.having.is_some()
+            || select.from.len() != 1
+        {
+            return Ok(None);
+        }
+        let Some(filter) = select.filter.as_ref() else {
+            return Ok(None);
+        };
+        let mut sources = Vec::new();
+        if !flatten_persisted_join_sources(&select.from[0], JoinKind::Inner, None, &mut sources) {
+            return Ok(None);
+        }
+        if !(2..=9).contains(&sources.len()) {
+            return Ok(None);
+        }
+        let Some((driver_table, driver_column, driver_value_expr)) =
+            persisted_join_driver_equality(filter)
+        else {
+            return Ok(None);
+        };
+        let Some(driver_table_index) =
+            self.resolve_join_source(&sources, 0, driver_table, driver_column)
+        else {
+            return Ok(None);
+        };
+        if driver_table_index != 0 {
+            return Ok(None);
+        }
+        let driver_value = self.eval_expr(
+            driver_value_expr,
+            &Dataset::empty(),
+            &[],
+            params,
+            &BTreeMap::new(),
+            None,
+        )?;
+        let limit = query
+            .limit
+            .as_ref()
+            .map(|expr| self.eval_constant_i64(expr, params, &BTreeMap::new()))
+            .transpose()?
+            .map(|value| usize::try_from(value.max(0)).unwrap_or(usize::MAX));
+        if limit == Some(0) {
+            return Ok(Some(QueryResult::with_rows(Vec::new(), Vec::new())));
+        }
+        let offset = query
+            .offset
+            .as_ref()
+            .map(|expr| self.eval_constant_i64(expr, params, &BTreeMap::new()))
+            .transpose()?
+            .map(|value| usize::try_from(value.max(0)).unwrap_or(usize::MAX))
+            .unwrap_or(0);
+
+        let store = SnapshotPageStore {
+            pager,
+            wal,
+            snapshot_lsn,
+        };
+        let mut tables = Vec::with_capacity(sources.len());
+        for (index, source) in sources.iter().enumerate() {
+            if self.visible_table_row_source(source.name).is_some()
+                || !self
+                    .deferred_table_names()
+                    .any(|deferred| identifiers_equal(deferred, source.name))
+            {
+                return Ok(None);
+            }
+            let Some(schema) = self.table_schema(source.name) else {
+                return Ok(None);
+            };
+            if !generated_columns_are_stored(schema) {
+                return Ok(None);
+            }
+            let Some(state) = self.persisted_table_state(source.name) else {
+                return Ok(None);
+            };
+            if state.pointer.head_page_id == 0 || state.pointer.logical_len == 0 {
+                return Ok(None);
+            }
+            let probe = if index == 0 {
+                None
+            } else {
+                let Some(on) = source.on else {
+                    return Ok(None);
+                };
+                let Some((left_table, left_column, right_column)) =
+                    persisted_join_probe_equality(on, &sources, index)
+                else {
+                    return Ok(None);
+                };
+                let Some(right_column_index) = schema_column_index(schema, right_column) else {
+                    return Ok(None);
+                };
+                let Some(left_schema) = self.table_schema(sources[left_table].name) else {
+                    return Ok(None);
+                };
+                let Some(left_column_index) = schema_column_index(left_schema, left_column) else {
+                    return Ok(None);
+                };
+                let Some(index_schema) = self.single_column_btree_index(source.name, right_column)
+                else {
+                    return Ok(None);
+                };
+                if self.index(&index_schema.name).is_some() {
+                    return Ok(None);
+                }
+                let Some(index_root) = self.catalog.index_roots.get(&index_schema.name).copied()
+                else {
+                    return Ok(None);
+                };
+                Some(PersistedJoinProbe {
+                    left_table,
+                    left_column: left_column_index,
+                    right_column: right_column_index,
+                    index_root,
+                })
+            };
+            let table_row_count = if state.row_count > 0 {
+                state.row_count as u64
+            } else if state.pointer.head_page_id != 0 && state.pointer.logical_len != 0 {
+                read_persisted_table_row_count(&store, state)? as u64
+            } else {
+                0
+            };
+            if let Some(probe) = probe.as_ref()
+                && !persisted_indexes::snapshot_matches_table(
+                    &store,
+                    probe.index_root,
+                    table_row_count,
+                    state.checksum,
+                )?
+            {
+                return Ok(None);
+            }
+            tables.push(PersistedJoinRuntimeTable {
+                schema,
+                state,
+                row_count: table_row_count,
+                kind: source.kind,
+                probe,
+            });
+        }
+
+        let driver_schema = tables[0].schema;
+        let Some(driver_column_index) = schema_column_index(driver_schema, driver_column) else {
+            return Ok(None);
+        };
+        let Some(driver_index) = self.single_column_btree_index(sources[0].name, driver_column)
+        else {
+            return Ok(None);
+        };
+        if self.index(&driver_index.name).is_some() {
+            return Ok(None);
+        }
+        let Some(driver_root) = self.catalog.index_roots.get(&driver_index.name).copied() else {
+            return Ok(None);
+        };
+        if !persisted_indexes::snapshot_matches_table(
+            &store,
+            driver_root,
+            tables[0].row_count,
+            tables[0].state.checksum,
+        )? {
+            return Ok(None);
+        }
+
+        let mut projections = Vec::with_capacity(select.projection.len());
+        let mut column_names = Vec::with_capacity(select.projection.len());
+        for item in &select.projection {
+            let SelectItem::Expr { expr, alias } = item else {
+                return Ok(None);
+            };
+            let Expr::Column { table, column } = expr else {
+                return Ok(None);
+            };
+            let Some(table_index) =
+                self.resolve_join_source(&sources, sources.len(), table.as_deref(), column)
+            else {
+                return Ok(None);
+            };
+            let Some(source) = sources.get(table_index) else {
+                return Ok(None);
+            };
+            let Some(schema) = self.table_schema(source.name) else {
+                return Ok(None);
+            };
+            let Some(column_index) = schema_column_index(schema, column) else {
+                return Ok(None);
+            };
+            projections.push((table_index, column_index));
+            column_names.push(alias.clone().unwrap_or_else(|| column.clone()));
+        }
+
+        let driver_key = encode_runtime_index_key(&driver_value)?;
+        let driver_row_ids =
+            persisted_indexes::lookup_index_row_ids(&store, driver_root, driver_key.as_slice())?;
+        let mut current = vec![None; tables.len()];
+        let mut rows = Vec::new();
+        let mut skipped = 0usize;
+        walk_persisted_join_chain(
+            &store,
+            &tables,
+            &projections,
+            &driver_row_ids,
+            0,
+            &mut current,
+            &mut rows,
+            &mut skipped,
+            offset,
+            limit,
+            driver_column_index,
+        )?;
+        Ok(Some(QueryResult::with_rows(column_names, rows)))
+    }
+
+    fn resolve_join_source(
+        &self,
+        sources: &[PersistedJoinSource<'_>],
+        upto: usize,
+        qualifier: Option<&str>,
+        column: &str,
+    ) -> Option<usize> {
+        let upto = upto.max(1).min(sources.len());
+        if let Some(qualifier) = qualifier {
+            let found = sources[..upto].iter().position(|source| {
+                identifiers_equal(source.name, qualifier)
+                    || source
+                        .alias
+                        .is_some_and(|alias| identifiers_equal(alias, qualifier))
+            });
+            if std::env::var_os("DDB_DEBUG_102").is_some() {
+                eprintln!(
+                    "[j] resolve qualifier={qualifier} upto={upto} found={found:?} first={:?}",
+                    sources.first().map(|s| (s.name, s.alias))
+                );
+            }
+            return found;
+        }
+        let mut matches = sources[..upto].iter().enumerate().filter(|(_, source)| {
+            self.table_schema(source.name)
+                .is_some_and(|schema| schema_column_index(schema, column).is_some())
+        });
+        if std::env::var_os("DDB_DEBUG_102").is_some() {
+            eprintln!(
+                "[j] resolve qualifier={qualifier:?} column={column} upto={upto} sources={}",
+                sources.len()
+            );
+        }
+        let (index, _) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        Some(index)
+    }
+
+    /// Picks the narrowest fresh plain-column B-tree index whose leading
+    /// columns match every equality term of the plan. When the lookup does not
+    /// cover all index columns the extra columns form a leading-key prefix.
+    fn persisted_btree_index_for_projection_plan(
+        &self,
+        plan: &SimpleIndexedProjectionPlan<'_>,
+    ) -> Option<&IndexSchema> {
+        let lookup_columns = std::iter::once(plan.filter_column)
+            .chain(plan.extra_lookup_terms.iter().map(|(column, _)| *column))
+            .collect::<Vec<_>>();
+        let mut best: Option<&IndexSchema> = None;
+        for index in self.catalog.indexes.values() {
+            if !identifiers_equal(&index.table_name, plan.table_name)
+                || !index.fresh
+                || index.kind != IndexKind::Btree
+                || index.predicate_sql.is_some()
+                || index.columns.len() < lookup_columns.len()
+            {
+                continue;
+            }
+            let leading_matches = index
+                .columns
+                .iter()
+                .take(lookup_columns.len())
+                .zip(lookup_columns.iter())
+                .all(|(index_column, lookup_column)| {
+                    index_column.expression_sql.is_none()
+                        && index_column
+                            .column_name
+                            .as_deref()
+                            .is_some_and(|name| identifiers_equal(name, lookup_column))
+                });
+            if !leading_matches {
+                continue;
+            }
+            if best.is_none_or(|current| index.columns.len() < current.columns.len()) {
+                best = Some(index);
+            }
+        }
+        best
+    }
+
+    /// Persisted secondary-index lookup for expression indexes, partial
+    /// indexes implied by the filter, `IN`/prefix-`LIKE` expression lookups,
+    /// and plain-column range/equality filters (ADR 0233 phase 2).
+    #[allow(clippy::too_many_arguments)]
+    fn try_execute_persisted_filter_index_lookup(
+        &self,
+        query: &Query,
+        params: &[Value],
+        pager: &PagerHandle,
+        wal: &WalHandle,
+        snapshot_lsn: u64,
+        use_persistent_pk_index: bool,
+    ) -> Result<Option<QueryResult>> {
+        let Some(plan) = self.analyze_simple_filter_index_query(query, params)? else {
+            return Ok(None);
+        };
+        if self.visible_table_row_source(plan.table_name).is_some()
+            || !self.has_deferred_tables()
+            || !self
+                .deferred_table_names()
+                .any(|candidate| identifiers_equal(candidate, plan.table_name))
+        {
+            return Ok(None);
+        }
+        if plan.limit == Some(0) {
+            return Ok(Some(QueryResult::with_rows(plan.column_names, Vec::new())));
+        }
+        let Some(index) = self.catalog.index(&plan.index_name) else {
+            return Ok(None);
+        };
+        if !index.fresh || index.kind != IndexKind::Btree || index.columns.len() != 1 {
+            return Ok(None);
+        }
+        if matches!(
+            self.index(&plan.index_name),
+            Some(RuntimeIndex::Btree { .. })
+        ) {
+            return Ok(None);
+        }
+        let Some(root) = self.catalog.index_roots.get(&plan.index_name).copied() else {
+            return Ok(None);
+        };
+        let Some(state) = self.persisted_table_state(plan.table_name) else {
+            return Ok(None);
+        };
+        let store = SnapshotPageStore {
+            pager,
+            wal,
+            snapshot_lsn,
+        };
+        let table_row_count = if state.row_count > 0 {
+            state.row_count as u64
+        } else if state.pointer.head_page_id != 0 && state.pointer.logical_len != 0 {
+            read_persisted_table_row_count(&store, state)? as u64
+        } else {
+            0
+        };
+        if !persisted_indexes::snapshot_matches_table(
+            &store,
+            root,
+            table_row_count,
+            state.checksum,
+        )? {
+            return Ok(None);
+        }
+        let mut row_ids = match &plan.lookup {
+            SimpleFilterIndexLookup::Values(values) => {
+                let mut row_ids = BTreeSet::new();
+                for value in values {
+                    let key = encode_runtime_index_key(value)?;
+                    row_ids.extend(persisted_indexes::lookup_index_row_ids(
+                        &store,
+                        root,
+                        key.as_slice(),
+                    )?);
+                }
+                row_ids.into_iter().collect::<Vec<_>>()
+            }
+            SimpleFilterIndexLookup::Prefix(prefix) => {
+                let key_prefix = encode_runtime_index_key(&Value::Text(prefix.clone()))?;
+                persisted_indexes::lookup_index_row_ids_with_prefix(
+                    &store,
+                    root,
+                    key_prefix.as_slice(),
+                )?
+            }
+            SimpleFilterIndexLookup::Range { lower, upper } => {
+                let lower_key = lower
+                    .as_ref()
+                    .map(|(value, inclusive)| {
+                        encode_runtime_index_key(value).map(|key| (key, *inclusive))
+                    })
+                    .transpose()?;
+                let upper_key = upper
+                    .as_ref()
+                    .map(|(value, inclusive)| {
+                        encode_runtime_index_key(value).map(|key| (key, *inclusive))
+                    })
+                    .transpose()?;
+                persisted_indexes::lookup_index_row_ids_in_range(
+                    &store,
+                    root,
+                    lower_key
+                        .as_ref()
+                        .map(|(key, inclusive)| (key.as_slice(), *inclusive)),
+                    upper_key
+                        .as_ref()
+                        .map(|(key, inclusive)| (key.as_slice(), *inclusive)),
+                )?
+            }
+        };
+        if row_ids.is_empty() {
+            return Ok(Some(QueryResult::with_rows(plan.column_names, Vec::new())));
+        }
+        row_ids.sort_unstable();
+        row_ids.dedup();
+        if state.row_count > 0 && row_ids.len().saturating_mul(2) > state.row_count {
+            // The index is not selective enough; the normal scan path is
+            // cheaper than reading rows one by one.
+            return Ok(None);
+        }
+        let paged_locator_cache = self
+            .catalog
+            .table(plan.table_name)
+            .and_then(|table| self.deferred_paged_row_locator_caches.get(&table.name))
+            .map(|cache| cache.as_ref());
+        let dataset = Dataset::with_rows(
+            table_bindings_with_hidden_row_id(plan.table_schema, plan.binding_name),
+            Vec::new(),
+        );
+        let max_rows = if plan.order_by.is_none() {
+            plan.offset.saturating_add(plan.limit.unwrap_or(usize::MAX))
+        } else {
+            usize::MAX
+        };
+        let mut rows = Vec::with_capacity(row_ids.len().min(max_rows));
+        for row_id in row_ids {
+            if rows.len() >= max_rows {
+                break;
+            }
+            let Some(stored_row) = read_deferred_stored_row_by_id(
+                &store,
+                state,
+                plan.table_schema,
+                row_id,
+                use_persistent_pk_index,
+                paged_locator_cache,
+            )?
+            else {
+                continue;
+            };
+            // The index lookup only promises candidates for the filter; apply
+            // any residual predicate exactly like the runtime-index path.
+            let mut eval_values = stored_row.values.clone();
+            eval_values.push(Value::Int64(row_id));
+            if !matches!(
+                self.eval_expr(
+                    &plan.filter,
+                    &dataset,
+                    &eval_values,
+                    params,
+                    &BTreeMap::new(),
+                    None
+                )?,
+                Value::Bool(true)
+            ) {
+                continue;
+            }
             rows.push(project_simple_projection_row(
                 &stored_row,
                 &plan.projection_indexes,
@@ -12706,7 +13661,6 @@ impl EngineRuntime {
         )? {
             return Ok(Some(result));
         }
-
         let Some(range_filter) = simple_range_projection_filter(filter) else {
             return Ok(None);
         };
@@ -12819,7 +13773,6 @@ impl EngineRuntime {
         {
             return Ok(Some(result));
         }
-
         let order_by = self.simple_projection_order_by_plan(
             query,
             table_schema,
@@ -13254,6 +14207,64 @@ impl EngineRuntime {
             offset,
         }))
     }
+    /// True when the query is a primary-key range (or equality) that the
+    /// paged-manifest keyset fast path can serve directly, so hydrating a full
+    /// runtime PK index would only waste time and memory (DDB-104).
+    fn paged_primary_key_keyset_candidate(
+        &self,
+        query: &Query,
+        table_name: &str,
+        column_name: &str,
+    ) -> bool {
+        let Some(table_schema) = self.table_schema(table_name) else {
+            return false;
+        };
+        if table_schema.primary_key_columns.len() != 1
+            || !identifiers_equal(&table_schema.primary_key_columns[0], column_name)
+        {
+            return false;
+        }
+        let Some(position) = schema_column_index(table_schema, column_name) else {
+            return false;
+        };
+        if table_schema.columns[position].column_type != crate::catalog::ColumnType::Int64 {
+            return false;
+        }
+        let Some(state) = self.persisted_table_state(table_name) else {
+            return false;
+        };
+        if !state.pointer.is_table_paged_manifest() {
+            return false;
+        }
+        let QueryBody::Select(select) = &query.body else {
+            return false;
+        };
+        let Some(filter) = select.filter.as_ref() else {
+            return false;
+        };
+        let Some(range_filter) = simple_range_projection_filter(filter) else {
+            return false;
+        };
+        if !range_filter.residual.is_empty() || range_filter.lower.is_none() {
+            return false;
+        }
+        if range_filter.upper.is_none() && query.limit.is_none() {
+            return false;
+        }
+        if !query.order_by.is_empty() {
+            if query.order_by.len() != 1 || query.order_by[0].descending {
+                return false;
+            }
+            let Expr::Column { column, .. } = &query.order_by[0].expr else {
+                return false;
+            };
+            if !identifiers_equal(column, column_name) {
+                return false;
+            }
+        }
+        true
+    }
+
     pub(crate) fn simple_indexed_projection_missing_runtime_btree(
         &self,
         query: &Query,
@@ -13267,6 +14278,13 @@ impl EngineRuntime {
         let Some(plan) = self.analyze_simple_filter_index_query(query, params)? else {
             return Ok(None);
         };
+        if let Some(index) = self.catalog.index(&plan.index_name)
+            && is_primary_key_btree_index(index, plan.table_schema)
+            && let Some(column_name) = index.columns[0].column_name.clone()
+            && self.paged_primary_key_keyset_candidate(query, plan.table_name, &column_name)
+        {
+            return Ok(None);
+        }
         if self.index(&plan.index_name).is_some() {
             return Ok(None);
         }
@@ -13290,6 +14308,11 @@ impl EngineRuntime {
         let Some(index) = self.btree_index_for_simple_indexed_projection_plan(&plan) else {
             return Ok(None);
         };
+        if is_primary_key_btree_index(index, plan.table_schema)
+            && self.paged_primary_key_keyset_candidate(query, plan.table_name, plan.filter_column)
+        {
+            return Ok(None);
+        }
         if matches!(self.index(&index.name), Some(RuntimeIndex::Btree { .. })) {
             Ok(None)
         } else {

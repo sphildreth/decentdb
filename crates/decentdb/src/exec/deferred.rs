@@ -20,32 +20,37 @@ pub(crate) fn compact_paged_table_state_for_checkpoint<S: PageStore>(
     let mut changed = false;
     let chunk_compaction_min_bytes = paged_table_checkpoint_compaction_min_bytes(store.page_size());
     let mut freed_pointers: Vec<OverflowPointer> = Vec::new();
-    for chunk in &mut manifest.chunks {
+    let mut rebuilt_chunks: Vec<PersistedTableChunkState> =
+        Vec::with_capacity(manifest.chunks.len());
+    for mut chunk in std::mem::take(&mut manifest.chunks) {
         let needs_merge = !chunk.tombstoned_row_ids.is_empty() || chunk.overlay_pointer.is_some();
         if !needs_merge {
-            if chunk.pointer.head_page_id == 0
-                || chunk.pointer.is_compressed()
-                || usize::try_from(chunk.pointer.logical_len)
+            if chunk.pointer.head_page_id != 0
+                && !chunk.pointer.is_compressed()
+                && usize::try_from(chunk.pointer.logical_len)
                     .ok()
-                    .is_none_or(|len| len < chunk_compaction_min_bytes)
+                    .is_some_and(|len| len >= chunk_compaction_min_bytes)
             {
-                continue;
+                let payload = read_overflow(store, chunk.pointer)?;
+                let pointer = rewrite_overflow(
+                    store,
+                    chunk.pointer,
+                    &payload,
+                    CompressionMode::AutoMinBytes(chunk_compaction_min_bytes),
+                )?;
+                if pointer != chunk.pointer {
+                    chunk.pointer = pointer;
+                    changed = true;
+                }
             }
-            let payload = read_overflow(store, chunk.pointer)?;
-            let pointer = rewrite_overflow(
-                store,
-                chunk.pointer,
-                &payload,
-                CompressionMode::AutoMinBytes(chunk_compaction_min_bytes),
-            )?;
-            if pointer != chunk.pointer {
-                chunk.pointer = pointer;
-                changed = true;
-            }
+            rebuilt_chunks.push(chunk);
             continue;
         }
 
-        // Fold tombstones and overlay into a new base payload.
+        // Fold tombstones and overlay into new paged chunks. Re-encode with
+        // the paged-chunk encoder, not the legacy whole-table payload encoder:
+        // the latter carries a per-row locator directory, which inflated
+        // compacted paged tables by roughly 2x (DDB-105).
         let base_payload = read_overflow(store, chunk.pointer)?;
         let base_rows = decode_table_payload_rows(&base_payload)?;
         let mut merged_rows: BTreeMap<i64, StoredRow> = BTreeMap::new();
@@ -62,14 +67,6 @@ pub(crate) fn compact_paged_table_state_for_checkpoint<S: PageStore>(
             }
         }
         let merged: Vec<StoredRow> = merged_rows.into_values().collect();
-        let merged_len = merged.len();
-        let new_payload = encode_table_payload(&TableData::from_rows(merged))?;
-        let new_checksum = crc32c_parts(&[new_payload.as_slice()]);
-        let new_pointer = write_overflow(
-            store,
-            &new_payload,
-            CompressionMode::AutoMinBytes(chunk_compaction_min_bytes),
-        )?;
         if chunk.pointer.head_page_id != 0 {
             freed_pointers.push(chunk.pointer);
         }
@@ -78,14 +75,26 @@ pub(crate) fn compact_paged_table_state_for_checkpoint<S: PageStore>(
         {
             freed_pointers.push(overlay_pointer);
         }
-        chunk.pointer = new_pointer;
-        chunk.checksum = new_checksum;
-        chunk.row_count = merged_len;
-        chunk.tombstoned_row_ids.clear();
-        chunk.overlay_pointer = None;
-        chunk.overlay_checksum = None;
+        let encoded_chunks =
+            crate::exec::codec::encode_paged_table_chunks_from_rows(&merged, store.page_size())?;
+        for encoded in encoded_chunks {
+            let pointer = write_overflow(
+                store,
+                &encoded.payload,
+                CompressionMode::AutoMinBytes(chunk_compaction_min_bytes),
+            )?;
+            rebuilt_chunks.push(PersistedTableChunkState {
+                pointer,
+                checksum: encoded.checksum,
+                row_count: encoded.row_count,
+                tombstoned_row_ids: Vec::new(),
+                overlay_pointer: None,
+                overlay_checksum: None,
+            });
+        }
         changed = true;
     }
+    manifest.chunks = rebuilt_chunks;
 
     // A chunk that has been fully deleted has no persisted payload and no
     // overlay: persisting it would leave a zero-length chunk entry in the
@@ -634,7 +643,12 @@ impl EngineRuntime {
             self.tables_mut().insert(table_name.clone(), data.into());
             self.deferred_tables_mut().remove(table_name);
         }
-        self.rebuild_stale_indexes(page_size)?;
+        if let Some(filter) = filter {
+            let scope = filter.iter().cloned().collect::<Vec<_>>();
+            self.rebuild_stale_indexes_for_tables(&scope, page_size)?;
+        } else {
+            self.rebuild_stale_indexes(page_size)?;
+        }
         Ok(())
     }
     fn materialize_deferred_table_row_sources_with_store<S: PageStore>(
@@ -677,7 +691,12 @@ impl EngineRuntime {
             self.tables_mut().insert(table_name.clone(), row_source);
             self.deferred_tables_mut().remove(table_name);
         }
-        self.rebuild_stale_indexes(page_size)?;
+        if let Some(filter) = filter {
+            let scope = filter.iter().cloned().collect::<Vec<_>>();
+            self.rebuild_stale_indexes_for_tables(&scope, page_size)?;
+        } else {
+            self.rebuild_stale_indexes(page_size)?;
+        }
         Ok(())
     }
     pub(crate) fn prepare_resident_payload_offset_caches<S: PageStore>(

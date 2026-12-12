@@ -267,6 +267,9 @@ pub(crate) struct CatalogState {
     /// Root pages for persisted secondary-index snapshots. Kept separate from
     /// `indexes` so the catalog layout stays backward-compatible.
     pub(crate) index_roots: BTreeMap<String, PageId>,
+    /// Planner-only row-count estimates derived from persisted table metadata
+    /// when `ANALYZE` statistics are absent. Never used for query results.
+    pub(crate) estimated_row_counts: BTreeMap<String, i64>,
 }
 
 impl CatalogState {
@@ -282,6 +285,7 @@ impl CatalogState {
             table_stats: BTreeMap::new(),
             index_stats: BTreeMap::new(),
             index_roots: BTreeMap::new(),
+            estimated_row_counts: BTreeMap::new(),
         }
     }
 
