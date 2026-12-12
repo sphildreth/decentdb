@@ -107,6 +107,7 @@ fn rewrite_paged_manifest_update_reuses_changed_base_chunk_pointer() {
         PersistedTableState::default(),
         &initial_chunks,
         initial.rows.len(),
+        false,
     )
     .expect("persist initial paged table");
     let initial_manifest_payload =
@@ -182,6 +183,7 @@ fn rewrite_paged_manifest_delete_reuses_changed_base_chunk_pointer() {
         PersistedTableState::default(),
         &initial_chunks,
         initial.rows.len(),
+        false,
     )
     .expect("persist initial paged table");
     let initial_manifest_payload =

@@ -191,6 +191,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   remaining AND conjuncts as a residual `Filter`. Deferred paged tables read
   only the index's candidate rows from persisted state, so point lookups no
   longer scan the full table.
+- Fixed cold persisted-snapshot lookup latency for expression and partial
+  B-tree indexes. Legacy version-1 snapshots written from sorted runtime
+  containers carry a non-decreasing chunk-directory despite not advertising
+  sorted keys; readers now detect that layout, binary-search it in O(log
+  chunks), and fall back to the exhaustive scan only when a key is absent. On
+  the 92.25M-row MusicBrainz database, first-query `artist WHERE
+  LOWER(name) = 'radiohead'` dropped from **1,725 ms to ~4 ms** (warm ~0.6 ms)
+  and `release WHERE barcode = '724385522925'` from **215 ms to ~18 ms**
+  (warm ~1.9 ms), both under ~32 MB RSS. Multi-chunk directory tests cover the
+  sorted heuristic and the unordered fallback.
+- Fixed multi-hop `IndexedJoin` latency on large persisted databases.
+  The persisted join chain now streams probe candidates directly into the next
+  hop instead of materialising every candidate first, so `LIMIT`/`OFFSET`
+  short-circuit as soon as enough rows are produced (no blocking operator is
+  present). It also reuses bounded per-process caches for decompressed
+  paged-table chunk payloads, decoded rows, index point-lookup results, chunk
+  directories, and legacy version-1 non-unique key maps. On the 92.25M-row
+  MusicBrainz database the 5-table Artist Discography `LIMIT 25` join dropped
+  from **86.90 s** to **~0.27 s cold / ~3.7 ms warm at ~36 MB RSS**
+  (100-row fan-out: ~0.66 s cold / ~4.7 ms warm).
+- Fixed `.ddb` size inflation and quadratic batch cost in CLI `bulk-load`.
+  Headerless `--no-header` imports now use the bounded-memory streaming
+  `BulkLoadSession` instead of reloading and rewriting the whole table on every
+  batch; paged-table chunks are compressed at write time in every append and
+  rewrite path; checkpoint compaction reuses the original chunk pointer; and
+  the append-only path no longer re-hashes every row of an unchanged table per
+  batch. On the MusicBrainz tables, `artist` + `release` + `caa_cover_art`
+  loaded with `--batch-size 50000` now occupy **1,096 MB** (down from 2,208 MB
+  and below Run 1's 1,660 MB / the 1,825 MB budget) at **~590k / ~329k /
+  ~383k rows/s** and bounded RSS. Narrow `release_country` and
+  `artist_credit_name` tables are within 8% of `executemany` storage. The first
+  post-load `CREATE UNIQUE INDEX` on `artist` completes in ~10.8 s warm
+  (~13.2 s cold) with no 240 s checkpoint stall. `sql_bulk_load_storage_tests`
+  now also covers tables without `INTEGER PRIMARY KEY` and wide multi-column
+  nullable text/int rows.
+- Fixed unique-index equality estimates and selective-indexed-join ordering.
+  A full-key equality on a `UNIQUE` index now estimates exactly one row
+  instead of the generic 10% heuristic, and an `IndexedJoin` swaps sides after
+  predicate pushdown when the selective point `IndexSeek` ended up on the inner
+  side, so the multi-hop 9-table `v_release_overview` lookup on the 92.25M-row
+  MusicBrainz database drives from `IndexSeek(release, idx_release_gid,
+  estRows=1)` and probes `idx_release_group_id` instead of scanning all 4.69M
+  `release_group` rows. Persisted index point lookups now binary-search the
+  chunk directory in O(log chunks), scan tiny unindexed lookup tables in
+  memory instead of abandoning the persisted join fast path, and reuse
+  verified index-lookup results and decompressed paged-table chunk payloads
+  within a bounded per-process cache. The cold 9-table view lookup returns
+  `'A Sorta Fairytale'` in ~27 ms first-query and ~7.5 ms warm at ~33 MB RSS.
 
 ## [3.0.0] - 2026-12-08
 

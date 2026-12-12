@@ -67,9 +67,7 @@ pub(crate) fn compact_paged_table_state_for_checkpoint<S: PageStore>(
             }
         }
         let merged: Vec<StoredRow> = merged_rows.into_values().collect();
-        if chunk.pointer.head_page_id != 0 {
-            freed_pointers.push(chunk.pointer);
-        }
+        let base_pointer = chunk.pointer;
         if let Some(overlay_pointer) = chunk.overlay_pointer
             && overlay_pointer.head_page_id != 0
         {
@@ -77,12 +75,26 @@ pub(crate) fn compact_paged_table_state_for_checkpoint<S: PageStore>(
         }
         let encoded_chunks =
             crate::exec::codec::encode_paged_table_chunks_from_rows(&merged, store.page_size())?;
+        let mut reused_base = false;
         for encoded in encoded_chunks {
-            let pointer = write_overflow(
-                store,
-                &encoded.payload,
-                CompressionMode::AutoMinBytes(chunk_compaction_min_bytes),
-            )?;
+            // Reuse the original chunk pointer for the first rewritten chunk so
+            // compaction does not allocate a second copy of every chunk and
+            // grow the file (DDB-110).
+            let pointer = if !reused_base && base_pointer.head_page_id != 0 {
+                reused_base = true;
+                rewrite_overflow(
+                    store,
+                    base_pointer,
+                    &encoded.payload,
+                    CompressionMode::AutoMinBytes(chunk_compaction_min_bytes),
+                )?
+            } else {
+                write_overflow(
+                    store,
+                    &encoded.payload,
+                    CompressionMode::AutoMinBytes(chunk_compaction_min_bytes),
+                )?
+            };
             rebuilt_chunks.push(PersistedTableChunkState {
                 pointer,
                 checksum: encoded.checksum,
@@ -91,6 +103,9 @@ pub(crate) fn compact_paged_table_state_for_checkpoint<S: PageStore>(
                 overlay_pointer: None,
                 overlay_checksum: None,
             });
+        }
+        if !reused_base && base_pointer.head_page_id != 0 {
+            freed_pointers.push(base_pointer);
         }
         changed = true;
     }

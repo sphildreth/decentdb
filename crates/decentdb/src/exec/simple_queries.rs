@@ -2971,12 +2971,26 @@ struct PersistedJoinProbe {
     index_root: PageId,
 }
 
+/// Small-table fallback for probe tables that have no usable B-tree index.
+/// The rows are already in memory, so a linear scan stays bounded.
+struct PersistedJoinScanProbe {
+    left_table: usize,
+    left_column: usize,
+    right_column: usize,
+    rows: Vec<Vec<Value>>,
+}
+
+/// Probe tables at or below this row count are materialized in memory when no
+/// index exists, keeping the persisted join chain on the fast path.
+const PERSISTED_JOIN_SCAN_TABLE_ROWS: u64 = 65_536;
+
 struct PersistedJoinRuntimeTable<'a> {
     schema: &'a TableSchema,
     state: PersistedTableState,
     row_count: u64,
     kind: JoinKind,
     probe: Option<PersistedJoinProbe>,
+    scan_probe: Option<PersistedJoinScanProbe>,
 }
 
 fn flatten_persisted_join_sources<'a>(
@@ -3177,17 +3191,45 @@ fn walk_persisted_join_chain(
     }
 
     let table = &tables[depth];
-    let Some(probe) = table.probe.as_ref() else {
-        return Ok(false);
-    };
-    let mut candidates = Vec::new();
-    if let Some(left_values) = current
-        .get(probe.left_table)
-        .and_then(|values| values.as_ref())
-        && let Some(key_value) = left_values.get(probe.left_column).cloned()
+    let (left_table, left_column, right_column) =
+        match (table.probe.as_ref(), table.scan_probe.as_ref()) {
+            (Some(probe), _) => (probe.left_table, probe.left_column, probe.right_column),
+            (_, Some(scan)) => (scan.left_table, scan.left_column, scan.right_column),
+            _ => return Ok(false),
+        };
+    macro_rules! descend {
+        () => {{
+            if depth + 1 == tables.len() {
+                if emit(current, rows, skipped) {
+                    return Ok(true);
+                }
+            } else if walk_persisted_join_chain(
+                store,
+                tables,
+                projections,
+                driver_row_ids,
+                depth + 1,
+                current,
+                rows,
+                skipped,
+                offset,
+                limit,
+                driver_column,
+            )? {
+                return Ok(true);
+            }
+        }};
+    }
+    // Stream candidates straight into the next hop instead of materialising a
+    // `Vec` first. This propagates `LIMIT`/`OFFSET` short-circuiting through
+    // multi-hop indexed joins: once `limit + offset` rows are produced the
+    // remaining probe rows are never read (DDB-108).
+    let mut matched = false;
+    if let Some(left_values) = current.get(left_table).and_then(|values| values.as_ref())
+        && let Some(key_value) = left_values.get(left_column).cloned()
         && !matches!(key_value, Value::Null)
     {
-        {
+        if let Some(probe) = table.probe.as_ref() {
             let key = encode_runtime_index_key(&key_value)?;
             for row_id in
                 persisted_indexes::lookup_index_row_ids(store, probe.index_root, key.as_slice())?
@@ -3208,57 +3250,27 @@ fn walk_persisted_join_chain(
                     .get(probe.right_column)
                     .is_some_and(|value| value == &key_value)
                 {
-                    candidates.push(stored.values);
+                    matched = true;
+                    current[depth] = Some(stored.values);
+                    descend!();
+                }
+            }
+        } else if let Some(scan) = table.scan_probe.as_ref() {
+            for values in &scan.rows {
+                if values
+                    .get(right_column)
+                    .is_some_and(|value| value == &key_value)
+                {
+                    matched = true;
+                    current[depth] = Some(values.clone());
+                    descend!();
                 }
             }
         }
     }
-    if candidates.is_empty() {
-        if matches!(table.kind, JoinKind::Left) {
-            current[depth] = None;
-            if depth + 1 == tables.len() {
-                if emit(current, rows, skipped) {
-                    return Ok(true);
-                }
-            } else if walk_persisted_join_chain(
-                store,
-                tables,
-                projections,
-                driver_row_ids,
-                depth + 1,
-                current,
-                rows,
-                skipped,
-                offset,
-                limit,
-                driver_column,
-            )? {
-                return Ok(true);
-            }
-        }
-        return Ok(false);
-    }
-    for values in candidates {
-        current[depth] = Some(values);
-        if depth + 1 == tables.len() {
-            if emit(current, rows, skipped) {
-                return Ok(true);
-            }
-        } else if walk_persisted_join_chain(
-            store,
-            tables,
-            projections,
-            driver_row_ids,
-            depth + 1,
-            current,
-            rows,
-            skipped,
-            offset,
-            limit,
-            driver_column,
-        )? {
-            return Ok(true);
-        }
+    if !matched && matches!(table.kind, JoinKind::Left) {
+        current[depth] = None;
+        descend!();
     }
     Ok(false)
 }
@@ -13020,9 +13032,16 @@ impl EngineRuntime {
             if state.pointer.head_page_id == 0 || state.pointer.logical_len == 0 {
                 return Ok(None);
             }
-            let probe = if index == 0 {
-                None
+            let table_row_count = if state.row_count > 0 {
+                state.row_count as u64
+            } else if state.pointer.head_page_id != 0 && state.pointer.logical_len != 0 {
+                read_persisted_table_row_count(&store, state)? as u64
             } else {
+                0
+            };
+            let mut probe = None;
+            let mut scan_probe = None;
+            if index != 0 {
                 let Some(on) = source.on else {
                     return Ok(None);
                 };
@@ -13040,31 +13059,44 @@ impl EngineRuntime {
                 let Some(left_column_index) = schema_column_index(left_schema, left_column) else {
                     return Ok(None);
                 };
-                let Some(index_schema) = self.single_column_btree_index(source.name, right_column)
-                else {
-                    return Ok(None);
-                };
-                if self.index(&index_schema.name).is_some() {
+                if let Some(index_schema) =
+                    self.single_column_btree_index(source.name, right_column)
+                {
+                    if self.index(&index_schema.name).is_some() {
+                        return Ok(None);
+                    }
+                    let Some(index_root) =
+                        self.catalog.index_roots.get(&index_schema.name).copied()
+                    else {
+                        return Ok(None);
+                    };
+                    probe = Some(PersistedJoinProbe {
+                        left_table,
+                        left_column: left_column_index,
+                        right_column: right_column_index,
+                        index_root,
+                    });
+                } else if table_row_count <= PERSISTED_JOIN_SCAN_TABLE_ROWS {
+                    // Tiny lookup tables (e.g. `release_group_primary_type`)
+                    // often have no B-tree index. Loading their handful of
+                    // rows lets the whole multi-hop chain stay on the
+                    // persisted-snapshot fast path instead of falling back to
+                    // materializing every large table in RAM (DDB-107).
+                    let mut rows = Vec::with_capacity(table_row_count as usize);
+                    super::visit_persisted_table_rows(&store, state, |_row_id, values| {
+                        rows.push(values.to_vec());
+                        Ok(())
+                    })?;
+                    scan_probe = Some(PersistedJoinScanProbe {
+                        left_table,
+                        left_column: left_column_index,
+                        right_column: right_column_index,
+                        rows,
+                    });
+                } else {
                     return Ok(None);
                 }
-                let Some(index_root) = self.catalog.index_roots.get(&index_schema.name).copied()
-                else {
-                    return Ok(None);
-                };
-                Some(PersistedJoinProbe {
-                    left_table,
-                    left_column: left_column_index,
-                    right_column: right_column_index,
-                    index_root,
-                })
-            };
-            let table_row_count = if state.row_count > 0 {
-                state.row_count as u64
-            } else if state.pointer.head_page_id != 0 && state.pointer.logical_len != 0 {
-                read_persisted_table_row_count(&store, state)? as u64
-            } else {
-                0
-            };
+            }
             if let Some(probe) = probe.as_ref()
                 && !persisted_indexes::snapshot_matches_table(
                     &store,
@@ -13081,6 +13113,7 @@ impl EngineRuntime {
                 row_count: table_row_count,
                 kind: source.kind,
                 probe,
+                scan_probe,
             });
         }
 
@@ -13171,24 +13204,12 @@ impl EngineRuntime {
                         .alias
                         .is_some_and(|alias| identifiers_equal(alias, qualifier))
             });
-            if std::env::var_os("DDB_DEBUG_102").is_some() {
-                eprintln!(
-                    "[j] resolve qualifier={qualifier} upto={upto} found={found:?} first={:?}",
-                    sources.first().map(|s| (s.name, s.alias))
-                );
-            }
             return found;
         }
         let mut matches = sources[..upto].iter().enumerate().filter(|(_, source)| {
             self.table_schema(source.name)
                 .is_some_and(|schema| schema_column_index(schema, column).is_some())
         });
-        if std::env::var_os("DDB_DEBUG_102").is_some() {
-            eprintln!(
-                "[j] resolve qualifier={qualifier:?} column={column} upto={upto} sources={}",
-                sources.len()
-            );
-        }
         let (index, _) = matches.next()?;
         if matches.next().is_some() {
             return None;

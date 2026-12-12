@@ -127,6 +127,14 @@ pub(crate) fn paged_table_checkpoint_compaction_min_bytes(page_size: u32) -> usi
     paged_table_target_chunk_bytes(page_size).saturating_div(2)
 }
 
+/// Minimum chunk size that is worth compressing at write time. Resident
+/// appends can produce sub-64 KiB chunks for narrow tables; using the larger
+/// checkpoint threshold here left those chunks uncompressed and inflated
+/// bulk-loaded storage (DDB-110).
+pub(crate) fn paged_table_chunk_compression_min_bytes(page_size: u32) -> usize {
+    (page_size as usize).max(4096)
+}
+
 pub(crate) fn apply_paged_row_deletions_to_manifest(
     manifest: &TablePageManifest,
     deleted_row_ids: &BTreeSet<i64>,
@@ -853,7 +861,13 @@ pub(crate) fn rewrite_paged_table_from_resident<S: PageStore>(
     if previous_state.pointer.head_page_id == 0 || !previous_state.pointer.is_table_paged_manifest()
     {
         let encoded_chunks = encode_paged_table_chunks(data, page_size)?;
-        return persist_paged_table(store, previous_state, &encoded_chunks, data.rows.len());
+        return persist_paged_table(
+            store,
+            previous_state,
+            &encoded_chunks,
+            data.rows.len(),
+            false,
+        );
     }
 
     let manifest_payload = read_overflow(store, previous_state.pointer)?;
@@ -1001,7 +1015,13 @@ pub(crate) fn rewrite_paged_table_from_resident_delete_only<S: PageStore>(
     if previous_state.pointer.head_page_id == 0 || !previous_state.pointer.is_table_paged_manifest()
     {
         let encoded_chunks = encode_paged_table_chunks(data, page_size)?;
-        return persist_paged_table(store, previous_state, &encoded_chunks, data.rows.len());
+        return persist_paged_table(
+            store,
+            previous_state,
+            &encoded_chunks,
+            data.rows.len(),
+            false,
+        );
     }
 
     let manifest_payload = read_overflow(store, previous_state.pointer)?;
@@ -1307,7 +1327,7 @@ pub(crate) fn rewrite_paged_table_from_manifest<S: PageStore>(
         let (overlay_pointer, overlay_checksum) =
             if let Some(overlay_payload) = &current_chunk.overlay_payload {
                 let overlay_pointer =
-                    write_overflow(store, overlay_payload.as_slice(), CompressionMode::Never)?;
+                    write_overflow(store, overlay_payload.as_slice(), CompressionMode::Auto)?;
                 let overlay_checksum = crc32c_parts(&[overlay_payload.as_slice()]);
                 (Some(overlay_pointer), Some(overlay_checksum))
             } else {

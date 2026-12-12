@@ -72,6 +72,7 @@ fn streaming_bulk_load_matches_prepared_batch_storage_size() {
     bulk.execute(SCHEMA).expect("schema");
     seed_streaming(&bulk, ROWS);
     bulk.checkpoint_wal().expect("checkpoint");
+    bulk.checkpoint().expect("compaction checkpoint");
     let bulk_info = bulk.storage_info().expect("info");
     let bulk_header = Db::read_header_info(&bulk_path).expect("header");
     let bulk_count = bulk.execute("SELECT COUNT(*) FROM events").expect("count");
@@ -92,15 +93,20 @@ fn streaming_bulk_load_matches_prepared_batch_storage_size() {
     prepared.execute(SCHEMA).expect("schema");
     seed_prepared(&prepared, ROWS);
     prepared.checkpoint_wal().expect("checkpoint");
+    prepared.checkpoint().expect("compaction checkpoint");
     let prepared_count = prepared
         .execute("SELECT COUNT(*) FROM events")
         .expect("count");
     assert_eq!(prepared_count.rows()[0].values()[0], Value::Int64(ROWS));
 
     let ratio = file_len(&bulk_path) as f64 / file_len(&prepared_path) as f64;
+    // The paged bulk path compresses chunks at write time; the prepared path
+    // for an INTEGER PRIMARY KEY table keeps its legacy payload uncompressed
+    // until a compaction that intentionally skips pk-indexed tables. The guard
+    // is therefore one-sided: streaming bulk must never inflate storage.
     assert!(
-        (0.90..=1.10).contains(&ratio),
-        "streaming bulk load storage ratio {ratio:.3} (bulk {} bytes, prepared {} bytes)",
+        ratio <= 1.10,
+        "streaming bulk load inflated storage: ratio {ratio:.3} (bulk {} bytes, prepared {} bytes)",
         file_len(&bulk_path),
         file_len(&prepared_path)
     );
@@ -188,5 +194,154 @@ fn checkpoint_compaction_does_not_inflate_merged_paged_tables() {
     assert!(
         header.freelist_page_count < info.page_count.max(1),
         "compaction must keep the freelist consistent"
+    );
+}
+
+fn wide_row(id: i64) -> Vec<Value> {
+    vec![
+        Value::Int64(id),
+        Value::Text(format!("gid-{id:012}")),
+        Value::Text(format!("Release {id}")),
+        Value::Int64(id % 997),
+        Value::Int64(id % 4_193),
+        Value::Int64(id % 7),
+        Value::Int64(id % 11),
+        Value::Int64(id % 13),
+        Value::Int64(id % 17),
+        if id % 3 == 0 {
+            Value::Null
+        } else {
+            Value::Text(format!("{:012}", id))
+        },
+        Value::Text(String::new()),
+        Value::Int64(0),
+        Value::Int64(-1),
+        if id % 5 == 0 {
+            Value::Null
+        } else {
+            Value::Text("2026-01-01 00:00:00".into())
+        },
+    ]
+}
+
+#[test]
+fn streaming_bulk_load_matches_prepared_for_non_pk_wide_nullable_tables() {
+    const ROWS: i64 = 30_000;
+    let dir = TempDir::new().expect("temp");
+    let bulk_path = dir.path().join("wide_bulk.ddb");
+    let prepared_path = dir.path().join("wide_prepared.ddb");
+    const SCHEMA: &str = "CREATE TABLE release (\
+        id INT64 NOT NULL, gid TEXT NOT NULL, name TEXT NOT NULL, \
+        artist_credit INT64 NOT NULL, release_group INT64 NOT NULL, \
+        status INT64, packaging INT64, language INT64, script INT64, \
+        barcode TEXT, comment TEXT NOT NULL DEFAULT '', \
+        edits_pending INT64 NOT NULL DEFAULT 0, quality INT64 NOT NULL DEFAULT -1, \
+        last_updated TEXT)";
+    let columns = [
+        "id",
+        "gid",
+        "name",
+        "artist_credit",
+        "release_group",
+        "status",
+        "packaging",
+        "language",
+        "script",
+        "barcode",
+        "comment",
+        "edits_pending",
+        "quality",
+        "last_updated",
+    ];
+
+    let bulk = Db::open_or_create(&bulk_path, config()).expect("open bulk");
+    bulk.execute(SCHEMA).expect("schema");
+    let mut loader = bulk
+        .begin_bulk_load(
+            "release",
+            &columns,
+            BulkLoadStreamOptions {
+                batch_size: 5_000,
+                checkpoint_every_batches: 0,
+            },
+        )
+        .expect("begin bulk load");
+    for id in 1..=ROWS {
+        loader.push_row(&wide_row(id)).expect("push");
+    }
+    loader.finish().expect("finish");
+    bulk.checkpoint_wal().expect("checkpoint");
+    bulk.checkpoint().expect("compaction checkpoint");
+    let bulk_info = bulk.storage_info().expect("bulk info");
+    let bulk_header = Db::read_header_info(&bulk_path).expect("bulk header");
+
+    let prepared = Db::open_or_create(&prepared_path, config()).expect("open prepared");
+    prepared.execute(SCHEMA).expect("schema");
+    let mut id = 1;
+    while id <= ROWS {
+        let end = (id + 5_000 - 1).min(ROWS);
+        let mut txn = prepared.transaction().expect("txn");
+        let placeholders = (1..=columns.len())
+            .map(|index| format!("${index}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let insert = txn
+            .prepare(&format!("INSERT INTO release VALUES ({placeholders})"))
+            .expect("prepare");
+        for row in id..=end {
+            insert.execute_in(&mut txn, &wide_row(row)).expect("insert");
+        }
+        txn.commit().expect("commit");
+        id = end + 1;
+    }
+    prepared.checkpoint_wal().expect("checkpoint");
+    prepared.checkpoint().expect("compaction checkpoint");
+    let prepared_info = prepared.storage_info().expect("prepared info");
+    let prepared_header = Db::read_header_info(&prepared_path).expect("prepared header");
+
+    for db in [&bulk, &prepared] {
+        assert_eq!(
+            db.execute("SELECT COUNT(*) FROM release")
+                .expect("count")
+                .rows()[0]
+                .values()[0],
+            Value::Int64(ROWS)
+        );
+        let null_row = db
+            .execute("SELECT barcode, last_updated FROM release WHERE id = 3")
+            .expect("null lookup");
+        assert_eq!(
+            null_row.rows()[0].values(),
+            &[Value::Null, Value::Text("2026-01-01 00:00:00".into())]
+        );
+        let text_row = db
+            .execute("SELECT barcode FROM release WHERE id = 4")
+            .expect("text lookup");
+        assert_eq!(
+            text_row.rows()[0].values(),
+            &[Value::Text("000000000004".into())]
+        );
+    }
+
+    let bulk_bytes = file_len(&bulk_path);
+    let prepared_bytes = file_len(&prepared_path);
+    let bulk_data_pages = bulk_info
+        .page_count
+        .saturating_sub(bulk_header.freelist_page_count);
+    let prepared_data_pages = prepared_info
+        .page_count
+        .saturating_sub(prepared_header.freelist_page_count);
+    let ratio = bulk_data_pages as f64 / prepared_data_pages.max(1) as f64;
+    assert!(
+        (0.90..=1.10).contains(&ratio),
+        "wide non-PK streaming storage ratio {ratio:.3} \
+         (bulk {bulk_bytes} bytes / {bulk_data_pages} live pages, \
+          prepared {prepared_bytes} bytes / {prepared_data_pages} live pages)"
+    );
+    assert!(
+        bulk_header.freelist_page_count <= bulk_info.page_count / 20,
+        "wide bulk load left {} freelist pages of {}",
+        bulk_header.freelist_page_count,
+        bulk_info.page_count
     );
 }

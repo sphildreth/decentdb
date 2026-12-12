@@ -3101,7 +3101,7 @@ fn annotate_plan(plan: PhysicalPlan, catalog: &CatalogState) -> PhysicalPlan {
             ..
         } => {
             let table_rows = estimate_table_rows(catalog, &table);
-            let rows = estimate_filter_rows(table_rows, &predicate, catalog);
+            let rows = estimate_index_seek_rows(table_rows, &index, &predicate, catalog);
             PhysicalPlan::IndexSeek {
                 table,
                 index,
@@ -3353,8 +3353,27 @@ fn annotate_plan(plan: PhysicalPlan, catalog: &CatalogState) -> PhysicalPlan {
             index,
             ..
         } => {
-            let left = Box::new(annotate_plan(*left, catalog));
-            let right = Box::new(annotate_plan(*right, catalog));
+            let mut left = Box::new(annotate_plan(*left, catalog));
+            let mut right = Box::new(annotate_plan(*right, catalog));
+            let mut on = on;
+            let mut index = index;
+            // DDB-107: pushdown turns a filtered table below an `IndexedJoin`
+            // into a point `IndexSeek` only after the join order was chosen.
+            // When that selective probe ended up on the inner (right) side of
+            // an inner join, swap it to the outer side and probe the matching
+            // index on the other table instead of driving millions of outer
+            // rows.
+            if kind == JoinKind::Inner
+                && right.estimate().rows == 1
+                && plan_is_point_probe(&right)
+                && left.estimate().rows > 1
+                && let Some(left_table) = physical_plan_table_name(&left)
+                && let Some(probe_index) = join_probe_index_for_table(&on, left_table, catalog)
+            {
+                std::mem::swap(&mut left, &mut right);
+                on = swap_join_on_expr(&on);
+                index = probe_index;
+            }
             let left_estimate = left.estimate();
             let right_estimate = right.estimate();
             let rows = planner_estimated_rows(
@@ -3552,6 +3571,149 @@ fn scan_cost_u64(rows: u64) -> f64 {
 
 fn estimate_filter_rows(row_count: u64, filter: &Expr, catalog: &CatalogState) -> u64 {
     ((row_count as f64) * estimate_selectivity(filter, catalog)).max(1.0) as u64
+}
+
+/// Estimates the row count produced by an `IndexSeek`.
+///
+/// A full-key equality on a `UNIQUE` index (or a primary key) matches at most
+/// one row, so the generic 10% equality heuristic badly over-estimates it and
+/// can flip join orders toward scanning a multi-million-row table on the outer
+/// side (DDB-107). Partial unique indexes are still at most one row: the
+/// equality either satisfies the index predicate or the index is not used.
+fn estimate_index_seek_rows(
+    table_rows: u64,
+    index_name: &str,
+    predicate: &Expr,
+    catalog: &CatalogState,
+) -> u64 {
+    if catalog
+        .index(index_name)
+        .is_some_and(|index| index_unique_full_key_equality(index, predicate))
+    {
+        return 1;
+    }
+    estimate_filter_rows(table_rows, predicate, catalog)
+}
+
+fn index_unique_full_key_equality(index: &crate::catalog::IndexSchema, predicate: &Expr) -> bool {
+    if !index.unique || index.columns.len() != 1 {
+        return false;
+    }
+    let Expr::Binary {
+        left,
+        op: BinaryOp::Eq,
+        right,
+    } = predicate
+    else {
+        return false;
+    };
+    let is_constant = |expr: &Expr| matches!(expr, Expr::Literal(_) | Expr::Parameter(_));
+    let operand = match (left.as_ref(), right.as_ref()) {
+        (operand, constant) if is_constant(constant) => operand,
+        (constant, operand) if is_constant(constant) => operand,
+        _ => return false,
+    };
+    let column = &index.columns[0];
+    if let Some(column_name) = column.column_name.as_deref() {
+        return matches!(operand, Expr::Column { column, .. } if identifiers_equal(column, column_name));
+    }
+    column
+        .expression_sql
+        .as_deref()
+        .is_some_and(|expression| operand.to_sql().eq_ignore_ascii_case(expression))
+}
+
+/// Whether the plan's driving leaf is an equality/index point lookup that
+/// produces at most one row. Wrapper operators such as `Filter`/`Project` are
+/// transparent for this check.
+fn plan_is_point_probe(plan: &PhysicalPlan) -> bool {
+    match plan {
+        PhysicalPlan::IndexSeek { estimate, .. }
+        | PhysicalPlan::CoveringIndexSeek { estimate, .. }
+        | PhysicalPlan::RowIdLookup { estimate, .. } => estimate.rows == 1,
+        PhysicalPlan::Filter { input, .. } | PhysicalPlan::Project { input, .. } => {
+            plan_is_point_probe(input)
+        }
+        _ => false,
+    }
+}
+
+/// Returns the table name when the plan is a single-table scan (optionally
+/// wrapped in `Filter`/`Project`).
+fn physical_plan_table_name(plan: &PhysicalPlan) -> Option<&str> {
+    match plan {
+        PhysicalPlan::TableScan { table, .. } => Some(table.as_str()),
+        PhysicalPlan::Filter { input, .. } | PhysicalPlan::Project { input, .. } => {
+            physical_plan_table_name(input)
+        }
+        _ => None,
+    }
+}
+
+/// Finds a usable probe index on `table_name` for a column referenced by the
+/// join predicate. Returns `None` when no such index exists or when the
+/// predicate references several indexed columns (ambiguous direction).
+fn join_probe_index_for_table(
+    on: &Expr,
+    table_name: &str,
+    catalog: &CatalogState,
+) -> Option<String> {
+    let table = catalog.table(table_name)?;
+    let mut columns = Vec::new();
+    collect_join_columns_for_table(on, table, &mut columns);
+    let mut best: Option<(String, bool)> = None;
+    for column in columns {
+        let Some(index_name) = index_name_for_table_column(catalog, table_name, column) else {
+            continue;
+        };
+        let unique = index_name == "__rowid__"
+            || catalog.index(&index_name).is_some_and(|index| index.unique);
+        match &best {
+            None => best = Some((index_name, unique)),
+            Some((existing, _)) if existing == &index_name => {}
+            Some((_, existing_unique)) if unique && !*existing_unique => {
+                best = Some((index_name, unique));
+            }
+            Some((_, existing_unique)) if unique == *existing_unique => return None,
+            Some(_) => {}
+        }
+    }
+    best.map(|(index, _)| index)
+}
+
+fn collect_join_columns_for_table<'a>(expr: &'a Expr, table: &TableSchema, out: &mut Vec<&'a str>) {
+    match expr {
+        Expr::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => {
+            collect_join_columns_for_table(left, table, out);
+            collect_join_columns_for_table(right, table, out);
+        }
+        Expr::Binary {
+            left,
+            op: BinaryOp::Eq,
+            right,
+        } => {
+            for operand in [left.as_ref(), right.as_ref()] {
+                let Expr::Column { column, .. } = operand else {
+                    continue;
+                };
+                if table
+                    .columns
+                    .iter()
+                    .any(|candidate| identifiers_equal(&candidate.name, column))
+                    && !out
+                        .iter()
+                        .any(|existing| identifiers_equal(existing, column))
+                {
+                    out.push(column.as_str());
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn estimate_selectivity(expr: &Expr, catalog: &CatalogState) -> f64 {

@@ -2905,7 +2905,12 @@ fn stream_import_into_table(db: &Db, options: &ImportStreamOptions<'_>) -> Resul
                 row_number,
             )?);
         }
-        if stream_loader.is_none() && !streaming_disabled && !options.no_header {
+        // The headerless import already resolved its column list against the
+        // schema, so the bounded-memory streaming loader applies equally to
+        // `--no-header`. Excluding it made every batch reload the whole table
+        // and rewrote paged chunks, inflating storage and making bulk load
+        // O(n^2) in batch count (DDB-110).
+        if stream_loader.is_none() && !streaming_disabled {
             let refs = columns
                 .iter()
                 .map(|column| column.name.as_str())

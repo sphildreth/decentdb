@@ -727,6 +727,7 @@ fn streaming_persisted_int64_scan_merges_base_tombstones_and_overlay() {
         PersistedTableState::default(),
         &chunks,
         data.row_count(),
+        false,
     )
     .expect("persist paged table");
     let manifest =
@@ -930,6 +931,7 @@ fn persist_paged_table_writes_multi_chunk_manifest() {
         PersistedTableState::default(),
         &encoded_chunks,
         data.rows.len(),
+        false,
     )
     .expect("persist paged table");
     assert!(state.pointer.is_table_paged_manifest());
@@ -976,6 +978,7 @@ fn append_paged_table_chunks_preserves_existing_chunk_pointers() {
         PersistedTableState::default(),
         &initial_chunks,
         initial.rows.len(),
+        false,
     )
     .expect("persist initial paged table");
     let initial_manifest_payload =
@@ -997,7 +1000,7 @@ fn append_paged_table_chunks_preserves_existing_chunk_pointers() {
         .collect::<Vec<_>>();
     let appended_chunks = encode_paged_table_chunks_from_rows(&appended_rows, PAGE_SIZE)
         .expect("encode appended chunks");
-    let appended_state = append_paged_table_chunks(&mut store, initial_state, &appended_chunks, 96)
+    let appended_state = append_paged_table_chunks(&mut store, initial_state, &appended_chunks, 96, false)
         .expect("append paged chunks");
     let appended_manifest_payload =
         crate::record::overflow::read_overflow(&store, appended_state.pointer)
@@ -1038,6 +1041,7 @@ fn append_only_paged_manifest_rewrite_preserves_untouched_chunk_pointers() {
         PersistedTableState::default(),
         &initial_chunks,
         initial.rows.len(),
+        false,
     )
     .expect("persist initial paged table");
     let initial_manifest_payload =
@@ -1123,6 +1127,7 @@ fn rewrite_paged_table_from_resident_preserves_untouched_chunk_pointers() {
         PersistedTableState::default(),
         &initial_chunks,
         initial.rows.len(),
+        false,
     )
     .expect("persist initial paged table");
     let initial_manifest_payload =

@@ -2678,8 +2678,13 @@ impl EngineRuntime {
                         0
                     };
                     let total_rows = existing_rows.saturating_add(pending.rows);
-                    let new_state =
-                        append_paged_table_chunks(&mut store, state, &pending.chunks, total_rows)?;
+                    let new_state = append_paged_table_chunks(
+                        &mut store,
+                        state,
+                        &pending.chunks,
+                        total_rows,
+                        true,
+                    )?;
                     self.persisted_tables_mut()
                         .insert(table_name.clone(), new_state);
                     self.cache_payload_remove(&table_name);
@@ -2842,6 +2847,7 @@ impl EngineRuntime {
                                 previous_state,
                                 &appended_chunks,
                                 data.row_count(),
+                                false,
                             )?
                         } else {
                             previous_state
@@ -2989,6 +2995,7 @@ impl EngineRuntime {
                                 previous_state,
                                 &appended_chunks,
                                 data.row_count(),
+                                false,
                             )?
                         } else {
                             rewrite_paged_table_from_resident(
@@ -8004,9 +8011,16 @@ pub(crate) fn append_paged_table_chunks<S: PageStore>(
     mut previous_state: PersistedTableState,
     appended_chunks: &[EncodedPagedTableChunk],
     row_count: usize,
+    compress_chunks: bool,
 ) -> Result<PersistedTableState> {
     if previous_state.pointer.head_page_id == 0 {
-        return persist_paged_table(store, previous_state, appended_chunks, row_count);
+        return persist_paged_table(
+            store,
+            previous_state,
+            appended_chunks,
+            row_count,
+            compress_chunks,
+        );
     }
     if !previous_state.pointer.is_table_paged_manifest() {
         previous_state = wrap_legacy_table_state_as_paged_manifest(store, previous_state)?;
@@ -8023,8 +8037,16 @@ pub(crate) fn append_paged_table_chunks<S: PageStore>(
     }
     let mut manifest = decode_paged_table_manifest_payload(&manifest_payload)?;
     manifest.chunks.reserve(appended_chunks.len());
+    // Compress each appended chunk at write time. Leaving them uncompressed
+    // until checkpoint doubled on-disk size for every bulk-loaded table and
+    // forced a full post-load compaction rewrite (DDB-110).
+    let chunk_compression = if compress_chunks {
+        CompressionMode::AutoMinBytes(paged_table_chunk_compression_min_bytes(store.page_size()))
+    } else {
+        CompressionMode::Never
+    };
     for chunk in appended_chunks {
-        let pointer = write_overflow(store, &chunk.payload, CompressionMode::Never)?;
+        let pointer = write_overflow(store, &chunk.payload, chunk_compression)?;
         manifest.chunks.push(PersistedTableChunkState {
             pointer,
             checksum: chunk.checksum,
@@ -8099,6 +8121,7 @@ fn persist_paged_table<S: PageStore>(
     previous_state: PersistedTableState,
     encoded_chunks: &[EncodedPagedTableChunk],
     row_count: usize,
+    compress_chunks: bool,
 ) -> Result<PersistedTableState> {
     if encoded_chunks.is_empty() {
         if previous_state.pointer.head_page_id != 0 {
@@ -8118,8 +8141,13 @@ fn persist_paged_table<S: PageStore>(
     }
 
     let mut persisted_chunks = Vec::with_capacity(encoded_chunks.len());
+    let chunk_compression = if compress_chunks {
+        CompressionMode::AutoMinBytes(paged_table_chunk_compression_min_bytes(store.page_size()))
+    } else {
+        CompressionMode::Never
+    };
     for chunk in encoded_chunks {
-        let pointer = write_overflow(store, &chunk.payload, CompressionMode::Never)?;
+        let pointer = write_overflow(store, &chunk.payload, chunk_compression)?;
         persisted_chunks.push(PersistedTableChunkState {
             pointer,
             checksum: chunk.checksum,
@@ -12170,12 +12198,15 @@ fn read_deferred_row_by_id_from_paged_chunk<S: PageStore>(
     row_id: i64,
 ) -> Result<Option<StoredRow>> {
     if let Some(overlay_pointer) = chunk.overlay_pointer {
-        let overlay_payload = read_overflow(store, overlay_pointer)?;
-        if Some(crc32c_parts(&[overlay_payload.as_slice()])) != chunk.overlay_checksum {
-            return Err(DbError::corruption(
+        let overlay_payload = match chunk.overlay_checksum {
+            Some(checksum) => read_cached_paged_chunk_payload(
+                store,
+                overlay_pointer,
+                checksum,
                 "paged table overlay chunk checksum mismatch",
-            ));
-        }
+            )?,
+            None => Arc::new(read_overflow(store, overlay_pointer)?),
+        };
         if let Some(row) = read_row_from_table_payload_by_id(overlay_payload.as_slice(), row_id)? {
             return Ok(Some(row));
         }
@@ -12185,11 +12216,98 @@ fn read_deferred_row_by_id_from_paged_chunk<S: PageStore>(
         return Ok(None);
     }
 
-    let payload = read_overflow(store, chunk.pointer)?;
-    if crc32c_parts(&[payload.as_slice()]) != chunk.checksum {
-        return Err(DbError::corruption("paged table chunk checksum mismatch"));
-    }
+    let payload = read_cached_paged_chunk_payload(
+        store,
+        chunk.pointer,
+        chunk.checksum,
+        "paged table chunk checksum mismatch",
+    )?;
     read_row_from_table_payload_by_id(payload.as_slice(), row_id)
+}
+
+/// Per-process cache of decompressed paged-table chunk payloads.
+///
+/// Point lookups on large multi-hop joins read one or two chunks per joined
+/// table. Re-decompressing those chunks for every query dominates warm latency,
+/// so a bounded cache keyed by the immutable overflow pointer plus its checksum
+/// reuses the verified payload across query executions (DDB-107).
+const CHUNK_PAYLOAD_CACHE_MAX_BYTES: usize = 48 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct ChunkPayloadCacheKey {
+    head_page_id: u32,
+    logical_len: u32,
+    flags: u8,
+}
+
+#[derive(Debug, Default)]
+struct ChunkPayloadCache {
+    order: VecDeque<ChunkPayloadCacheKey>,
+    entries: HashMap<ChunkPayloadCacheKey, (u32, Arc<Vec<u8>>)>,
+    bytes: usize,
+}
+
+static CHUNK_PAYLOAD_CACHE: OnceLock<Mutex<ChunkPayloadCache>> = OnceLock::new();
+
+fn chunk_payload_cache_key(pointer: OverflowPointer) -> ChunkPayloadCacheKey {
+    ChunkPayloadCacheKey {
+        head_page_id: pointer.head_page_id,
+        logical_len: pointer.logical_len,
+        flags: pointer.flags,
+    }
+}
+
+fn cached_paged_chunk_payload(pointer: OverflowPointer, checksum: u32) -> Option<Arc<Vec<u8>>> {
+    let cache = CHUNK_PAYLOAD_CACHE
+        .get_or_init(|| Mutex::new(ChunkPayloadCache::default()))
+        .lock()
+        .ok()?;
+    let (stored_checksum, payload) = cache.entries.get(&chunk_payload_cache_key(pointer))?;
+    (*stored_checksum == checksum).then(|| Arc::clone(payload))
+}
+
+fn cache_paged_chunk_payload(pointer: OverflowPointer, checksum: u32, payload: &Arc<Vec<u8>>) {
+    if payload.len() > CHUNK_PAYLOAD_CACHE_MAX_BYTES {
+        return;
+    }
+    let Ok(mut cache) = CHUNK_PAYLOAD_CACHE
+        .get_or_init(|| Mutex::new(ChunkPayloadCache::default()))
+        .lock()
+    else {
+        return;
+    };
+    let key = chunk_payload_cache_key(pointer);
+    if cache.entries.contains_key(&key) {
+        return;
+    }
+    while cache.bytes.saturating_add(payload.len()) > CHUNK_PAYLOAD_CACHE_MAX_BYTES {
+        let Some(evicted) = cache.order.pop_front() else {
+            break;
+        };
+        if let Some((_, old)) = cache.entries.remove(&evicted) {
+            cache.bytes = cache.bytes.saturating_sub(old.len());
+        }
+    }
+    cache.bytes = cache.bytes.saturating_add(payload.len());
+    cache.order.push_back(key);
+    cache.entries.insert(key, (checksum, Arc::clone(payload)));
+}
+
+fn read_cached_paged_chunk_payload<S: PageStore>(
+    store: &S,
+    pointer: OverflowPointer,
+    checksum: u32,
+    corruption_message: &'static str,
+) -> Result<Arc<Vec<u8>>> {
+    if let Some(payload) = cached_paged_chunk_payload(pointer, checksum) {
+        return Ok(payload);
+    }
+    let payload = Arc::new(read_overflow(store, pointer)?);
+    if crc32c_parts(&[payload.as_slice()]) != checksum {
+        return Err(DbError::corruption(corruption_message));
+    }
+    cache_paged_chunk_payload(pointer, checksum, &payload);
+    Ok(payload)
 }
 
 fn read_row_from_table_payload_by_id(payload: &[u8], row_id: i64) -> Result<Option<StoredRow>> {
@@ -12277,6 +12395,67 @@ fn read_deferred_row_by_id_from_paged_table_manifest<S: PageStore>(
     Ok(None)
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct RowReadCacheKey {
+    head_page_id: u32,
+    checksum: u32,
+    row_id: i64,
+}
+
+#[derive(Debug, Default)]
+struct RowReadCache {
+    order: VecDeque<RowReadCacheKey>,
+    entries: HashMap<RowReadCacheKey, Arc<Vec<Value>>>,
+}
+
+/// Bounded cache of fully decoded persisted-table rows.
+///
+/// A multi-hop indexed join reads the same handful of projected rows on every
+/// execution. Caching the decoded values avoids re-decompressing a 64 KiB table
+/// chunk per row and keeps warm join latency low (DDB-108).
+const ROW_READ_CACHE_MAX_ENTRIES: usize = 8192;
+
+static ROW_READ_CACHE: OnceLock<Mutex<RowReadCache>> = OnceLock::new();
+
+fn row_read_cache_key(state: PersistedTableState, row_id: i64) -> RowReadCacheKey {
+    RowReadCacheKey {
+        head_page_id: state.pointer.head_page_id,
+        checksum: state.checksum,
+        row_id,
+    }
+}
+
+fn cached_row_values(state: PersistedTableState, row_id: i64) -> Option<Arc<Vec<Value>>> {
+    ROW_READ_CACHE
+        .get_or_init(|| Mutex::new(RowReadCache::default()))
+        .lock()
+        .ok()?
+        .entries
+        .get(&row_read_cache_key(state, row_id))
+        .cloned()
+}
+
+fn cache_row_values(state: PersistedTableState, row_id: i64, values: &[Value]) {
+    let Ok(mut cache) = ROW_READ_CACHE
+        .get_or_init(|| Mutex::new(RowReadCache::default()))
+        .lock()
+    else {
+        return;
+    };
+    let key = row_read_cache_key(state, row_id);
+    if cache.entries.contains_key(&key) {
+        return;
+    }
+    while cache.order.len() >= ROW_READ_CACHE_MAX_ENTRIES {
+        let Some(evicted) = cache.order.pop_front() else {
+            break;
+        };
+        cache.entries.remove(&evicted);
+    }
+    cache.order.push_back(key);
+    cache.entries.insert(key, Arc::new(values.to_vec()));
+}
+
 fn read_deferred_stored_row_by_id<S: PageStore>(
     store: &S,
     state: PersistedTableState,
@@ -12285,6 +12464,18 @@ fn read_deferred_stored_row_by_id<S: PageStore>(
     use_persistent_pk_index: bool,
     paged_locator_cache: Option<&DeferredPagedRowLocatorCache>,
 ) -> Result<Option<StoredRow>> {
+    if let Some(values) = cached_row_values(state, row_id) {
+        return Ok(Some(StoredRow {
+            row_id,
+            values: (*values).clone(),
+        }));
+    }
+    let finish = |result: Result<Option<StoredRow>>| {
+        if let Ok(Some(ref stored)) = result {
+            cache_row_values(state, row_id, &stored.values);
+        }
+        result
+    };
     let locator = if use_persistent_pk_index {
         if let Some(pk_index_root) = table_schema.pk_index_root {
             btree_find_exact(
@@ -12303,29 +12494,31 @@ fn read_deferred_stored_row_by_id<S: PageStore>(
 
     if state.pointer.is_table_paged_manifest() {
         if let Some(cache) = paged_locator_cache.filter(|cache| cache.matches_state(state)) {
-            return cache
-                .locators
-                .get(row_id)
-                .map(|cached| {
-                    read_deferred_row_by_cached_paged_locator(
-                        store,
-                        row_id,
-                        cached,
-                        cache.verified_payload(cached.pointer, cached.checksum),
-                    )
-                })
-                .unwrap_or(Ok(None));
+            return finish(
+                cache
+                    .locators
+                    .get(row_id)
+                    .map(|cached| {
+                        read_deferred_row_by_cached_paged_locator(
+                            store,
+                            row_id,
+                            cached,
+                            cache.verified_payload(cached.pointer, cached.checksum),
+                        )
+                    })
+                    .unwrap_or(Ok(None)),
+            );
         }
-        return match locator {
+        return finish(match locator {
             Some(DecodedRowLocator::V2(locator)) => {
                 read_deferred_row_by_locator_from_paged_table_payload(store, state, row_id, locator)
             }
             _ => read_deferred_row_by_id_from_paged_table_manifest(store, state, row_id),
-        };
+        });
     }
 
     if let Some(locator) = locator {
-        return match locator {
+        return finish(match locator {
             DecodedRowLocator::V1(locator) => {
                 read_deferred_row_by_locator_from_table_payload(store, state, row_id, locator)
             }
@@ -12338,10 +12531,12 @@ fn read_deferred_stored_row_by_id<S: PageStore>(
                     byte_len: locator.byte_len,
                 },
             ),
-        };
+        });
     }
 
-    read_deferred_row_by_id_from_table_payload(store, state, row_id)
+    finish(read_deferred_row_by_id_from_table_payload(
+        store, state, row_id,
+    ))
 }
 
 fn read_deferred_projected_values_by_id<S: PageStore>(
