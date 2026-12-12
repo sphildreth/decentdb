@@ -114,6 +114,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reports the snapshot path with actual timing instead of rebuilding indexes.
   Persisted-index point lookups also stop after `LIMIT` rows are projected when
   there is no `ORDER BY`.
+- Fixed the cold-open trigram `LIKE`/`ILIKE` regression where `TrigramSearch`
+  fell back to a full table scan on every execution because the requested
+  runtime trigram index was never cached. The read dispatcher now detects a
+  simple single-table trigram filter, hydrates only that index
+  (`hydrate_deferred_runtime_index_at_snapshot`), and reuses it for subsequent
+  queries while the table stays deferred and unrelated B-tree, expression, and
+  full-text indexes remain unmaterialized. On the 3.06M-row MusicBrainz
+  `artist` table, `SELECT id, gid, name, comment FROM artist WHERE name ILIKE
+  '%radiohead%' LIMIT 20` went from a 5.14 s warm median back to a 1.1 ms warm
+  median (7.1 s first call for the one-time index build; ~861 MB RSS with a
+  1 GiB page cache and a single cached trigram index). Trigram index reads are
+  now reported by `sys.index_usage`.
 - Fixed silent empty results for secondary-index equality lookups
   (`SELECT ... WHERE col = $1`, including `ORDER BY ... LIMIT`) on cold-opened
   databases with persisted index snapshots. Sparse non-unique and unique

@@ -14286,6 +14286,46 @@ impl EngineRuntime {
         true
     }
 
+    /// Returns the `(table, index)` pair when a simple single-table
+    /// `column ILIKE/LIKE '%pattern%'` query needs a fresh trigram runtime
+    /// index that is not materialized yet.
+    ///
+    /// The db layer uses this to lazily build and cache exactly the requested
+    /// trigram index before dispatching the query fast paths (DDB-111).
+    pub(crate) fn simple_deferred_query_missing_runtime_trigram(
+        &self,
+        query: &Query,
+    ) -> Result<Option<(String, String)>> {
+        if !query.ctes.is_empty() {
+            return Ok(None);
+        }
+        let QueryBody::Select(select) = &query.body else {
+            return Ok(None);
+        };
+        if select.from.len() != 1 {
+            return Ok(None);
+        }
+        let FromItem::Table { name, alias } = &select.from[0] else {
+            return Ok(None);
+        };
+        if self
+            .visible_view(name, NameResolutionScope::Session)
+            .is_some()
+            || self.visible_table_is_temporary(name)
+        {
+            return Ok(None);
+        }
+        let Some(filter) = select.filter.as_ref() else {
+            return Ok(None);
+        };
+        let Some(index_schema) = self.trigram_index_for_filter(name, alias, filter) else {
+            return Ok(None);
+        };
+        if self.index(&index_schema.name).is_some() {
+            return Ok(None);
+        }
+        Ok(Some((name.clone(), index_schema.name.clone())))
+    }
     pub(crate) fn simple_indexed_projection_missing_runtime_btree(
         &self,
         query: &Query,

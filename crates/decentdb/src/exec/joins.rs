@@ -1548,6 +1548,34 @@ impl EngineRuntime {
             .collect();
         Ok(Some(Dataset::with_rows(columns, rows)))
     }
+    /// Resolves the fresh trigram index that can serve a simple
+    /// `column ILIKE/LIKE '%pattern%'` filter for the given table binding.
+    ///
+    /// Both the execution path and the db-layer lazy-materialization
+    /// detector use this single lookup so they can never disagree about
+    /// which index a query needs.
+    pub(crate) fn trigram_index_for_filter(
+        &self,
+        table_name: &str,
+        alias: &Option<String>,
+        filter: &Expr,
+    ) -> Option<&IndexSchema> {
+        let lookup = simple_trigram_lookup(filter)?;
+        if !matches_filter_binding(table_name, alias, lookup.table_qualifier) {
+            return None;
+        }
+        self.catalog.indexes.values().find(|index| {
+            identifiers_equal(&index.table_name, table_name)
+                && index.fresh
+                && index.kind == IndexKind::Trigram
+                && index.predicate_sql.is_none()
+                && index.columns.len() == 1
+                && index.columns[0]
+                    .column_name
+                    .as_deref()
+                    .is_some_and(|index_column| identifiers_equal(index_column, lookup.column_name))
+        })
+    }
     pub(crate) fn trigram_candidate_row_ids_for_filter(
         &self,
         table_name: &str,
@@ -1559,20 +1587,7 @@ impl EngineRuntime {
         let Some(lookup) = simple_trigram_lookup(filter) else {
             return Ok(None);
         };
-        if !matches_filter_binding(table_name, alias, lookup.table_qualifier) {
-            return Ok(None);
-        }
-        let Some(index_schema) = self.catalog.indexes.values().find(|index| {
-            identifiers_equal(&index.table_name, table_name)
-                && index.fresh
-                && index.kind == IndexKind::Trigram
-                && index.predicate_sql.is_none()
-                && index.columns.len() == 1
-                && index.columns[0]
-                    .column_name
-                    .as_deref()
-                    .is_some_and(|index_column| identifiers_equal(index_column, lookup.column_name))
-        }) else {
+        let Some(index_schema) = self.trigram_index_for_filter(table_name, alias, filter) else {
             return Ok(None);
         };
         let pattern = self.eval_expr(
@@ -1591,6 +1606,14 @@ impl EngineRuntime {
         };
         if !index.planner_may_use_index() {
             return Ok(None);
+        }
+        if let Some(ref tracing) = self.tracing {
+            tracing.record_index_usage(
+                table_name,
+                &index_schema.name,
+                "trigram",
+                crate::tracing::index_usage::IndexUsageKind::Read,
+            );
         }
         let row_ids = match index.query_candidates(&pattern, lookup.has_additional_filter)? {
             TrigramQueryResult::Candidates(ids) | TrigramQueryResult::Capped(ids) => ids

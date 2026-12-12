@@ -490,14 +490,33 @@ impl EngineRuntime {
         index_name: &str,
         snapshot_lsn: u64,
     ) -> Result<()> {
-        let Some(canonical_table_name) = self
-            .deferred_tables
-            .iter()
-            .find(|deferred| identifiers_equal(deferred, table_name))
-            .cloned()
-        else {
+        let Some(canonical_table_name) = self.canonical_catalog_table_name(table_name) else {
             return Ok(());
         };
+        if self.index(index_name).is_some() {
+            return Ok(());
+        }
+        let index_schema = self
+            .catalog
+            .index(index_name)
+            .ok_or_else(|| DbError::sql(format!("unknown index {index_name}")))?
+            .clone();
+        if !identifiers_equal(&index_schema.table_name, &canonical_table_name) {
+            return Ok(());
+        }
+
+        let is_deferred = self
+            .deferred_tables
+            .iter()
+            .any(|deferred| identifiers_equal(deferred, &canonical_table_name));
+        if !is_deferred {
+            // The table rows are already resident. Rebuild only the requested
+            // index; unrelated indexes stay untouched (DDB-103/DDB-111).
+            if self.tables.contains_key(&canonical_table_name) {
+                self.rebuild_index(&index_schema.name, page_size)?;
+            }
+            return Ok(());
+        }
 
         let store = SnapshotPageStore {
             pager,
@@ -521,13 +540,21 @@ impl EngineRuntime {
                 ))
             })?
             .clone();
-        let index_schema = self
-            .catalog
-            .index(index_name)
-            .ok_or_else(|| DbError::sql(format!("unknown index {index_name}")))?
-            .clone();
-        let cache_key = DeferredRuntimeBtreeIndexCacheKey::new(&table_schema, &index_schema, state);
-        if let Some(entry) = cached_deferred_runtime_btree_index(&cache_key)? {
+
+        // Only B-tree runtime indexes participate in the cross-runtime
+        // deferred-index cache; search indexes are connection-local.
+        let btree_cache_key = if index_schema.kind == IndexKind::Btree {
+            Some(DeferredRuntimeBtreeIndexCacheKey::new(
+                &table_schema,
+                &index_schema,
+                state,
+            ))
+        } else {
+            None
+        };
+        if let Some(cache_key) = btree_cache_key.as_ref()
+            && let Some(entry) = cached_deferred_runtime_btree_index(cache_key)?
+        {
             self.indexes_mut()
                 .insert(index_schema.name.clone(), Arc::clone(&entry.runtime_index));
             if let Some(locator_cache) = entry.paged_locator_cache.as_ref() {
@@ -565,7 +592,9 @@ impl EngineRuntime {
             let chunks = Arc::clone(&manifest.chunks);
             self.cache_deferred_paged_row_locators(&canonical_table_name, state, chunks.as_ref())?;
         }
-        if let Some(runtime_index) = self.indexes.get(&index_schema.name).cloned() {
+        if let Some(cache_key) = btree_cache_key
+            && let Some(runtime_index) = self.indexes.get(&index_schema.name).cloned()
+        {
             let paged_locator_cache = self
                 .deferred_paged_row_locator_caches
                 .get(&canonical_table_name)

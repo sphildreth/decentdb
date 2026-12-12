@@ -159,9 +159,12 @@ matching `prefix` policy. Multiple non-`OR` terms are an implicit AND.
 ### Runtime index lifecycle
 
 Full-text and trigram indexes are derived runtime structures. They are built
-from base-table rows when a handle opens (or when a deferred table is first
-materialized) and updated incrementally by INSERT/UPDATE/DELETE. They are not a
-separate persisted file, so each connection owns its own copy.
+from base-table rows when first needed — at handle open, when a deferred table is
+materialized, or when a query first references that specific search index — and
+updated incrementally by INSERT/UPDATE/DELETE. A cold handle lazily materializes
+only the search indexes that queries actually use; unrelated indexes stay
+unloaded, and the queried table can remain deferred. They are not a separate
+persisted file, so each connection owns its own copy.
 
 Applications can request a deterministic warm-up instead of issuing
 `ALTER INDEX ... REBUILD` per index:

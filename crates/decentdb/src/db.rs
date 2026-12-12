@@ -5437,6 +5437,27 @@ impl Db {
                 }
             }
 
+            let missing_runtime_trigram = {
+                let runtime = runtime_guard
+                    .as_ref()
+                    .ok_or_else(|| DbError::internal("runtime guard missing"))?;
+                runtime.simple_deferred_query_missing_runtime_trigram(query)?
+            };
+            if let Some((table_name, index_name)) = missing_runtime_trigram {
+                drop(runtime_guard.take());
+                self.hydrate_deferred_runtime_index_at_snapshot(
+                    table_name.as_str(),
+                    index_name.as_str(),
+                    snapshot_lsn,
+                )?;
+                runtime_guard = Some(
+                    self.inner
+                        .engine
+                        .read()
+                        .map_err(|_| DbError::internal("engine runtime lock poisoned"))?,
+                );
+            }
+
             let runtime = runtime_guard
                 .as_ref()
                 .ok_or_else(|| DbError::internal("runtime guard missing"))?;
@@ -9221,6 +9242,20 @@ impl Db {
             self.load_security_tables_for_runtime_at_snapshot(runtime, snapshot_lsn)?;
         if self.statement_is_temp_only(runtime, statement) {
             return runtime.execute_read_statement(statement, params, self.inner.config.page_size);
+        }
+        if !security_active
+            && let SqlStatement::Query(query) = statement
+            && let Some((table_name, index_name)) =
+                runtime.simple_deferred_query_missing_runtime_trigram(query)?
+        {
+            runtime.hydrate_deferred_runtime_index_at_snapshot(
+                &self.inner.pager,
+                &self.inner.wal,
+                self.inner.config.page_size,
+                &table_name,
+                &index_name,
+                snapshot_lsn,
+            )?;
         }
         if !security_active
             && !*indexes_maybe_stale
