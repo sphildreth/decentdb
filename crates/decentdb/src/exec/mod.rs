@@ -736,6 +736,35 @@ impl SparsePagedRows {
                     .saturating_mul(std::mem::size_of::<(i64, TablePageEntry)>()),
             )
     }
+
+    pub(crate) fn update_entry(&mut self, entry: TablePageEntry) -> bool {
+        if let Some(pending) = self.pending.get_mut(&entry.row_id) {
+            *pending = entry;
+            return true;
+        }
+        if let Ok(index) = self
+            .sorted
+            .binary_search_by_key(&entry.row_id, |existing| existing.row_id)
+        {
+            self.sorted[index] = entry;
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn remove_entry(&mut self, row_id: i64) -> bool {
+        if self.pending.remove(&row_id).is_some() {
+            return true;
+        }
+        if let Ok(index) = self
+            .sorted
+            .binary_search_by_key(&row_id, |existing| existing.row_id)
+        {
+            self.sorted.remove(index);
+            return true;
+        }
+        false
+    }
 }
 
 impl TablePageDirectory {
@@ -893,6 +922,22 @@ impl TablePageDirectory {
             }
             Self::Sparse(entries) => entries.row_ids_window(offset, take, descending),
         }
+    }
+
+    fn is_sparse(&self) -> bool {
+        matches!(self, Self::Sparse(_))
+    }
+
+    fn sparse_rows_mut(&mut self) -> Result<&mut SparsePagedRows> {
+        if let Self::Dense(directory) = self {
+            *self = Self::Sparse(SparsePagedRows::from_sorted(directory.to_sparse()?));
+        }
+        let Self::Sparse(entries) = self else {
+            return Err(DbError::internal(
+                "paged row directory did not convert to sparse storage",
+            ));
+        };
+        Ok(entries)
     }
 
     fn sparse_mut(&mut self) -> Result<&mut Vec<TablePageEntry>> {
@@ -1307,39 +1352,25 @@ fn try_apply_single_paged_row_update_to_manifest(
     row_id: i64,
     next_values: &[Value],
 ) -> Result<Option<TablePageManifest>> {
-    let Some((_, entry)) = manifest.rows.entry_for_row_id(row_id)? else {
+    if manifest.rows.entry_for_row_id(row_id)?.is_none() {
+        return Ok(None);
+    }
+    let mut updated_manifest = manifest.clone();
+    let sparse = Arc::make_mut(&mut updated_manifest.rows).sparse_rows_mut()?;
+    let Some((_, entry)) = sparse.entry_for_row_id(row_id) else {
         return Ok(None);
     };
-    if entry.is_overlay {
-        return Ok(None);
-    }
-    let chunk_index = usize::try_from(entry.chunk_index)
-        .map_err(|_| DbError::corruption("paged table chunk index exceeded chunk list length"))?;
-    let mut updated_manifest = manifest.clone();
-    Arc::make_mut(&mut updated_manifest.rows).sparse_mut()?;
     let chunks = Arc::make_mut(&mut updated_manifest.chunks);
     let tombstoned_row_ids = Arc::make_mut(&mut updated_manifest.tombstoned_row_ids);
-    let chunk = chunks
-        .get_mut(chunk_index)
-        .ok_or_else(|| DbError::corruption("paged table chunk index exceeded chunk list length"))?;
-    if chunk.tombstoned_row_ids.contains(&row_id) {
+    if !paged_tables::apply_paged_chunk_row_update(
+        sparse,
+        chunks,
+        tombstoned_row_ids,
+        entry,
+        next_values,
+    )? {
         return Ok(None);
     }
-
-    let overlay_payload = chunk.overlay_payload.get_or_insert_with(|| {
-        let mut payload = Vec::with_capacity(TABLE_PAYLOAD_MAGIC.len() + 4 + 128);
-        payload.extend_from_slice(TABLE_PAYLOAD_MAGIC);
-        payload.extend_from_slice(&0_u32.to_le_bytes());
-        Arc::new(payload)
-    });
-    let mut encoded_values = Vec::with_capacity(128);
-    Row::encode_values_into(next_values, &mut encoded_values)?;
-    append_encoded_table_payload_row(Arc::make_mut(overlay_payload), row_id, &encoded_values)?;
-    Arc::make_mut(&mut chunk.tombstoned_row_ids).insert(row_id);
-    chunk.overlay_pointer = None;
-    chunk.overlay_checksum = None;
-    tombstoned_row_ids.insert(row_id);
-
     Ok(Some(updated_manifest))
 }
 
@@ -1981,6 +2012,8 @@ pub(crate) struct EngineRuntime {
     pub(crate) pending_bulk_chunks: BTreeMap<String, PendingBulkChunks>,
     /// Per-session cache; capped at `cached_payloads_max_entries`. Eviction is LRU.
     payload_cache: Arc<Mutex<PayloadCache>>,
+    /// Per-database budgeted cache of clean committed `TablePageManifest` instances.
+    paged_manifest_cache: Arc<Mutex<RuntimePagedManifestCache>>,
     root_state: Option<RootHeader>,
     pub(crate) index_state_epoch: u64,
     pub(crate) paged_row_storage: bool,
@@ -2026,6 +2059,118 @@ struct InSubqueryResult {
     width: usize,
     keys: HashSet<Vec<u8>>,
     has_null: bool,
+}
+
+fn paged_manifest_cache_budget_bytes(config: &crate::config::DbConfig) -> usize {
+    config.cache_size_mb.saturating_mul(1024 * 1024) / 2
+}
+
+#[derive(Debug)]
+struct CachedRuntimePagedManifestEntry {
+    state: PersistedTableState,
+    manifest: Arc<TablePageManifest>,
+    bytes: usize,
+    last_used: u64,
+}
+
+#[derive(Debug)]
+pub(crate) struct RuntimePagedManifestCache {
+    entries: HashMap<String, CachedRuntimePagedManifestEntry>,
+    total_bytes: usize,
+    max_bytes: usize,
+    clock: u64,
+}
+
+impl RuntimePagedManifestCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            max_bytes,
+            clock: 0,
+        }
+    }
+
+    pub(crate) fn set_max_bytes(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes;
+        self.evict_excess();
+    }
+
+    fn get(
+        &mut self,
+        table_name: &str,
+        expected_state: PersistedTableState,
+    ) -> Option<Arc<TablePageManifest>> {
+        let matches = self.entries.get(table_name).is_some_and(|entry| {
+            entry.state.pointer == expected_state.pointer
+                && entry.state.checksum == expected_state.checksum
+                && entry.state.row_count == expected_state.row_count
+        });
+        if !matches {
+            if let Some(removed) = self.entries.remove(table_name) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            }
+            return None;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        let clock = self.clock;
+        let entry = self.entries.get_mut(table_name)?;
+        entry.last_used = clock;
+        Some(Arc::clone(&entry.manifest))
+    }
+
+    fn insert(
+        &mut self,
+        table_name: &str,
+        state: PersistedTableState,
+        manifest: Arc<TablePageManifest>,
+    ) {
+        let bytes = manifest.approximate_heap_bytes();
+        if self.max_bytes == 0 || bytes > self.max_bytes {
+            if let Some(removed) = self.entries.remove(table_name) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            }
+            return;
+        }
+        if let Some(removed) = self.entries.remove(table_name) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+        }
+        self.clock = self.clock.wrapping_add(1);
+        let last_used = self.clock;
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.insert(
+            table_name.to_string(),
+            CachedRuntimePagedManifestEntry {
+                state,
+                manifest,
+                bytes,
+                last_used,
+            },
+        );
+        self.evict_excess();
+    }
+
+    fn remove(&mut self, table_name: &str) {
+        if let Some(removed) = self.entries.remove(table_name) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+        }
+    }
+
+    fn evict_excess(&mut self) {
+        while self.total_bytes > self.max_bytes {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -2212,6 +2357,7 @@ impl Clone for EngineRuntime {
             native_index_deltas: BTreeMap::new(),
             pending_bulk_chunks: BTreeMap::new(),
             payload_cache: Arc::clone(&self.payload_cache),
+            paged_manifest_cache: Arc::clone(&self.paged_manifest_cache),
             root_state: self.root_state,
             index_state_epoch: self.index_state_epoch,
             paged_row_storage: self.paged_row_storage,
@@ -2353,6 +2499,9 @@ impl EngineRuntime {
             pending_bulk_chunks: BTreeMap::new(),
             payload_cache: Arc::new(Mutex::new(PayloadCache::new(
                 config.cached_payloads_max_entries,
+            ))),
+            paged_manifest_cache: Arc::new(Mutex::new(RuntimePagedManifestCache::new(
+                paged_manifest_cache_budget_bytes(config),
             ))),
             root_state: None,
             index_state_epoch: 0,
@@ -2618,6 +2767,36 @@ impl EngineRuntime {
         self.payload_cache
             .lock()
             .expect("payload cache lock should not be poisoned")
+            .remove(table_name);
+    }
+
+    pub(crate) fn get_cached_paged_manifest(
+        &self,
+        table_name: &str,
+        expected_state: PersistedTableState,
+    ) -> Option<Arc<TablePageManifest>> {
+        self.paged_manifest_cache
+            .lock()
+            .expect("paged manifest cache lock should not be poisoned")
+            .get(table_name, expected_state)
+    }
+
+    pub(crate) fn cache_paged_manifest(
+        &self,
+        table_name: &str,
+        state: PersistedTableState,
+        manifest: Arc<TablePageManifest>,
+    ) {
+        self.paged_manifest_cache
+            .lock()
+            .expect("paged manifest cache lock should not be poisoned")
+            .insert(table_name, state, manifest);
+    }
+
+    pub(crate) fn paged_manifest_cache_remove(&self, table_name: &str) {
+        self.paged_manifest_cache
+            .lock()
+            .expect("paged manifest cache lock should not be poisoned")
             .remove(table_name);
     }
 
@@ -3543,6 +3722,7 @@ impl EngineRuntime {
                     .remove(&table_name);
                 self.resident_tombstone_locators_mut().remove(&table_name);
                 self.cache_payload_remove(&table_name);
+                self.paged_manifest_cache_remove(&table_name);
                 free_persisted_table_bytes(&mut store, state)?;
                 if state.pk_index_root.is_some() {
                     free_table_btree(&mut store, state.pk_index_root)?;
@@ -6343,6 +6523,8 @@ pub(crate) struct SimpleGroupedCountPlan<'a> {
 
 struct SimpleGroupedNumericAggregatePlan<'a> {
     table_name: &'a str,
+    binding_name: &'a str,
+    table_schema: &'a TableSchema,
     group_exprs: &'a [Expr],
     group_eval_bindings: Vec<ColumnBinding>,
     filter_expr: Option<Expr>,

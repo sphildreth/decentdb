@@ -3745,6 +3745,12 @@ impl EngineRuntime {
         let Some(RuntimeIndex::Btree { keys, .. }) = self.index(&index.name) else {
             return Ok(None);
         };
+        let has_null_bound = lower_bound
+            .as_ref()
+            .is_some_and(|bound| matches!(bound.value, Value::Null))
+            || upper_bound
+                .as_ref()
+                .is_some_and(|bound| matches!(bound.value, Value::Null));
         let lower_key = lower_bound
             .as_ref()
             .map(|bound| encode_runtime_index_key(&bound.value).map(|key| (key, bound.inclusive)))
@@ -3753,43 +3759,56 @@ impl EngineRuntime {
             .as_ref()
             .map(|bound| encode_runtime_index_key(&bound.value).map(|key| (key, bound.inclusive)))
             .transpose()?;
-        let lower_range: Bound<&[u8]> = match lower_key.as_ref() {
-            Some((key, true)) => Bound::Included(key.as_slice()),
-            Some((key, false)) => Bound::Excluded(key.as_slice()),
-            None => Bound::Unbounded,
-        };
-        let upper_range: Bound<&[u8]> = match upper_key.as_ref() {
-            Some((key, true)) => Bound::Included(key.as_slice()),
-            Some((key, false)) => Bound::Excluded(key.as_slice()),
-            None => Bound::Unbounded,
-        };
+        let is_empty_range = has_null_bound
+            || match (&lower_key, &upper_key) {
+                (Some((low_k, low_inc)), Some((high_k, high_inc))) => match low_k.cmp(high_k) {
+                    std::cmp::Ordering::Greater => true,
+                    std::cmp::Ordering::Equal => !*low_inc || !*high_inc,
+                    std::cmp::Ordering::Less => false,
+                },
+                _ => false,
+            };
         let mut candidate_row_ids = Vec::new();
-        match keys {
-            RuntimeBtreeKeys::UniqueEncoded(entries, deleted) => {
-                candidate_row_ids.extend(
-                    entries
-                        .range::<[u8], _>((lower_range, upper_range))
-                        .filter_map(|(_, row_id)| (!deleted.contains(row_id)).then_some(*row_id)),
-                );
-            }
-            RuntimeBtreeKeys::NonUniqueEncoded(entries, deleted) => {
-                for row_ids in entries
-                    .range::<[u8], _>((lower_range, upper_range))
-                    .map(|(_, row_ids)| row_ids)
-                {
+        if !is_empty_range {
+            let lower_range: Bound<&[u8]> = match lower_key.as_ref() {
+                Some((key, true)) => Bound::Included(key.as_slice()),
+                Some((key, false)) => Bound::Excluded(key.as_slice()),
+                None => Bound::Unbounded,
+            };
+            let upper_range: Bound<&[u8]> = match upper_key.as_ref() {
+                Some((key, true)) => Bound::Included(key.as_slice()),
+                Some((key, false)) => Bound::Excluded(key.as_slice()),
+                None => Bound::Unbounded,
+            };
+            match keys {
+                RuntimeBtreeKeys::UniqueEncoded(entries, deleted) => {
                     candidate_row_ids.extend(
-                        row_ids
-                            .iter()
-                            .copied()
-                            .filter(|row_id| !deleted.contains(row_id)),
+                        entries
+                            .range::<[u8], _>((lower_range, upper_range))
+                            .filter_map(|(_, row_id)| {
+                                (!deleted.contains(row_id)).then_some(*row_id)
+                            }),
                     );
                 }
-            }
-            RuntimeBtreeKeys::UniqueInt64(..)
-            | RuntimeBtreeKeys::NonUniqueInt64(..)
-            | RuntimeBtreeKeys::UniqueUuid(..)
-            | RuntimeBtreeKeys::NonUniqueUuid(..) => {
-                return Ok(None);
+                RuntimeBtreeKeys::NonUniqueEncoded(entries, deleted) => {
+                    for row_ids in entries
+                        .range::<[u8], _>((lower_range, upper_range))
+                        .map(|(_, row_ids)| row_ids)
+                    {
+                        candidate_row_ids.extend(
+                            row_ids
+                                .iter()
+                                .copied()
+                                .filter(|row_id| !deleted.contains(row_id)),
+                        );
+                    }
+                }
+                RuntimeBtreeKeys::UniqueInt64(..)
+                | RuntimeBtreeKeys::NonUniqueInt64(..)
+                | RuntimeBtreeKeys::UniqueUuid(..)
+                | RuntimeBtreeKeys::NonUniqueUuid(..) => {
+                    return Ok(None);
+                }
             }
         }
         candidate_row_ids.sort_unstable();
@@ -4893,6 +4912,8 @@ impl EngineRuntime {
             .unwrap_or(0);
         Ok(Some(SimpleGroupedNumericAggregatePlan {
             table_name: name,
+            binding_name,
+            table_schema,
             group_exprs: &select.group_by,
             group_eval_bindings,
             filter_expr,
@@ -4907,6 +4928,519 @@ impl EngineRuntime {
             offset,
         }))
     }
+    fn resolve_simple_grouped_filter_row_ids<S: PageStore>(
+        &self,
+        store: Option<&S>,
+        state: Option<PersistedTableState>,
+        filter_expr: &Expr,
+        plan: &SimpleGroupedNumericAggregatePlan<'_>,
+        params: &[Value],
+    ) -> Result<Option<Vec<i64>>> {
+        if self.visible_table_is_temporary(plan.table_name) {
+            return Ok(None);
+        }
+        let Some((index_name, lookup)) = self.resolve_simple_filter_index_lookup(
+            plan.table_name,
+            plan.binding_name,
+            plan.table_schema,
+            filter_expr,
+            params,
+        )?
+        else {
+            return Ok(None);
+        };
+        let Some(index) = self.catalog.index(&index_name) else {
+            return Ok(None);
+        };
+        if !index.fresh || index.kind != IndexKind::Btree || index.columns.len() != 1 {
+            return Ok(None);
+        }
+
+        if let Some(RuntimeIndex::Btree { keys, .. }) = self.index(&index_name) {
+            return self.resolve_runtime_btree_lookup_row_ids(keys, &lookup);
+        }
+        if let (Some(store), Some(state)) = (store, state) {
+            return self.resolve_persisted_index_lookup_row_ids(store, state, &index_name, &lookup);
+        }
+        Ok(None)
+    }
+
+    fn resolve_runtime_btree_lookup_row_ids(
+        &self,
+        keys: &RuntimeBtreeKeys,
+        lookup: &SimpleFilterIndexLookup,
+    ) -> Result<Option<Vec<i64>>> {
+        let mut row_ids = match lookup {
+            SimpleFilterIndexLookup::Values(values) => {
+                let refs = values.iter().collect::<Vec<_>>();
+                keys.row_ids_for_values(&refs)?
+            }
+            SimpleFilterIndexLookup::Prefix(prefix) => {
+                let start = encode_runtime_index_key(&Value::Text(prefix.clone()))?;
+                let mut row_ids = Vec::new();
+                match keys {
+                    RuntimeBtreeKeys::UniqueEncoded(entries, deleted) => {
+                        for (key, row_id) in entries
+                            .range::<[u8], _>((Bound::Included(start.as_slice()), Bound::Unbounded))
+                        {
+                            if !key.as_slice().starts_with(start.as_slice()) {
+                                break;
+                            }
+                            if !deleted.contains(row_id) {
+                                row_ids.push(*row_id);
+                            }
+                        }
+                    }
+                    RuntimeBtreeKeys::NonUniqueEncoded(entries, deleted) => {
+                        for (key, ids) in entries
+                            .range::<[u8], _>((Bound::Included(start.as_slice()), Bound::Unbounded))
+                        {
+                            if !key.as_slice().starts_with(start.as_slice()) {
+                                break;
+                            }
+                            row_ids.extend(ids.iter().copied().filter(|id| !deleted.contains(id)));
+                        }
+                    }
+                    _ => return Ok(None),
+                }
+                row_ids
+            }
+            SimpleFilterIndexLookup::Range { lower, upper } => {
+                if lower
+                    .as_ref()
+                    .is_some_and(|(value, _)| matches!(value, Value::Null))
+                    || upper
+                        .as_ref()
+                        .is_some_and(|(value, _)| matches!(value, Value::Null))
+                {
+                    return Ok(Some(Vec::new()));
+                }
+                let lower_key = lower
+                    .as_ref()
+                    .map(|(value, inclusive)| {
+                        encode_runtime_index_key(value).map(|key| (key, *inclusive))
+                    })
+                    .transpose()?;
+                let upper_key = upper
+                    .as_ref()
+                    .map(|(value, inclusive)| {
+                        encode_runtime_index_key(value).map(|key| (key, *inclusive))
+                    })
+                    .transpose()?;
+                if let (Some((low_k, low_inc)), Some((high_k, high_inc))) = (&lower_key, &upper_key)
+                {
+                    match low_k.cmp(high_k) {
+                        std::cmp::Ordering::Greater => return Ok(Some(Vec::new())),
+                        std::cmp::Ordering::Equal if !low_inc || !high_inc => {
+                            return Ok(Some(Vec::new()));
+                        }
+                        _ => {}
+                    }
+                }
+                let lower_range: Bound<&[u8]> = match lower_key.as_ref() {
+                    Some((key, true)) => Bound::Included(key.as_slice()),
+                    Some((key, false)) => Bound::Excluded(key.as_slice()),
+                    None => Bound::Unbounded,
+                };
+                let upper_range: Bound<&[u8]> = match upper_key.as_ref() {
+                    Some((key, true)) => Bound::Included(key.as_slice()),
+                    Some((key, false)) => Bound::Excluded(key.as_slice()),
+                    None => Bound::Unbounded,
+                };
+                let mut row_ids = Vec::new();
+                match keys {
+                    RuntimeBtreeKeys::UniqueEncoded(entries, deleted) => {
+                        row_ids.extend(
+                            entries
+                                .range::<[u8], _>((lower_range, upper_range))
+                                .filter_map(|(_, row_id)| {
+                                    (!deleted.contains(row_id)).then_some(*row_id)
+                                }),
+                        );
+                    }
+                    RuntimeBtreeKeys::NonUniqueEncoded(entries, deleted) => {
+                        for ids in entries
+                            .range::<[u8], _>((lower_range, upper_range))
+                            .map(|(_, ids)| ids)
+                        {
+                            row_ids.extend(ids.iter().copied().filter(|id| !deleted.contains(id)));
+                        }
+                    }
+                    _ => return Ok(None),
+                }
+                row_ids
+            }
+        };
+        row_ids.sort_unstable();
+        row_ids.dedup();
+        Ok(Some(row_ids))
+    }
+
+    fn resolve_persisted_index_lookup_row_ids<S: PageStore>(
+        &self,
+        store: &S,
+        state: PersistedTableState,
+        index_name: &str,
+        lookup: &SimpleFilterIndexLookup,
+    ) -> Result<Option<Vec<i64>>> {
+        let table_row_count = if state.row_count > 0 {
+            state.row_count as u64
+        } else if state.pointer.head_page_id != 0 && state.pointer.logical_len != 0 {
+            read_persisted_table_row_count(store, state)? as u64
+        } else {
+            0
+        };
+        if let SimpleFilterIndexLookup::Range { lower, upper } = lookup {
+            if lower
+                .as_ref()
+                .is_some_and(|(value, _)| matches!(value, Value::Null))
+                || upper
+                    .as_ref()
+                    .is_some_and(|(value, _)| matches!(value, Value::Null))
+            {
+                return Ok(Some(Vec::new()));
+            }
+            if let (Some((low_v, low_inc)), Some((high_v, high_inc))) = (lower, upper) {
+                let low_k = encode_runtime_index_key(low_v)?;
+                let high_k = encode_runtime_index_key(high_v)?;
+                match low_k.cmp(&high_k) {
+                    std::cmp::Ordering::Greater => return Ok(Some(Vec::new())),
+                    std::cmp::Ordering::Equal if !low_inc || !high_inc => {
+                        return Ok(Some(Vec::new()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let encode_bound = |bound: &Option<(Value, bool)>| -> Result<Option<(Vec<u8>, bool)>> {
+            bound
+                .as_ref()
+                .map(|(value, inclusive)| {
+                    encode_runtime_index_key(value).map(|key| (key.to_vec(), *inclusive))
+                })
+                .transpose()
+        };
+        let native_root = self.catalog.native_index_roots.get(index_name).copied();
+        let mut row_ids = if let Some(native_root) = native_root {
+            let view = crate::btree::secondary::SecondaryBtreeView::new(store, Some(native_root));
+            match lookup {
+                SimpleFilterIndexLookup::Values(values) => {
+                    let mut ids = BTreeSet::new();
+                    for value in values {
+                        let key = encode_runtime_index_key(value)?;
+                        ids.extend(view.row_ids_for_exact_key(key.as_slice())?);
+                    }
+                    ids.into_iter().collect::<Vec<_>>()
+                }
+                SimpleFilterIndexLookup::Prefix(prefix) => {
+                    let key_prefix = encode_runtime_index_key(&Value::Text(prefix.clone()))?;
+                    view.row_ids_for_prefix(key_prefix.as_slice())?
+                }
+                SimpleFilterIndexLookup::Range { lower, upper } => {
+                    let lower_key = encode_bound(lower)?;
+                    let upper_key = encode_bound(upper)?;
+                    view.row_ids_for_range(
+                        lower_key
+                            .as_ref()
+                            .map(|(key, inclusive)| (key.as_slice(), *inclusive)),
+                        upper_key
+                            .as_ref()
+                            .map(|(key, inclusive)| (key.as_slice(), *inclusive)),
+                    )?
+                }
+            }
+        } else {
+            let Some(root) = self.catalog.index_roots.get(index_name).copied() else {
+                return Ok(None);
+            };
+            let Some(metadata) = persisted_indexes::load_matching_index_metadata(
+                store,
+                root,
+                table_row_count,
+                state.checksum,
+            )?
+            else {
+                return Ok(None);
+            };
+            match lookup {
+                SimpleFilterIndexLookup::Values(values) => {
+                    let mut ids = BTreeSet::new();
+                    for value in values {
+                        let key = encode_runtime_index_key(value)?;
+                        ids.extend(persisted_indexes::lookup_index_row_ids_with_metadata(
+                            store,
+                            root,
+                            metadata,
+                            key.as_slice(),
+                        )?);
+                    }
+                    ids.into_iter().collect::<Vec<_>>()
+                }
+                SimpleFilterIndexLookup::Prefix(prefix) => {
+                    let key_prefix = encode_runtime_index_key(&Value::Text(prefix.clone()))?;
+                    persisted_indexes::lookup_index_row_ids_with_prefix(
+                        store,
+                        root,
+                        key_prefix.as_slice(),
+                    )?
+                }
+                SimpleFilterIndexLookup::Range { lower, upper } => {
+                    let lower_key = encode_bound(lower)?;
+                    let upper_key = encode_bound(upper)?;
+                    persisted_indexes::lookup_index_row_ids_in_range(
+                        store,
+                        root,
+                        lower_key
+                            .as_ref()
+                            .map(|(key, inclusive)| (key.as_slice(), *inclusive)),
+                        upper_key
+                            .as_ref()
+                            .map(|(key, inclusive)| (key.as_slice(), *inclusive)),
+                    )?
+                }
+            }
+        };
+        row_ids.sort_unstable();
+        row_ids.dedup();
+        Ok(Some(row_ids))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn accumulate_simple_grouped_numeric_aggregate_row(
+        &self,
+        plan: &SimpleGroupedNumericAggregatePlan<'_>,
+        group_dataset: &Dataset,
+        group_column_indexes: Option<&[usize]>,
+        params: &[Value],
+        values: &[Value],
+        groups: &mut Vec<SimpleGroupedNumericAggregate>,
+        group_positions: &mut HashMap<Vec<u8>, usize>,
+        key_buffer: &mut Vec<u8>,
+    ) -> Result<()> {
+        if let Some(filter_expr) = plan.filter_expr.as_ref()
+            && !matches!(
+                self.eval_expr(
+                    filter_expr,
+                    group_dataset,
+                    values,
+                    params,
+                    &BTreeMap::new(),
+                    None,
+                )?,
+                Value::Bool(true)
+            )
+        {
+            return Ok(());
+        }
+
+        let group_index = if let Some(group_column_indexes) = group_column_indexes {
+            let mut group_refs: SmallVec<[&Value; 4]> =
+                SmallVec::with_capacity(group_column_indexes.len());
+            for column_index in group_column_indexes {
+                let Some(value) = values.get(*column_index) else {
+                    return Err(DbError::internal(
+                        "grouped scan row is missing a group column",
+                    ));
+                };
+                group_refs.push(value);
+            }
+            encode_group_key_into(&group_refs, key_buffer)?;
+            if let Some(group_index) = group_positions.get(key_buffer.as_slice()).copied() {
+                group_index
+            } else {
+                let group_values = group_refs.iter().map(|value| (*value).clone()).collect();
+                groups.push(SimpleGroupedNumericAggregate::new(
+                    group_values,
+                    plan.aggregate_bindings.len(),
+                ));
+                let group_index = groups.len() - 1;
+                group_positions.insert(key_buffer.clone(), group_index);
+                group_index
+            }
+        } else {
+            let group_values = evaluate_simple_grouped_values(
+                self,
+                plan.group_exprs,
+                group_dataset,
+                values,
+                params,
+            )?;
+            let group_key = row_identity(&group_values)?;
+            if let Some(group_index) = group_positions.get(&group_key).copied() {
+                group_index
+            } else {
+                groups.push(SimpleGroupedNumericAggregate::new(
+                    group_values,
+                    plan.aggregate_bindings.len(),
+                ));
+                let group_index = groups.len() - 1;
+                group_positions.insert(group_key, group_index);
+                group_index
+            }
+        };
+        groups[group_index].count += 1;
+        for (aggregate_index, aggregate) in plan.aggregate_bindings.iter().enumerate() {
+            match aggregate.kind {
+                SimpleGroupedNumericAggregateKind::CountNonNull => {
+                    if let Some(source_column_index) = aggregate.source_column_index {
+                        groups[group_index]
+                            .count_non_null(aggregate_index, &values[source_column_index]);
+                    } else if let Some(source_expr) = aggregate.source_expr.as_ref() {
+                        let value = self.eval_expr(
+                            source_expr,
+                            group_dataset,
+                            values,
+                            params,
+                            &BTreeMap::new(),
+                            None,
+                        )?;
+                        groups[group_index].count_non_null(aggregate_index, &value);
+                    }
+                }
+                SimpleGroupedNumericAggregateKind::CountDistinct => {
+                    if let Some(source_column_index) = aggregate.source_column_index {
+                        groups[group_index]
+                            .count_distinct(aggregate_index, &values[source_column_index])?;
+                    } else if let Some(source_expr) = aggregate.source_expr.as_ref() {
+                        let value = self.eval_expr(
+                            source_expr,
+                            group_dataset,
+                            values,
+                            params,
+                            &BTreeMap::new(),
+                            None,
+                        )?;
+                        groups[group_index].count_distinct(aggregate_index, &value)?;
+                    }
+                }
+                SimpleGroupedNumericAggregateKind::Sum
+                | SimpleGroupedNumericAggregateKind::SumDistinct
+                | SimpleGroupedNumericAggregateKind::Avg
+                | SimpleGroupedNumericAggregateKind::AvgDistinct
+                | SimpleGroupedNumericAggregateKind::Total
+                | SimpleGroupedNumericAggregateKind::TotalDistinct => {
+                    if let Some(source_column_index) = aggregate.source_column_index {
+                        if matches!(
+                            aggregate.kind,
+                            SimpleGroupedNumericAggregateKind::SumDistinct
+                                | SimpleGroupedNumericAggregateKind::AvgDistinct
+                                | SimpleGroupedNumericAggregateKind::TotalDistinct
+                        ) {
+                            groups[group_index].add_numeric_distinct(
+                                aggregate_index,
+                                &values[source_column_index],
+                            )?;
+                        } else {
+                            groups[group_index]
+                                .add_numeric(aggregate_index, &values[source_column_index])?;
+                        }
+                    } else if let Some(source_expr) = aggregate.source_expr.as_ref() {
+                        let value = self.eval_expr(
+                            source_expr,
+                            group_dataset,
+                            values,
+                            params,
+                            &BTreeMap::new(),
+                            None,
+                        )?;
+                        if matches!(
+                            aggregate.kind,
+                            SimpleGroupedNumericAggregateKind::SumDistinct
+                                | SimpleGroupedNumericAggregateKind::AvgDistinct
+                                | SimpleGroupedNumericAggregateKind::TotalDistinct
+                        ) {
+                            groups[group_index].add_numeric_distinct(aggregate_index, &value)?;
+                        } else {
+                            groups[group_index].add_numeric(aggregate_index, &value)?;
+                        }
+                    }
+                }
+                SimpleGroupedNumericAggregateKind::StddevSamp
+                | SimpleGroupedNumericAggregateKind::StddevSampDistinct
+                | SimpleGroupedNumericAggregateKind::StddevPop
+                | SimpleGroupedNumericAggregateKind::StddevPopDistinct
+                | SimpleGroupedNumericAggregateKind::VarSamp
+                | SimpleGroupedNumericAggregateKind::VarSampDistinct
+                | SimpleGroupedNumericAggregateKind::VarPop
+                | SimpleGroupedNumericAggregateKind::VarPopDistinct => {
+                    if let Some(source_column_index) = aggregate.source_column_index {
+                        if aggregate.kind.uses_distinct() {
+                            groups[group_index].add_variance_distinct(
+                                aggregate_index,
+                                &values[source_column_index],
+                            )?;
+                        } else {
+                            groups[group_index]
+                                .add_variance(aggregate_index, &values[source_column_index])?;
+                        }
+                    } else if let Some(source_expr) = aggregate.source_expr.as_ref() {
+                        let value = self.eval_expr(
+                            source_expr,
+                            group_dataset,
+                            values,
+                            params,
+                            &BTreeMap::new(),
+                            None,
+                        )?;
+                        if aggregate.kind.uses_distinct() {
+                            groups[group_index].add_variance_distinct(aggregate_index, &value)?;
+                        } else {
+                            groups[group_index].add_variance(aggregate_index, &value)?;
+                        }
+                    }
+                }
+                SimpleGroupedNumericAggregateKind::BoolAnd
+                | SimpleGroupedNumericAggregateKind::BoolAndDistinct
+                | SimpleGroupedNumericAggregateKind::BoolOr
+                | SimpleGroupedNumericAggregateKind::BoolOrDistinct => {
+                    if let Some(source_column_index) = aggregate.source_column_index {
+                        if aggregate.kind.uses_distinct() {
+                            groups[group_index]
+                                .add_bool_distinct(aggregate_index, &values[source_column_index])?;
+                        } else {
+                            groups[group_index]
+                                .add_bool(aggregate_index, &values[source_column_index])?;
+                        }
+                    } else if let Some(source_expr) = aggregate.source_expr.as_ref() {
+                        let value = self.eval_expr(
+                            source_expr,
+                            group_dataset,
+                            values,
+                            params,
+                            &BTreeMap::new(),
+                            None,
+                        )?;
+                        if aggregate.kind.uses_distinct() {
+                            groups[group_index].add_bool_distinct(aggregate_index, &value)?;
+                        } else {
+                            groups[group_index].add_bool(aggregate_index, &value)?;
+                        }
+                    }
+                }
+                SimpleGroupedNumericAggregateKind::Min | SimpleGroupedNumericAggregateKind::Max => {
+                    let Some(source_expr) = aggregate.source_expr.as_ref() else {
+                        continue;
+                    };
+                    let value = self.eval_expr(
+                        source_expr,
+                        group_dataset,
+                        values,
+                        params,
+                        &BTreeMap::new(),
+                        None,
+                    )?;
+                    update_simple_min_max_value(
+                        &mut groups[group_index].extreme_values[aggregate_index],
+                        value,
+                        matches!(aggregate.kind, SimpleGroupedNumericAggregateKind::Max),
+                    )?;
+                }
+                SimpleGroupedNumericAggregateKind::CountRows => {}
+            }
+        }
+        Ok(())
+    }
+
     fn simple_grouped_numeric_aggregate_result_from_source(
         &self,
         row_source: VisibleTableRowSource<'_>,
@@ -4924,9 +5458,12 @@ impl EngineRuntime {
             return Ok(result);
         }
 
+        let group_column_indexes =
+            grouped_direct_column_indexes(&plan.group_eval_bindings, plan.group_exprs);
         let mut groups = Vec::<SimpleGroupedNumericAggregate>::new();
-        let mut group_positions = BTreeMap::<Vec<u8>, usize>::new();
+        let mut group_positions = HashMap::<Vec<u8>, usize>::new();
         let group_dataset = Dataset::with_rows(plan.group_eval_bindings.clone(), Vec::new());
+        let mut key_buffer = Vec::with_capacity(64);
         if plan.group_exprs.is_empty() {
             groups.push(SimpleGroupedNumericAggregate::new(
                 Vec::new(),
@@ -4934,218 +5471,51 @@ impl EngineRuntime {
             ));
             group_positions.insert(row_identity(&[])?, 0);
         }
+        if let Some(filter_expr) = plan.filter_expr.as_ref()
+            && let Some(row_ids) = self
+                .resolve_simple_grouped_filter_row_ids::<SnapshotPageStore<'_>>(
+                    None,
+                    None,
+                    filter_expr,
+                    plan,
+                    params,
+                )?
+        {
+            let total_rows = row_source.row_count();
+            if row_ids.is_empty() {
+                return render_simple_grouped_numeric_aggregate_groups(self, groups, plan, params);
+            }
+            if total_rows > 0 && row_ids.len().saturating_mul(2) <= total_rows {
+                for row_id in row_ids {
+                    let Some(stored_row) = row_source.row_by_id(row_id)? else {
+                        continue;
+                    };
+                    self.accumulate_simple_grouped_numeric_aggregate_row(
+                        plan,
+                        &group_dataset,
+                        group_column_indexes.as_deref(),
+                        params,
+                        stored_row.values(),
+                        &mut groups,
+                        &mut group_positions,
+                        &mut key_buffer,
+                    )?;
+                }
+                return render_simple_grouped_numeric_aggregate_groups(self, groups, plan, params);
+            }
+        }
         for stored_row in row_source.rows() {
             let stored_row = stored_row?;
-            if let Some(filter_expr) = plan.filter_expr.as_ref()
-                && !matches!(
-                    self.eval_expr(
-                        filter_expr,
-                        &group_dataset,
-                        stored_row.values(),
-                        params,
-                        &BTreeMap::new(),
-                        None,
-                    )?,
-                    Value::Bool(true)
-                )
-            {
-                continue;
-            }
-
-            let group_values = evaluate_simple_grouped_values(
-                self,
-                plan.group_exprs,
+            self.accumulate_simple_grouped_numeric_aggregate_row(
+                plan,
                 &group_dataset,
-                stored_row.values(),
+                group_column_indexes.as_deref(),
                 params,
+                stored_row.values(),
+                &mut groups,
+                &mut group_positions,
+                &mut key_buffer,
             )?;
-            let group_key = row_identity(&group_values)?;
-            let group_index = if let Some(group_index) = group_positions.get(&group_key).copied() {
-                group_index
-            } else {
-                groups.push(SimpleGroupedNumericAggregate::new(
-                    group_values,
-                    plan.aggregate_bindings.len(),
-                ));
-                let group_index = groups.len() - 1;
-                group_positions.insert(group_key, group_index);
-                group_index
-            };
-            groups[group_index].count += 1;
-            for (aggregate_index, aggregate) in plan.aggregate_bindings.iter().enumerate() {
-                match aggregate.kind {
-                    SimpleGroupedNumericAggregateKind::CountNonNull => {
-                        if let Some(source_column_index) = aggregate.source_column_index {
-                            groups[group_index].count_non_null(
-                                aggregate_index,
-                                &stored_row.values()[source_column_index],
-                            );
-                        } else if let Some(source_expr) = aggregate.source_expr.as_ref() {
-                            let value = self.eval_expr(
-                                source_expr,
-                                &group_dataset,
-                                stored_row.values(),
-                                params,
-                                &BTreeMap::new(),
-                                None,
-                            )?;
-                            groups[group_index].count_non_null(aggregate_index, &value);
-                        }
-                    }
-                    SimpleGroupedNumericAggregateKind::CountDistinct => {
-                        if let Some(source_column_index) = aggregate.source_column_index {
-                            groups[group_index].count_distinct(
-                                aggregate_index,
-                                &stored_row.values()[source_column_index],
-                            )?;
-                        } else if let Some(source_expr) = aggregate.source_expr.as_ref() {
-                            let value = self.eval_expr(
-                                source_expr,
-                                &group_dataset,
-                                stored_row.values(),
-                                params,
-                                &BTreeMap::new(),
-                                None,
-                            )?;
-                            groups[group_index].count_distinct(aggregate_index, &value)?;
-                        }
-                    }
-                    SimpleGroupedNumericAggregateKind::Sum
-                    | SimpleGroupedNumericAggregateKind::SumDistinct
-                    | SimpleGroupedNumericAggregateKind::Avg
-                    | SimpleGroupedNumericAggregateKind::AvgDistinct
-                    | SimpleGroupedNumericAggregateKind::Total
-                    | SimpleGroupedNumericAggregateKind::TotalDistinct => {
-                        if let Some(source_column_index) = aggregate.source_column_index {
-                            if matches!(
-                                aggregate.kind,
-                                SimpleGroupedNumericAggregateKind::SumDistinct
-                                    | SimpleGroupedNumericAggregateKind::AvgDistinct
-                                    | SimpleGroupedNumericAggregateKind::TotalDistinct
-                            ) {
-                                groups[group_index].add_numeric_distinct(
-                                    aggregate_index,
-                                    &stored_row.values()[source_column_index],
-                                )?;
-                            } else {
-                                groups[group_index].add_numeric(
-                                    aggregate_index,
-                                    &stored_row.values()[source_column_index],
-                                )?;
-                            }
-                        } else if let Some(source_expr) = aggregate.source_expr.as_ref() {
-                            let value = self.eval_expr(
-                                source_expr,
-                                &group_dataset,
-                                stored_row.values(),
-                                params,
-                                &BTreeMap::new(),
-                                None,
-                            )?;
-                            if matches!(
-                                aggregate.kind,
-                                SimpleGroupedNumericAggregateKind::SumDistinct
-                                    | SimpleGroupedNumericAggregateKind::AvgDistinct
-                                    | SimpleGroupedNumericAggregateKind::TotalDistinct
-                            ) {
-                                groups[group_index]
-                                    .add_numeric_distinct(aggregate_index, &value)?;
-                            } else {
-                                groups[group_index].add_numeric(aggregate_index, &value)?;
-                            }
-                        }
-                    }
-                    SimpleGroupedNumericAggregateKind::StddevSamp
-                    | SimpleGroupedNumericAggregateKind::StddevSampDistinct
-                    | SimpleGroupedNumericAggregateKind::StddevPop
-                    | SimpleGroupedNumericAggregateKind::StddevPopDistinct
-                    | SimpleGroupedNumericAggregateKind::VarSamp
-                    | SimpleGroupedNumericAggregateKind::VarSampDistinct
-                    | SimpleGroupedNumericAggregateKind::VarPop
-                    | SimpleGroupedNumericAggregateKind::VarPopDistinct => {
-                        if let Some(source_column_index) = aggregate.source_column_index {
-                            if aggregate.kind.uses_distinct() {
-                                groups[group_index].add_variance_distinct(
-                                    aggregate_index,
-                                    &stored_row.values()[source_column_index],
-                                )?;
-                            } else {
-                                groups[group_index].add_variance(
-                                    aggregate_index,
-                                    &stored_row.values()[source_column_index],
-                                )?;
-                            }
-                        } else if let Some(source_expr) = aggregate.source_expr.as_ref() {
-                            let value = self.eval_expr(
-                                source_expr,
-                                &group_dataset,
-                                stored_row.values(),
-                                params,
-                                &BTreeMap::new(),
-                                None,
-                            )?;
-                            if aggregate.kind.uses_distinct() {
-                                groups[group_index]
-                                    .add_variance_distinct(aggregate_index, &value)?;
-                            } else {
-                                groups[group_index].add_variance(aggregate_index, &value)?;
-                            }
-                        }
-                    }
-                    SimpleGroupedNumericAggregateKind::BoolAnd
-                    | SimpleGroupedNumericAggregateKind::BoolAndDistinct
-                    | SimpleGroupedNumericAggregateKind::BoolOr
-                    | SimpleGroupedNumericAggregateKind::BoolOrDistinct => {
-                        if let Some(source_column_index) = aggregate.source_column_index {
-                            if aggregate.kind.uses_distinct() {
-                                groups[group_index].add_bool_distinct(
-                                    aggregate_index,
-                                    &stored_row.values()[source_column_index],
-                                )?;
-                            } else {
-                                groups[group_index].add_bool(
-                                    aggregate_index,
-                                    &stored_row.values()[source_column_index],
-                                )?;
-                            }
-                        } else if let Some(source_expr) = aggregate.source_expr.as_ref() {
-                            let value = self.eval_expr(
-                                source_expr,
-                                &group_dataset,
-                                stored_row.values(),
-                                params,
-                                &BTreeMap::new(),
-                                None,
-                            )?;
-                            if aggregate.kind.uses_distinct() {
-                                groups[group_index].add_bool_distinct(aggregate_index, &value)?;
-                            } else {
-                                groups[group_index].add_bool(aggregate_index, &value)?;
-                            }
-                        }
-                    }
-                    SimpleGroupedNumericAggregateKind::Min
-                    | SimpleGroupedNumericAggregateKind::Max => {
-                        let Some(source_expr) = aggregate.source_expr.as_ref() else {
-                            continue;
-                        };
-                        let value = self.eval_expr(
-                            source_expr,
-                            &group_dataset,
-                            stored_row.values(),
-                            params,
-                            &BTreeMap::new(),
-                            None,
-                        )?;
-                        update_simple_min_max_value(
-                            &mut groups[group_index].extreme_values[aggregate_index],
-                            value,
-                            matches!(aggregate.kind, SimpleGroupedNumericAggregateKind::Max),
-                        )?;
-                    }
-                    SimpleGroupedNumericAggregateKind::CountRows => {}
-                }
-            }
         }
 
         render_simple_grouped_numeric_aggregate_groups(self, groups, plan, params)
@@ -5420,7 +5790,6 @@ impl EngineRuntime {
         }
 
         let column_count = plan.group_eval_bindings.len();
-        let projection_indexes = grouped_numeric_scan_projection_indexes(plan);
         let group_column_indexes =
             grouped_direct_column_indexes(&plan.group_eval_bindings, plan.group_exprs);
         let mut groups = Vec::<SimpleGroupedNumericAggregate>::new();
@@ -5434,249 +5803,68 @@ impl EngineRuntime {
             ));
             group_positions.insert(row_identity(&[])?, 0);
         }
+        if let Some(filter_expr) = plan.filter_expr.as_ref()
+            && let Some(row_ids) = self.resolve_simple_grouped_filter_row_ids(
+                Some(store),
+                Some(state),
+                filter_expr,
+                plan,
+                params,
+            )?
+        {
+            if row_ids.is_empty() {
+                return render_simple_grouped_numeric_aggregate_groups(self, groups, plan, params);
+            }
+            let total_rows = state.row_count;
+            if total_rows > 0 && row_ids.len().saturating_mul(2) <= total_rows {
+                let use_persistent_pk_index = plan.table_schema.pk_index_root.is_some();
+                let paged_locator_cache = self
+                    .deferred_paged_row_locator_caches
+                    .get(&plan.table_schema.name)
+                    .map(|cache| cache.as_ref());
+                for row_id in row_ids {
+                    let Some(stored_row) = read_deferred_stored_row_by_id(
+                        store,
+                        state,
+                        plan.table_schema,
+                        row_id,
+                        use_persistent_pk_index,
+                        paged_locator_cache,
+                    )?
+                    else {
+                        continue;
+                    };
+                    self.accumulate_simple_grouped_numeric_aggregate_row(
+                        plan,
+                        &group_dataset,
+                        group_column_indexes.as_deref(),
+                        params,
+                        stored_row.values.as_slice(),
+                        &mut groups,
+                        &mut group_positions,
+                        &mut key_buffer,
+                    )?;
+                }
+                return render_simple_grouped_numeric_aggregate_groups(self, groups, plan, params);
+            }
+        }
+        let projection_indexes = grouped_numeric_scan_projection_indexes(plan);
         visit_persisted_table_rows_projected(
             store,
             state,
             column_count,
             &projection_indexes,
             |_, values| {
-                if let Some(filter_expr) = plan.filter_expr.as_ref()
-                    && !matches!(
-                        self.eval_expr(
-                            filter_expr,
-                            &group_dataset,
-                            values,
-                            params,
-                            &BTreeMap::new(),
-                            None,
-                        )?,
-                        Value::Bool(true)
-                    )
-                {
-                    return Ok(());
-                }
-
-                let group_index = if let Some(group_column_indexes) =
-                    group_column_indexes.as_deref()
-                {
-                    let mut group_refs: SmallVec<[&Value; 4]> =
-                        SmallVec::with_capacity(group_column_indexes.len());
-                    for column_index in group_column_indexes {
-                        let Some(value) = values.get(*column_index) else {
-                            return Err(DbError::internal(
-                                "grouped scan row is missing a group column",
-                            ));
-                        };
-                        group_refs.push(value);
-                    }
-                    encode_group_key_into(&group_refs, &mut key_buffer)?;
-                    if let Some(group_index) = group_positions.get(key_buffer.as_slice()).copied() {
-                        group_index
-                    } else {
-                        let group_values =
-                            group_refs.iter().map(|value| (*value).clone()).collect();
-                        groups.push(SimpleGroupedNumericAggregate::new(
-                            group_values,
-                            plan.aggregate_bindings.len(),
-                        ));
-                        let group_index = groups.len() - 1;
-                        group_positions.insert(key_buffer.clone(), group_index);
-                        group_index
-                    }
-                } else {
-                    let group_values = evaluate_simple_grouped_values(
-                        self,
-                        plan.group_exprs,
-                        &group_dataset,
-                        values,
-                        params,
-                    )?;
-                    let group_key = row_identity(&group_values)?;
-                    if let Some(group_index) = group_positions.get(&group_key).copied() {
-                        group_index
-                    } else {
-                        groups.push(SimpleGroupedNumericAggregate::new(
-                            group_values,
-                            plan.aggregate_bindings.len(),
-                        ));
-                        let group_index = groups.len() - 1;
-                        group_positions.insert(group_key, group_index);
-                        group_index
-                    }
-                };
-                groups[group_index].count += 1;
-                for (aggregate_index, aggregate) in plan.aggregate_bindings.iter().enumerate() {
-                    match aggregate.kind {
-                        SimpleGroupedNumericAggregateKind::CountNonNull => {
-                            if let Some(source_column_index) = aggregate.source_column_index {
-                                groups[group_index]
-                                    .count_non_null(aggregate_index, &values[source_column_index]);
-                            } else if let Some(source_expr) = aggregate.source_expr.as_ref() {
-                                let value = self.eval_expr(
-                                    source_expr,
-                                    &group_dataset,
-                                    values,
-                                    params,
-                                    &BTreeMap::new(),
-                                    None,
-                                )?;
-                                groups[group_index].count_non_null(aggregate_index, &value);
-                            }
-                        }
-                        SimpleGroupedNumericAggregateKind::CountDistinct => {
-                            if let Some(source_column_index) = aggregate.source_column_index {
-                                groups[group_index].count_distinct(
-                                    aggregate_index,
-                                    &values[source_column_index],
-                                )?;
-                            } else if let Some(source_expr) = aggregate.source_expr.as_ref() {
-                                let value = self.eval_expr(
-                                    source_expr,
-                                    &group_dataset,
-                                    values,
-                                    params,
-                                    &BTreeMap::new(),
-                                    None,
-                                )?;
-                                groups[group_index].count_distinct(aggregate_index, &value)?;
-                            }
-                        }
-                        SimpleGroupedNumericAggregateKind::Sum
-                        | SimpleGroupedNumericAggregateKind::SumDistinct
-                        | SimpleGroupedNumericAggregateKind::Avg
-                        | SimpleGroupedNumericAggregateKind::AvgDistinct
-                        | SimpleGroupedNumericAggregateKind::Total
-                        | SimpleGroupedNumericAggregateKind::TotalDistinct => {
-                            if let Some(source_column_index) = aggregate.source_column_index {
-                                if matches!(
-                                    aggregate.kind,
-                                    SimpleGroupedNumericAggregateKind::SumDistinct
-                                        | SimpleGroupedNumericAggregateKind::AvgDistinct
-                                        | SimpleGroupedNumericAggregateKind::TotalDistinct
-                                ) {
-                                    groups[group_index].add_numeric_distinct(
-                                        aggregate_index,
-                                        &values[source_column_index],
-                                    )?;
-                                } else {
-                                    groups[group_index].add_numeric(
-                                        aggregate_index,
-                                        &values[source_column_index],
-                                    )?;
-                                }
-                            } else if let Some(source_expr) = aggregate.source_expr.as_ref() {
-                                let value = self.eval_expr(
-                                    source_expr,
-                                    &group_dataset,
-                                    values,
-                                    params,
-                                    &BTreeMap::new(),
-                                    None,
-                                )?;
-                                if matches!(
-                                    aggregate.kind,
-                                    SimpleGroupedNumericAggregateKind::SumDistinct
-                                        | SimpleGroupedNumericAggregateKind::AvgDistinct
-                                        | SimpleGroupedNumericAggregateKind::TotalDistinct
-                                ) {
-                                    groups[group_index]
-                                        .add_numeric_distinct(aggregate_index, &value)?;
-                                } else {
-                                    groups[group_index].add_numeric(aggregate_index, &value)?;
-                                }
-                            }
-                        }
-                        SimpleGroupedNumericAggregateKind::StddevSamp
-                        | SimpleGroupedNumericAggregateKind::StddevSampDistinct
-                        | SimpleGroupedNumericAggregateKind::StddevPop
-                        | SimpleGroupedNumericAggregateKind::StddevPopDistinct
-                        | SimpleGroupedNumericAggregateKind::VarSamp
-                        | SimpleGroupedNumericAggregateKind::VarSampDistinct
-                        | SimpleGroupedNumericAggregateKind::VarPop
-                        | SimpleGroupedNumericAggregateKind::VarPopDistinct => {
-                            if let Some(source_column_index) = aggregate.source_column_index {
-                                if aggregate.kind.uses_distinct() {
-                                    groups[group_index].add_variance_distinct(
-                                        aggregate_index,
-                                        &values[source_column_index],
-                                    )?;
-                                } else {
-                                    groups[group_index].add_variance(
-                                        aggregate_index,
-                                        &values[source_column_index],
-                                    )?;
-                                }
-                            } else if let Some(source_expr) = aggregate.source_expr.as_ref() {
-                                let value = self.eval_expr(
-                                    source_expr,
-                                    &group_dataset,
-                                    values,
-                                    params,
-                                    &BTreeMap::new(),
-                                    None,
-                                )?;
-                                if aggregate.kind.uses_distinct() {
-                                    groups[group_index]
-                                        .add_variance_distinct(aggregate_index, &value)?;
-                                } else {
-                                    groups[group_index].add_variance(aggregate_index, &value)?;
-                                }
-                            }
-                        }
-                        SimpleGroupedNumericAggregateKind::BoolAnd
-                        | SimpleGroupedNumericAggregateKind::BoolAndDistinct
-                        | SimpleGroupedNumericAggregateKind::BoolOr
-                        | SimpleGroupedNumericAggregateKind::BoolOrDistinct => {
-                            if let Some(source_column_index) = aggregate.source_column_index {
-                                if aggregate.kind.uses_distinct() {
-                                    groups[group_index].add_bool_distinct(
-                                        aggregate_index,
-                                        &values[source_column_index],
-                                    )?;
-                                } else {
-                                    groups[group_index]
-                                        .add_bool(aggregate_index, &values[source_column_index])?;
-                                }
-                            } else if let Some(source_expr) = aggregate.source_expr.as_ref() {
-                                let value = self.eval_expr(
-                                    source_expr,
-                                    &group_dataset,
-                                    values,
-                                    params,
-                                    &BTreeMap::new(),
-                                    None,
-                                )?;
-                                if aggregate.kind.uses_distinct() {
-                                    groups[group_index]
-                                        .add_bool_distinct(aggregate_index, &value)?;
-                                } else {
-                                    groups[group_index].add_bool(aggregate_index, &value)?;
-                                }
-                            }
-                        }
-                        SimpleGroupedNumericAggregateKind::Min
-                        | SimpleGroupedNumericAggregateKind::Max => {
-                            let Some(source_expr) = aggregate.source_expr.as_ref() else {
-                                continue;
-                            };
-                            let value = self.eval_expr(
-                                source_expr,
-                                &group_dataset,
-                                values,
-                                params,
-                                &BTreeMap::new(),
-                                None,
-                            )?;
-                            update_simple_min_max_value(
-                                &mut groups[group_index].extreme_values[aggregate_index],
-                                value,
-                                matches!(aggregate.kind, SimpleGroupedNumericAggregateKind::Max),
-                            )?;
-                        }
-                        SimpleGroupedNumericAggregateKind::CountRows => {}
-                    }
-                }
-                Ok(())
+                self.accumulate_simple_grouped_numeric_aggregate_row(
+                    plan,
+                    &group_dataset,
+                    group_column_indexes.as_deref(),
+                    params,
+                    values,
+                    &mut groups,
+                    &mut group_positions,
+                    &mut key_buffer,
+                )
             },
         )?;
 
@@ -6381,10 +6569,19 @@ impl EngineRuntime {
             None
         };
 
-        let use_probe_row_position_map = probe_source
-            .row_count()
-            .saturating_mul(source_source.row_count())
-            > 8_192;
+        let source_row_id_count = source_row_ids
+            .as_ref()
+            .map_or_else(|| source_source.row_count(), RuntimeRowIdSet::len);
+        let probe_is_resident = matches!(
+            probe_source,
+            VisibleTableRowSource::Temp(_)
+                | VisibleTableRowSource::Base(TableRowSource::Resident(_))
+        );
+        let use_probe_row_position_map = probe_join_indexes.is_none()
+            && probe_is_resident
+            && early_stop_limit
+                .is_none_or(|limit| limit.saturating_mul(4) >= probe_source.row_count())
+            && probe_source.row_count().saturating_mul(source_row_id_count) > 8_192;
         let probe_row_positions = if use_probe_row_position_map {
             let mut positions = Int64Map::<usize>::default();
             for (position, row) in probe_source.rows().enumerate() {
@@ -14218,6 +14415,106 @@ impl EngineRuntime {
         }
     }
 
+    fn resolve_simple_filter_index_lookup(
+        &self,
+        name: &str,
+        binding_name: &str,
+        table_schema: &TableSchema,
+        filter: &Expr,
+        params: &[Value],
+    ) -> Result<Option<(String, SimpleFilterIndexLookup)>> {
+        // Expression index: `LOWER(col) = ...`, `IN (...)`, or prefix `LIKE`.
+        if let Some((lookup_expr, lookup)) = self.expression_index_lookup(filter, params)? {
+            let expression_sql = lookup_expr.to_sql();
+            let mut selected: Option<&IndexSchema> = None;
+            for index in self.catalog.indexes.values() {
+                if !identifiers_equal(&index.table_name, table_schema.name.as_str())
+                    || !index.fresh
+                    || index.kind != IndexKind::Btree
+                    || index.columns.len() != 1
+                    || index.columns[0].column_name.is_some()
+                    || !index.columns[0]
+                        .expression_sql
+                        .as_deref()
+                        .is_some_and(|sql| sql.eq_ignore_ascii_case(&expression_sql))
+                    || !index
+                        .predicate_sql
+                        .as_deref()
+                        .is_none_or(|predicate| partial_index_predicate_implied(predicate, filter))
+                {
+                    continue;
+                }
+                let rooted = self.index_has_persisted_root(&index.name);
+                if selected
+                    .is_none_or(|current| rooted && !self.index_has_persisted_root(&current.name))
+                {
+                    selected = Some(index);
+                }
+            }
+            return Ok(selected.map(|index| (index.name.clone(), lookup)));
+        }
+
+        // Plain-column equality/range, including partial indexes whose
+        // predicate the filter implies and residual AND terms.
+        let Some(range_filter) = simple_range_projection_filter(filter) else {
+            return Ok(None);
+        };
+        if range_filter.lower.is_none() && range_filter.upper.is_none() {
+            return Ok(None);
+        }
+        if let Some(table_name) = range_filter.table
+            && !identifiers_equal(table_name, name)
+            && !identifiers_equal(table_name, binding_name)
+        {
+            return Ok(None);
+        }
+        let Some(filter_column) = table_schema
+            .columns
+            .iter()
+            .find(|column| identifiers_equal(&column.name, range_filter.column))
+        else {
+            return Ok(None);
+        };
+        let evaluate_bound = |bound: Option<&SimpleRangeBound>| -> Result<Option<(Value, bool)>> {
+            bound
+                .map(|bound| {
+                    let value = self.eval_expr(
+                        bound.value_expr,
+                        &Dataset::empty(),
+                        &[],
+                        params,
+                        &BTreeMap::new(),
+                        None,
+                    )?;
+                    Ok((
+                        coerce_lookup_literal(
+                            table_schema,
+                            &filter_column.name,
+                            bound.value_expr,
+                            value,
+                        )?,
+                        bound.inclusive,
+                    ))
+                })
+                .transpose()
+        };
+        let lower = evaluate_bound(range_filter.lower.as_ref())?;
+        let upper = evaluate_bound(range_filter.upper.as_ref())?;
+        let Some(index) = self.btree_index_for_filtered_column(name, &filter_column.name, filter)
+        else {
+            return Ok(None);
+        };
+        let lookup = match (&lower, &upper) {
+            (Some((lower_value, true)), Some((upper_value, true)))
+                if lower_value == upper_value =>
+            {
+                SimpleFilterIndexLookup::Values(vec![lower_value.clone()])
+            }
+            _ => SimpleFilterIndexLookup::Range { lower, upper },
+        };
+        Ok(Some((index.name.clone(), lookup)))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn analyze_simple_filter_index_query<'a>(
         &'a self,
@@ -14288,116 +14585,21 @@ impl EngineRuntime {
             .map(|value| usize::try_from(value.max(0)).unwrap_or(usize::MAX))
             .unwrap_or(0);
 
-        // Expression index: `LOWER(col) = ...`, `IN (...)`, or prefix `LIKE`.
-        let expression_lookup = self.expression_index_lookup(filter, params)?;
-        if let Some((lookup_expr, lookup)) = expression_lookup {
-            let expression_sql = lookup_expr.to_sql();
-            let mut selected: Option<&IndexSchema> = None;
-            for index in self.catalog.indexes.values() {
-                if !identifiers_equal(&index.table_name, table_schema.name.as_str())
-                    || !index.fresh
-                    || index.kind != IndexKind::Btree
-                    || index.columns.len() != 1
-                    || index.columns[0].column_name.is_some()
-                    || !index.columns[0]
-                        .expression_sql
-                        .as_deref()
-                        .is_some_and(|sql| sql.eq_ignore_ascii_case(&expression_sql))
-                    || !index
-                        .predicate_sql
-                        .as_deref()
-                        .is_none_or(|predicate| partial_index_predicate_implied(predicate, filter))
-                {
-                    continue;
-                }
-                let rooted = self.index_has_persisted_root(&index.name);
-                if selected
-                    .is_none_or(|current| rooted && !self.index_has_persisted_root(&current.name))
-                {
-                    selected = Some(index);
-                }
-            }
-            let Some(index) = selected else {
-                return Ok(None);
-            };
-            return Ok(Some(SimpleFilterIndexPlan {
-                table_name: name,
-                binding_name,
-                table_schema,
-                index_name: index.name.clone(),
-                filter: filter.clone(),
-                lookup,
-                projection_indexes,
-                column_names,
-                order_by,
-                limit,
-                offset,
-            }));
-        }
-
-        // Plain-column equality/range, including partial indexes whose
-        // predicate the filter implies and residual AND terms.
-        let Some(range_filter) = simple_range_projection_filter(filter) else {
-            return Ok(None);
-        };
-        if range_filter.lower.is_none() && range_filter.upper.is_none() {
-            return Ok(None);
-        }
-        if let Some(table_name) = range_filter.table
-            && !identifiers_equal(table_name, name)
-            && !identifiers_equal(table_name, binding_name)
-        {
-            return Ok(None);
-        }
-        let Some(filter_column) = table_schema
-            .columns
-            .iter()
-            .find(|column| identifiers_equal(&column.name, range_filter.column))
+        let Some((index_name, lookup)) = self.resolve_simple_filter_index_lookup(
+            name,
+            binding_name,
+            table_schema,
+            filter,
+            params,
+        )?
         else {
             return Ok(None);
-        };
-        let evaluate_bound = |bound: Option<&SimpleRangeBound>| -> Result<Option<(Value, bool)>> {
-            bound
-                .map(|bound| {
-                    let value = self.eval_expr(
-                        bound.value_expr,
-                        &Dataset::empty(),
-                        &[],
-                        params,
-                        &BTreeMap::new(),
-                        None,
-                    )?;
-                    Ok((
-                        coerce_lookup_literal(
-                            table_schema,
-                            &filter_column.name,
-                            bound.value_expr,
-                            value,
-                        )?,
-                        bound.inclusive,
-                    ))
-                })
-                .transpose()
-        };
-        let lower = evaluate_bound(range_filter.lower.as_ref())?;
-        let upper = evaluate_bound(range_filter.upper.as_ref())?;
-        let Some(index) = self.btree_index_for_filtered_column(name, &filter_column.name, filter)
-        else {
-            return Ok(None);
-        };
-        let lookup = match (&lower, &upper) {
-            (Some((lower_value, true)), Some((upper_value, true)))
-                if lower_value == upper_value =>
-            {
-                SimpleFilterIndexLookup::Values(vec![lower_value.clone()])
-            }
-            _ => SimpleFilterIndexLookup::Range { lower, upper },
         };
         Ok(Some(SimpleFilterIndexPlan {
             table_name: name,
             binding_name,
             table_schema,
-            index_name: index.name.clone(),
+            index_name,
             filter: filter.clone(),
             lookup,
             projection_indexes,

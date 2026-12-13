@@ -2136,13 +2136,16 @@ static PyObject *bind_int64_step_row_view(PyObject *self, PyObject *args) {
     const ddb_value_view_t *values = NULL;
     size_t columns = 0;
     uint8_t has_row = 0;
-    ddb_status_t code = ddb_stmt_bind_int64_step_row_view(
+    ddb_status_t code;
+    Py_BEGIN_ALLOW_THREADS
+    code = ddb_stmt_bind_int64_step_row_view(
         (ddb_stmt_t *)(uintptr_t)stmt_addr,
         1,
         (int64_t)value,
         &values,
         &columns,
         &has_row);
+    Py_END_ALLOW_THREADS
     if (code != DDB_OK) {
         return raise_decentdb_error(code, "ddb_stmt_bind_int64_step_row_view");
     }
@@ -2167,7 +2170,9 @@ static PyObject *bind_text_step_row_view(PyObject *self, PyObject *args) {
     const ddb_value_view_t *values = NULL;
     size_t columns = 0;
     uint8_t has_row = 0;
-    ddb_status_t code = ddb_stmt_bind_text_step_row_view(
+    ddb_status_t code;
+    Py_BEGIN_ALLOW_THREADS
+    code = ddb_stmt_bind_text_step_row_view(
         (ddb_stmt_t *)(uintptr_t)stmt_addr,
         1,
         text_ptr,
@@ -2175,6 +2180,7 @@ static PyObject *bind_text_step_row_view(PyObject *self, PyObject *args) {
         &values,
         &columns,
         &has_row);
+    Py_END_ALLOW_THREADS
     if (code != DDB_OK) {
         return raise_decentdb_error(code, "ddb_stmt_bind_text_step_row_view");
     }
@@ -3362,12 +3368,75 @@ static int reset_and_bind_params(
     return bind_params_generic(stmt, params, cursor);
 }
 
+static int fill_core_value(PyObject *param, ddb_value_t *slot) {
+    if (param == Py_None) {
+        slot->tag = DDB_VALUE_NULL;
+        return 1;
+    }
+    if (PyBool_Check(param)) {
+        slot->tag = DDB_VALUE_BOOL;
+        slot->bool_value = param == Py_True ? 1 : 0;
+        return 1;
+    }
+    if (PyLong_Check(param)) {
+        long long value = PyLong_AsLongLong(param);
+        if (value == -1 && PyErr_Occurred()) {
+            return -1;
+        }
+        slot->tag = DDB_VALUE_INT64;
+        slot->int64_value = (int64_t)value;
+        return 1;
+    }
+    if (PyFloat_Check(param)) {
+        double value = PyFloat_AsDouble(param);
+        if (value == -1.0 && PyErr_Occurred()) {
+            return -1;
+        }
+        slot->tag = DDB_VALUE_FLOAT64;
+        slot->float64_value = value;
+        return 1;
+    }
+    if (PyUnicode_Check(param)) {
+        Py_ssize_t length = 0;
+        const char *data = PyUnicode_AsUTF8AndSize(param, &length);
+        if (data == NULL) {
+            return -1;
+        }
+        slot->tag = DDB_VALUE_TEXT;
+        slot->data = (uint8_t *)data;
+        slot->len = (size_t)length;
+        return 1;
+    }
+    if (PyBytes_Check(param)) {
+        slot->tag = DDB_VALUE_BLOB;
+        slot->data = (uint8_t *)PyBytes_AS_STRING(param);
+        slot->len = (size_t)PyBytes_GET_SIZE(param);
+        return 1;
+    }
+    /* Mutable buffers and rich Python types take the fallback binder. */
+    return 0;
+}
+
+/* Fill a caller-supplied ddb_value_t slice from an exact tuple. */
+static int fill_core_param_slice_tuple(
+    PyObject *tuple,
+    Py_ssize_t count,
+    ddb_value_t *values) {
+    for (Py_ssize_t index = 0; index < count; index++) {
+        int rc = fill_core_value(PyTuple_GET_ITEM(tuple, index), &values[index]);
+        if (rc <= 0) {
+            return rc;
+        }
+    }
+    return 1;
+}
+
 /* Fill a ddb_value_t array for the mixed-row fast path.
  *
  * Returns 1 when every parameter uses an immutable scalar tag (NULL / BOOL /
  * INT64 / FLOAT64 / TEXT / BLOB), 0 when the caller must fall back to the
  * per-parameter binder, and -1 when a Python conversion failed. The array is
- * either the caller's stack buffer or a PyMem_Calloc buffer returned through
+ * either the caller's stack buffer or a PyMem_Malloc buffer returned through
  * out_heap (caller frees with PyMem_Free).
  */
 static int fill_core_param_array(
@@ -3398,72 +3467,23 @@ static int fill_core_param_array(
         *out_heap = 1;
     }
     for (Py_ssize_t index = 0; index < count; index++) {
-        PyObject *param = PySequence_Fast_GET_ITEM(fast, index);
-        ddb_value_t *slot = &values[index];
-        if (param == Py_None) {
-            slot->tag = DDB_VALUE_NULL;
-            continue;
-        }
-        if (PyBool_Check(param)) {
-            slot->tag = DDB_VALUE_BOOL;
-            slot->bool_value = param == Py_True ? 1 : 0;
-            continue;
-        }
-        if (PyLong_Check(param)) {
-            long long value = PyLong_AsLongLong(param);
-            if (value == -1 && PyErr_Occurred()) {
-                if (*out_heap) {
-                    PyMem_Free(values);
-                }
-                Py_DECREF(fast);
-                return -1;
+        int rc = fill_core_value(PySequence_Fast_GET_ITEM(fast, index), &values[index]);
+        if (rc < 0) {
+            if (*out_heap) {
+                PyMem_Free(values);
             }
-            slot->tag = DDB_VALUE_INT64;
-            slot->int64_value = (int64_t)value;
-            continue;
+            Py_DECREF(fast);
+            return -1;
         }
-        if (PyFloat_Check(param)) {
-            double value = PyFloat_AsDouble(param);
-            if (value == -1.0 && PyErr_Occurred()) {
-                if (*out_heap) {
-                    PyMem_Free(values);
-                }
-                Py_DECREF(fast);
-                return -1;
+        if (rc == 0) {
+            if (*out_heap) {
+                PyMem_Free(values);
             }
-            slot->tag = DDB_VALUE_FLOAT64;
-            slot->float64_value = value;
-            continue;
+            *out_values = NULL;
+            *out_count = 0;
+            Py_DECREF(fast);
+            return 0;
         }
-        if (PyUnicode_Check(param)) {
-            Py_ssize_t length = 0;
-            const char *data = PyUnicode_AsUTF8AndSize(param, &length);
-            if (data == NULL) {
-                if (*out_heap) {
-                    PyMem_Free(values);
-                }
-                Py_DECREF(fast);
-                return -1;
-            }
-            slot->tag = DDB_VALUE_TEXT;
-            slot->data = (uint8_t *)data;
-            slot->len = (size_t)length;
-            continue;
-        }
-        if (PyBytes_Check(param)) {
-            slot->tag = DDB_VALUE_BLOB;
-            slot->data = (uint8_t *)PyBytes_AS_STRING(param);
-            slot->len = (size_t)PyBytes_GET_SIZE(param);
-            continue;
-        }
-        /* Mutable buffers and rich Python types take the fallback binder. */
-        if (*out_heap) {
-            PyMem_Free(values);
-        }
-        *out_values = NULL;
-        *out_count = 0;
-        Py_DECREF(fast);
-        return 0;
     }
     Py_DECREF(fast);
     *out_values = values;
@@ -3611,6 +3631,50 @@ static PyObject *execute_fetchone_generic(PyObject *self, PyObject *args) {
         return NULL;
     }
     ddb_stmt_t *stmt = (ddb_stmt_t *)(uintptr_t)stmt_addr;
+    const ddb_value_view_t *out_values = NULL;
+    size_t columns = 0;
+    uint8_t has_row = 0;
+    ddb_status_t code;
+
+    if (PyTuple_CheckExact(params) || PyList_CheckExact(params)) {
+        ddb_value_t stack_values[32];
+        ddb_value_t *bind_values = NULL;
+        size_t value_count = 0;
+        int heap = 0;
+        int filled = fill_core_param_array(
+            params,
+            stack_values,
+            sizeof(stack_values) / sizeof(stack_values[0]),
+            &bind_values,
+            &value_count,
+            &heap);
+        if (filled < 0) {
+            return NULL;
+        }
+        if (filled > 0) {
+            Py_BEGIN_ALLOW_THREADS
+            code = ddb_stmt_rebind_values_step_row_view(
+                stmt,
+                bind_values,
+                value_count,
+                &out_values,
+                &columns,
+                &has_row);
+            Py_END_ALLOW_THREADS
+            if (heap) {
+                PyMem_Free(bind_values);
+            }
+            if (code != DDB_OK) {
+                return raise_via_cursor(
+                    cursor, code, "ddb_stmt_rebind_values_step_row_view");
+            }
+            if (!has_row) {
+                Py_RETURN_NONE;
+            }
+            return decode_row_generic_values(out_values, columns);
+        }
+    }
+
     int bind_result = reset_and_bind_params(stmt, params, cursor, 1);
     if (bind_result < 0) {
         return NULL;
@@ -3618,12 +3682,8 @@ static PyObject *execute_fetchone_generic(PyObject *self, PyObject *args) {
     if (bind_result > 0) {
         return raise_via_cursor(cursor, (ddb_status_t)bind_result, "ddb_stmt_bind");
     }
-    const ddb_value_view_t *values = NULL;
-    size_t columns = 0;
-    uint8_t has_row = 0;
-    ddb_status_t code;
     Py_BEGIN_ALLOW_THREADS
-    code = ddb_stmt_step_row_view(stmt, &values, &columns, &has_row);
+    code = ddb_stmt_step_row_view(stmt, &out_values, &columns, &has_row);
     Py_END_ALLOW_THREADS
     if (code != DDB_OK) {
         return raise_via_cursor(cursor, code, "ddb_stmt_step_row_view");
@@ -3631,7 +3691,7 @@ static PyObject *execute_fetchone_generic(PyObject *self, PyObject *args) {
     if (!has_row) {
         Py_RETURN_NONE;
     }
-    return decode_row_generic_values(values, columns);
+    return decode_row_generic_values(out_values, columns);
 }
 
 static PyObject *fetch_one_generic(PyObject *self, PyObject *args) {
@@ -3721,6 +3781,42 @@ static int row_length(PyObject *row, Py_ssize_t *out_length, int *out_is_fast) {
     return 0;
 }
 
+#define GENERIC_BATCH_ROWS 2048
+
+static int flush_generic_batch(
+    ddb_stmt_t *stmt,
+    ddb_value_t *flat_values,
+    PyObject **kept_rows,
+    size_t *buffered,
+    size_t expected_count,
+    PyObject *cursor,
+    uint64_t *total_affected) {
+    size_t count = *buffered;
+    if (count == 0) {
+        return 0;
+    }
+    uint64_t affected = 0;
+    ddb_status_t code;
+    Py_BEGIN_ALLOW_THREADS
+    code = ddb_stmt_execute_batch_values(
+        stmt,
+        flat_values,
+        count,
+        expected_count,
+        &affected);
+    Py_END_ALLOW_THREADS
+    for (size_t i = 0; i < count; i++) {
+        Py_DECREF(kept_rows[i]);
+    }
+    *buffered = 0;
+    if (code != DDB_OK) {
+        raise_via_cursor(cursor, code, "ddb_stmt_execute_batch_values");
+        return -1;
+    }
+    *total_affected += affected;
+    return 0;
+}
+
 static PyObject *executemany_generic(PyObject *self, PyObject *args) {
     (void)self;
     unsigned long long stmt_addr = 0;
@@ -3736,16 +3832,40 @@ static PyObject *executemany_generic(PyObject *self, PyObject *args) {
         PyErr_SetString(PyExc_ValueError, "statement pointer is null");
         return NULL;
     }
+    if (expected_count < 0) {
+        PyErr_SetString(PyExc_ValueError, "expected_count must not be negative");
+        return NULL;
+    }
     ddb_stmt_t *stmt = (ddb_stmt_t *)(uintptr_t)stmt_addr;
+
+    size_t batch_cap = (expected_count <= 4096) ? GENERIC_BATCH_ROWS : 1;
+    PyObject **kept_rows = (PyObject **)PyMem_Malloc(batch_cap * sizeof(PyObject *));
+    ddb_value_t *flat_values = NULL;
+    if (kept_rows == NULL) {
+        PyErr_NoMemory();
+        return NULL;
+    }
+    if (expected_count > 0) {
+        flat_values = (ddb_value_t *)PyMem_Malloc(
+            batch_cap * (size_t)expected_count * sizeof(ddb_value_t));
+        if (flat_values == NULL) {
+            PyMem_Free(kept_rows);
+            PyErr_NoMemory();
+            return NULL;
+        }
+    }
+
+    size_t buffered = 0;
     uint64_t total_affected = 0;
     PyObject *row = first_row;
     Py_INCREF(row);
+
     while (row != NULL) {
         Py_ssize_t length = 0;
         int is_fast = 0;
         if (row_length(row, &length, &is_fast) < 0) {
             Py_DECREF(row);
-            return NULL;
+            goto error;
         }
         if (length != expected_count) {
             Py_DECREF(row);
@@ -3754,88 +3874,156 @@ static PyObject *executemany_generic(PyObject *self, PyObject *args) {
                 "Incorrect number of parameters: expected %zd, got %zd",
                 expected_count,
                 length);
-            return NULL;
+            goto error;
         }
-        ddb_status_t code = DDB_OK;
-        int consolidated = 0;
-        ddb_value_t stack_values[32];
-        ddb_value_t *values = NULL;
-        size_t value_count = 0;
-        int heap = 0;
-        if (PyTuple_CheckExact(row) || PyList_CheckExact(row)) {
-            int filled = fill_core_param_array(
-                row,
-                stack_values,
-                sizeof(stack_values) / sizeof(stack_values[0]),
-                &values,
-                &value_count,
-                &heap);
+
+        int batched = 0;
+        if (PyTuple_CheckExact(row)) {
+            ddb_value_t *dest = (expected_count > 0)
+                ? (flat_values + buffered * (size_t)expected_count)
+                : NULL;
+            int filled = fill_core_param_slice_tuple(row, expected_count, dest);
             if (filled < 0) {
                 Py_DECREF(row);
-                return NULL;
+                goto error;
             }
-            consolidated = filled;
+            if (filled > 0) {
+                /* Immutable tuple keeps string/bytes buffers alive until flush. */
+                kept_rows[buffered++] = row;
+                batched = 1;
+                if (buffered == batch_cap) {
+                    if (flush_generic_batch(
+                            stmt,
+                            flat_values,
+                            kept_rows,
+                            &buffered,
+                            (size_t)expected_count,
+                            cursor,
+                            &total_affected) < 0) {
+                        goto error;
+                    }
+                }
+            }
         }
-        if (consolidated) {
-            uint64_t affected = 0;
-            Py_BEGIN_ALLOW_THREADS
-            code = ddb_stmt_rebind_values_execute(
-                stmt, values, value_count, &affected);
-            Py_END_ALLOW_THREADS
-            if (heap) {
-                PyMem_Free(values);
-            }
-            Py_DECREF(row);
-            if (code != DDB_OK) {
-                return raise_via_cursor(
-                    cursor, code, "ddb_stmt_rebind_values_execute");
-            }
-            total_affected += affected;
-        } else {
-            code = ddb_stmt_reset(stmt);
-            if (code != DDB_OK) {
+
+        if (!batched) {
+            if (flush_generic_batch(
+                    stmt,
+                    flat_values,
+                    kept_rows,
+                    &buffered,
+                    (size_t)expected_count,
+                    cursor,
+                    &total_affected) < 0) {
                 Py_DECREF(row);
-                return raise_via_cursor(cursor, code, "ddb_stmt_reset");
+                goto error;
             }
-            code = ddb_stmt_clear_bindings(stmt);
-            if (code != DDB_OK) {
+
+            ddb_status_t code = DDB_OK;
+            int consolidated = 0;
+            ddb_value_t stack_values[32];
+            ddb_value_t *values = NULL;
+            size_t value_count = 0;
+            int heap = 0;
+            if (PyTuple_CheckExact(row) || PyList_CheckExact(row)) {
+                int filled = fill_core_param_array(
+                    row,
+                    stack_values,
+                    sizeof(stack_values) / sizeof(stack_values[0]),
+                    &values,
+                    &value_count,
+                    &heap);
+                if (filled < 0) {
+                    Py_DECREF(row);
+                    goto error;
+                }
+                consolidated = filled;
+            }
+            if (consolidated) {
+                uint64_t affected = 0;
+                Py_BEGIN_ALLOW_THREADS
+                code = ddb_stmt_rebind_values_execute(
+                    stmt, values, value_count, &affected);
+                Py_END_ALLOW_THREADS
+                if (heap) {
+                    PyMem_Free(values);
+                }
                 Py_DECREF(row);
-                return raise_via_cursor(cursor, code, "ddb_stmt_clear_bindings");
+                if (code != DDB_OK) {
+                    raise_via_cursor(
+                        cursor, code, "ddb_stmt_rebind_values_execute");
+                    goto error;
+                }
+                total_affected += affected;
+            } else {
+                code = ddb_stmt_reset(stmt);
+                if (code != DDB_OK) {
+                    Py_DECREF(row);
+                    raise_via_cursor(cursor, code, "ddb_stmt_reset");
+                    goto error;
+                }
+                code = ddb_stmt_clear_bindings(stmt);
+                if (code != DDB_OK) {
+                    Py_DECREF(row);
+                    raise_via_cursor(cursor, code, "ddb_stmt_clear_bindings");
+                    goto error;
+                }
+                int bind_result = bind_params_generic(stmt, row, cursor);
+                Py_DECREF(row);
+                if (bind_result < 0) {
+                    goto error;
+                }
+                if (bind_result > 0) {
+                    raise_via_cursor(
+                        cursor, (ddb_status_t)bind_result, "ddb_stmt_bind");
+                    goto error;
+                }
+                uint8_t has_row = 0;
+                Py_BEGIN_ALLOW_THREADS
+                code = ddb_stmt_step(stmt, &has_row);
+                Py_END_ALLOW_THREADS
+                if (code != DDB_OK) {
+                    raise_via_cursor(cursor, code, "ddb_stmt_step");
+                    goto error;
+                }
+                uint64_t affected = 0;
+                code = ddb_stmt_affected_rows(stmt, &affected);
+                if (code != DDB_OK) {
+                    raise_via_cursor(cursor, code, "ddb_stmt_affected_rows");
+                    goto error;
+                }
+                total_affected += affected;
             }
-            int bind_result = bind_params_generic(stmt, row, cursor);
-            Py_DECREF(row);
-            if (bind_result < 0) {
-                return NULL;
-            }
-            if (bind_result > 0) {
-                return raise_via_cursor(
-                    cursor, (ddb_status_t)bind_result, "ddb_stmt_bind");
-            }
-            uint8_t has_row = 0;
-            Py_BEGIN_ALLOW_THREADS
-            code = ddb_stmt_step(stmt, &has_row);
-            Py_END_ALLOW_THREADS
-            if (code != DDB_OK) {
-                return raise_via_cursor(cursor, code, "ddb_stmt_step");
-            }
-            uint64_t affected = 0;
-            code = ddb_stmt_affected_rows(stmt, &affected);
-            if (code != DDB_OK) {
-                return raise_via_cursor(cursor, code, "ddb_stmt_affected_rows");
-            }
-            total_affected += affected;
         }
+
         row = PyIter_Next(iterator);
-        Py_XDECREF(row);
-        if (row == NULL) {
-            if (PyErr_Occurred()) {
-                return NULL;
-            }
-            break;
+        if (row == NULL && PyErr_Occurred()) {
+            goto error;
         }
-        Py_INCREF(row);
     }
+
+    if (flush_generic_batch(
+            stmt,
+            flat_values,
+            kept_rows,
+            &buffered,
+            (size_t)expected_count,
+            cursor,
+            &total_affected) < 0) {
+        goto error;
+    }
+
+    PyMem_Free(flat_values);
+    PyMem_Free(kept_rows);
     return PyLong_FromUnsignedLongLong((unsigned long long)total_affected);
+
+error:
+    for (size_t i = 0; i < buffered; i++) {
+        Py_DECREF(kept_rows[i]);
+    }
+    PyMem_Free(flat_values);
+    PyMem_Free(kept_rows);
+    return NULL;
 }
 
 static PyMethodDef methods[] = {

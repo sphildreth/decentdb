@@ -25,6 +25,12 @@ dependencies = [
 [project.optional-dependencies]
 test = ["pytest>=9.2.0", "psutil>=7.2.2", "setuptools>=84.2.1"]
 
+[project.urls]
+Homepage = "https://github.com/sphildreth/decentdb"
+Source = "https://github.com/sphildreth/decentdb"
+# Issues and planning live in Hamstik, not GitHub issues.
+Issues = "https://hamstik.com/t/sph/projects/DDB"
+
 [project.scripts]
 decentdb-sqlite-import = "decentdb.tools.sqlite_import:main"
 decentdb-pgbak-import = "decentdb.tools.pgbak_import:main"

@@ -383,6 +383,19 @@ ddb_status_t ddb_stmt_rebind_values_execute(
     const ddb_value_t *values,
     size_t value_count,
     uint64_t *out_affected);
+ddb_status_t ddb_stmt_execute_batch_values(
+    ddb_stmt_t *stmt,
+    const ddb_value_t *values,
+    size_t row_count,
+    size_t col_count,
+    uint64_t *out_affected);
+ddb_status_t ddb_stmt_rebind_values_step_row_view(
+    ddb_stmt_t *stmt,
+    const ddb_value_t *values,
+    size_t value_count,
+    const ddb_value_view_t **out_values,
+    size_t *out_columns,
+    uint8_t *out_has_row);
 /*
  * Performance note: for read-heavy workloads, prefer ddb_stmt_*_row_view
  * functions, which return borrowed pointers into the result set without heap

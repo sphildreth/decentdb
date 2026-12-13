@@ -2428,34 +2428,58 @@ class Cursor:
             if cached is not None:
                 frc, op_ref, cached_sql = cached
                 if (
-                    frc == 8
-                    and op_ref is operation
+                    op_ref is operation
                     and self._last_sql == cached_sql
                     and self._stmt is not None
+                    and not self._connection._closed
                 ):
-                    # Minimal repeated-DML fast path: one native call covers
-                    # reset, generic binding, execution, and affected rows.
-                    try:
-                        fast_execute = self._native_execute_generic_fast
-                        if fast_execute is not None:
-                            affected = fast_execute(
-                                self._stmt.value, parameters, self
+                    if frc == 8:
+                        # Minimal repeated-DML fast path: one native call covers
+                        # reset, generic binding, execution, and affected rows.
+                        try:
+                            fast_execute = self._native_execute_generic_fast
+                            if fast_execute is not None:
+                                affected = fast_execute(
+                                    self._stmt.value, parameters, self
+                                )
+                                if affected is not None:
+                                    self.rowcount = affected
+                                    self._has_buffered_row = False
+                                    self._query_active = False
+                                    return self
+                            self.rowcount = self._native_execute_generic(
+                                self._stmt.value, parameters, self, 0, 0
                             )
-                            if affected is not None:
-                                self.rowcount = affected
-                                self._has_buffered_row = False
-                                self._query_active = False
+                            self._has_buffered_row = False
+                            self._query_active = False
+                            return self
+                        except Exception as exc:
+                            self._fast_repeat_cache.clear()
+                            if isinstance(exc, Error):
+                                raise
+                    elif frc == 9 and (
+                        type(parameters) is tuple or type(parameters) is list
+                    ):
+                        # Minimal repeated point-lookup fast path: one native call
+                        # resets, binds, steps with GIL released, and decodes.
+                        sel_info = self._select_fast_info.get(cached_sql)
+                        if sel_info is not None:
+                            try:
+                                buffered_row = self._native_execute_fetchone_generic(
+                                    self._stmt.value, parameters, self
+                                )
+                                self._buffered_row = buffered_row
+                                self._has_buffered_row = buffered_row is not None
+                                self._prefetched_rows = None
+                                self._query_active = True
+                                self.description = sel_info[0]
+                                self._col_count = sel_info[1]
+                                self.rowcount = -1
                                 return self
-                        self.rowcount = self._native_execute_generic(
-                            self._stmt.value, parameters, self, 0, 0
-                        )
-                        self._has_buffered_row = False
-                        self._query_active = False
-                        return self
-                    except Exception as exc:
-                        self._fast_repeat_cache.clear()
-                        if isinstance(exc, Error):
-                            raise
+                            except Exception as exc:
+                                self._fast_repeat_cache.clear()
+                                if isinstance(exc, Error):
+                                    raise
         if parameters is None and self._fast_repeat_cache:
             cached = self._fast_repeat_cache.get(id(operation))
             if cached is not None:
@@ -2546,6 +2570,25 @@ class Cursor:
                                     )
                                 )
                                 self._bound_param_count = param_count
+                            elif frc == 9 and (
+                                type(parameters) is tuple or type(parameters) is list
+                            ):
+                                sel_info = self._select_fast_info.get(cached_sql)
+                                if sel_info is not None:
+                                    buffered_row = (
+                                        self._native_execute_fetchone_generic(
+                                            sv, parameters, self
+                                        )
+                                    )
+                                    self._buffered_row = buffered_row
+                                    self._has_buffered_row = buffered_row is not None
+                                    self._prefetched_rows = None
+                                    self._query_active = True
+                                    self.description = sel_info[0]
+                                    self._col_count = sel_info[1]
+                                    self.rowcount = -1
+                                    return self
+                                affected = None
                             elif frc == 4:
                                 rows = (
                                     self._native_reset_bind_int64_fetch_all_row_views(
@@ -2777,6 +2820,24 @@ class Cursor:
                     )
                     self._fast_repeat_cache[id(operation)] = (
                         5,
+                        operation,
+                        sql,
+                    )
+                elif (
+                    self._prefetched_rows is None
+                    and self._native_execute_fetchone_generic is not None
+                    and self._should_buffer_first_row(sql)
+                    and sql not in self._native_decode_generic_unsupported_sql
+                    and (type(params) is tuple or type(params) is list)
+                    and param_count is not None
+                    and param_count > 0
+                ):
+                    self._select_fast_info[sql] = (
+                        self.description,
+                        self._col_count,
+                    )
+                    self._fast_repeat_cache[id(operation)] = (
+                        9,
                         operation,
                         sql,
                     )

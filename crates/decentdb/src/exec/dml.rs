@@ -1721,6 +1721,17 @@ impl EngineRuntime {
                     self.mark_table_rows_deleted(&prepared.table_name, &deleted_row_ids);
                 }
                 Some(TableRowSource::Paged(manifest)) => {
+                    let row_source = TableRowSource::Paged(Arc::clone(manifest));
+                    stale_indexes.extend(incremental_delete_indexes_by_row_id(
+                        self,
+                        &prepared.table,
+                        &prepared.indexes,
+                        &deleted_row_ids,
+                        &row_source,
+                    )?);
+                    let TableRowSource::Paged(manifest) = row_source else {
+                        unreachable!("paged table row source variant cannot change");
+                    };
                     let updated_manifest = super::apply_paged_row_deletions_to_manifest(
                         manifest.as_ref(),
                         &deleted_row_ids,
@@ -1729,8 +1740,7 @@ impl EngineRuntime {
                         &prepared.table_name,
                         TableRowSource::Paged(Arc::new(updated_manifest)),
                     )?;
-                    self.mark_table_dirty(&prepared.table_name);
-                    stale_indexes.extend(prepared.indexes.iter().map(|index| index.name.clone()));
+                    self.mark_table_rows_deleted(&prepared.table_name, &deleted_row_ids);
                 }
                 None => {
                     return Err(DbError::internal(format!(
@@ -3042,7 +3052,10 @@ impl EngineRuntime {
             }
         }
         let stale_indexes = incremental_delete_indexes(self, table, table_indexes, &matching_rows)?;
-        if has_referencing_tables && !delete_children.is_empty() {
+        // When `restrict_children` is populated, every referencing FK is Restrict/NoAction
+        // and was already checked above; only Cascade/SetNull/SetDefault actions remain.
+        let needs_parent_delete_actions = has_referencing_tables && restrict_children.is_empty();
+        if needs_parent_delete_actions && !delete_children.is_empty() {
             self.apply_parent_delete_actions_rows(
                 &table.name,
                 table,
@@ -3053,7 +3066,7 @@ impl EngineRuntime {
                 params,
                 page_size,
             )?;
-        } else if has_referencing_tables {
+        } else if needs_parent_delete_actions {
             for row in &matching_rows {
                 self.apply_parent_delete_actions(
                     &table.name,

@@ -415,3 +415,277 @@ fn paged_multi_reference_cte_join_with_string_agg_uses_bounded_join() {
         "multi-reference CTE joins must not fall back to a cross-product scan"
     );
 }
+
+#[test]
+fn paged_grouped_numeric_aggregate_btree_index_ranges_and_empty_bounds() {
+    let tempdir = TempDir::new().expect("tempdir");
+    let path = tempdir.path().join("paged-grouped-agg-index.ddb");
+    let db = Db::open_or_create(&path, paged_deferred_fk_config()).expect("create db");
+    db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, grp INTEGER, seq INTEGER, amount REAL)")
+        .expect("create items");
+    db.execute("CREATE INDEX idx_items_seq ON items(seq)")
+        .expect("create index");
+
+    let mut txn = db.transaction().expect("begin insert txn");
+    let insert = txn
+        .prepare("INSERT INTO items (id, grp, seq, amount) VALUES ($1, $2, $3, $4)")
+        .expect("prepare insert");
+    for id in 0..160_i64 {
+        let grp = id % 4;
+        let seq = if id % 25 == 0 {
+            Value::Null
+        } else {
+            Value::Int64(id)
+        };
+        insert
+            .execute_in(
+                &mut txn,
+                &[
+                    Value::Int64(id),
+                    Value::Int64(grp),
+                    seq,
+                    Value::Float64(id as f64 * 1.5),
+                ],
+            )
+            .expect("insert item");
+    }
+    txn.commit().expect("commit items");
+
+    let grouped_sql =
+        "SELECT grp, COUNT(*), SUM(amount) FROM items WHERE seq >= $1 AND seq <= $2 GROUP BY grp ORDER BY grp";
+
+    let inverted = db
+        .execute_with_params(grouped_sql, &[Value::Int64(100), Value::Int64(10)])
+        .expect("inverted grouped range");
+    assert!(
+        inverted.rows().is_empty(),
+        "inverted range should return no grouped rows"
+    );
+
+    let selective = db
+        .execute_with_params(grouped_sql, &[Value::Int64(10), Value::Int64(29)])
+        .expect("selective grouped range");
+    let mut expected_selective: BTreeMap<i64, (i64, f64)> = BTreeMap::new();
+    for id in 10..=29_i64 {
+        if id % 25 == 0 {
+            continue;
+        }
+        let entry = expected_selective.entry(id % 4).or_insert((0, 0.0));
+        entry.0 += 1;
+        entry.1 += id as f64 * 1.5;
+    }
+    assert_eq!(selective.rows().len(), expected_selective.len());
+    for (row, (grp, (cnt, sum))) in selective.rows().iter().zip(expected_selective.iter()) {
+        assert_eq!(row.values()[0], Value::Int64(*grp));
+        assert_eq!(row.values()[1], Value::Int64(*cnt));
+        let Value::Float64(actual_sum) = row.values()[2] else {
+            panic!("expected FLOAT64 sum");
+        };
+        assert!((actual_sum - *sum).abs() < 1e-9);
+    }
+
+    let broad = db
+        .execute_with_params(grouped_sql, &[Value::Int64(0), Value::Int64(159)])
+        .expect("broad grouped range");
+    let mut expected_broad: BTreeMap<i64, (i64, f64)> = BTreeMap::new();
+    for id in 0..=159_i64 {
+        if id % 25 == 0 {
+            continue;
+        }
+        let entry = expected_broad.entry(id % 4).or_insert((0, 0.0));
+        entry.0 += 1;
+        entry.1 += id as f64 * 1.5;
+    }
+    assert_eq!(broad.rows().len(), expected_broad.len());
+    for (row, (grp, (cnt, sum))) in broad.rows().iter().zip(expected_broad.iter()) {
+        assert_eq!(row.values()[0], Value::Int64(*grp));
+        assert_eq!(row.values()[1], Value::Int64(*cnt));
+        let Value::Float64(actual_sum) = row.values()[2] else {
+            panic!("expected FLOAT64 sum");
+        };
+        assert!((actual_sum - *sum).abs() < 1e-9);
+    }
+
+    let ungrouped_empty = db
+        .execute_with_params(
+            "SELECT COUNT(*), SUM(amount) FROM items WHERE seq >= $1 AND seq <= $2",
+            &[Value::Int64(100), Value::Int64(10)],
+        )
+        .expect("ungrouped inverted range");
+    assert_eq!(ungrouped_empty.rows().len(), 1);
+    assert_eq!(ungrouped_empty.rows()[0].values()[0], Value::Int64(0));
+    assert_eq!(ungrouped_empty.rows()[0].values()[1], Value::Null);
+}
+
+#[test]
+fn paged_repeated_updates_overlay_compaction_and_zero_budget_cache() {
+    let tempdir = TempDir::new().expect("tempdir");
+    let path = tempdir.path().join("paged-overlay-compaction.ddb");
+    let row_count = 180_i64;
+
+    {
+        let db = Db::open_or_create(&path, paged_deferred_fk_config()).expect("create db");
+        db.execute("CREATE TABLE kv (id INTEGER PRIMARY KEY, val INTEGER, note TEXT)")
+            .expect("create kv");
+        let mut txn = db.transaction().expect("begin insert");
+        let insert = txn
+            .prepare("INSERT INTO kv (id, val, note) VALUES ($1, $2, $3)")
+            .expect("prepare insert");
+        for id in 0..row_count {
+            insert
+                .execute_in(
+                    &mut txn,
+                    &[
+                        Value::Int64(id),
+                        Value::Int64(id),
+                        Value::Text(format!("init-{id}")),
+                    ],
+                )
+                .expect("insert kv");
+        }
+        txn.commit().expect("commit kv");
+
+        // Re-update the same row multiple times across commits (stays in overlay without compacting).
+        for step in 1..=5_i64 {
+            db.execute_with_params(
+                "UPDATE kv SET val = $1, note = $2 WHERE id = $3",
+                &[
+                    Value::Int64(10_000 + step),
+                    Value::Text(format!("hot-{step}")),
+                    Value::Int64(0),
+                ],
+            )
+            .expect("update hot row");
+        }
+
+        // Update 150 distinct rows in the same chunk to trigger overlay compaction (> 128 overlay rows).
+        let upd = db
+            .prepare("UPDATE kv SET val = $1, note = $2 WHERE id = $3")
+            .expect("prepare update");
+        for id in 1..=150_i64 {
+            db.begin_transaction().expect("begin update txn");
+            upd.execute(&[
+                Value::Int64(id * 100),
+                Value::Text(format!("compacted-{id}")),
+                Value::Int64(id),
+            ])
+            .expect("update distinct row");
+            db.commit_transaction().expect("commit update txn");
+        }
+
+        // Delete one updated row and update one compacted row afterwards.
+        db.execute_with_params("DELETE FROM kv WHERE id = $1", &[Value::Int64(10)])
+            .expect("delete overlay/compacted row");
+        db.execute_with_params(
+            "UPDATE kv SET val = $1 WHERE id = $2",
+            &[Value::Int64(777_777), Value::Int64(20)],
+        )
+        .expect("re-update row after compaction");
+
+        let cnt = db
+            .execute("SELECT COUNT(*) FROM kv")
+            .expect("count before reopen");
+        assert_eq!(scalar_i64(&cnt), row_count - 1);
+    }
+
+    // Reopen with zero cache budget and verify manifest cache stays disabled while rows match.
+    let zero_cache_config = DbConfig {
+        cache_size_mb: 0,
+        ..paged_deferred_fk_config()
+    };
+    let db = Db::open_or_create(&path, zero_cache_config).expect("reopen db");
+    let cnt = db
+        .execute("SELECT COUNT(*) FROM kv")
+        .expect("count after reopen");
+    assert_eq!(scalar_i64(&cnt), row_count - 1);
+
+    let r0 = db
+        .execute_with_params("SELECT val, note FROM kv WHERE id = $1", &[Value::Int64(0)])
+        .expect("select hot row");
+    assert_eq!(r0.rows()[0].values()[0], Value::Int64(10_005));
+    assert_eq!(r0.rows()[0].values()[1], Value::Text("hot-5".to_string()));
+
+    let r20 = db
+        .execute_with_params("SELECT val FROM kv WHERE id = $1", &[Value::Int64(20)])
+        .expect("select re-updated row");
+    assert_eq!(r20.rows()[0].values()[0], Value::Int64(777_777));
+
+    let r150 = db
+        .execute_with_params("SELECT val, note FROM kv WHERE id = $1", &[Value::Int64(150)])
+        .expect("select row 150");
+    assert_eq!(r150.rows()[0].values()[0], Value::Int64(15_000));
+    assert_eq!(
+        r150.rows()[0].values()[1],
+        Value::Text("compacted-150".to_string())
+    );
+
+    let deleted = db
+        .execute_with_params("SELECT id FROM kv WHERE id = $1", &[Value::Int64(10)])
+        .expect("select deleted row");
+    assert!(deleted.rows().is_empty());
+
+    let runtime = db.inner.engine.read().expect("runtime read lock");
+    let state = *runtime
+        .persisted_tables
+        .get("kv")
+        .expect("persisted kv state");
+    assert!(
+        runtime.get_cached_paged_manifest("kv", state).is_none(),
+        "zero cache budget must not retain runtime paged manifests"
+    );
+}
+
+#[test]
+fn paged_fk_deletes_preserve_index_freshness_and_restrict() {
+    let tempdir = TempDir::new().expect("tempdir");
+    let path = tempdir.path().join("paged-fk-delete-index-freshness.ddb");
+    let db = Db::open_or_create(&path, paged_deferred_fk_config()).expect("create db");
+    seed_paged_fk_schema(&db);
+    db.execute("CREATE INDEX idx_orders_user_id ON orders(user_id)")
+        .expect("create child index");
+    batch_insert_child_rows(&db, 0, 200);
+
+    // Update one child row into overlay before deleting both overlay and base child rows.
+    db.execute_with_params(
+        "UPDATE orders SET amount = $1 WHERE id = $2",
+        &[Value::Float64(99.5), Value::Int64(1)],
+    )
+    .expect("update child row to overlay");
+
+    // Deleting a referenced parent must still fail with FK restrict error.
+    let fk_err = db
+        .execute_with_params("DELETE FROM users WHERE id = $1", &[Value::Int64(1)])
+        .expect_err("referenced parent delete must fail");
+    assert!(
+        fk_err
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("foreign key"),
+        "unexpected FK error: {fk_err}"
+    );
+
+    // Delete child rows (id=1 is overlay, id=100 is base) and an unreferenced parent (id=500).
+    db.execute_with_params("DELETE FROM orders WHERE id = $1", &[Value::Int64(1)])
+        .expect("delete overlay child row");
+    db.execute_with_params("DELETE FROM orders WHERE id = $1", &[Value::Int64(100)])
+        .expect("delete base child row");
+    db.execute_with_params("DELETE FROM users WHERE id = $1", &[Value::Int64(500)])
+        .expect("delete unreferenced parent row");
+
+    {
+        let runtime = db.inner.engine.read().expect("runtime read lock");
+        assert!(
+            runtime.catalog.indexes.values().all(|idx| idx.fresh),
+            "incremental paged deletes must keep secondary indexes fresh"
+        );
+    }
+
+    let remaining = db
+        .execute("SELECT COUNT(*) FROM orders")
+        .expect("count orders");
+    assert_eq!(scalar_i64(&remaining), 198);
+    // Row id=1 was the only child referencing user_id=1 (since 200 < 1200),
+    // so deleting parent id=1 must now succeed.
+    db.execute_with_params("DELETE FROM users WHERE id = $1", &[Value::Int64(1)])
+        .expect("delete now-unreferenced parent");
+}

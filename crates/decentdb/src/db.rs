@@ -9102,9 +9102,19 @@ impl Db {
         snapshot_lsn: u64,
     ) -> Result<()> {
         self.load_runtime_table_row_sources_at_snapshot(runtime, names, snapshot_lsn)?;
-        for (_, index_name) in child_index_targets {
+        for (table_name, index_name) in child_index_targets {
             if runtime.index(index_name).is_none() {
-                runtime.rebuild_index(index_name, self.inner.config.page_size)?;
+                runtime.hydrate_deferred_runtime_index_at_snapshot(
+                    &self.inner.pager,
+                    &self.inner.wal,
+                    self.inner.config.page_size,
+                    table_name,
+                    index_name,
+                    snapshot_lsn,
+                )?;
+                if runtime.index(index_name).is_none() {
+                    runtime.rebuild_index(index_name, self.inner.config.page_size)?;
+                }
             }
         }
         Ok(())

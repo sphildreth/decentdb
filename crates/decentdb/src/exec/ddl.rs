@@ -678,6 +678,7 @@ impl EngineRuntime {
             .remove(&table_name);
         self.resident_tombstone_locators_mut().remove(&table_name);
         self.cache_payload_remove(&table_name);
+        self.paged_manifest_cache_remove(&table_name);
         self.overflow_chain_caches.remove(&table_name);
         self.catalog_mut()
             .indexes

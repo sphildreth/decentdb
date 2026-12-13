@@ -7,6 +7,303 @@ pub(crate) fn paged_row_append_plan_count() -> u64 {
     PAGED_ROW_APPEND_PLAN_COUNT.with(std::cell::Cell::get)
 }
 
+const OVERLAY_COMPACT_MAX_BYTES: usize = 16_384;
+const OVERLAY_COMPACT_MAX_ROWS: usize = 128;
+const SMALL_PAGED_DELETE_INPLACE_LIMIT: usize = 64;
+
+fn write_raw_payload_row(
+    payload: &mut Vec<u8>,
+    row_id: i64,
+    encoded_values: &[u8],
+) -> Result<RowLocatorV1> {
+    encode_i64(payload, row_id);
+    encode_u32(
+        payload,
+        u32::try_from(encoded_values.len())
+            .map_err(|_| DbError::constraint("row payload length exceeds u32"))?,
+    );
+    let row_bytes_offset = payload.len();
+    payload.extend_from_slice(encoded_values);
+    Ok(RowLocatorV1 {
+        byte_offset: u32::try_from(row_bytes_offset)
+            .map_err(|_| DbError::constraint("row locator offset exceeds u32"))?,
+        byte_len: u32::try_from(encoded_values.len())
+            .map_err(|_| DbError::constraint("row locator length exceeds u32"))?,
+    })
+}
+
+struct RewrittenOverlayPayload {
+    payload: Option<Vec<u8>>,
+    locators: Vec<(i64, RowLocatorV1)>,
+}
+
+/// Rewrites an overlay `TABLE_PAYLOAD_MAGIC` buffer in raw serialized bytes without
+/// decoding row values, updating surviving row locators inside the new buffer.
+fn rewrite_overlay_payload_raw(
+    overlay_payload: &[u8],
+    skip_row_ids: &BTreeSet<i64>,
+    replace_row: Option<(i64, &[u8])>,
+) -> Result<RewrittenOverlayPayload> {
+    if overlay_payload.is_empty() {
+        if let Some((target_id, encoded_values)) = replace_row {
+            let mut out =
+                Vec::with_capacity(TABLE_PAYLOAD_MAGIC.len() + 4 + 12 + encoded_values.len());
+            let locator = append_encoded_table_payload_row(&mut out, target_id, encoded_values)?;
+            return Ok(RewrittenOverlayPayload {
+                payload: Some(out),
+                locators: vec![(target_id, locator)],
+            });
+        }
+        return Ok(RewrittenOverlayPayload {
+            payload: None,
+            locators: Vec::new(),
+        });
+    }
+
+    let mut cursor = Cursor::new(overlay_payload);
+    let magic = cursor.read_slice(TABLE_PAYLOAD_MAGIC.len())?;
+    if magic != TABLE_PAYLOAD_MAGIC {
+        return Err(DbError::corruption("table payload magic is invalid"));
+    }
+    let physical_row_count = cursor.read_u32()? as usize;
+
+    let extra_bytes = replace_row.map_or(0, |(_, bytes)| 12 + bytes.len());
+    let mut out = Vec::with_capacity(overlay_payload.len().saturating_add(extra_bytes));
+    out.extend_from_slice(TABLE_PAYLOAD_MAGIC);
+    out.extend_from_slice(&0_u32.to_le_bytes());
+
+    let mut locators = Vec::with_capacity(physical_row_count.saturating_add(1));
+    let mut live_row_count = 0_u32;
+    let mut replaced = false;
+
+    for _ in 0..physical_row_count {
+        let row_id = cursor.read_i64()?;
+        let (is_tombstone, row_bytes_len) = split_table_payload_row_len(cursor.read_u32()?);
+        let row_bytes = cursor.read_slice(row_bytes_len)?;
+        if is_tombstone || skip_row_ids.contains(&row_id) {
+            continue;
+        }
+        if let Some((target_id, encoded_values)) = replace_row
+            && row_id == target_id
+        {
+            let locator = write_raw_payload_row(&mut out, row_id, encoded_values)?;
+            locators.push((row_id, locator));
+            live_row_count = live_row_count
+                .checked_add(1)
+                .ok_or_else(|| DbError::constraint("paged table chunk row count overflow"))?;
+            replaced = true;
+            continue;
+        }
+        let locator = write_raw_payload_row(&mut out, row_id, row_bytes)?;
+        locators.push((row_id, locator));
+        live_row_count = live_row_count
+            .checked_add(1)
+            .ok_or_else(|| DbError::constraint("paged table chunk row count overflow"))?;
+    }
+
+    if !replaced && let Some((target_id, encoded_values)) = replace_row {
+        let locator = write_raw_payload_row(&mut out, target_id, encoded_values)?;
+        locators.push((target_id, locator));
+        live_row_count = live_row_count
+            .checked_add(1)
+            .ok_or_else(|| DbError::constraint("paged table chunk row count overflow"))?;
+    }
+
+    if live_row_count == 0 {
+        return Ok(RewrittenOverlayPayload {
+            payload: None,
+            locators: Vec::new(),
+        });
+    }
+    out[TABLE_PAYLOAD_MAGIC.len()..TABLE_PAYLOAD_MAGIC.len() + 4]
+        .copy_from_slice(&live_row_count.to_le_bytes());
+    Ok(RewrittenOverlayPayload {
+        payload: Some(out),
+        locators,
+    })
+}
+
+fn copy_live_raw_rows_from_payload(
+    payload: &[u8],
+    tombstoned: Option<&BTreeSet<i64>>,
+    out: &mut Vec<u8>,
+    written_locators: &mut Vec<(i64, RowLocatorV1)>,
+    live_row_count: &mut u32,
+) -> Result<()> {
+    if payload.is_empty() {
+        return Ok(());
+    }
+    let mut cursor = Cursor::new(payload);
+    let magic = cursor.read_slice(TABLE_PAYLOAD_MAGIC.len())?;
+    if magic != TABLE_PAYLOAD_MAGIC {
+        return Err(DbError::corruption("table payload magic is invalid"));
+    }
+    let physical_row_count = cursor.read_u32()? as usize;
+    for _ in 0..physical_row_count {
+        let row_id = cursor.read_i64()?;
+        let (is_tombstone, row_bytes_len) = split_table_payload_row_len(cursor.read_u32()?);
+        let row_bytes = cursor.read_slice(row_bytes_len)?;
+        if is_tombstone || tombstoned.is_some_and(|ids| ids.contains(&row_id)) {
+            continue;
+        }
+        let locator = write_raw_payload_row(out, row_id, row_bytes)?;
+        written_locators.push((row_id, locator));
+        *live_row_count = live_row_count
+            .checked_add(1)
+            .ok_or_else(|| DbError::constraint("paged table chunk row count overflow"))?;
+    }
+    Ok(())
+}
+
+/// Folds a single chunk's `overlay_payload` into a clean base payload in raw byte space
+/// and refreshes sparse directory locators without decoding row values.
+fn compact_paged_chunk_with_directory(
+    sparse: &mut SparsePagedRows,
+    chunk: &mut TablePageManifestChunk,
+    manifest_tombstoned_row_ids: &mut BTreeSet<i64>,
+    chunk_index: u32,
+) -> Result<()> {
+    let overlay_len = chunk
+        .overlay_payload
+        .as_ref()
+        .map_or(0, |payload| payload.len());
+    let mut compacted = Vec::with_capacity(
+        chunk
+            .payload
+            .len()
+            .saturating_add(overlay_len)
+            .max(TABLE_PAYLOAD_MAGIC.len() + 4),
+    );
+    compacted.extend_from_slice(TABLE_PAYLOAD_MAGIC);
+    compacted.extend_from_slice(&0_u32.to_le_bytes());
+
+    let mut written_locators = Vec::with_capacity(chunk.row_count);
+    let mut live_row_count = 0_u32;
+
+    copy_live_raw_rows_from_payload(
+        chunk.payload.as_slice(),
+        Some(chunk.tombstoned_row_ids.as_ref()),
+        &mut compacted,
+        &mut written_locators,
+        &mut live_row_count,
+    )?;
+    if let Some(overlay_payload) = &chunk.overlay_payload {
+        copy_live_raw_rows_from_payload(
+            overlay_payload.as_slice(),
+            None,
+            &mut compacted,
+            &mut written_locators,
+            &mut live_row_count,
+        )?;
+    }
+
+    compacted[TABLE_PAYLOAD_MAGIC.len()..TABLE_PAYLOAD_MAGIC.len() + 4]
+        .copy_from_slice(&live_row_count.to_le_bytes());
+
+    for id in chunk.tombstoned_row_ids.iter() {
+        manifest_tombstoned_row_ids.remove(id);
+    }
+
+    chunk.pointer = OverflowPointer {
+        head_page_id: 0,
+        logical_len: 0,
+        flags: 0,
+    };
+    chunk.checksum = 0;
+    chunk.row_count = live_row_count as usize;
+    chunk.payload = Arc::new(compacted);
+    chunk.tombstoned_row_ids = Arc::new(BTreeSet::new());
+    chunk.overlay_pointer = None;
+    chunk.overlay_checksum = None;
+    chunk.overlay_payload = None;
+
+    for (row_id, locator) in written_locators {
+        sparse.update_entry(TablePageEntry {
+            row_id,
+            chunk_index,
+            is_overlay: false,
+            locator,
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn apply_paged_chunk_row_update(
+    sparse: &mut SparsePagedRows,
+    chunks: &mut [TablePageManifestChunk],
+    tombstoned_row_ids: &mut BTreeSet<i64>,
+    entry: TablePageEntry,
+    next_values: &[Value],
+) -> Result<bool> {
+    let chunk_index = usize::try_from(entry.chunk_index)
+        .map_err(|_| DbError::corruption("paged table chunk index exceeded chunk list length"))?;
+    let Some(chunk) = chunks.get_mut(chunk_index) else {
+        return Err(DbError::corruption(
+            "paged table chunk index exceeded chunk list length",
+        ));
+    };
+
+    let mut encoded_values = Vec::with_capacity(128);
+    Row::encode_values_into(next_values, &mut encoded_values)?;
+
+    if !entry.is_overlay && !chunk.tombstoned_row_ids.contains(&entry.row_id) {
+        let overlay_payload = chunk.overlay_payload.get_or_insert_with(|| {
+            let mut payload = Vec::with_capacity(TABLE_PAYLOAD_MAGIC.len() + 4 + 128);
+            payload.extend_from_slice(TABLE_PAYLOAD_MAGIC);
+            payload.extend_from_slice(&0_u32.to_le_bytes());
+            Arc::new(payload)
+        });
+        let locator = append_encoded_table_payload_row(
+            Arc::make_mut(overlay_payload),
+            entry.row_id,
+            &encoded_values,
+        )?;
+        Arc::make_mut(&mut chunk.tombstoned_row_ids).insert(entry.row_id);
+        tombstoned_row_ids.insert(entry.row_id);
+        sparse.update_entry(TablePageEntry {
+            row_id: entry.row_id,
+            chunk_index: entry.chunk_index,
+            is_overlay: true,
+            locator,
+        });
+    } else {
+        let existing_overlay = chunk
+            .overlay_payload
+            .as_deref()
+            .map_or(&[][..], |payload| payload.as_slice());
+        let empty_skip = BTreeSet::new();
+        let rewritten = rewrite_overlay_payload_raw(
+            existing_overlay,
+            &empty_skip,
+            Some((entry.row_id, &encoded_values)),
+        )?;
+        chunk.overlay_payload = rewritten.payload.map(Arc::new);
+        tombstoned_row_ids.insert(entry.row_id);
+        for (updated_row_id, locator) in rewritten.locators {
+            sparse.update_entry(TablePageEntry {
+                row_id: updated_row_id,
+                chunk_index: entry.chunk_index,
+                is_overlay: true,
+                locator,
+            });
+        }
+    }
+
+    chunk.overlay_pointer = None;
+    chunk.overlay_checksum = None;
+
+    let should_compact = chunk.overlay_payload.as_ref().is_some_and(|payload| {
+        payload.len() >= OVERLAY_COMPACT_MAX_BYTES
+            || read_table_payload_row_count_from_bytes(payload.as_slice()).unwrap_or(0)
+                >= OVERLAY_COMPACT_MAX_ROWS
+    });
+    if should_compact {
+        compact_paged_chunk_with_directory(sparse, chunk, tombstoned_row_ids, entry.chunk_index)?;
+    }
+
+    Ok(true)
+}
+
 pub(crate) fn try_apply_paged_row_changes_to_manifest_update_only(
     manifest: &TablePageManifest,
     row_changes: &BTreeMap<i64, Option<Vec<Value>>>,
@@ -20,44 +317,33 @@ pub(crate) fn try_apply_paged_row_changes_to_manifest_update_only(
         let Some(next_values) = change.as_ref() else {
             return Ok(None);
         };
-        let Some((_, entry)) = manifest.rows.entry_for_row_id(*row_id)? else {
-            return Ok(None);
-        };
-        if entry.is_overlay {
+        if manifest.rows.entry_for_row_id(*row_id)?.is_none() {
             return Ok(None);
         }
-        let chunk_index = usize::try_from(entry.chunk_index).map_err(|_| {
-            DbError::corruption("paged table chunk index exceeded chunk list length")
-        })?;
-        planned_changes.push((*row_id, chunk_index, next_values.clone()));
+        planned_changes.push((*row_id, next_values));
     }
 
     let mut updated_manifest = manifest.clone();
-    Arc::make_mut(&mut updated_manifest.rows).sparse_mut()?;
+    let sparse = Arc::make_mut(&mut updated_manifest.rows).sparse_rows_mut()?;
     let chunks = Arc::make_mut(&mut updated_manifest.chunks);
     let tombstoned_row_ids = Arc::make_mut(&mut updated_manifest.tombstoned_row_ids);
 
-    for (row_id, chunk_index, next_values) in planned_changes {
-        let chunk = chunks.get_mut(chunk_index).ok_or_else(|| {
-            DbError::corruption("paged table chunk index exceeded chunk list length")
-        })?;
-        if chunk.tombstoned_row_ids.contains(&row_id) {
+    for (row_id, next_values) in planned_changes {
+        // Re-read the live entry because an earlier row in the same chunk may
+        // have triggered single-chunk compaction, turning overlay entries back
+        // into base entries.
+        let Some((_, entry)) = sparse.entry_for_row_id(row_id) else {
+            return Ok(None);
+        };
+        if !apply_paged_chunk_row_update(
+            sparse,
+            chunks,
+            tombstoned_row_ids,
+            entry,
+            next_values.as_slice(),
+        )? {
             return Ok(None);
         }
-
-        let overlay_payload = chunk.overlay_payload.get_or_insert_with(|| {
-            let mut payload = Vec::with_capacity(TABLE_PAYLOAD_MAGIC.len() + 4 + 128);
-            payload.extend_from_slice(TABLE_PAYLOAD_MAGIC);
-            payload.extend_from_slice(&0_u32.to_le_bytes());
-            Arc::new(payload)
-        });
-        let mut encoded_values = Vec::with_capacity(128);
-        Row::encode_values_into(&next_values, &mut encoded_values)?;
-        append_encoded_table_payload_row(Arc::make_mut(overlay_payload), row_id, &encoded_values)?;
-        Arc::make_mut(&mut chunk.tombstoned_row_ids).insert(row_id);
-        chunk.overlay_pointer = None;
-        chunk.overlay_checksum = None;
-        tombstoned_row_ids.insert(row_id);
     }
 
     Ok(Some(updated_manifest))
@@ -249,45 +535,52 @@ pub(crate) fn try_apply_paged_row_deletions_to_manifest_without_base_decode(
         let Some((entry_index, entry)) = manifest.rows.entry_for_row_id(row_id)? else {
             continue;
         };
-        if entry.is_overlay {
-            return Ok(None);
-        }
         let chunk_index = usize::try_from(entry.chunk_index).map_err(|_| {
             DbError::corruption("paged table chunk index exceeded chunk list length")
         })?;
-        planned_deletions.push((entry_index, chunk_index, row_id));
+        planned_deletions.push((entry_index, chunk_index, entry.is_overlay, row_id));
     }
 
     if planned_deletions.is_empty() {
         return Ok(Some(manifest.clone()));
     }
 
-    planned_deletions.sort_unstable_by_key(|(entry_index, _, _)| *entry_index);
+    planned_deletions.sort_unstable_by_key(|(entry_index, _, _, _)| *entry_index);
 
     let mut updated_manifest = manifest.clone();
+    if planned_deletions.len() <= SMALL_PAGED_DELETE_INPLACE_LIMIT
+        && updated_manifest.rows.is_sparse()
+    {
+        let sparse = Arc::make_mut(&mut updated_manifest.rows).sparse_rows_mut()?;
+        for &(_, _, _, row_id) in &planned_deletions {
+            sparse.remove_entry(row_id);
+        }
+    } else {
+        let mut remaining_deletions = planned_deletions.iter().peekable();
+        let rebuilt_len = manifest.rows.len().saturating_sub(planned_deletions.len());
+        let mut rebuilt_rows = Vec::new();
+        try_reserve_paged_directory(&mut rebuilt_rows, rebuilt_len, "sparse paged row entries")?;
+        for (entry_index, entry) in manifest.rows.iter().enumerate() {
+            let entry = entry?;
+            if remaining_deletions
+                .peek()
+                .is_some_and(|(delete_entry_index, _, _, _)| *delete_entry_index == entry_index)
+            {
+                remaining_deletions.next();
+                continue;
+            }
+            rebuilt_rows.push(entry);
+        }
+        updated_manifest.rows = Arc::new(TablePageDirectory::Sparse(SparsePagedRows::from_sorted(
+            rebuilt_rows,
+        )));
+    }
+
     let chunks = Arc::make_mut(&mut updated_manifest.chunks);
     let tombstoned_row_ids = Arc::make_mut(&mut updated_manifest.tombstoned_row_ids);
+    let mut overlay_deletions_by_chunk: BTreeMap<usize, BTreeSet<i64>> = BTreeMap::new();
 
-    let mut remaining_deletions = planned_deletions.iter().peekable();
-    let rebuilt_len = manifest.rows.len().saturating_sub(planned_deletions.len());
-    let mut rebuilt_rows = Vec::new();
-    try_reserve_paged_directory(&mut rebuilt_rows, rebuilt_len, "sparse paged row entries")?;
-    for (entry_index, entry) in manifest.rows.iter().enumerate() {
-        let entry = entry?;
-        if remaining_deletions
-            .peek()
-            .is_some_and(|(delete_entry_index, _, _)| *delete_entry_index == entry_index)
-        {
-            remaining_deletions.next();
-            continue;
-        }
-        rebuilt_rows.push(entry);
-    }
-    updated_manifest.rows = Arc::new(TablePageDirectory::Sparse(SparsePagedRows::from_sorted(
-        rebuilt_rows,
-    )));
-
-    for &(_, chunk_index, row_id) in &planned_deletions {
+    for &(_, chunk_index, is_overlay, row_id) in &planned_deletions {
         let chunk = chunks.get_mut(chunk_index).ok_or_else(|| {
             DbError::corruption("paged table chunk index exceeded chunk list length")
         })?;
@@ -295,8 +588,44 @@ pub(crate) fn try_apply_paged_row_deletions_to_manifest_without_base_decode(
             .row_count
             .checked_sub(1)
             .ok_or_else(|| DbError::corruption("paged table chunk row count underflow"))?;
+        // Keep `row_id` in tombstones even when deleting an overlay row: its
+        // prior base version lives in `chunk.payload`, so `base_physical -
+        // tombstoned.len() + overlay_physical` remains exact.
         Arc::make_mut(&mut chunk.tombstoned_row_ids).insert(row_id);
         tombstoned_row_ids.insert(row_id);
+        if is_overlay || chunk.overlay_payload.is_some() {
+            overlay_deletions_by_chunk
+                .entry(chunk_index)
+                .or_default()
+                .insert(row_id);
+        }
+    }
+
+    if !overlay_deletions_by_chunk.is_empty() {
+        let sparse = Arc::make_mut(&mut updated_manifest.rows).sparse_rows_mut()?;
+        for (chunk_index, skip_row_ids) in overlay_deletions_by_chunk {
+            let chunk = chunks.get_mut(chunk_index).ok_or_else(|| {
+                DbError::corruption("paged table chunk index exceeded chunk list length")
+            })?;
+            let Some(existing_overlay) = chunk.overlay_payload.as_deref() else {
+                continue;
+            };
+            let rewritten =
+                rewrite_overlay_payload_raw(existing_overlay.as_slice(), &skip_row_ids, None)?;
+            chunk.overlay_payload = rewritten.payload.map(Arc::new);
+            chunk.overlay_pointer = None;
+            chunk.overlay_checksum = None;
+            let chunk_index_u32 = u32::try_from(chunk_index)
+                .map_err(|_| DbError::constraint("table chunk index exceeds u32"))?;
+            for (updated_row_id, locator) in rewritten.locators {
+                sparse.update_entry(TablePageEntry {
+                    row_id: updated_row_id,
+                    chunk_index: chunk_index_u32,
+                    is_overlay: true,
+                    locator,
+                });
+            }
+        }
     }
 
     Ok(Some(updated_manifest))

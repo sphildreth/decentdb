@@ -833,6 +833,79 @@ fn invalidate_stmt_result(stmt: &mut StmtHandle) {
     stmt.row_i64_text_f64_views.clear();
 }
 
+/// Assigns a core FFI parameter (`Null`, `Int64`, `Float64`, `Bool`, `Text`,
+/// `Blob`) into an existing `Value` slot, reusing `String`/`Vec<u8>` heap
+/// capacity when possible.
+fn assign_core_ddb_value_slot(slot: &mut Value, value: &DdbValue) -> Result<()> {
+    match value.tag {
+        tag if tag == DdbValueTag::Null as u32 => *slot = Value::Null,
+        tag if tag == DdbValueTag::Int64 as u32 => *slot = Value::Int64(value.int64_value),
+        tag if tag == DdbValueTag::Float64 as u32 => *slot = Value::Float64(value.float64_value),
+        tag if tag == DdbValueTag::Bool as u32 => *slot = Value::Bool(value.bool_value != 0),
+        tag if tag == DdbValueTag::Text as u32 => {
+            let bytes = borrowed_bytes(value.data.cast_const(), value.len)?;
+            let text = std::str::from_utf8(bytes).map_err(|error| {
+                DbError::sql(format!("TEXT parameter is not valid UTF-8: {error}"))
+            })?;
+            if let Value::Text(existing) = slot {
+                existing.clear();
+                existing.push_str(text);
+            } else {
+                *slot = Value::Text(text.to_string());
+            }
+        }
+        tag if tag == DdbValueTag::Blob as u32 => {
+            let bytes = borrowed_bytes(value.data.cast_const(), value.len)?;
+            if let Value::Blob(existing) = slot {
+                existing.clear();
+                existing.extend_from_slice(bytes);
+            } else {
+                *slot = Value::Blob(bytes.to_vec());
+            }
+        }
+        other => {
+            return Err(DbError::internal(format!(
+                "unsupported mixed-row parameter tag {other}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn step_stmt_row_view_outputs(
+    stmt: &mut StmtHandle,
+    out_values: *mut *const DdbValueView,
+    out_columns: *mut usize,
+    out_has_row: *mut u8,
+) -> Result<()> {
+    let row_count = stmt
+        .result
+        .as_ref()
+        .ok_or_else(|| DbError::internal("statement execution did not produce a result"))?
+        .rows()
+        .len();
+    if stmt.next_row_index >= row_count {
+        stmt.current_row = None;
+        *out_ptr(out_has_row, "out_has_row")? = 0;
+        *out_ptr(out_columns, "out_columns")? = 0;
+        *out_ptr(out_values, "out_values")? = ptr::null();
+        return Ok(());
+    }
+
+    stmt.current_row = Some(stmt.next_row_index);
+    stmt.next_row_index += 1;
+    populate_stmt_row_views(stmt)?;
+
+    *out_ptr(out_has_row, "out_has_row")? = 1;
+    *out_ptr(out_columns, "out_columns")? = stmt.row_views.len();
+    *out_ptr(out_values, "out_values")? = if stmt.row_views.is_empty() {
+        ptr::null()
+    } else {
+        stmt.row_views.as_ptr()
+    };
+    Ok(())
+}
+
 fn ensure_stmt_binding_slot(stmt: &mut StmtHandle, index_1_based: usize) -> Result<usize> {
     if index_1_based == 0 {
         return Err(DbError::sql("statement parameter indexes are 1-based"));
@@ -3681,42 +3754,77 @@ pub extern "C" fn ddb_stmt_rebind_values_execute(
     ffi_boundary(|| {
         let stmt = handle_mut(stmt, "stmt")?;
         let values = ptr_slice(values, value_count, "values")?;
-        stmt.result = None;
-        stmt.current_row = None;
-        stmt.next_row_index = 0;
-        stmt.row_views.clear();
-        stmt.row_i64_text_f64_views.clear();
+        invalidate_stmt_result(stmt);
         if stmt.bindings.len() != value_count {
             stmt.bindings.resize(value_count, Value::Null);
         }
-        for (index, value) in values.iter().enumerate() {
-            let bound = match value.tag {
-                tag if tag == DdbValueTag::Null as u32 => Value::Null,
-                tag if tag == DdbValueTag::Int64 as u32 => Value::Int64(value.int64_value),
-                tag if tag == DdbValueTag::Float64 as u32 => Value::Float64(value.float64_value),
-                tag if tag == DdbValueTag::Bool as u32 => Value::Bool(value.bool_value != 0),
-                tag if tag == DdbValueTag::Text as u32 => {
-                    let bytes = borrowed_bytes(value.data, value.len)?;
-                    let text = std::str::from_utf8(bytes).map_err(|error| {
-                        DbError::sql(format!("TEXT parameter is not valid UTF-8: {error}"))
-                    })?;
-                    Value::Text(text.to_string())
-                }
-                tag if tag == DdbValueTag::Blob as u32 => {
-                    Value::Blob(borrowed_bytes(value.data, value.len)?.to_vec())
-                }
-                other => {
-                    return Err(DbError::internal(format!(
-                        "unsupported mixed-row parameter tag {other}"
-                    )));
-                }
-            };
-            stmt.bindings[index] = bound;
+        for (slot, value) in stmt.bindings.iter_mut().zip(values.iter()) {
+            assign_core_ddb_value_slot(slot, value)?;
         }
         execute_stmt_if_needed(stmt)?;
         *out_ptr(out_affected, "out_affected")? =
             stmt.result.as_ref().map_or(0, QueryResult::affected_rows);
         Ok(())
+    })
+}
+
+/// Executes a schema-agnostic batch of mixed nullable parameter rows supplied
+/// as a flat `row_count * col_count` array of `ddb_value_t` entries.
+#[unsafe(no_mangle)]
+pub extern "C" fn ddb_stmt_execute_batch_values(
+    stmt: *mut StmtHandle,
+    values: *const DdbValue,
+    row_count: usize,
+    col_count: usize,
+    out_affected: *mut u64,
+) -> u32 {
+    ffi_boundary(|| {
+        let stmt = handle_mut(stmt, "stmt")?;
+        let total_values = row_count
+            .checked_mul(col_count)
+            .ok_or_else(|| DbError::internal("batch parameter dimensions overflowed usize"))?;
+        let values = ptr_slice(values, total_values, "values")?;
+        let total_affected = stmt.db.execute_prepared_batch_with_builder(
+            &stmt.prepared,
+            row_count,
+            col_count,
+            |row_idx, params| {
+                let row_slice = &values[row_idx * col_count..(row_idx + 1) * col_count];
+                for (slot, value) in params.iter_mut().zip(row_slice.iter()) {
+                    assign_core_ddb_value_slot(slot, value)?;
+                }
+                Ok(())
+            },
+        )?;
+        invalidate_stmt_result(stmt);
+        *out_ptr(out_affected, "out_affected")? = total_affected;
+        Ok(())
+    })
+}
+
+/// Combined reset + bind(mixed typed row) + execute + first-row view step in a
+/// single FFI boundary crossing.
+#[unsafe(no_mangle)]
+pub extern "C" fn ddb_stmt_rebind_values_step_row_view(
+    stmt: *mut StmtHandle,
+    values: *const DdbValue,
+    value_count: usize,
+    out_values: *mut *const DdbValueView,
+    out_columns: *mut usize,
+    out_has_row: *mut u8,
+) -> u32 {
+    ffi_boundary(|| {
+        let stmt = handle_mut(stmt, "stmt")?;
+        let values = ptr_slice(values, value_count, "values")?;
+        invalidate_stmt_result(stmt);
+        if stmt.bindings.len() != value_count {
+            stmt.bindings.resize(value_count, Value::Null);
+        }
+        for (slot, value) in stmt.bindings.iter_mut().zip(values.iter()) {
+            assign_core_ddb_value_slot(slot, value)?;
+        }
+        execute_stmt_if_needed(stmt)?;
+        step_stmt_row_view_outputs(stmt, out_values, out_columns, out_has_row)
     })
 }
 
@@ -3852,33 +3960,7 @@ pub extern "C" fn ddb_stmt_step_row_view(
     ffi_boundary(|| {
         let stmt = handle_mut(stmt, "stmt")?;
         execute_stmt_if_needed(stmt)?;
-
-        let row_count = stmt
-            .result
-            .as_ref()
-            .ok_or_else(|| DbError::internal("statement execution did not produce a result"))?
-            .rows()
-            .len();
-        if stmt.next_row_index >= row_count {
-            stmt.current_row = None;
-            *out_ptr(out_has_row, "out_has_row")? = 0;
-            *out_ptr(out_columns, "out_columns")? = 0;
-            *out_ptr(out_values, "out_values")? = ptr::null();
-            return Ok(());
-        }
-
-        stmt.current_row = Some(stmt.next_row_index);
-        stmt.next_row_index += 1;
-        populate_stmt_row_views(stmt)?;
-
-        *out_ptr(out_has_row, "out_has_row")? = 1;
-        *out_ptr(out_columns, "out_columns")? = stmt.row_views.len();
-        *out_ptr(out_values, "out_values")? = if stmt.row_views.is_empty() {
-            ptr::null()
-        } else {
-            stmt.row_views.as_ptr()
-        };
-        Ok(())
+        step_stmt_row_view_outputs(stmt, out_values, out_columns, out_has_row)
     })
 }
 
@@ -5771,6 +5853,109 @@ mod tests {
         assert_eq!(affected, 1);
         assert_eq!(run_count(db, "t"), 2);
         assert_eq!(ddb_stmt_free(&mut stmt), DDB_OK);
+        assert_eq!(ddb_db_free(&mut db), DDB_OK);
+    }
+
+    #[test]
+    fn ffi_stmt_execute_batch_values_and_rebind_step_row_view() {
+        let mut db = ptr::null_mut();
+        let path = CString::new(":memory:").expect("path");
+        assert_eq!(ddb_db_open_or_create(path.as_ptr(), &mut db), DDB_OK);
+        run_sql(
+            db,
+            "CREATE TABLE t (id INT64 PRIMARY KEY, name TEXT, score FLOAT64, active BOOL, payload BLOB)",
+        );
+
+        let insert = CString::new("INSERT INTO t VALUES ($1, $2, $3, $4, $5)").expect("insert");
+        let mut stmt = ptr::null_mut();
+        assert_eq!(ddb_db_prepare(db, insert.as_ptr(), &mut stmt), DDB_OK);
+
+        // Empty batch is a valid no-op.
+        let mut affected = 99_u64;
+        assert_eq!(
+            ddb_stmt_execute_batch_values(stmt, ptr::null(), 0, 5, &mut affected),
+            DDB_OK
+        );
+        assert_eq!(affected, 0);
+
+        // Two mixed-nullable rows flattened row-major.
+        let n1 = b"alice";
+        let blob1 = [10_u8, 20];
+        let mut batch = [DdbValue::default(); 10];
+        batch[0].tag = DdbValueTag::Int64 as u32;
+        batch[0].int64_value = 1;
+        batch[1].tag = DdbValueTag::Text as u32;
+        batch[1].data = n1.as_ptr().cast_mut();
+        batch[1].len = n1.len();
+        batch[2].tag = DdbValueTag::Float64 as u32;
+        batch[2].float64_value = 4.25;
+        batch[3].tag = DdbValueTag::Bool as u32;
+        batch[3].bool_value = 1;
+        batch[4].tag = DdbValueTag::Blob as u32;
+        batch[4].data = blob1.as_ptr().cast_mut();
+        batch[4].len = blob1.len();
+
+        batch[5].tag = DdbValueTag::Int64 as u32;
+        batch[5].int64_value = 2;
+        batch[6].tag = DdbValueTag::Null as u32;
+        batch[7].tag = DdbValueTag::Null as u32;
+        batch[8].tag = DdbValueTag::Bool as u32;
+        batch[8].bool_value = 0;
+        batch[9].tag = DdbValueTag::Null as u32;
+
+        assert_eq!(
+            ddb_stmt_execute_batch_values(stmt, batch.as_ptr(), 2, 5, &mut affected),
+            DDB_OK
+        );
+        assert_eq!(affected, 2);
+        assert_eq!(ddb_stmt_free(&mut stmt), DDB_OK);
+
+        // Rebind + step row view on hit and miss.
+        let select = CString::new("SELECT id, name, score FROM t WHERE id = $1").expect("select");
+        let mut sel = ptr::null_mut();
+        assert_eq!(ddb_db_prepare(db, select.as_ptr(), &mut sel), DDB_OK);
+
+        let mut key = [DdbValue::default(); 1];
+        key[0].tag = DdbValueTag::Int64 as u32;
+        key[0].int64_value = 1;
+        let mut out_vals: *const DdbValueView = ptr::null();
+        let mut out_cols = 0_usize;
+        let mut has_row = 0_u8;
+        assert_eq!(
+            ddb_stmt_rebind_values_step_row_view(
+                sel,
+                key.as_ptr(),
+                1,
+                &mut out_vals,
+                &mut out_cols,
+                &mut has_row,
+            ),
+            DDB_OK
+        );
+        assert_eq!(has_row, 1);
+        assert_eq!(out_cols, 3);
+        let views = unsafe { std::slice::from_raw_parts(out_vals, out_cols) };
+        assert_eq!(views[0].int64_value, 1);
+        assert_eq!(views[1].tag, DdbValueTag::Text as u32);
+        assert_eq!(views[2].float64_value, 4.25);
+
+        key[0].int64_value = 999;
+        assert_eq!(
+            ddb_stmt_rebind_values_step_row_view(
+                sel,
+                key.as_ptr(),
+                1,
+                &mut out_vals,
+                &mut out_cols,
+                &mut has_row,
+            ),
+            DDB_OK
+        );
+        assert_eq!(has_row, 0);
+        assert_eq!(out_cols, 0);
+        assert!(out_vals.is_null());
+
+        assert_eq!(ddb_stmt_free(&mut sel), DDB_OK);
         assert_eq!(ddb_db_free(&mut db), DDB_OK);
     }
 

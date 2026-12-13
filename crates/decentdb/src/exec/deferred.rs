@@ -308,6 +308,11 @@ impl EngineRuntime {
             .lock()
             .expect("payload cache lock should not be poisoned")
             .set_max_entries(config.cached_payloads_max_entries);
+        runtime
+            .paged_manifest_cache
+            .lock()
+            .expect("paged manifest cache lock should not be poisoned")
+            .set_max_bytes(paged_manifest_cache_budget_bytes(config));
         if runtime.root_state.is_none() {
             runtime.catalog_mut().schema_cookie = schema_cookie;
         }
@@ -564,17 +569,29 @@ impl EngineRuntime {
             return Ok(());
         }
 
-        let row_source = if state.pointer.is_table_paged_manifest() {
-            TableRowSource::Paged(Arc::new(read_table_page_manifest_from_state(
-                &store, state,
-            )?))
+        let (row_source, from_paged_manifest_cache) = if state.pointer.is_table_paged_manifest() {
+            if let Some(cached) = self.get_cached_paged_manifest(&canonical_table_name, state) {
+                (TableRowSource::Paged(cached), true)
+            } else {
+                (
+                    TableRowSource::Paged(Arc::new(read_table_page_manifest_from_state(
+                        &store, state,
+                    )?)),
+                    false,
+                )
+            }
         } else {
-            TableRowSource::Resident(Arc::new(decode_persisted_table_data(&store, state)?))
+            (
+                TableRowSource::Resident(Arc::new(decode_persisted_table_data(&store, state)?)),
+                false,
+            )
         };
         let row_count = row_source.row_count();
         if let Some(ps) = self.persisted_tables_mut().get_mut(&canonical_table_name) {
             ps.row_count = row_count;
-            ps.tail = read_uncompressed_overflow_tail(&store, ps.pointer)?.unwrap_or_default();
+            if !from_paged_manifest_cache {
+                ps.tail = read_uncompressed_overflow_tail(&store, ps.pointer)?.unwrap_or_default();
+            }
         }
         self.tables_mut()
             .insert(canonical_table_name.clone(), row_source);
@@ -722,15 +739,31 @@ impl EngineRuntime {
                     "deferred table '{table_name}' has no persisted state"
                 ))
             })?;
-            let row_source = if state.pointer.is_table_paged_manifest() {
-                TableRowSource::Paged(Arc::new(read_table_page_manifest_from_state(store, state)?))
+            let (row_source, from_paged_manifest_cache) = if state.pointer.is_table_paged_manifest()
+            {
+                if let Some(cached) = self.get_cached_paged_manifest(table_name, state) {
+                    (TableRowSource::Paged(cached), true)
+                } else {
+                    (
+                        TableRowSource::Paged(Arc::new(read_table_page_manifest_from_state(
+                            store, state,
+                        )?)),
+                        false,
+                    )
+                }
             } else {
-                TableRowSource::Resident(Arc::new(decode_persisted_table_data(store, state)?))
+                (
+                    TableRowSource::Resident(Arc::new(decode_persisted_table_data(store, state)?)),
+                    false,
+                )
             };
             let row_count = row_source.row_count();
             if let Some(ps) = self.persisted_tables_mut().get_mut(table_name) {
                 ps.row_count = row_count;
-                ps.tail = read_uncompressed_overflow_tail(store, ps.pointer)?.unwrap_or_default();
+                if !from_paged_manifest_cache {
+                    ps.tail =
+                        read_uncompressed_overflow_tail(store, ps.pointer)?.unwrap_or_default();
+                }
             }
             self.tables_mut().insert(table_name.clone(), row_source);
             self.deferred_tables_mut().remove(table_name);
@@ -1026,13 +1059,18 @@ impl EngineRuntime {
             let Some(table_name) = self.canonical_catalog_table_name(name) else {
                 continue;
             };
-            if self
-                .persisted_tables
-                .get(&table_name)
-                .is_some_and(|state| state.pointer.is_table_paged_manifest())
+            let is_clean = !self.dirty_tables.contains(&table_name);
+            let persisted_state = self.persisted_tables.get(&table_name).copied();
+            if persisted_state.is_some_and(|state| state.pointer.is_table_paged_manifest())
                 && let Some(row_source) = self.tables_mut().remove(&table_name)
             {
                 freed_bytes = freed_bytes.saturating_add(row_source.approximate_heap_bytes());
+                if is_clean
+                    && let Some(state) = persisted_state
+                    && let TableRowSource::Paged(ref manifest) = row_source
+                {
+                    self.cache_paged_manifest(&table_name, state, Arc::clone(manifest));
+                }
                 self.deferred_tables_mut().insert(table_name.clone());
                 self.dirty_tables_mut().remove(&table_name);
                 self.paged_mutations.remove(&table_name);

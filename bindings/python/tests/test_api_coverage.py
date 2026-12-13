@@ -827,3 +827,33 @@ class TestDBAPI2Constructors:
         b2 = decentdb.Binary("hello".encode("utf-8"))
         assert isinstance(b2, bytes)
         assert b2 == b"hello"
+
+
+class TestExecutemanyGeneratorAndBatching:
+    """Regression coverage for generator inputs and multi-chunk batching."""
+
+    def test_executemany_generator_fresh_tuples_with_nulls(self, tmp_path):
+        db_path = str(tmp_path / "gen_batch.ddb")
+        conn = decentdb.connect(db_path)
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, score FLOAT)")
+        cur.execute("BEGIN")
+        cur.executemany(
+            "INSERT INTO t VALUES (?, ?, ?)",
+            ((i, f"name_{i}", i * 1.5 if i % 2 else None) for i in range(5000)),
+        )
+        conn.commit()
+
+        cur.execute("SELECT COUNT(*), SUM(id) FROM t")
+        cnt, total_id = cur.fetchone()
+        assert cnt == 5000
+        assert total_id == 5000 * 4999 // 2
+
+        point_sql = "SELECT id, name, score FROM t WHERE id = ?"
+        cur.execute(point_sql, (0,))
+        assert cur.fetchone() == (0, "name_0", None)
+        cur.execute(point_sql, (4999,))
+        assert cur.fetchone() == (4999, "name_4999", 4999 * 1.5)
+        cur.execute(point_sql, (999999,))
+        assert cur.fetchone() is None
+        conn.close()
