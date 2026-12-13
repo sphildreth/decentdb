@@ -10,8 +10,10 @@ shared lock (cargo holds an exclusive file-lock on the target directory,
 so true parallelism would just queue them anyway).
 
 Every selected check is required. Missing toolchains fail preflight; explicit
---skip exclusions are reported as incomplete validation. Paranoid mode runs
-sequentially; fast mode parallelizes independent checks within each stage.
+--skip exclusions are reported as incomplete validation (exiting non-zero unless
+--allow-incomplete is passed). Both fast and paranoid modes parallelize
+independent non-Cargo checks within each stage (bounded by --jobs in paranoid
+mode; pass --sequential to force strict serial execution).
 
 When the ``rich`` library is available the output uses a live-updating
 table with spinners and a progress bar.  Otherwise it falls back to
@@ -121,6 +123,7 @@ COMPARISON_HEADER_RE = re.compile(r"^===\s*(.+?)\s*===\s*$")
 _cargo_lock = threading.Lock()
 # Serializes terminal output so parallel checks don't interleave lines.
 _baseline_lock = threading.Lock()
+_lockfile_lock = threading.Lock()
 _process_lock = threading.Lock()
 _processes: set[subprocess.Popen] = set()
 _cancelled = threading.Event()
@@ -179,23 +182,6 @@ def tail_lines(path: Path, max_lines: int = 80) -> str:
         return ""
     lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     return "\n".join(lines[-max_lines:])
-
-
-def extract_comparison_block(log_text: str) -> str | None:
-    lines = log_text.splitlines()
-    start = None
-    for i, line in enumerate(lines):
-        if line.strip().startswith("=== Comparison"):
-            start = i
-            break
-    if start is None:
-        return None
-    end = len(lines)
-    for i in range(start + 1, len(lines)):
-        if lines[i].strip().startswith("===") and "Comparison" not in lines[i]:
-            end = i
-            break
-    return "\n".join(lines[start:end])
 
 
 def parse_benchmark_comparisons(text: str) -> dict[str, dict[str, list[str]]]:
@@ -484,6 +470,15 @@ def build_checks() -> list[Check]:
             modes=("fast", "paranoid"),
         ),
         Check(
+            key="tracked-artifacts",
+            title="Tracked artifact guard",
+            cwd=REPO_ROOT,
+            command=f"{python_exec} scripts/check_tracked_artifacts.py",
+            env={},
+            stage=0,
+            modes=("fast", "paranoid"),
+        ),
+        Check(
             key="rust-independent-checks", title="Independent Rust workspaces",
             cwd=REPO_ROOT,
             command=(
@@ -495,7 +490,7 @@ def build_checks() -> list[Check]:
             ),
             env={}, stage=0, cargo_bound=True,
         ),
-        # ── Stage 1: Clean + rebuild (guarantees no stale artifacts) ──
+        # ── Stage 1: Clean + rebuild (paranoid only; guarantees no stale artifacts) ──
         Check(
             key="rust-clean",
             title="Rust clean (both profiles)",
@@ -503,7 +498,7 @@ def build_checks() -> list[Check]:
             command="cargo clean --release -p decentdb && cargo clean -p decentdb",
             env={},
             stage=1,
-            modes=("fast", "paranoid"),
+            modes=("paranoid",),
             cargo_bound=True,
         ),
         Check(
@@ -531,24 +526,13 @@ def build_checks() -> list[Check]:
             cargo_bound=True,
         ),
         Check(
-            key="tracked-artifacts",
-            title="Tracked artifact guard",
-            cwd=REPO_ROOT,
-            command="python3 scripts/check_tracked_artifacts.py",
-            env={},
-            stage=0,
-            modes=("fast", "paranoid"),
-            requires="python3",
-        ),
-        Check(
             key="test-module-size",
             title="Test module size guard",
             cwd=REPO_ROOT,
-            command="python3 scripts/check_test_module_sizes.py",
+            command=f"{python_exec} scripts/check_test_module_sizes.py",
             env={},
             stage=3,
             modes=("fast", "paranoid"),
-            requires="python3",
         ),
         Check(
             key="sql-capability-examples",
@@ -564,11 +548,10 @@ def build_checks() -> list[Check]:
             key="sql-capability-matrix-drift",
             title="SQL capability matrix drift",
             cwd=REPO_ROOT,
-            command="python3 scripts/generate_sql_capabilities.py --check",
+            command=f"{python_exec} scripts/generate_sql_capabilities.py --check",
             env={},
             stage=3,
             modes=("fast", "paranoid"),
-            requires="python3",
         ),
         Check(
             key="rust-persistence-regression",
@@ -613,7 +596,11 @@ def build_checks() -> list[Check]:
             key="rust-core",
             title="Rust core tests",
             cwd=REPO_ROOT,
-            command="cargo test --locked -p decentdb -- --test-threads=1",
+            command=(
+                "cargo nextest run --locked -p decentdb"
+                if shutil.which("cargo-nextest")
+                else "cargo test --locked -p decentdb -- --test-threads=1"
+            ),
             env={},
             stage=4,
             cargo_bound=True,
@@ -731,7 +718,6 @@ def build_checks() -> list[Check]:
             env=java_env,
             stage=4,
             requires=("java", "javac", "make", "cc"),
-            cargo_bound=True,
         ),
         Check(
             key="java-dbeaver", title="JDBC and DBeaver packages",
@@ -741,7 +727,7 @@ def build_checks() -> list[Check]:
                 f":driver:jar :dbeaver-extension:clean :dbeaver-extension:jar "
                 f"-PnativeLibDir={shlex.quote(str(release_dir))}"
             ),
-            env=java_env, stage=5, requires=("java", "javac", "make", "cc"), cargo_bound=True,
+            env=java_env, stage=5, requires=("java", "javac", "make", "cc"),
         ),
         Check(
             key="java-ffm", title="Java stable FFM smoke",
@@ -963,10 +949,14 @@ def build_checks() -> list[Check]:
             title="MkDocs site build",
             cwd=REPO_ROOT,
             command=(
+                "req_hash=$(sha256sum docs/requirements.txt | awk '{print $1}') && "
+                "if [ ! -x .tmp/precommit-mkdocs-venv/bin/mkdocs ] || "
+                "[ \"$(cat .tmp/precommit-mkdocs-venv/.req-hash 2>/dev/null || true)\" != \"$req_hash\" ]; then "
                 f"{python_exec} -m venv .tmp/precommit-mkdocs-venv && "
-                ". .tmp/precommit-mkdocs-venv/bin/activate && "
-                "python -m pip install -q -r docs/requirements.txt && "
-                "mkdocs build --strict --config-file mkdocs.yml --site-dir .tmp/mkdocs-site"
+                ".tmp/precommit-mkdocs-venv/bin/python -m pip install -q -r docs/requirements.txt && "
+                "printf '%s' \"$req_hash\" > .tmp/precommit-mkdocs-venv/.req-hash; "
+                "fi && "
+                ".tmp/precommit-mkdocs-venv/bin/mkdocs build --strict --config-file mkdocs.yml --site-dir .tmp/mkdocs-site"
             ),
             env={},
             stage=6,
@@ -982,7 +972,7 @@ def build_checks() -> list[Check]:
                 "--out-dir bindings/web/dist "
                 "--out-name decentdb_wasm && "
                 "cd bindings/web && "
-                "npm ci && "
+                "([ -d node_modules ] || npm ci) && "
                 "npm run build && "
                 "npm run browser:install && "
                 "npm run browser:smoke:ci"
@@ -1114,8 +1104,13 @@ def run_check(
             except OSError as error:
                 state.return_code = 1
                 state.detail = f"Could not start check: {error}"
-            changed = [str(path.relative_to(REPO_ROOT)) for path, digest in _lockfile_hashes.items()
-                       if lockfile_digest(path) != digest]
+            with _lockfile_lock:
+                changed = []
+                for path, digest in list(_lockfile_hashes.items()):
+                    current_digest = lockfile_digest(path)
+                    if current_digest != digest:
+                        changed.append(str(path.relative_to(REPO_ROOT)))
+                        _lockfile_hashes[path] = current_digest
             if changed:
                 state.return_code = 1
                 state.detail = "Tracked dependency files changed: " + ", ".join(changed)
@@ -1183,7 +1178,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--skip", action="append", default=[], metavar="CHECK",
-        help="Explicitly exclude a selected check; the result is reported as incomplete.",
+        help="Explicitly exclude a selected check; exits with code 3 (incomplete) unless --allow-incomplete is set.",
+    )
+    parser.add_argument(
+        "--allow-incomplete",
+        action="store_true",
+        help="Return exit code 0 instead of 3 when checks are excluded via --skip.",
     )
     parser.add_argument(
         "--timeout-seconds", type=float,
@@ -1194,9 +1194,16 @@ def parse_args() -> argparse.Namespace:
         help="Explicitly replace informational benchmark comparison baselines.",
     )
     parser.add_argument(
+        "--jobs",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Maximum parallel checks per stage (default: 4 in paranoid mode, all in fast mode).",
+    )
+    parser.add_argument(
         "--sequential",
         action="store_true",
-        help="Disable parallel execution (already the default for paranoid mode).",
+        help="Disable parallel execution within each stage (equivalent to --jobs 1).",
     )
     return parser.parse_args()
 
@@ -1207,6 +1214,7 @@ def _run_stage(
     benchmark_baselines: dict[str, dict[str, dict[str, list[str]]]],
     sequential: bool,
     on_complete: Callable[[CheckState], None] | None = None,
+    max_workers: int | None = None,
 ) -> list[CheckState]:
     """Run all checks in a stage and return any that failed."""
     failures: list[CheckState] = []
@@ -1219,12 +1227,13 @@ def _run_stage(
 
     pool = None
     try:
-        if sequential or len(stage_states) == 1:
+        workers = 1 if sequential else max(1, min(len(stage_states), max_workers or len(stage_states)))
+        if workers <= 1 or len(stage_states) == 1:
             for _idx, state in stage_states:
                 run_check(state, log_root, benchmark_baselines)
                 completed(state)
         else:
-            pool = ThreadPoolExecutor(max_workers=len(stage_states))
+            pool = ThreadPoolExecutor(max_workers=workers)
             futures = {
                 pool.submit(run_check, state, log_root, benchmark_baselines): state
                 for _idx, state in stage_states
@@ -1352,10 +1361,19 @@ def main() -> int:
     started_at = time.perf_counter()
     benchmark_baselines = load_benchmark_baselines()
 
+    if args.jobs is not None and args.jobs < 1:
+        raise SystemExit("--jobs must be at least 1")
+
     mode_label = args.mode
-    sequential = args.sequential or args.mode == "paranoid"
-    if sequential:
+    if args.sequential or args.jobs == 1:
+        sequential = True
+        max_workers = 1
         mode_label += ", sequential"
+    else:
+        sequential = False
+        max_workers = args.jobs if args.jobs is not None else (4 if args.mode == "paranoid" else None)
+        if max_workers is not None:
+            mode_label += f", jobs={max_workers}"
 
     # Group states by stage.
     stages: dict[int, list[tuple[int, CheckState]]] = {}
@@ -1366,11 +1384,13 @@ def main() -> int:
         result = _run_rich(
             states, stages, skipped, run_log_root, benchmark_baselines,
             mode_label, sequential, started_at, args.fail_fast,
+            max_workers=max_workers, allow_incomplete=args.allow_incomplete,
         )
     else:
         result = _run_plain(
             states, stages, skipped, run_log_root, benchmark_baselines,
             mode_label, sequential, started_at, args.fail_fast,
+            max_workers=max_workers, allow_incomplete=args.allow_incomplete,
         )
     (run_log_root / "summary.json").write_text(json.dumps({
         "mode": args.mode, "sequential": sequential, "exit_code": result,
@@ -1457,6 +1477,8 @@ def _run_rich(
     sequential: bool,
     started_at: float,
     fail_fast: bool,
+    max_workers: int | None = None,
+    allow_incomplete: bool = False,
 ) -> int:
     console = Console()
     total = len(states)
@@ -1494,7 +1516,7 @@ def _run_rich(
 
                 failures.extend(_run_stage(
                     stages[stage_num], run_log_root, benchmark_baselines,
-                    sequential, on_complete=completed_check,
+                    sequential, on_complete=completed_check, max_workers=max_workers,
                 ))
 
                 if failures and fail_fast:
@@ -1549,7 +1571,7 @@ def _run_rich(
         )
     )
     console.print(Text(f"Logs: {run_log_root}", style="dim"))
-    return 0
+    return 3 if (skipped and not allow_incomplete) else 0
 
 
 def _list_checks_rich(all_checks: list[Check]) -> int:
@@ -1594,15 +1616,30 @@ def _run_plain(
     sequential: bool,
     started_at: float,
     fail_fast: bool,
+    max_workers: int | None = None,
+    allow_incomplete: bool = False,
 ) -> int:
     total = len(states)
+    completed = 0
     print(
-        f"\n{BOLD}Pre-commit checks ({total} checks, {mode_label}){RESET}"
+        f"\n{BOLD}Pre-commit checks ({total} checks, {mode_label}){RESET}",
+        flush=True,
     )
     if skipped:
         for chk, reason in skipped:
-            print(f"  {YELLOW}SKIP{RESET} {chk.title} ({reason})")
-    print()
+            print(f"  {YELLOW}SKIP{RESET} {chk.title} ({reason})", flush=True)
+    print(flush=True)
+
+    def on_complete_plain(state: CheckState) -> None:
+        nonlocal completed
+        completed += 1
+        duration = format_duration(state.elapsed_seconds)
+        label = state.check.title
+        counter = f"[{completed}/{total}]"
+        if state.status == "passed":
+            print(f"{GREEN}PASS{RESET}   {counter} {label} {DIM}({duration}){RESET}", flush=True)
+        elif state.status == "failed":
+            print(f"{RED}FAIL{RESET}   {counter} {label} {DIM}({duration}){RESET}", flush=True)
 
     failures: list[CheckState] = []
     try:
@@ -1610,6 +1647,7 @@ def _run_plain(
             stage_failures = _run_stage(
                 stages[stage_num], run_log_root,
                 benchmark_baselines, sequential,
+                on_complete=on_complete_plain, max_workers=max_workers,
             )
             failures.extend(stage_failures)
             if failures and fail_fast:
@@ -1617,15 +1655,6 @@ def _run_plain(
     except KeyboardInterrupt:
         print(f"\n{RED}Interrupted.{RESET}")
         return 130
-
-    # Print status lines for each state.
-    for state in states:
-        duration = format_duration(state.elapsed_seconds)
-        label = state.check.title
-        if state.status == "passed":
-            print(f"{GREEN}PASS{RESET}   {label} {DIM}({duration}){RESET}")
-        elif state.status == "failed":
-            print(f"{RED}FAIL{RESET}   {label} {DIM}({duration}){RESET}")
 
     total_elapsed = format_duration(time.perf_counter() - started_at)
 
@@ -1669,12 +1698,12 @@ def _run_plain(
     if any(state.check.benchmark_comparison for state in states):
         print("Benchmark comparisons are informational; baselines change only with --update-benchmark-baselines.")
     print(f"\nLogs: {run_log_root}")
-    return 0
+    return 3 if (skipped and not allow_incomplete) else 0
 
 
 def _list_checks_plain(all_checks: list[Check]) -> int:
     prev_stage = -1
-    for check in all_checks:
+    for check in sorted(all_checks, key=lambda c: c.stage):
         if check.stage != prev_stage:
             if prev_stage >= 0:
                 print()

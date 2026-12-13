@@ -65,6 +65,13 @@ class PreCommitChecksTests(unittest.TestCase):
         keys = {check.key for check in runner.select_checks(self.registry(), [], "fast")}
         self.assertTrue({"whitespace", "vendored-headers", "release-metadata", "python-tooling-tests"} <= keys)
         self.assertNotIn("flutter-tests", keys)
+        self.assertNotIn("rust-clean", keys)
+
+    def test_java_checks_are_not_cargo_bound_and_tracked_artifacts_is_stage_0(self):
+        checks = {check.key: check for check in self.registry()}
+        self.assertFalse(checks["java-tests"].cargo_bound)
+        self.assertFalse(checks["java-dbeaver"].cargo_bound)
+        self.assertEqual(checks["tracked-artifacts"].stage, 0)
 
     def test_registry_covers_independent_projects(self):
         checks = self.registry()
@@ -122,12 +129,19 @@ class PreCommitChecksTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.main(["--skip", "unknown"], [self.check()])
 
-    def test_paranoid_is_sequential_and_timeout_can_be_overridden(self):
+    def test_paranoid_defaults_to_bounded_parallel_and_supports_sequential_and_timeout(self):
         with patch.object(runner, "_run_plain", return_value=0) as render:
             code, _ = self.main(["--timeout-seconds", "12"], [self.check()])
         self.assertEqual(code, 0)
-        self.assertTrue(render.call_args.args[6])
+        self.assertFalse(render.call_args.args[6])
+        self.assertEqual(render.call_args.kwargs["max_workers"], 4)
         self.assertEqual(render.call_args.args[0][0].check.timeout_seconds, 12)
+
+        with patch.object(runner, "_run_plain", return_value=0) as render:
+            code, _ = self.main(["--sequential"], [self.check()])
+        self.assertEqual(code, 0)
+        self.assertTrue(render.call_args.args[6])
+        self.assertEqual(render.call_args.kwargs["max_workers"], 1)
 
     def test_invalid_timeout_fails(self):
         for timeout in ("0", "-1", "nan", "inf"):
@@ -152,14 +166,18 @@ class PreCommitChecksTests(unittest.TestCase):
         self.assertEqual(state.status, "failed")
         self.assertIn("Could not start", state.detail)
 
-    def test_dependency_file_changes_fail_check(self):
+    def test_dependency_file_changes_fail_only_offending_check(self):
         path = self.root / "Cargo.lock"
         path.write_text("before")
-        with patch.object(runner, "_lockfile_hashes", {path: runner.lockfile_digest(path)}):
+        hashes = {path: runner.lockfile_digest(path)}
+        with patch.object(runner, "_lockfile_hashes", hashes):
             state = runner.CheckState(self.check(self.python_command("from pathlib import Path; Path('Cargo.lock').write_text('after')")))
             runner.run_check(state, self.root, {})
+            follow_up = runner.CheckState(runner.replace(self.check("true"), key="clean"))
+            runner.run_check(follow_up, self.root, {})
         self.assertEqual(state.status, "failed")
         self.assertIn("Cargo.lock", state.detail)
+        self.assertEqual(follow_up.status, "passed")
 
     def benchmark(self, update=False):
         label = "DecentDB vs SQLite"
@@ -187,11 +205,19 @@ class PreCommitChecksTests(unittest.TestCase):
         for rich in (False, True) if runner.HAS_RICH else (False,):
             with self.subTest(rich=rich):
                 code, output = self.main(["--skip", "excluded"], [self.check(), runner.replace(self.check(), key="excluded")], rich=rich)
-                self.assertEqual(code, 0)
+                self.assertEqual(code, 3)
                 self.assertIn("INCOMPLETE", output)
                 summaries = sorted(runner.LOG_ROOT.glob("*/summary.json"))
                 self.assertTrue(summaries)
                 self.assertTrue(all(not json.loads(path.read_text())["complete"] for path in summaries))
+
+                code_allowed, output_allowed = self.main(
+                    ["--skip", "excluded", "--allow-incomplete"],
+                    [self.check(), runner.replace(self.check(), key="excluded")],
+                    rich=rich,
+                )
+                self.assertEqual(code_allowed, 0)
+                self.assertIn("INCOMPLETE", output_allowed)
 
     def test_renderers_propagate_failure_and_fail_fast(self):
         for rich in (False, True) if runner.HAS_RICH else (False,):
