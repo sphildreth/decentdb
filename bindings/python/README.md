@@ -30,7 +30,7 @@ DECENTDB_NATIVE_LIB=/path/to/libdecentdb.so python3 app.py
 For development from a checkout:
 
 ```bash
-python3 -m pip install -e 'bindings/python[test]'
+python3 -m pip install -e '.[test]'
 ```
 
 The driver validates the native C ABI when it loads and reports a clear error
