@@ -160,6 +160,10 @@ jobs:
           name: native-${{ matrix.platform }}
           path: bindings/python/decentdb/_native
 
+      - name: Stage C header for the extension build
+        shell: bash
+        run: cp include/decentdb.h bindings/python/decentdb/_native/decentdb.h
+
       - name: Build wheels
         uses: pypa/cibuildwheel@v3.4.1
         with:

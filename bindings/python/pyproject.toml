@@ -90,6 +90,7 @@ decentdb = [
   "_native/*.lib",
   "_native/*.pdb",
   "_native/*.exp",
+  "_native/*.h",
   "*.c",
   "*.h",
 ]

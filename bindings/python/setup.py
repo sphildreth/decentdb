@@ -28,7 +28,7 @@ def _fastdecode_extension() -> Extension:
         "decentdb._fastdecode",
         # setuptools requires relative, /-separated source paths.
         sources=["decentdb/_fastdecode.c"],
-        include_dirs=[str(INCLUDE_DIR)],
+        include_dirs=[str(INCLUDE_DIR), str(NATIVE_DIR)],
         optional=True,
     )
     if sys.platform == "win32":
