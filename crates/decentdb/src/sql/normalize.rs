@@ -2246,6 +2246,19 @@ fn normalize_function_call(call: &protobuf::FuncCall) -> Result<Expr> {
             | "median"
             | "percentile_cont"
             | "percentile_disc"
+            | "mode"
+            | "corr"
+            | "covar_samp"
+            | "covar_pop"
+            | "regr_count"
+            | "regr_slope"
+            | "regr_intercept"
+            | "regr_r2"
+            | "regr_avgx"
+            | "regr_avgy"
+            | "regr_sxx"
+            | "regr_syy"
+            | "regr_sxy"
     ) {
         if call.agg_filter.is_some() {
             return Err(unsupported("aggregate FILTER clauses are not supported"));

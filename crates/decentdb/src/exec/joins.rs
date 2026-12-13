@@ -2204,14 +2204,45 @@ impl EngineRuntime {
         if !exact_type_match {
             return Ok(None);
         }
-        let mut dataset = self.dataset_from_visible_row_source(table, row_source, alias)?;
+        let table_name_binding = alias.clone().unwrap_or_else(|| table.name.clone());
+        let mut columns = table
+            .columns
+            .iter()
+            .map(|column| {
+                ColumnBinding::visible_source(
+                    Some(table_name_binding.clone()),
+                    Some(table.name.clone()),
+                    column.name.clone(),
+                )
+                .with_type(column.column_type)
+            })
+            .collect::<Vec<_>>();
+        columns.push(ColumnBinding::hidden_source(
+            Some(table_name_binding),
+            Some(table.name.clone()),
+            FTS_HIDDEN_ROW_ID_COLUMN.to_string(),
+        ));
         if matches!(value, Value::Null) {
-            dataset.set_rows(Vec::new());
-            return Ok(Some(dataset));
+            return Ok(Some(Dataset::with_rows(columns, Vec::new())));
         }
-        dataset
-            .rows_mut()
-            .retain(|row| row.get(column_index).is_some_and(|cell| *cell == value));
+        let mut rows = Vec::new();
+        for (row_index, row) in row_source.rows().enumerate() {
+            if row_index & 1023 == 0 {
+                crate::cancel::check_statement_cancelled()?;
+            }
+            let row = row?;
+            if row
+                .values()
+                .get(column_index)
+                .is_some_and(|cell| *cell == value)
+            {
+                let mut values = row.values().to_vec();
+                values.push(Value::Int64(row.row_id()));
+                rows.push(values);
+            }
+        }
+        let mut dataset = Dataset::with_rows(columns, rows);
+        self.apply_row_policies(table, &mut dataset)?;
         Ok(Some(dataset))
     }
     pub(crate) fn indexed_inner_join_filtered(

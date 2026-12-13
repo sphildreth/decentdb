@@ -47,6 +47,13 @@ pub(crate) struct RowOverflowOptions {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TextSliceAt<'a> {
+    Text(&'a str),
+    NullOrNonText,
+    NeedsFallback,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FastInt64Decode {
     Hit(Option<i64>),
     Miss,
@@ -217,6 +224,51 @@ impl Row {
                 _ => Err(DbError::corruption(
                     "row field is not encoded as an INT64 value",
                 )),
+            };
+        }
+
+        Err(DbError::corruption("row field index exceeds field count"))
+    }
+
+    pub(crate) fn text_slice_at<'a>(
+        bytes: &'a [u8],
+        column_index: usize,
+    ) -> Result<TextSliceAt<'a>> {
+        let (field_count, mut offset) = decode_varint_u64(bytes)?;
+        let field_count = usize::try_from(field_count)
+            .map_err(|_| DbError::corruption("row field count exceeds usize"))?;
+        if column_index >= field_count {
+            return Err(DbError::corruption("row field index exceeds field count"));
+        }
+
+        for field_index in 0..field_count {
+            let tag = *bytes
+                .get(offset)
+                .ok_or_else(|| DbError::corruption("truncated row field tag"))?;
+            offset += 1;
+
+            let (payload_len, len_bytes) = decode_varint_u64(&bytes[offset..])?;
+            offset += len_bytes;
+            let payload_len = usize::try_from(payload_len)
+                .map_err(|_| DbError::corruption("field payload length exceeds usize"))?;
+            let payload_end = checked_payload_end(offset, payload_len)?;
+            let payload = bytes
+                .get(offset..payload_end)
+                .ok_or_else(|| DbError::corruption("truncated row field payload"))?;
+            offset = payload_end;
+
+            if field_index != column_index {
+                continue;
+            }
+
+            return match tag {
+                TAG_TEXT => {
+                    let text = std::str::from_utf8(payload)
+                        .map_err(|_| DbError::corruption("invalid UTF-8 text payload"))?;
+                    Ok(TextSliceAt::Text(text))
+                }
+                TAG_TEXT_OVERFLOW => Ok(TextSliceAt::NeedsFallback),
+                _ => Ok(TextSliceAt::NullOrNonText),
             };
         }
 
@@ -1866,5 +1918,38 @@ mod tests {
             (Value::Float64(left), Value::Float64(right)) => left.to_bits() == right.to_bits(),
             _ => left == right,
         }
+    }
+
+    #[test]
+    fn text_slice_at_reads_inline_null_non_text_and_flags_overflow() {
+        let mut store = crate::storage::page::InMemoryPageStore::new(4096);
+        let inline = Row::new(vec![
+            Value::Int64(42),
+            Value::Text("Dark Shadow Rising".to_string()),
+            Value::Null,
+        ])
+        .encode()
+        .expect("encode inline row");
+        assert_eq!(
+            Row::text_slice_at(&inline, 0).expect("non-text slice"),
+            super::TextSliceAt::NullOrNonText
+        );
+        assert_eq!(
+            Row::text_slice_at(&inline, 1).expect("text slice"),
+            super::TextSliceAt::Text("Dark Shadow Rising")
+        );
+        assert_eq!(
+            Row::text_slice_at(&inline, 2).expect("null slice"),
+            super::TextSliceAt::NullOrNonText
+        );
+
+        let long_text = "Shadow ".repeat(200);
+        let overflow_bytes = Row::new(vec![Value::Int64(1), Value::Text(long_text)])
+            .encode_with_overflow(Some(&mut store), RowOverflowOptions::default())
+            .expect("encode overflow row");
+        assert_eq!(
+            Row::text_slice_at(&overflow_bytes, 1).expect("overflow flag"),
+            super::TextSliceAt::NeedsFallback
+        );
     }
 }

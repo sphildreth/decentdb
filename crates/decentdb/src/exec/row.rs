@@ -28,6 +28,10 @@ impl QueryRow {
     pub fn values(&self) -> &[Value] {
         self.values.as_slice()
     }
+
+    pub(crate) fn into_values(self) -> Vec<Value> {
+        self.values.into_vec()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -104,6 +108,14 @@ impl QueryResult {
     #[must_use]
     pub fn rows(&self) -> &[QueryRow] {
         &self.rows
+    }
+
+    pub(crate) fn into_columns_and_rows(self) -> (Vec<String>, Vec<QueryRow>) {
+        let columns = self
+            .columns
+            .map(|cols| cols.iter().cloned().collect())
+            .unwrap_or_default();
+        (columns, self.rows)
     }
 
     #[must_use]

@@ -3934,27 +3934,18 @@ impl EngineRuntime {
                 }
                 let mut tree =
                     crate::btree::secondary::SecondaryBtree::with_root(&mut store, Some(root));
-                for mutation in mutations {
-                    let entry_key = crate::btree::secondary::secondary_entry_key(
-                        &mutation.index_key,
-                        mutation.row_id,
-                    );
-                    if mutation.insert {
-                        if index.unique {
-                            let existing =
-                                tree.view().row_ids_for_exact_key(&mutation.index_key)?;
-                            if existing.iter().any(|row_id| *row_id != mutation.row_id) {
-                                return Err(DbError::constraint(format!(
-                                    "unique constraint {} on {} was violated",
-                                    index.name, index.table_name
-                                )));
-                            }
-                        }
-                        tree.insert_entry(entry_key)?;
-                    } else {
-                        tree.delete_entry(&entry_key)?;
-                    }
-                }
+                tree.apply_mutations(
+                    index.unique,
+                    &index.name,
+                    &index.table_name,
+                    mutations.iter().map(|mutation| {
+                        (
+                            mutation.index_key.as_slice(),
+                            mutation.row_id,
+                            mutation.insert,
+                        )
+                    }),
+                )?;
                 let new_root = tree.root_page_id();
                 if let Some(new_root) = new_root {
                     self.catalog_mut()
@@ -5895,6 +5886,17 @@ impl EngineRuntime {
         for cte in &query.ctes {
             let dataset = if recursive_ctes.contains(&cte.name) {
                 self.evaluate_recursive_cte(cte, params, &ctes)?
+            } else if ctes.is_empty()
+                && let Some(result) =
+                    self.try_execute_simple_indexed_join_projection_query(&cte.query, params)?
+            {
+                let (col_names, result_rows) = result.into_columns_and_rows();
+                let columns = col_names
+                    .into_iter()
+                    .map(|name| ColumnBinding::visible(None, name))
+                    .collect();
+                let rows = result_rows.into_iter().map(QueryRow::into_values).collect();
+                prepare_cte_dataset(cte, Dataset::with_rows(columns, rows))?
             } else {
                 prepare_cte_dataset(cte, self.evaluate_query(&cte.query, params, &ctes)?)?
             };
@@ -13742,6 +13744,158 @@ fn read_deferred_projected_values_by_id<S: PageStore>(
         paged_locator_cache,
     )
     .map(|row| row.map(|row| project_simple_projection_value_vec(&row.values, projection_indexes)))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn read_deferred_eval_values_by_id_with_query_cache<S: PageStore>(
+    store: &S,
+    state: PersistedTableState,
+    table_schema: &TableSchema,
+    row_id: i64,
+    use_persistent_pk_index: bool,
+    paged_locator_cache: Option<&DeferredPagedRowLocatorCache>,
+    persisted_manifest_cache: &mut Option<PersistedPagedTableManifest>,
+    chunk_payload_cache: &mut HashMap<CachedPagedChunkPayloadKey, Arc<Vec<u8>>>,
+    projection_indexes: Option<&[usize]>,
+) -> Result<Option<Vec<Value>>> {
+    let scatter_projected = |projected: Vec<Value>, cols: &[usize]| -> Vec<Value> {
+        let mut full = vec![Value::Null; table_schema.columns.len() + 1];
+        for (&col_idx, value) in cols.iter().zip(projected) {
+            if let Some(slot) = full.get_mut(col_idx) {
+                *slot = value;
+            }
+        }
+        full[table_schema.columns.len()] = Value::Int64(row_id);
+        full
+    };
+
+    if let Some(cols) = projection_indexes.filter(|_| generated_columns_are_stored(table_schema)) {
+        if state.pointer.is_table_paged_manifest() {
+            if let Some(cache) = paged_locator_cache.filter(|cache| cache.matches_state(state)) {
+                let Some(cached) = cache.locators.get(row_id) else {
+                    return Ok(None);
+                };
+                if cols.is_empty() {
+                    return Ok(Some(scatter_projected(Vec::new(), cols)));
+                }
+                let projected =
+                    read_deferred_projected_values_by_cached_paged_locator_with_query_cache(
+                        store,
+                        cached,
+                        cache.verified_payload_arc(cached.pointer, cached.checksum),
+                        chunk_payload_cache,
+                        cols,
+                    )?;
+                return Ok(Some(scatter_projected(projected, cols)));
+            }
+
+            if use_persistent_pk_index && let Some(pk_index_root) = table_schema.pk_index_root {
+                let Some(locator_payload) = btree_find_exact(
+                    store,
+                    Some(pk_index_root),
+                    encode_row_id_locator_key(row_id),
+                )?
+                else {
+                    return Ok(None);
+                };
+                if cols.is_empty() {
+                    return Ok(Some(scatter_projected(Vec::new(), cols)));
+                }
+                if let DecodedRowLocator::V2(locator) = decode_row_locator(&locator_payload)? {
+                    let manifest = match persisted_manifest_cache {
+                        Some(manifest) => manifest,
+                        None => {
+                            let manifest_payload = read_overflow(store, state.pointer)?;
+                            if crc32c_parts(&[manifest_payload.as_slice()]) != state.checksum {
+                                return Err(DbError::corruption(
+                                    "paged table manifest checksum mismatch",
+                                ));
+                            }
+                            persisted_manifest_cache
+                                .insert(decode_paged_table_manifest_payload(&manifest_payload)?)
+                        }
+                    };
+                    let chunk = manifest
+                        .chunks
+                        .get(locator.chunk_index as usize)
+                        .ok_or_else(|| {
+                            DbError::corruption("paged table locator chunk index is invalid")
+                        })?;
+                    let (pointer, expected_checksum) = if locator.is_overlay {
+                        let pointer = chunk.overlay_pointer.ok_or_else(|| {
+                            DbError::corruption(
+                                "paged table overlay pointer missing for overlay locator",
+                            )
+                        })?;
+                        (pointer, chunk.overlay_checksum)
+                    } else {
+                        (chunk.pointer, Some(chunk.checksum))
+                    };
+                    let v1_locator = RowLocatorV1 {
+                        byte_offset: locator.byte_offset,
+                        byte_len: locator.byte_len,
+                    };
+                    if let Some(checksum) = expected_checksum {
+                        let key = CachedPagedChunkPayloadKey::new(pointer, checksum);
+                        let payload = if let Some(payload) = chunk_payload_cache.get(&key) {
+                            Arc::clone(payload)
+                        } else {
+                            let loaded = read_cached_paged_chunk_payload(
+                                store,
+                                pointer,
+                                checksum,
+                                "paged table chunk checksum mismatch",
+                            )?;
+                            chunk_payload_cache.insert(key, Arc::clone(&loaded));
+                            loaded
+                        };
+                        let projected = decode_projected_values_by_locator_from_payload(
+                            Some(store),
+                            payload.as_slice(),
+                            v1_locator,
+                            cols,
+                        )?;
+                        return Ok(Some(scatter_projected(projected, cols)));
+                    }
+                    let payload = read_overflow(store, pointer)?;
+                    let projected = decode_projected_values_by_locator_from_payload(
+                        Some(store),
+                        payload.as_slice(),
+                        v1_locator,
+                        cols,
+                    )?;
+                    return Ok(Some(scatter_projected(projected, cols)));
+                }
+            }
+        }
+
+        return read_deferred_projected_values_by_id(
+            store,
+            state,
+            table_schema,
+            row_id,
+            use_persistent_pk_index,
+            paged_locator_cache,
+            cols,
+        )
+        .map(|opt| opt.map(|projected| scatter_projected(projected, cols)));
+    }
+
+    read_deferred_stored_row_by_id(
+        store,
+        state,
+        table_schema,
+        row_id,
+        use_persistent_pk_index,
+        paged_locator_cache,
+    )
+    .map(|opt| {
+        opt.map(|stored| {
+            let mut values = stored.values;
+            values.push(Value::Int64(stored.row_id));
+            values
+        })
+    })
 }
 
 fn deferred_rowid_lookup_available(

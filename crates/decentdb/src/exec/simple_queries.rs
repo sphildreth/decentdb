@@ -6437,29 +6437,30 @@ impl EngineRuntime {
                 .ok_or_else(|| DbError::sql(format!("unknown column {source_join_column}")))?;
             source_join_indexes.push(source_join_index);
         }
-        let source_row_ids = if let Some((filter_column, value_expr)) = source_filter {
-            let filter_value = self.eval_expr(
-                value_expr,
-                &Dataset::empty(),
-                &[],
-                params,
-                &BTreeMap::new(),
-                None,
-            )?;
-            let filter_value =
-                coerce_lookup_literal(source_schema, filter_column, value_expr, filter_value)?;
-            if !timestamp_lookup_matches_schema(source_schema, filter_column, &filter_value) {
-                return Ok(None);
-            }
-            if crate::exec::dml::row_id_alias_column_name(source_schema)
-                .is_some_and(|name| identifiers_equal(name, filter_column))
-            {
-                Some(match filter_value {
-                    Value::Int64(row_id) => RuntimeRowIdSet::Single(row_id),
-                    _ => RuntimeRowIdSet::Empty,
-                })
-            } else {
-                let Some(filter_index) = self.catalog.indexes.values().find(|index| {
+        let (source_row_ids, source_scan_equality_filter) =
+            if let Some((filter_column, value_expr)) = source_filter {
+                let filter_value = self.eval_expr(
+                    value_expr,
+                    &Dataset::empty(),
+                    &[],
+                    params,
+                    &BTreeMap::new(),
+                    None,
+                )?;
+                let filter_value =
+                    coerce_lookup_literal(source_schema, filter_column, value_expr, filter_value)?;
+                if !timestamp_lookup_matches_schema(source_schema, filter_column, &filter_value) {
+                    return Ok(None);
+                }
+                if crate::exec::dml::row_id_alias_column_name(source_schema)
+                    .is_some_and(|name| identifiers_equal(name, filter_column))
+                {
+                    let row_ids = match filter_value {
+                        Value::Int64(row_id) => RuntimeRowIdSet::Single(row_id),
+                        _ => RuntimeRowIdSet::Empty,
+                    };
+                    (Some(row_ids), None)
+                } else if let Some(filter_index) = self.catalog.indexes.values().find(|index| {
                     identifiers_equal(&index.table_name, source_table)
                         && index.fresh
                         && index.kind == IndexKind::Btree
@@ -6472,17 +6473,40 @@ impl EngineRuntime {
                                 identifiers_equal(index_column, filter_column)
                             })
                         && index.columns[0].expression_sql.is_none()
-                }) else {
-                    return Ok(None);
-                };
-                let Some(RuntimeIndex::Btree { keys, .. }) = self.index(&filter_index.name) else {
-                    return Ok(None);
-                };
-                Some(keys.row_ids_for_value_set(&filter_value)?)
-            }
-        } else {
-            None
-        };
+                }) {
+                    let Some(RuntimeIndex::Btree { keys, .. }) = self.index(&filter_index.name)
+                    else {
+                        return Ok(None);
+                    };
+                    (Some(keys.row_ids_for_value_set(&filter_value)?), None)
+                } else {
+                    let Some(filter_col_index) = schema_column_index(source_schema, filter_column)
+                    else {
+                        return Ok(None);
+                    };
+                    let exact_type_match = matches!(
+                        (
+                            &filter_value,
+                            source_schema.columns[filter_col_index].column_type
+                        ),
+                        (Value::Text(_), ColumnType::Text)
+                            | (Value::Int64(_), ColumnType::Int64)
+                            | (Value::Float64(_), ColumnType::Float64)
+                            | (Value::Bool(_), ColumnType::Bool)
+                            | (Value::Null, _)
+                    );
+                    if !exact_type_match {
+                        return Ok(None);
+                    }
+                    if matches!(filter_value, Value::Null) {
+                        (Some(RuntimeRowIdSet::Empty), None)
+                    } else {
+                        (None, Some((filter_col_index, filter_value)))
+                    }
+                }
+            } else {
+                (None, None)
+            };
 
         let is_probe_rowid_alias = probe_join_columns.len() == 1
             && crate::exec::dml::row_id_alias_column_name(probe_schema)
@@ -6614,6 +6638,49 @@ impl EngineRuntime {
         let mut stop = false;
         let left_width = left_schema.columns.len();
         let right_width = right_schema.columns.len();
+        let probe_width = if source_is_left {
+            right_width
+        } else {
+            left_width
+        };
+        let probe_required_columns: Option<Vec<usize>> = if post_join_filter.is_none()
+            && probe_hash_rows.is_none()
+            && probe_row_positions.is_none()
+            && matches!(
+                probe_source,
+                VisibleTableRowSource::Base(TableRowSource::Paged(_))
+            ) {
+            let mut cols = Vec::new();
+            let mut supported = true;
+            for source in &projection_plan {
+                match source {
+                    SimpleJoinProjectionSource::Right(col_idx) if source_is_left => {
+                        cols.push(*col_idx)
+                    }
+                    SimpleJoinProjectionSource::Left(col_idx) if !source_is_left => {
+                        cols.push(*col_idx)
+                    }
+                    SimpleJoinProjectionSource::Left(_) | SimpleJoinProjectionSource::Right(_) => {}
+                    SimpleJoinProjectionSource::Expr(_) => {
+                        supported = false;
+                        break;
+                    }
+                }
+            }
+            if supported {
+                cols.sort_unstable();
+                cols.dedup();
+                if cols.len() < probe_width {
+                    Some(cols)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let mut matched_probe_row_ids =
             matches!(kind, JoinKind::Full).then(Int64Map::<()>::default);
         if let Some(source_row_ids) = source_row_ids {
@@ -6628,6 +6695,7 @@ impl EngineRuntime {
                             &ordered_source_join_indexes,
                             probe_source,
                             probe_row_positions.as_ref(),
+                            probe_required_columns.as_deref(),
                             keys,
                             probe_hash_rows.as_ref(),
                             matched_probe_row_ids.as_mut(),
@@ -6657,6 +6725,7 @@ impl EngineRuntime {
                             &ordered_source_join_indexes,
                             probe_source,
                             probe_row_positions.as_ref(),
+                            probe_required_columns.as_deref(),
                             keys,
                             probe_hash_rows.as_ref(),
                             matched_probe_row_ids.as_mut(),
@@ -6686,6 +6755,7 @@ impl EngineRuntime {
                             &ordered_source_join_indexes,
                             probe_source,
                             probe_row_positions.as_ref(),
+                            probe_required_columns.as_deref(),
                             keys,
                             probe_hash_rows.as_ref(),
                             matched_probe_row_ids.as_mut(),
@@ -6715,6 +6785,7 @@ impl EngineRuntime {
                             &ordered_source_join_indexes,
                             probe_source,
                             probe_row_positions.as_ref(),
+                            probe_required_columns.as_deref(),
                             keys,
                             probe_hash_rows.as_ref(),
                             matched_probe_row_ids.as_mut(),
@@ -6733,6 +6804,11 @@ impl EngineRuntime {
         } else {
             for source_row in source_source.rows() {
                 let source_row = source_row?;
+                if let Some((filter_col_idx, expected)) = source_scan_equality_filter.as_ref()
+                    && source_row.values().get(*filter_col_idx) != Some(expected)
+                {
+                    continue;
+                }
                 stop = self.process_simple_indexed_join_source_row(
                     *kind,
                     source_is_left,
@@ -6740,6 +6816,7 @@ impl EngineRuntime {
                     &ordered_source_join_indexes,
                     probe_source,
                     probe_row_positions.as_ref(),
+                    probe_required_columns.as_deref(),
                     keys,
                     probe_hash_rows.as_ref(),
                     matched_probe_row_ids.as_mut(),
@@ -6816,6 +6893,7 @@ impl EngineRuntime {
         source_join_indexes: &[usize],
         probe_source: VisibleTableRowSource<'_>,
         probe_row_positions: Option<&Int64Map<usize>>,
+        probe_required_columns: Option<&[usize]>,
         probe_keys: Option<&RuntimeBtreeKeys>,
         probe_hash_rows: Option<&SimpleJoinHashRows>,
         mut matched_probe_row_ids: Option<&mut Int64Map<()>>,
@@ -7033,6 +7111,28 @@ impl EngineRuntime {
                 };
                 match probe_source.row_at_position(probe_position) {
                     Ok(Some(probe_row)) => probe_row.values().to_vec(),
+                    Ok(None) => return,
+                    Err(error) => {
+                        row_error = Some(error);
+                        return;
+                    }
+                }
+            } else if let Some(cols) = probe_required_columns {
+                match probe_source.projected_values_by_id(row_id, cols) {
+                    Ok(Some(projected)) => {
+                        let probe_width = if source_is_left {
+                            right_width
+                        } else {
+                            left_width
+                        };
+                        let mut scattered = vec![Value::Null; probe_width];
+                        for (&col_idx, value) in cols.iter().zip(projected) {
+                            if let Some(slot) = scattered.get_mut(col_idx) {
+                                *slot = value;
+                            }
+                        }
+                        scattered
+                    }
                     Ok(None) => return,
                     Err(error) => {
                         row_error = Some(error);
@@ -7436,6 +7536,11 @@ impl EngineRuntime {
             && limit.is_none()
             && offset == 0
             && residual_like_filter_can_use_direct_scan(filter)
+            && !self.catalog.indexes.values().any(|idx| {
+                identifiers_equal(&idx.table_name, name)
+                    && idx.fresh
+                    && idx.kind == IndexKind::Trigram
+            })
             && let Some((filter_table, filter_column, literal)) =
                 simple_contains_like_projection_filter(filter)
             && filter_table.is_none_or(|table_name| {
@@ -8807,6 +8912,67 @@ impl EngineRuntime {
         ))
     }
     #[allow(clippy::too_many_arguments)]
+    fn simple_expression_required_column_indexes(
+        table_schema: &TableSchema,
+        projection: &[SelectItem],
+        projection_plan: &SimpleExpressionProjectionPlan<'_>,
+        filter: Option<&Expr>,
+        order_by: &[crate::sql::ast::OrderBy],
+    ) -> Option<Vec<usize>> {
+        if !generated_columns_are_stored(table_schema) {
+            return None;
+        }
+        let mut required = Vec::new();
+        let mut expr_col_names = Vec::new();
+        for source in &projection_plan.sources {
+            match source {
+                SimpleExpressionProjectionSource::Column(idx) => required.push(*idx),
+                SimpleExpressionProjectionSource::Expr(expr) => {
+                    if !collect_expr_column_names(expr, &mut expr_col_names) {
+                        return None;
+                    }
+                }
+            }
+        }
+        if let Some(filter) = filter
+            && !collect_expr_column_names(filter, &mut expr_col_names)
+        {
+            return None;
+        }
+        for order in order_by {
+            let mut order_names = Vec::new();
+            if !collect_expr_column_names(&order.expr, &mut order_names) {
+                return None;
+            }
+            for name in order_names {
+                if let Some(idx) = table_schema
+                    .columns
+                    .iter()
+                    .position(|column| identifiers_equal(&column.name, &name))
+                {
+                    required.push(idx);
+                } else if !projection.iter().any(|item| {
+                    matches!(item, SelectItem::Expr { alias: Some(alias), .. } if identifiers_equal(alias, &name))
+                }) {
+                    return None;
+                }
+            }
+        }
+        for name in expr_col_names {
+            let idx = table_schema
+                .columns
+                .iter()
+                .position(|column| identifiers_equal(&column.name, &name))?;
+            required.push(idx);
+        }
+        required.sort_unstable();
+        required.dedup();
+        if required.len() >= table_schema.columns.len() {
+            return None;
+        }
+        Some(required)
+    }
+    #[allow(clippy::too_many_arguments)]
     fn simple_expression_projection_result_from_deferred_row_ids<S: PageStore>(
         &self,
         store: &S,
@@ -8838,23 +9004,34 @@ impl EngineRuntime {
         } else {
             Vec::new()
         };
+        let required_columns = Self::simple_expression_required_column_indexes(
+            table_schema,
+            projection,
+            projection_plan,
+            filter,
+            order_by,
+        );
+        let mut persisted_manifest_cache: Option<PersistedPagedTableManifest> = None;
+        let mut chunk_payload_cache: HashMap<CachedPagedChunkPayloadKey, Arc<Vec<u8>>> =
+            HashMap::new();
         let bounded_row_count = limit.map(|limit| limit.saturating_add(offset));
         let mut rows = Vec::with_capacity(bounded_row_count.unwrap_or(row_ids.len()));
         let mut seen = BTreeSet::new();
         for row_id in row_ids {
-            let Some(stored_row) = read_deferred_stored_row_by_id(
+            let Some(eval_values) = read_deferred_eval_values_by_id_with_query_cache(
                 store,
                 state,
                 table_schema,
                 *row_id,
                 use_persistent_pk_index,
                 paged_locator_cache,
+                &mut persisted_manifest_cache,
+                &mut chunk_payload_cache,
+                required_columns.as_deref(),
             )?
             else {
                 continue;
             };
-            let mut eval_values = stored_row.values;
-            eval_values.push(Value::Int64(stored_row.row_id));
             if let Some(filter) = filter
                 && !matches!(
                     self.eval_expr(
@@ -9051,15 +9228,37 @@ impl EngineRuntime {
         } else {
             Vec::new()
         };
+        let required_columns = Self::simple_expression_required_column_indexes(
+            table_schema,
+            projection,
+            projection_plan,
+            filter,
+            order_by,
+        );
         let bounded_row_count = limit.map(|limit| limit.saturating_add(offset));
         let mut rows = Vec::with_capacity(bounded_row_count.unwrap_or(row_ids.len()));
         let mut seen = BTreeSet::new();
         for row_id in row_ids {
-            let Some(stored_row) = row_source.row_by_id(*row_id)? else {
-                continue;
+            let values = if let Some(cols) = required_columns.as_deref() {
+                let Some(projected) = row_source.projected_values_by_id(*row_id, cols)? else {
+                    continue;
+                };
+                let mut scattered = vec![Value::Null; table_schema.columns.len() + 1];
+                for (&col_idx, value) in cols.iter().zip(projected) {
+                    if let Some(slot) = scattered.get_mut(col_idx) {
+                        *slot = value;
+                    }
+                }
+                scattered[table_schema.columns.len()] = Value::Int64(*row_id);
+                scattered
+            } else {
+                let Some(stored_row) = row_source.row_by_id(*row_id)? else {
+                    continue;
+                };
+                let mut full = stored_row.values().to_vec();
+                full.push(Value::Int64(stored_row.row_id()));
+                full
             };
-            let mut values = stored_row.values().to_vec();
-            values.push(Value::Int64(stored_row.row_id()));
             if let Some(filter) = filter
                 && !matches!(
                     self.eval_expr(filter, &dataset, &values, params, &BTreeMap::new(), None)?,
@@ -9961,6 +10160,60 @@ impl EngineRuntime {
         column_names: Vec<String>,
     ) -> Result<QueryResult> {
         let mut rows = Vec::new();
+        if let VisibleTableRowSource::Base(TableRowSource::Paged(manifest)) = row_source {
+            let mut sorted_proj = projection_indexes.to_vec();
+            sorted_proj.sort_unstable();
+            sorted_proj.dedup();
+            let same_order = sorted_proj.as_slice() == projection_indexes;
+            let remap = if same_order {
+                Vec::new()
+            } else {
+                projection_indexes
+                    .iter()
+                    .map(|target| {
+                        sorted_proj
+                            .binary_search(target)
+                            .expect("projection index must exist in sorted_proj")
+                    })
+                    .collect::<Vec<_>>()
+            };
+            manifest.visit_row_bytes(|_row_id, row_bytes| {
+                match crate::record::row::Row::text_slice_at(row_bytes, filter_column_index)? {
+                    crate::record::row::TextSliceAt::Text(candidate) => {
+                        if !candidate.contains(literal) {
+                            return Ok(());
+                        }
+                        if sorted_proj.is_empty() {
+                            rows.push(QueryRow::new(Vec::new()));
+                            return Ok(());
+                        }
+                        let decoded = Row::decode_projection_sorted_unique_with_overflow::<
+                            page::InMemoryPageStore,
+                        >(row_bytes, None, &sorted_proj)?;
+                        if same_order {
+                            rows.push(QueryRow::new(decoded));
+                        } else {
+                            let projected = remap
+                                .iter()
+                                .map(|&idx| decoded[idx].clone())
+                                .collect::<Vec<_>>();
+                            rows.push(QueryRow::new(projected));
+                        }
+                    }
+                    crate::record::row::TextSliceAt::NullOrNonText => {}
+                    crate::record::row::TextSliceAt::NeedsFallback => {
+                        let decoded = Row::decode(row_bytes)?;
+                        let values = decoded.values();
+                        if matches!(values.get(filter_column_index), Some(Value::Text(c)) if c.contains(literal))
+                        {
+                            rows.push(project_simple_projection_values(values, projection_indexes));
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+            return Ok(QueryResult::with_rows(column_names, rows));
+        }
         for stored_row in row_source.rows() {
             let stored_row = stored_row?;
             let values = stored_row.values();
@@ -15866,7 +16119,8 @@ impl EngineRuntime {
         cte: &CommonTableExpr,
     ) -> Option<(String, i64, i64, i64)> {
         if cte.column_names.len() != 1
-            || !cte.query.recursive
+            || cte.query.recursive
+            || !cte.query.ctes.is_empty()
             || !cte.query.order_by.is_empty()
             || cte.query.limit.is_some()
             || cte.query.offset.is_some()

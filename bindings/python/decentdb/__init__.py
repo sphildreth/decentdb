@@ -705,6 +705,666 @@ def _string_out(lib, func, *args):
         lib.ddb_string_free(ctypes.byref(out))
 
 
+try:
+    import array as _array_module
+except ImportError:  # pragma: no cover - stdlib always provides array
+    _array_module = None
+
+try:
+    import numpy as _numpy_module
+except ImportError:  # pragma: no cover - NumPy stays optional
+    _numpy_module = None
+
+
+class _PythonColumnBuffer:
+    """Pure-stdlib columnar buffer used when the native accelerator is absent."""
+
+    __slots__ = (
+        "_view",
+        "dtype",
+        "length",
+        "has_nulls",
+        "null_mask",
+        "offsets",
+        "data",
+        "objects",
+    )
+
+    def __init__(
+        self,
+        *,
+        view,
+        dtype,
+        length,
+        has_nulls,
+        null_mask=None,
+        offsets=None,
+        data=None,
+        objects=None,
+    ):
+        self._view = view
+        self.dtype = dtype
+        self.length = length
+        self.has_nulls = has_nulls
+        self.null_mask = null_mask
+        self.offsets = offsets
+        self.data = data
+        self.objects = objects
+
+    def __buffer__(self, flags):
+        return self._view
+
+    def __release_buffer__(self, view):
+        return None
+
+    def __repr__(self):
+        return f"<_PythonColumnBuffer dtype={self.dtype!r} length={self.length}>"
+
+
+def _python_column_buffer(values):
+    length = len(values)
+    non_null = [value for value in values if value is not None]
+    has_nulls = len(non_null) != length
+
+    def _validity():
+        if not has_nulls:
+            return None
+        mask = bytearray(length)
+        for index, value in enumerate(values):
+            if value is not None:
+                mask[index] = 1
+        return memoryview(bytes(mask))
+
+    if not non_null:
+        return _PythonColumnBuffer(
+            view=memoryview(b""),
+            dtype="null",
+            length=length,
+            has_nulls=True,
+            objects=list(values),
+        )
+    if all(type(value) is bool for value in non_null):
+        packed = _array_module.array(
+            "b", (1 if value else 0 for value in values)
+        )
+        return _PythonColumnBuffer(
+            view=memoryview(packed),
+            dtype="bool",
+            length=length,
+            has_nulls=has_nulls,
+            null_mask=_validity(),
+        )
+    if all(type(value) is int for value in non_null):
+        packed = _array_module.array(
+            "q", (0 if value is None else int(value) for value in values)
+        )
+        return _PythonColumnBuffer(
+            view=memoryview(packed),
+            dtype="int64",
+            length=length,
+            has_nulls=has_nulls,
+            null_mask=_validity(),
+        )
+    if all(type(value) in (int, float) for value in non_null):
+        packed = _array_module.array(
+            "d", (0.0 if value is None else float(value) for value in values)
+        )
+        return _PythonColumnBuffer(
+            view=memoryview(packed),
+            dtype="float64",
+            length=length,
+            has_nulls=has_nulls,
+            null_mask=_validity(),
+        )
+    if all(isinstance(value, str) for value in non_null):
+        offsets = _array_module.array("q", bytes(8 * (length + 1)))
+        data = bytearray()
+        for value in values:
+            if value is not None:
+                data.extend(value.encode("utf-8"))
+            offsets[len(offsets) - 1] = len(data)
+        return _PythonColumnBuffer(
+            view=memoryview(bytes(data)),
+            dtype="utf8",
+            length=length,
+            has_nulls=has_nulls,
+            null_mask=_validity(),
+            offsets=memoryview(offsets),
+            data=memoryview(bytes(data)),
+        )
+    if all(isinstance(value, (bytes, bytearray, memoryview)) for value in non_null):
+        offsets = _array_module.array("q", bytes(8 * (length + 1)))
+        data = bytearray()
+        for value in values:
+            if value is not None:
+                data.extend(bytes(value))
+            offsets[len(offsets) - 1] = len(data)
+        return _PythonColumnBuffer(
+            view=memoryview(bytes(data)),
+            dtype="binary",
+            length=length,
+            has_nulls=has_nulls,
+            null_mask=_validity(),
+            offsets=memoryview(offsets),
+            data=memoryview(bytes(data)),
+        )
+    return _PythonColumnBuffer(
+        view=memoryview(b""),
+        dtype="object",
+        length=length,
+        has_nulls=has_nulls,
+        objects=list(values),
+    )
+
+
+_INGEST_KIND_INT64 = 1
+_INGEST_KIND_FLOAT64 = 2
+_INGEST_KIND_BOOL = 3
+_INGEST_KIND_TEXT = 4
+_INGEST_KIND_BINARY = 5
+
+
+def _ingest_mask_view(mask):
+    if mask is None:
+        return None
+    if _numpy_module is not None and isinstance(mask, _numpy_module.ndarray):
+        valid = _numpy_module.where(_numpy_module.asarray(mask), 0, 1).astype(
+            _numpy_module.uint8, copy=False
+        )
+        return memoryview(_numpy_module.ascontiguousarray(valid))
+    packed = _array_module.array(
+        "B", (0 if value else 1 for value in mask)
+    )
+    return memoryview(packed)
+
+
+def _ingest_column_length(spec):
+    kind, buffer, values, mask = spec
+    if buffer is not None:
+        if kind in (_INGEST_KIND_INT64, _INGEST_KIND_FLOAT64):
+            return buffer.nbytes // 8
+        return buffer.nbytes
+    return len(values)
+
+
+def _ingest_numeric_from_list(values, kind):
+    if kind == _INGEST_KIND_FLOAT64:
+        numbers = _array_module.array(
+            "d", (0.0 if value is None else float(value) for value in values)
+        )
+    elif kind == _INGEST_KIND_BOOL:
+        numbers = _array_module.array(
+            "b", (0 if value is None else (1 if value else 0) for value in values)
+        )
+    else:
+        numbers = _array_module.array(
+            "q", (0 if value is None else int(value) for value in values)
+        )
+    mask = None
+    if any(value is None for value in values):
+        mask = _array_module.array(
+            "B", (0 if value is None else 1 for value in values)
+        )
+    return numbers, mask
+
+
+def _normalize_ingest_column(column):
+    """Normalize one insert column to ``(kind, buffer, values, null_mask)``."""
+    mask = None
+    values = column
+    if (
+        isinstance(column, tuple)
+        and len(column) == 2
+        and not isinstance(column[0], (str, bytes, bytearray))
+    ):
+        values, mask = column
+
+    numpy = _numpy_module
+    if numpy is not None and isinstance(values, numpy.ma.MaskedArray):
+        if mask is None:
+            mask = numpy.ma.getmaskarray(values)
+        values = values.data
+
+    if numpy is not None and isinstance(values, numpy.ndarray):
+        if values.ndim != 1:
+            raise ValueError("insert_columns accepts only one-dimensional arrays")
+        values = numpy.ascontiguousarray(values)
+        kind = values.dtype.kind
+        if kind in ("i", "u"):
+            return (
+                _INGEST_KIND_INT64,
+                memoryview(values.astype(numpy.int64, copy=False)),
+                None,
+                _ingest_mask_view(mask),
+            )
+        if kind == "f":
+            return (
+                _INGEST_KIND_FLOAT64,
+                memoryview(values.astype(numpy.float64, copy=False)),
+                None,
+                _ingest_mask_view(mask),
+            )
+        if kind == "b":
+            return (
+                _INGEST_KIND_BOOL,
+                memoryview(values.astype(numpy.uint8, copy=False)),
+                None,
+                _ingest_mask_view(mask),
+            )
+        if kind in ("U",):
+            return (
+                _INGEST_KIND_TEXT,
+                None,
+                [None if value is None else str(value) for value in values.tolist()],
+                _ingest_mask_view(mask),
+            )
+        if kind in ("S", "V"):
+            return (
+                _INGEST_KIND_BINARY,
+                None,
+                [None if value is None else bytes(value) for value in values.tolist()],
+                _ingest_mask_view(mask),
+            )
+        if kind == "O":
+            materialized = values.tolist()
+            return _normalize_ingest_sequence(materialized, mask)
+        raise TypeError(f"unsupported NumPy dtype {values.dtype!r} for insert_columns")
+
+    if isinstance(values, memoryview):
+        fmt = values.format
+        itemsize = values.itemsize
+        if fmt in ("q", "l") and itemsize == 8:
+            return (_INGEST_KIND_INT64, values, None, _ingest_mask_view(mask))
+        if fmt == "d" and itemsize == 8:
+            return (_INGEST_KIND_FLOAT64, values, None, _ingest_mask_view(mask))
+        if fmt in ("?",):
+            return (_INGEST_KIND_BOOL, values, None, _ingest_mask_view(mask))
+        if fmt in ("b", "B") and itemsize == 1:
+            return (_INGEST_KIND_BOOL, values, None, _ingest_mask_view(mask))
+        if fmt in ("q", "l", "i", "h", "d", "f"):
+            return _normalize_ingest_sequence(values.tolist(), mask)
+        raise TypeError(f"unsupported memoryview format {fmt!r} for insert_columns")
+
+    if _array_module is not None and isinstance(values, _array_module.array):
+        typecode = values.typecode
+        if typecode in ("q", "l", "i", "h"):
+            packed = _array_module.array("q", values)
+            return (_INGEST_KIND_INT64, memoryview(packed), None, _ingest_mask_view(mask))
+        if typecode in ("d", "f"):
+            packed = _array_module.array("d", values)
+            return (_INGEST_KIND_FLOAT64, memoryview(packed), None, _ingest_mask_view(mask))
+        if typecode == "b":
+            return (_INGEST_KIND_BOOL, memoryview(values), None, _ingest_mask_view(mask))
+        return _normalize_ingest_sequence(values.tolist(), mask)
+
+    return _normalize_ingest_sequence(list(values), mask)
+
+
+def _normalize_ingest_sequence(values, mask=None):
+    if not values:
+        return (_INGEST_KIND_INT64, memoryview(_array_module.array("q")), None, None)
+    present = [value for value in values if value is not None]
+    if not present:
+        packed = _array_module.array("q", [0] * len(values))
+        valid = _array_module.array("B", [0] * len(values))
+        return (_INGEST_KIND_INT64, memoryview(packed), None, memoryview(valid))
+    if all(type(value) is bool for value in present):
+        packed, generated = _ingest_numeric_from_list(values, _INGEST_KIND_BOOL)
+        return (
+            _INGEST_KIND_BOOL,
+            memoryview(packed),
+            None,
+            _ingest_mask_view(mask) if mask is not None else (
+                memoryview(generated) if generated is not None else None
+            ),
+        )
+    if all(type(value) is int for value in present):
+        packed, generated = _ingest_numeric_from_list(values, _INGEST_KIND_INT64)
+        return (
+            _INGEST_KIND_INT64,
+            memoryview(packed),
+            None,
+            _ingest_mask_view(mask) if mask is not None else (
+                memoryview(generated) if generated is not None else None
+            ),
+        )
+    if all(type(value) in (int, float) for value in present):
+        packed, generated = _ingest_numeric_from_list(values, _INGEST_KIND_FLOAT64)
+        return (
+            _INGEST_KIND_FLOAT64,
+            memoryview(packed),
+            None,
+            _ingest_mask_view(mask) if mask is not None else (
+                memoryview(generated) if generated is not None else None
+            ),
+        )
+    if all(isinstance(value, str) for value in present):
+        return (_INGEST_KIND_TEXT, None, list(values), _ingest_mask_view(mask))
+    if all(isinstance(value, (bytes, bytearray, memoryview)) for value in present):
+        return (
+            _INGEST_KIND_BINARY,
+            None,
+            [None if value is None else bytes(value) for value in values],
+            _ingest_mask_view(mask),
+        )
+    raise TypeError("insert_columns supports numeric, bool, str, and bytes columns")
+
+
+class _ArrowSchemaStruct(ctypes.Structure):
+    pass
+
+
+_ArrowSchemaStructPtr = ctypes.POINTER(_ArrowSchemaStruct)
+_ArrowSchemaStruct._fields_ = [
+    ("format", ctypes.c_char_p),
+    ("name", ctypes.c_char_p),
+    ("metadata", ctypes.c_char_p),
+    ("flags", ctypes.c_int64),
+    ("n_children", ctypes.c_int64),
+    ("children", ctypes.POINTER(_ArrowSchemaStructPtr)),
+    ("dictionary", _ArrowSchemaStructPtr),
+    ("release", ctypes.c_void_p),
+    ("private_data", ctypes.c_void_p),
+]
+
+
+class _ArrowArrayStruct(ctypes.Structure):
+    pass
+
+
+_ArrowArrayStructPtr = ctypes.POINTER(_ArrowArrayStruct)
+_ArrowArrayStruct._fields_ = [
+    ("length", ctypes.c_int64),
+    ("null_count", ctypes.c_int64),
+    ("offset", ctypes.c_int64),
+    ("n_buffers", ctypes.c_int64),
+    ("n_children", ctypes.c_int64),
+    ("buffers", ctypes.POINTER(ctypes.c_void_p)),
+    ("children", ctypes.POINTER(_ArrowArrayStructPtr)),
+    ("dictionary", _ArrowArrayStructPtr),
+    ("release", ctypes.c_void_p),
+    ("private_data", ctypes.c_void_p),
+]
+
+
+_GetArrowSchema = ctypes.CFUNCTYPE(
+    ctypes.c_int, ctypes.c_void_p, _ArrowSchemaStructPtr
+)
+_GetArrowArray = ctypes.CFUNCTYPE(
+    ctypes.c_int, ctypes.c_void_p, _ArrowArrayStructPtr
+)
+_GetArrowLastError = ctypes.CFUNCTYPE(ctypes.c_char_p, ctypes.c_void_p)
+_ReleaseArrowStream = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+_ReleaseArrowArray = ctypes.CFUNCTYPE(None, _ArrowArrayStructPtr)
+_ReleaseArrowSchema = ctypes.CFUNCTYPE(None, _ArrowSchemaStructPtr)
+
+
+class _ArrowArrayStreamStruct(ctypes.Structure):
+    pass
+
+
+_ArrowArrayStreamStruct._fields_ = [
+    ("get_schema", _GetArrowSchema),
+    ("get_next", _GetArrowArray),
+    ("get_last_error", _GetArrowLastError),
+    ("release", _ReleaseArrowStream),
+    ("private_data", ctypes.c_void_p),
+]
+
+
+_arrow_capsule_get_pointer = ctypes.pythonapi.PyCapsule_GetPointer
+_arrow_capsule_get_pointer.restype = ctypes.c_void_p
+_arrow_capsule_get_pointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
+
+
+def _arrow_pointer(capsule, name):
+    pointer = _arrow_capsule_get_pointer(capsule, name.encode("ascii"))
+    if not pointer:
+        raise NotSupportedError(f"invalid {name} PyCapsule")
+    return pointer
+
+
+def _arrow_release_schema(schema):
+    if schema.contents.release:
+        _ReleaseArrowSchema(schema.contents.release)(schema)
+
+
+def _arrow_schema_columns(schema):
+    if schema.contents.format != b"+s":
+        raise NotSupportedError("insert_arrow expects an Arrow struct stream")
+    columns = []
+    for index in range(schema.contents.n_children):
+        child = schema.contents.children[index]
+        name = child.contents.name.decode("utf-8") if child.contents.name else f"col{index}"
+        columns.append((name, child.contents.format.decode("ascii")))
+    return columns
+
+
+def _arrow_validity(child, length):
+    if not child.null_count or not child.buffers[0]:
+        return None
+    bitmap = ctypes.cast(child.buffers[0], ctypes.POINTER(ctypes.c_uint8))
+    return [
+        bool(
+            bitmap[(child.offset + index) >> 3]
+            & (1 << ((child.offset + index) & 7))
+        )
+        for index in range(length)
+    ]
+
+
+def _arrow_read_batch(array, info):
+    result = {}
+    child_count = min(int(array.contents.n_children), len(info))
+    for index in range(child_count):
+        name, fmt = info[index]
+        child = array.contents.children[index].contents
+        length = int(child.length)
+        valid = _arrow_validity(child, length)
+        if fmt == "n":
+            values = [None] * length
+        elif fmt == "l":
+            data = ctypes.cast(child.buffers[1], ctypes.POINTER(ctypes.c_int64))
+            values = [int(data[child.offset + i]) for i in range(length)]
+        elif fmt == "g":
+            data = ctypes.cast(child.buffers[1], ctypes.POINTER(ctypes.c_double))
+            values = [float(data[child.offset + i]) for i in range(length)]
+        elif fmt == "b":
+            data = ctypes.cast(child.buffers[1], ctypes.POINTER(ctypes.c_uint8))
+            values = [
+                bool(
+                    data[(child.offset + i) >> 3]
+                    & (1 << ((child.offset + i) & 7))
+                )
+                for i in range(length)
+            ]
+        elif fmt in ("u", "U", "z", "Z"):
+            large = fmt in ("U", "Z")
+            offset_type = ctypes.c_int64 if large else ctypes.c_int32
+            offsets = ctypes.cast(child.buffers[1], ctypes.POINTER(offset_type))
+            data_pointer = child.buffers[2]
+            data_length = int(
+                offsets[child.offset + length] - offsets[child.offset]
+            )
+            payload = (
+                ctypes.string_at(data_pointer, data_length) if data_pointer else b""
+            )
+            values = []
+            for i in range(length):
+                start = int(offsets[child.offset + i] - offsets[child.offset])
+                end = int(offsets[child.offset + i + 1] - offsets[child.offset])
+                raw = payload[start:end]
+                if fmt in ("u", "U"):
+                    values.append(raw.decode("utf-8"))
+                else:
+                    values.append(raw)
+        else:
+            raise NotSupportedError(
+                f"insert_arrow does not support Arrow format {fmt!r} for column {name!r}"
+            )
+        if valid is not None:
+            values = [
+                value if is_valid else None
+                for value, is_valid in zip(values, valid)
+            ]
+        result[name] = values
+    return result
+
+
+def _ArrowArrayStructRelease(array):
+    if array.contents.release:
+        _ReleaseArrowArray(array.contents.release)(array)
+
+
+def _arrow_columns_from_object(source):
+    """Read an Arrow C stream/array object into column lists without pyarrow."""
+    if hasattr(source, "__arrow_c_stream__"):
+        capsule = source.__arrow_c_stream__()
+        stream_pointer = _arrow_pointer(capsule, "arrow_array_stream")
+        stream = ctypes.cast(
+            stream_pointer, ctypes.POINTER(_ArrowArrayStreamStruct)
+        )
+        schema = _ArrowSchemaStruct()
+        if stream.contents.get_schema(stream_pointer, ctypes.byref(schema)) != 0:
+            raise NotSupportedError("Arrow stream failed to export its schema")
+        try:
+            info = _arrow_schema_columns(ctypes.pointer(schema))
+        finally:
+            _arrow_release_schema(ctypes.pointer(schema))
+        columns = {name: [] for name, _ in info}
+        while True:
+            array = _ArrowArrayStruct()
+            if stream.contents.get_next(stream_pointer, ctypes.byref(array)) != 0:
+                error = stream.contents.get_last_error(stream_pointer)
+                message = error.decode("utf-8") if error else "unknown Arrow error"
+                raise NotSupportedError(message)
+            if not array.release:
+                break
+            try:
+                batch = _arrow_read_batch(ctypes.pointer(array), info)
+            finally:
+                _ArrowArrayStructRelease(ctypes.pointer(array))
+            for name, _ in info:
+                columns[name].extend(batch[name])
+        stream.contents.release(stream_pointer)
+        return columns
+
+    if hasattr(source, "__arrow_c_array__"):
+        schema_capsule, array_capsule = source.__arrow_c_array__()
+        schema_pointer = _arrow_pointer(schema_capsule, "arrow_schema")
+        schema = ctypes.cast(schema_pointer, _ArrowSchemaStructPtr)
+        info = _arrow_schema_columns(schema)
+        _arrow_release_schema(schema)
+        array_pointer = _arrow_pointer(array_capsule, "arrow_array")
+        array = ctypes.cast(array_pointer, _ArrowArrayStructPtr)
+        try:
+            batch = _arrow_read_batch(array, info)
+        finally:
+            _ArrowArrayStructRelease(array)
+        return {name: batch[name] for name, _ in info}
+
+    raise NotSupportedError(
+        "insert_arrow requires an object implementing __arrow_c_stream__ or __arrow_c_array__"
+    )
+
+
+def _quote_identifier(name):
+    return '"' + str(name).replace('"', '""') + '"'
+
+
+def _quote_qualified_identifier(name):
+    return ".".join(_quote_identifier(part) for part in str(name).split("."))
+
+
+def _looks_like_insert(sql):
+    return sql.lstrip().lower().startswith(("insert", "replace"))
+
+
+def _build_insert_sql(table_name, names):
+    columns = ", ".join(_quote_identifier(name) for name in names)
+    placeholders = ", ".join("?" for _ in names)
+    return (
+        f"INSERT INTO {_quote_qualified_identifier(table_name)} ({columns}) "
+        f"VALUES ({placeholders})"
+    )
+
+
+def _materialize_ingest_column(spec):
+    kind, buffer, values, mask = spec
+    if values is not None:
+        return list(values)
+    if kind in (_INGEST_KIND_INT64, _INGEST_KIND_FLOAT64):
+        decoded = list(memoryview(buffer).cast("q" if kind == _INGEST_KIND_INT64 else "d"))
+    elif kind == _INGEST_KIND_BOOL:
+        decoded = [bool(value) for value in bytes(buffer)]
+    else:
+        raise TypeError("unsupported insert column for the pure-Python fallback")
+    if mask is None:
+        return decoded
+    valid = memoryview(mask)
+    return [None if not valid[index] else value for index, value in enumerate(decoded)]
+
+
+
+def _python_columns_from_rows(names, rows):
+    rows = list(rows)
+    columns = {}
+    for index, name in enumerate(names):
+        columns[name] = _python_column_buffer([row[index] for row in rows])
+    return columns
+
+
+def _column_to_numpy(numpy, column):
+    dtype = column.dtype
+    length = int(column.length)
+    if dtype == "null":
+        result = numpy.empty(length, dtype=object)
+        result[:] = None
+        return result
+    if dtype == "object":
+        objects = column.objects
+        if objects is None:
+            objects = [None] * length
+        return numpy.array(list(objects), dtype=object)
+    if dtype in ("utf8", "binary"):
+        result = numpy.empty(length, dtype=object)
+        offsets = (
+            numpy.frombuffer(memoryview(column.offsets), dtype=numpy.int64)
+            if column.offsets is not None
+            else None
+        )
+        data = bytes(memoryview(column))
+        valid = (
+            memoryview(column.null_mask) if column.null_mask is not None else None
+        )
+        for index in range(length):
+            if valid is not None and not valid[index]:
+                result[index] = None
+                continue
+            start = int(offsets[index])
+            end = int(offsets[index + 1])
+            if dtype == "utf8":
+                result[index] = data[start:end].decode("utf-8")
+            else:
+                result[index] = data[start:end]
+        return result
+    numpy_dtype = {
+        "int64": numpy.int64,
+        "float64": numpy.float64,
+        "bool": numpy.bool_,
+    }.get(dtype)
+    if numpy_dtype is None:
+        raise NotSupportedError(f"unsupported columnar dtype {dtype!r}")
+    result = numpy.frombuffer(memoryview(column), dtype=numpy_dtype)
+    if column.null_mask is not None:
+        valid = numpy.frombuffer(
+            memoryview(column.null_mask), dtype=numpy.uint8
+        ).astype(bool)
+        return numpy.ma.MaskedArray(result.copy(), mask=~valid)
+    return result.copy()
+
+
+
 class Cursor:
     def __init__(self, connection):
         self._connection = connection
@@ -955,6 +1615,37 @@ class Cursor:
             if _fastdecode_native is not None
             else None
         )
+        self._native_fetch_columns = (
+            getattr(_fastdecode_native, "fetch_columns_native", None)
+            if _fastdecode_native is not None
+            else None
+        )
+        self._native_batch_from_rows = (
+            getattr(_fastdecode_native, "batch_from_python_rows", None)
+            if _fastdecode_native is not None
+            else None
+        )
+        self._native_insert_columns = (
+            getattr(_fastdecode_native, "insert_columns_native", None)
+            if _fastdecode_native is not None
+            else None
+        )
+        self._native_arrow_schema = (
+            getattr(_fastdecode_native, "arrow_schema_capsule", None)
+            if _fastdecode_native is not None
+            else None
+        )
+        self._native_arrow_stream = (
+            getattr(_fastdecode_native, "arrow_stream_capsule", None)
+            if _fastdecode_native is not None
+            else None
+        )
+        self._last_column_batch = None
+        self._arrow_batch_rows = int(
+            os.environ.get("DECENTDB_PY_ARROW_BATCH_ROWS", "65536") or "65536"
+        )
+        if self._arrow_batch_rows <= 0:
+            self._arrow_batch_rows = 65536
         self._native_bind_text_fetch_all_row_views = (
             getattr(_fastdecode_native, "bind_text_fetch_all_row_views", None)
             if _fastdecode_native is not None
@@ -1690,6 +2381,7 @@ class Cursor:
         self._has_buffered_row = False
         self._buffered_row = None
         self._prefetched_rows = None
+        self._last_column_batch = None
         if affected_rowcount is None:
             affected = ctypes.c_uint64()
             code = self._lib.ddb_stmt_affected_rows(self._stmt, ctypes.byref(affected))
@@ -2620,6 +3312,7 @@ class Cursor:
         self._has_buffered_row = False
         self._buffered_row = None
         self._prefetched_rows = None
+        self._last_column_batch = None
         self._query_active = False
         self.description = None
         self.rowcount = -1
@@ -4271,6 +4964,192 @@ class Cursor:
 
         return rows
 
+    # ------------------------------------------------------------------
+    # Zero-copy columnar fetch and Arrow C stream export (DDB-126)
+    # ------------------------------------------------------------------
+
+    def _fetch_column_batch(self, names):
+        if self._prefetched_rows is not None:
+            rows = self._prefetched_rows
+            self._prefetched_rows = None
+            self._has_buffered_row = False
+            self._buffered_row = None
+            self._query_active = False
+            if self._native_batch_from_rows is not None:
+                return self._native_batch_from_rows(rows, names)
+            return _python_columns_from_rows(names, rows)
+        if self._native_fetch_columns is None or not self._col_count:
+            rows = self.fetchall()
+            if self._native_batch_from_rows is not None:
+                return self._native_batch_from_rows(rows, names)
+            return _python_columns_from_rows(names, rows)
+        include_current_row = 1 if self._has_buffered_row else 0
+        batch = self._native_fetch_columns(
+            self._stmt.value,
+            include_current_row,
+            0,
+            self._col_count,
+            names,
+            self,
+        )
+        self._has_buffered_row = False
+        self._buffered_row = None
+        self._prefetched_rows = None
+        self._query_active = False
+        return batch
+
+    def fetch_columns(self):
+        """Fetch all remaining rows into contiguous per-column buffers.
+
+        Returns a mapping of column name to a PEP 3118 buffer object. Numeric,
+        boolean, UTF-8, and binary columns expose raw contiguous memory with an
+        optional ``null_mask`` (1 = valid). Columns whose values cannot be
+        represented by a single physical type fall back to a Python ``object``
+        column. No NumPy or pyarrow dependency is required.
+        """
+        self._ensure_open()
+        if not self._stmt:
+            raise ProgrammingError("No statement")
+        if not self._query_active:
+            return {}
+        names = [entry[0] for entry in (self.description or ())]
+        batch = self._fetch_column_batch(names)
+        if isinstance(batch, dict):
+            return batch
+        self._last_column_batch = batch
+        return {
+            batch.names[index]: batch.column(index)
+            for index in range(batch.column_count)
+        }
+
+    def fetchnumpy(self):
+        """Fetch all remaining rows as a mapping of ``numpy.ndarray`` values.
+
+        Columns containing NULLs are returned as ``numpy.ma.MaskedArray`` so
+        nullness is preserved. NumPy is an optional runtime dependency; a clear
+        ``ImportError`` is raised when it is not installed.
+        """
+        try:
+            import numpy as _numpy
+        except ImportError as exc:
+            raise ImportError(
+                "Cursor.fetchnumpy() requires NumPy; install it with `pip install numpy`."
+            ) from exc
+        return {
+            name: _column_to_numpy(_numpy, column)
+            for name, column in self.fetch_columns().items()
+        }
+
+    def insert_columns(self, table_or_sql, columns):
+        """Insert contiguous column arrays without per-row Python tuples.
+
+        ``table_or_sql`` is either a table name (the statement is derived) or a
+        full ``INSERT`` statement using positional placeholders. ``columns`` is
+        an ordered mapping or sequence of one-dimensional arrays. Supported
+        column values are NumPy arrays, PEP 3118 ``memoryview`` objects,
+        ``array.array`` values, ``(values, null_mask)`` pairs, and Python
+        sequences. A null mask marks truthy entries as NULL, matching NumPy's
+        masked-array convention.
+        """
+        self._ensure_open()
+        if isinstance(columns, dict):
+            names = list(columns.keys())
+            column_values = list(columns.values())
+        else:
+            names = None
+            column_values = list(columns)
+        if not column_values:
+            raise ProgrammingError("insert_columns requires at least one column")
+        if names is None and not _looks_like_insert(table_or_sql):
+            probe = self._connection.cursor()
+            try:
+                probe.execute(f"SELECT * FROM {_quote_qualified_identifier(table_or_sql)} LIMIT 0")
+                names = [entry[0] for entry in (probe.description or ())]
+            finally:
+                probe.close()
+        if names is not None and not _looks_like_insert(table_or_sql):
+            sql = _build_insert_sql(table_or_sql, names)
+        else:
+            sql = table_or_sql
+        specs = [_normalize_ingest_column(column) for column in column_values]
+        row_count = _ingest_column_length(specs[0])
+        if any(_ingest_column_length(spec) != row_count for spec in specs):
+            raise ProgrammingError("all insert_columns columns must have the same length")
+
+        sql, _ = _convert_params(sql, (None,) * len(specs))
+        self._activate_statement(sql, None, len(specs))
+        self.description = None
+        self._col_count = 0
+        self._has_buffered_row = False
+        self._buffered_row = None
+        self._prefetched_rows = None
+        self._last_column_batch = None
+        self._query_active = False
+
+        connection = self._connection
+        started_transaction = False
+        if not connection.in_transaction:
+            connection.begin_transaction()
+            started_transaction = True
+        try:
+            if self._native_insert_columns is not None:
+                total = int(
+                    self._native_insert_columns(
+                        self._stmt.value, specs, self
+                    )
+                )
+            else:
+                materialized = [
+                    _materialize_ingest_column(spec) for spec in specs
+                ]
+                total = int(self.executemany(sql, zip(*materialized)))
+            if started_transaction:
+                connection.commit()
+        except Exception:
+            if started_transaction:
+                try:
+                    connection.rollback()
+                except Exception:
+                    pass
+            raise
+        self.rowcount = total
+        return total
+
+    def _arrow_column_batch(self):
+        if self._last_column_batch is not None:
+            return self._last_column_batch
+        self._ensure_open()
+        if self._native_arrow_stream is None or self._native_fetch_columns is None:
+            raise NotSupportedError(
+                "Arrow C stream export requires the optional decentdb._fastdecode "
+                "extension; rebuild it with scripts/build_python_fastdecode.py."
+            )
+        names = [entry[0] for entry in (self.description or ())]
+        if not self._query_active:
+            if self._native_batch_from_rows is None:
+                raise NotSupportedError(
+                    "Arrow C stream export requires a native column batch."
+                )
+            batch = self._native_batch_from_rows((), names)
+            self._last_column_batch = batch
+            return batch
+        batch = self._fetch_column_batch(names)
+        if isinstance(batch, dict):
+            raise NotSupportedError(
+                "Arrow C stream export requires the optional decentdb._fastdecode "
+                "extension; rebuild it with scripts/build_python_fastdecode.py."
+            )
+        self._last_column_batch = batch
+        return batch
+
+    def __arrow_c_schema__(self):
+        batch = self._arrow_column_batch()
+        return self._native_arrow_schema(batch)
+
+    def __arrow_c_stream__(self, requested_schema=None):
+        batch = self._arrow_column_batch()
+        return self._native_arrow_stream(batch, self._arrow_batch_rows)
+
     def __iter__(self):
         return self
 
@@ -4534,6 +5413,25 @@ class Connection:
         cur = self.cursor()
         cur.execute_queued(operation, parameters, timeout_ms=timeout_ms)
         return cur
+
+    def insert_arrow(self, table_name, source):
+        """Bulk-insert an Arrow C stream or array into ``table_name``.
+
+        ``source`` may be any object exposing ``__arrow_c_stream__`` (for
+        example a pyarrow Table or a Polars DataFrame) or ``__arrow_c_array__``.
+        The data is decoded through the standard Arrow C data interface with
+        stdlib ``ctypes``; pyarrow is never required to build or install the
+        DecentDB driver.
+        """
+        self._ensure_open()
+        columns = _arrow_columns_from_object(source)
+        if not columns:
+            return 0
+        cursor = self.cursor()
+        try:
+            return cursor.insert_columns(table_name, columns)
+        finally:
+            cursor.close()
 
     def write_queue_metrics(self):
         self._ensure_open()

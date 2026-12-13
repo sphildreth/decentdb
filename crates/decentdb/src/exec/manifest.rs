@@ -798,6 +798,183 @@ impl TablePageManifest {
         Ok(())
     }
 
+    pub(crate) fn visit_row_bytes<F>(&self, mut visitor: F) -> Result<()>
+    where
+        F: FnMut(i64, &[u8]) -> Result<()>,
+    {
+        for entry in self.rows.iter() {
+            let entry = entry?;
+            let chunk = self.chunks.get(entry.chunk_index as usize).ok_or_else(|| {
+                DbError::corruption("paged table chunk index exceeded chunk list length")
+            })?;
+            let Some(row_bytes) = self.row_bytes_for_entry(entry, chunk)? else {
+                continue;
+            };
+            visitor(entry.row_id, row_bytes)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn append_batch_encoded_rows<F>(
+        &mut self,
+        row_count: usize,
+        start_row_id: i64,
+        page_size: u32,
+        mut next_encoded_row: F,
+    ) -> Result<i64>
+    where
+        F: FnMut(usize, &mut Vec<u8>) -> Result<()>,
+    {
+        if row_count == 0 {
+            return Ok(start_row_id);
+        }
+        debug_assert!(self.tombstoned_row_ids.is_empty());
+
+        let target_chunk_bytes = paged_table_target_chunk_bytes(page_size);
+        let chunks = Arc::make_mut(&mut self.chunks);
+        let directory = Arc::make_mut(&mut self.rows);
+        if let TablePageDirectory::Dense(dense) = directory {
+            try_reserve_paged_directory_amortized(
+                &mut dense.locators,
+                row_count,
+                "dense row locators",
+            )?;
+        }
+
+        let mut next_row_id = start_row_id;
+        let mut encoded_values = Vec::with_capacity(64);
+        let mut active_chunk_index: Option<usize> = None;
+        let mut active_physical_count: usize = 0;
+
+        let write_chunk_header_count = |chunks: &mut Vec<TablePageManifestChunk>,
+                                        chunk_idx: usize,
+                                        physical_count: usize|
+         -> Result<()> {
+            let chunk = chunks
+                .get_mut(chunk_idx)
+                .ok_or_else(|| DbError::internal("paged append chunk index was out of bounds"))?;
+            let count_u32 = u32::try_from(physical_count)
+                .map_err(|_| DbError::constraint("paged table chunk row count exceeds u32"))?;
+            let payload = Arc::make_mut(&mut chunk.payload);
+            payload[TABLE_PAYLOAD_MAGIC.len()..TABLE_PAYLOAD_MAGIC.len() + 4]
+                .copy_from_slice(&count_u32.to_le_bytes());
+            Ok(())
+        };
+
+        for row_index in 0..row_count {
+            encoded_values.clear();
+            if let Err(err) = next_encoded_row(row_index, &mut encoded_values) {
+                if let Some(prev_idx) = active_chunk_index {
+                    let _ = write_chunk_header_count(chunks, prev_idx, active_physical_count);
+                }
+                return Err(err);
+            }
+            let encoded_row_len = 8usize
+                .saturating_add(4)
+                .saturating_add(encoded_values.len());
+            let row_bytes_len = u32::try_from(encoded_values.len())
+                .map_err(|_| DbError::constraint("row payload length exceeds u32"))?;
+
+            let need_new_chunk = match chunks.last() {
+                Some(last) => {
+                    last.payload.len().saturating_add(encoded_row_len) > target_chunk_bytes
+                }
+                None => true,
+            };
+            if need_new_chunk {
+                if let Some(prev_idx) = active_chunk_index.take() {
+                    write_chunk_header_count(chunks, prev_idx, active_physical_count)?;
+                }
+                let mut payload = Vec::with_capacity(
+                    target_chunk_bytes.max(TABLE_PAYLOAD_MAGIC.len() + 4 + encoded_row_len),
+                );
+                payload.extend_from_slice(TABLE_PAYLOAD_MAGIC);
+                payload.extend_from_slice(&0_u32.to_le_bytes());
+                chunks.push(TablePageManifestChunk {
+                    pointer: OverflowPointer {
+                        head_page_id: 0,
+                        logical_len: 0,
+                        flags: 0,
+                    },
+                    checksum: 0,
+                    row_count: 0,
+                    payload: Arc::new(payload),
+                    tombstoned_row_ids: Arc::new(BTreeSet::new()),
+                    overlay_pointer: None,
+                    overlay_checksum: None,
+                    overlay_payload: None,
+                });
+                active_chunk_index = Some(chunks.len() - 1);
+                active_physical_count = 0;
+            } else if active_chunk_index.is_none() {
+                let idx = chunks.len() - 1;
+                let payload = Arc::make_mut(&mut chunks[idx].payload);
+                if payload.is_empty() {
+                    payload.extend_from_slice(TABLE_PAYLOAD_MAGIC);
+                    payload.extend_from_slice(&0_u32.to_le_bytes());
+                    active_physical_count = 0;
+                } else {
+                    active_physical_count = read_table_payload_row_count_from_bytes(payload)?;
+                }
+                active_chunk_index = Some(idx);
+            }
+
+            let chunk_index = active_chunk_index
+                .ok_or_else(|| DbError::internal("active paged append chunk missing"))?;
+            let chunk = &mut chunks[chunk_index];
+            let payload = Arc::make_mut(&mut chunk.payload);
+            payload.extend_from_slice(&next_row_id.to_le_bytes());
+            payload.extend_from_slice(&row_bytes_len.to_le_bytes());
+            let row_bytes_offset = payload.len();
+            payload.extend_from_slice(&encoded_values);
+            chunk.pointer = OverflowPointer {
+                head_page_id: 0,
+                logical_len: 0,
+                flags: 0,
+            };
+            chunk.checksum = 0;
+            chunk.row_count = chunk
+                .row_count
+                .checked_add(1)
+                .ok_or_else(|| DbError::constraint("paged table chunk row count overflow"))?;
+            active_physical_count = active_physical_count
+                .checked_add(1)
+                .ok_or_else(|| DbError::constraint("paged table chunk row count overflow"))?;
+
+            let locator = RowLocatorV1 {
+                byte_offset: u32::try_from(row_bytes_offset)
+                    .map_err(|_| DbError::constraint("row locator offset exceeds u32"))?,
+                byte_len: row_bytes_len,
+            };
+            let entry_chunk_index = u32::try_from(chunk_index)
+                .map_err(|_| DbError::constraint("table chunk index exceeds u32"))?;
+
+            if let TablePageDirectory::Dense(dense) = directory
+                && let Some(add_chunk) =
+                    dense.try_prepare_append(next_row_id, chunk_index, false)?
+            {
+                dense.append_prepared(next_row_id, chunk_index, add_chunk, locator)?;
+            } else {
+                let sparse = directory.sparse_rows_mut()?;
+                sparse.insert_entry(TablePageEntry {
+                    row_id: next_row_id,
+                    chunk_index: entry_chunk_index,
+                    is_overlay: false,
+                    locator,
+                })?;
+            }
+            next_row_id = next_row_id
+                .checked_add(1)
+                .ok_or_else(|| DbError::constraint("row id overflow"))?;
+        }
+
+        if let Some(prev_idx) = active_chunk_index {
+            write_chunk_header_count(chunks, prev_idx, active_physical_count)?;
+        }
+
+        Ok(next_row_id)
+    }
+
     pub(crate) fn rows(&self) -> TablePageRowIter<'_> {
         TablePageRowIter {
             manifest: self,

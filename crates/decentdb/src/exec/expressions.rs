@@ -31,6 +31,22 @@ pub(super) enum BoolAgg {
     Or,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum BivariateAgg {
+    Corr,
+    CovarSamp,
+    CovarPop,
+    RegrCount,
+    RegrSlope,
+    RegrIntercept,
+    RegrR2,
+    RegrAvgX,
+    RegrAvgY,
+    RegrSxx,
+    RegrSyy,
+    RegrSxy,
+}
+
 pub(super) struct AggregateEvalContext<'a> {
     pub(super) runtime: &'a EngineRuntime,
     pub(super) dataset: &'a Dataset,
@@ -233,6 +249,160 @@ pub(super) fn aggregate_variance(
         VarianceAgg::StddevSamp | VarianceAgg::StddevPop => Value::Float64(variance.sqrt()),
         VarianceAgg::VarSamp | VarianceAgg::VarPop => Value::Float64(variance),
     })
+}
+
+/// PostgreSQL-compatible bivariate aggregates.
+///
+/// Rows contribute only when both `y` and `x` are non-NULL. The accumulator is
+/// a numerically stable single-pass Welford/Chan update, so large offsets do
+/// not cause catastrophic cancellation.
+pub(super) fn aggregate_bivariate(
+    ctx: &AggregateEvalContext<'_>,
+    row_indexes: &[usize],
+    y_expr: &Expr,
+    x_expr: &Expr,
+    kind: BivariateAgg,
+    distinct: bool,
+) -> Result<Value> {
+    let mut pairs: Vec<(f64, f64)> = Vec::with_capacity(row_indexes.len());
+    for row_index in row_indexes {
+        let row = ctx
+            .dataset
+            .rows
+            .get(*row_index)
+            .map(Vec::as_slice)
+            .ok_or_else(|| DbError::internal("group row index is invalid"))?;
+        let y = value_to_numeric_f64(ctx.eval_row(row, y_expr)?, "bivariate aggregate")?;
+        let x = value_to_numeric_f64(ctx.eval_row(row, x_expr)?, "bivariate aggregate")?;
+        if let (Some(y), Some(x)) = (y, x) {
+            pairs.push((y, x));
+        }
+    }
+
+    if distinct {
+        pairs.sort_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal));
+        pairs.dedup_by(|left, right| left == right);
+    }
+
+    let mut count: u64 = 0;
+    let mut mean_x = 0.0_f64;
+    let mut mean_y = 0.0_f64;
+    let mut m2_x = 0.0_f64;
+    let mut m2_y = 0.0_f64;
+    let mut co_moment = 0.0_f64;
+    for (y, x) in &pairs {
+        count += 1;
+        let n = count as f64;
+        let delta_x = x - mean_x;
+        mean_x += delta_x / n;
+        let delta_y = y - mean_y;
+        mean_y += delta_y / n;
+        m2_x += delta_x * (x - mean_x);
+        m2_y += delta_y * (y - mean_y);
+        co_moment += delta_x * (y - mean_y);
+    }
+
+    let n = count as f64;
+    let slope = || -> Option<f64> {
+        if count < 1 || m2_x <= 0.0 || !m2_x.is_finite() {
+            None
+        } else {
+            Some(co_moment / m2_x)
+        }
+    };
+
+    Ok(match kind {
+        BivariateAgg::RegrCount => Value::Int64(count as i64),
+        _ if count == 0 => Value::Null,
+        BivariateAgg::CovarPop => Value::Float64(co_moment / n),
+        BivariateAgg::CovarSamp => {
+            if count < 2 {
+                Value::Null
+            } else {
+                Value::Float64(co_moment / (n - 1.0))
+            }
+        }
+        BivariateAgg::Corr => {
+            if count < 2 || m2_x <= 0.0 || m2_y <= 0.0 {
+                Value::Null
+            } else {
+                Value::Float64(co_moment / (m2_x * m2_y).sqrt())
+            }
+        }
+        BivariateAgg::RegrSlope => match slope() {
+            Some(value) => Value::Float64(value),
+            None => Value::Null,
+        },
+        BivariateAgg::RegrIntercept => match slope() {
+            Some(value) if count >= 1 => Value::Float64(mean_y - value * mean_x),
+            _ => Value::Null,
+        },
+        BivariateAgg::RegrR2 => {
+            if count < 2 || m2_x <= 0.0 {
+                Value::Null
+            } else if m2_y <= 0.0 {
+                Value::Float64(1.0)
+            } else {
+                Value::Float64((co_moment * co_moment) / (m2_x * m2_y))
+            }
+        }
+        BivariateAgg::RegrAvgX => Value::Float64(mean_x),
+        BivariateAgg::RegrAvgY => Value::Float64(mean_y),
+        BivariateAgg::RegrSxx => Value::Float64(m2_x),
+        BivariateAgg::RegrSyy => Value::Float64(m2_y),
+        BivariateAgg::RegrSxy => Value::Float64(co_moment),
+    })
+}
+
+/// Ordered-set `MODE() WITHIN GROUP (ORDER BY expr)`.
+///
+/// NULL values are ignored. Ties resolve to the first value in ascending sort
+/// order, which matches PostgreSQL's `mode()` implementation.
+pub(super) fn aggregate_mode(
+    ctx: &AggregateEvalContext<'_>,
+    row_indexes: &[usize],
+    order_expr: &Expr,
+    descending: bool,
+) -> Result<Value> {
+    let mut values = Vec::with_capacity(row_indexes.len());
+    for row_index in row_indexes {
+        let row = ctx
+            .dataset
+            .rows
+            .get(*row_index)
+            .map(Vec::as_slice)
+            .ok_or_else(|| DbError::internal("group row index is invalid"))?;
+        let value = ctx.eval_row(row, order_expr)?;
+        if !matches!(value, Value::Null) {
+            values.push(value);
+        }
+    }
+    if values.is_empty() {
+        return Ok(Value::Null);
+    }
+    values.sort_by(|left, right| compare_values(left, right).unwrap_or(std::cmp::Ordering::Equal));
+    if descending {
+        values.reverse();
+    }
+    let mut best_index = 0_usize;
+    let mut best_count = 0_usize;
+    let mut index = 0_usize;
+    while index < values.len() {
+        let mut end = index + 1;
+        while end < values.len()
+            && compare_values(&values[index], &values[end]).unwrap_or(std::cmp::Ordering::Equal)
+                == std::cmp::Ordering::Equal
+        {
+            end += 1;
+        }
+        let run = end - index;
+        if run > best_count {
+            best_count = run;
+            best_index = index;
+        }
+        index = end;
+    }
+    Ok(values[best_index].clone())
 }
 
 pub(super) fn aggregate_bool(

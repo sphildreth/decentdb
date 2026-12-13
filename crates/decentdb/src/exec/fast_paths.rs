@@ -1809,12 +1809,12 @@ impl EngineRuntime {
         ) {
             return None;
         }
-        let (left_name, left_alias) = match &**left {
-            FromItem::Table { name, alias } => (name, alias.as_deref()),
+        let (left_name, left_alias_opt, left_alias) = match &**left {
+            FromItem::Table { name, alias } => (name, alias, alias.as_deref()),
             _ => return None,
         };
-        let (right_name, right_alias) = match &**right {
-            FromItem::Table { name, alias } => (name, alias.as_deref()),
+        let (right_name, right_alias_opt, right_alias) = match &**right {
+            FromItem::Table { name, alias } => (name, alias, alias.as_deref()),
             _ => return None,
         };
         if self
@@ -1828,7 +1828,28 @@ impl EngineRuntime {
         {
             return None;
         }
-        if self.table_schema(left_name).is_none() || self.table_schema(right_name).is_none() {
+        let (Some(left_schema), Some(right_schema)) =
+            (self.table_schema(left_name), self.table_schema(right_name))
+        else {
+            return None;
+        };
+        let left_binding = TableBindingRef {
+            name: left_name,
+            alias: left_alias_opt,
+        };
+        let right_binding = TableBindingRef {
+            name: right_name,
+            alias: right_alias_opt,
+        };
+        if simple_indexed_join_constraint_equalities(
+            constraint,
+            left_binding,
+            right_binding,
+            left_schema,
+            right_schema,
+        )
+        .is_some()
+        {
             return None;
         }
         if select.projection.iter().any(|item| {

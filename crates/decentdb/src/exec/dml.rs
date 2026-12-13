@@ -115,6 +115,8 @@ pub(crate) struct PreparedSimpleInsert {
     pub(crate) primary_auto_row_id_column_index: Option<usize>,
     pub(crate) value_sources: Vec<PreparedInsertValueSource>,
     pub(crate) required_columns: Vec<PreparedRequiredColumn>,
+    pub(crate) check_exprs: Vec<Expr>,
+    pub(crate) check_dataset: Dataset,
     pub(crate) generated_columns: Vec<PreparedGeneratedColumn>,
     pub(crate) foreign_keys: Vec<PreparedForeignKey>,
     pub(crate) unique_indexes: Vec<PreparedBtreeIndex>,
@@ -691,14 +693,57 @@ impl EngineRuntime {
             .visible_view(&statement.table_name, super::NameResolutionScope::Session)
             .is_some()
             || self.visible_table_is_temporary(&statement.table_name)
-            || statement.on_conflict.is_some()
         {
             return false;
         }
-        if !matches!(&statement.source, InsertSource::Values(rows) if rows.len() == 1) {
+        let InsertSource::Values(rows) = &statement.source else {
+            return false;
+        };
+        if rows.len() != 1 {
             return false;
         }
-        !self.has_table_trigger(&statement.table_name, TriggerEvent::Insert)
+        if self.has_table_trigger(&statement.table_name, TriggerEvent::Insert) {
+            return false;
+        }
+        match &statement.on_conflict {
+            None => true,
+            Some(ConflictAction::DoNothing { .. }) => !rows[0].iter().any(expr_contains_subquery),
+            Some(ConflictAction::DoUpdate {
+                assignments,
+                filter,
+                ..
+            }) => {
+                if self.has_table_trigger(&statement.table_name, TriggerEvent::Update) {
+                    return false;
+                }
+                let Some(table) = self.table_schema(&statement.table_name) else {
+                    return false;
+                };
+                let Some(assignment_columns) = assignments
+                    .iter()
+                    .map(|assignment| {
+                        table.columns.iter().position(|column| {
+                            identifiers_equal(&column.name, &assignment.column_name)
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return false;
+                };
+                if assignment_targets_referenced_parent_key_columns(
+                    self,
+                    table,
+                    &assignment_columns,
+                ) {
+                    return false;
+                }
+                !rows[0].iter().any(expr_contains_subquery)
+                    && !assignments
+                        .iter()
+                        .any(|assignment| expr_contains_subquery(&assignment.expr))
+                    && !filter.as_ref().is_some_and(expr_contains_subquery)
+            }
+        }
     }
 
     fn can_execute_insert_in_state_without_clone(&self, statement: &InsertStatement) -> bool {
@@ -759,12 +804,13 @@ impl EngineRuntime {
         self.prepare_simple_insert_with_returning(statement, false)
     }
 
-    fn prepare_simple_insert_with_returning(
+    pub(crate) fn prepare_simple_insert_with_returning(
         &self,
         statement: &InsertStatement,
         allow_returning: bool,
     ) -> Result<Option<PreparedSimpleInsert>> {
-        if !self.can_execute_insert_in_place(statement)
+        if statement.on_conflict.is_some()
+            || !self.can_execute_insert_in_place(statement)
             || (!allow_returning && !statement.returning.is_empty())
         {
             return Ok(None);
@@ -928,9 +974,35 @@ impl EngineRuntime {
             .columns
             .iter()
             .any(|column| column.generated_sql.is_some() && !column.generated_stored);
-        let mut use_generic_validation = has_virtual_generated_columns
-            || table.columns.iter().any(|column| !column.checks.is_empty())
-            || !table.checks.is_empty();
+        let mut use_generic_validation = has_virtual_generated_columns;
+        let mut check_exprs = Vec::new();
+        for column in &table.columns {
+            for check in &column.checks {
+                check_exprs.push(parse_expression_sql(&check.expression_sql)?);
+            }
+        }
+        for check in &table.checks {
+            check_exprs.push(parse_expression_sql(&check.expression_sql)?);
+        }
+        if check_exprs.iter().any(expr_contains_subquery) {
+            use_generic_validation = true;
+            check_exprs.clear();
+        }
+        let check_dataset = if check_exprs.is_empty() {
+            Dataset::empty()
+        } else {
+            Dataset::with_rows(
+                table
+                    .columns
+                    .iter()
+                    .map(|column| {
+                        ColumnBinding::visible(Some(table.name.clone()), column.name.clone())
+                            .with_type(column.column_type)
+                    })
+                    .collect(),
+                Vec::new(),
+            )
+        };
         let mut foreign_keys = Vec::new();
         for foreign_key in &table.foreign_keys {
             let Some(prepared_foreign_key) = prepare_foreign_key(self, table, foreign_key)? else {
@@ -986,6 +1058,8 @@ impl EngineRuntime {
             primary_auto_row_id_column_index,
             value_sources,
             required_columns,
+            check_exprs,
+            check_dataset,
             generated_columns,
             foreign_keys,
             unique_indexes,
@@ -2093,6 +2167,103 @@ impl EngineRuntime {
         )
     }
 
+    pub(crate) fn can_use_append_only_paged_batch_insert(
+        &self,
+        prepared: &PreparedSimpleInsert,
+    ) -> bool {
+        if prepared.use_generic_validation
+            || prepared.use_generic_index_updates
+            || !prepared.check_exprs.is_empty()
+            || !prepared.foreign_keys.is_empty()
+            || !prepared.unique_indexes.is_empty()
+            || !prepared.insert_indexes.is_empty()
+            || !prepared.generated_columns.is_empty()
+            || prepared.has_auto_increment
+            || prepared.primary_auto_row_id_column_index.is_some()
+            || self.sync_capture_active()
+        {
+            return false;
+        }
+        let Some(catalog_table_name) = prepared.catalog_table_name.as_deref() else {
+            return false;
+        };
+        matches!(
+            self.tables.get(catalog_table_name),
+            Some(TableRowSource::Paged(manifest)) if manifest.tombstoned_row_ids.is_empty()
+        )
+    }
+
+    pub(crate) fn execute_prepared_simple_insert_batch_append_only<F>(
+        &mut self,
+        prepared: &PreparedSimpleInsert,
+        row_count: usize,
+        params: &mut [Value],
+        build_params: &mut F,
+        cached_next_row_id: &mut i64,
+        page_size: u32,
+    ) -> Result<u64>
+    where
+        F: FnMut(usize, &mut [Value]) -> Result<()>,
+    {
+        if row_count == 0 {
+            return Ok(0);
+        }
+        let Some(catalog_table_name) = prepared.catalog_table_name.as_deref() else {
+            return Err(DbError::internal(
+                "append-only batch insert requires a persistent catalog table",
+            ));
+        };
+        let col_count = prepared.columns.len();
+        if params.len() < col_count {
+            return Err(DbError::sql(format!(
+                "prepared insert expected {} parameters but received {}",
+                col_count,
+                params.len()
+            )));
+        }
+
+        let start_row_id = *cached_next_row_id;
+        let table_name = prepared.table_name.as_str();
+        let next_row_id = {
+            let Some(TableRowSource::Paged(manifest)) =
+                self.tables_mut().get_mut(catalog_table_name)
+            else {
+                return Err(DbError::internal(format!(
+                    "table row source for {} is not paged",
+                    prepared.table_name
+                )));
+            };
+            let manifest = Arc::make_mut(manifest);
+            manifest.append_batch_encoded_rows(
+                row_count,
+                start_row_id,
+                page_size,
+                |row_index, encoded_values| {
+                    build_params(row_index, params)?;
+                    for (param, column) in params[..col_count].iter_mut().zip(&prepared.columns) {
+                        if !value_matches_column_type(param, column.column_type) {
+                            let taken = std::mem::replace(param, Value::Null);
+                            *param = super::cast_value(taken, column.column_type)?;
+                        }
+                    }
+                    for required in &prepared.required_columns {
+                        if matches!(params.get(required.index), Some(Value::Null)) {
+                            return Err(DbError::constraint(format!(
+                                "column {}.{} may not be NULL",
+                                table_name, required.name
+                            )));
+                        }
+                    }
+                    Row::encode_values_into(&params[..col_count], encoded_values)
+                },
+            )?
+        };
+
+        *cached_next_row_id = next_row_id;
+        self.mark_catalog_table_rows_appended(catalog_table_name, row_count);
+        Ok(u64::try_from(row_count).unwrap_or(u64::MAX))
+    }
+
     pub(crate) fn execute_prepared_simple_insert_positional_params_in_place_with_reusable_buffers(
         &mut self,
         prepared: &PreparedSimpleInsert,
@@ -2341,12 +2512,16 @@ impl EngineRuntime {
     }
 
     fn mark_catalog_table_row_appended(&mut self, table_name: &str) {
+        self.mark_catalog_table_rows_appended(table_name, 1);
+    }
+
+    fn mark_catalog_table_rows_appended(&mut self, table_name: &str, count: usize) {
         // Persisted index snapshots are invalidated like any other row append
         // (ADR 0233/0235). The fast catalog paged-append path used to skip
         // this, so a cold insert could leave a stale snapshot published.
         self.invalidate_index_snapshots_for_table(table_name);
         if let Some(delta) = self.paged_mutations.get_mut(table_name) {
-            delta.append_count += 1;
+            delta.append_count += count;
             return;
         }
         if self.dirty_tables.contains(table_name) {
@@ -2356,7 +2531,7 @@ impl EngineRuntime {
         self.paged_mutations
             .entry(table_name.to_string())
             .or_default()
-            .append_count += 1;
+            .append_count += count;
     }
 
     pub(crate) fn append_stored_row_to_table_row_source(
@@ -5788,7 +5963,7 @@ impl EngineRuntime {
                 .map(Some);
         }
 
-        if !self.can_execute_insert_in_place(statement) {
+        if statement.on_conflict.is_some() || !self.can_execute_insert_in_place(statement) {
             return Ok(None);
         }
         let table_name = statement.table_name.clone();
@@ -6436,6 +6611,30 @@ fn validate_prepared_insert(
             )));
         }
     }
+    if !prepared.check_exprs.is_empty() {
+        let empty_ctes = std::collections::BTreeMap::new();
+        let display_table_name = prepared
+            .catalog_table_name
+            .as_deref()
+            .unwrap_or(&prepared.table_name);
+        for check_expr in &prepared.check_exprs {
+            if matches!(
+                runtime.eval_expr(
+                    check_expr,
+                    &prepared.check_dataset,
+                    row,
+                    &[],
+                    &empty_ctes,
+                    None,
+                )?,
+                Value::Bool(false)
+            ) {
+                return Err(DbError::constraint(format!(
+                    "CHECK constraint failed on table {display_table_name}"
+                )));
+            }
+        }
+    }
     if prepared.use_generic_index_updates {
         let table =
             if prepared
@@ -6570,6 +6769,16 @@ fn validate_prepared_insert(
         }
     }
     Ok(())
+}
+
+impl EngineRuntime {
+    /// Initial row id for a simple positional prepared insert.
+    pub(crate) fn prepared_insert_initial_next_row_id(
+        &self,
+        prepared: &PreparedSimpleInsert,
+    ) -> Result<i64> {
+        prepared_next_row_id(self, prepared)
+    }
 }
 
 fn prepared_next_row_id(runtime: &EngineRuntime, prepared: &PreparedSimpleInsert) -> Result<i64> {
@@ -9887,16 +10096,19 @@ fn trigram_index_text_for_row_with_expr(
     )? {
         return Ok(None);
     }
-    let value = compute_index_values(runtime, index, table, row_values)?
+    let Some(value) = compute_index_values(runtime, index, table, row_values)?
         .into_iter()
         .next()
-        .ok_or_else(|| DbError::constraint("trigram index requires a single text expression"))?;
-    let Value::Text(text) = value else {
-        return Err(DbError::constraint(
-            "trigram index requires a single text expression",
-        ));
+    else {
+        return Ok(None);
     };
-    Ok(Some(text))
+    match value {
+        Value::Text(text) => Ok(Some(text)),
+        Value::Null => Ok(None),
+        _ => Err(DbError::constraint(
+            "trigram index requires a single text expression",
+        )),
+    }
 }
 
 fn row_matches_filter(
@@ -10391,6 +10603,73 @@ fn expr_references_columns(
         Expr::Row(items) => items
             .iter()
             .any(|item| expr_references_columns(item, table, column_names)),
+    }
+}
+
+fn expr_contains_subquery(expr: &Expr) -> bool {
+    match expr {
+        Expr::InSubquery { .. }
+        | Expr::CompareSubquery { .. }
+        | Expr::ScalarSubquery(_)
+        | Expr::Exists(_) => true,
+        Expr::Unary { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::IsNull { expr, .. }
+        | Expr::Collate { expr, .. } => expr_contains_subquery(expr),
+        Expr::Binary { left, right, .. } => {
+            expr_contains_subquery(left) || expr_contains_subquery(right)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_contains_subquery(expr)
+                || expr_contains_subquery(low)
+                || expr_contains_subquery(high)
+        }
+        Expr::InList { expr, items, .. } => {
+            expr_contains_subquery(expr) || items.iter().any(expr_contains_subquery)
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            expr_contains_subquery(expr)
+                || expr_contains_subquery(pattern)
+                || escape.as_deref().is_some_and(expr_contains_subquery)
+        }
+        Expr::Function { args, .. } | Expr::Aggregate { args, .. } => {
+            args.iter().any(expr_contains_subquery)
+        }
+        Expr::RowNumber {
+            partition_by,
+            order_by,
+            ..
+        }
+        | Expr::WindowFunction {
+            partition_by,
+            order_by,
+            ..
+        } => {
+            partition_by.iter().any(expr_contains_subquery)
+                || order_by
+                    .iter()
+                    .any(|order| expr_contains_subquery(&order.expr))
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(expr_contains_subquery)
+                || branches.iter().any(|(condition, result)| {
+                    expr_contains_subquery(condition) || expr_contains_subquery(result)
+                })
+                || else_expr.as_deref().is_some_and(expr_contains_subquery)
+        }
+        Expr::Row(items) => items.iter().any(expr_contains_subquery),
+        Expr::Default | Expr::Literal(_) | Expr::Column { .. } | Expr::Parameter(_) => false,
     }
 }
 

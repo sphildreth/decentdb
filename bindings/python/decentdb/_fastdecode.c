@@ -4026,6 +4026,8 @@ error:
     return NULL;
 }
 
+#include "_columnar_impl.h"
+
 static PyMethodDef methods[] = {
     {"decode_row_i64_text", decode_row_i64_text, METH_VARARGS,
      "Decode one INT64/TEXT row from a ddb_value_view_t pointer."},
@@ -4135,6 +4137,16 @@ static PyMethodDef methods[] = {
      "Fetch and decode any number of rows of any schema."},
     {"executemany_generic", executemany_generic, METH_VARARGS,
      "Bind and execute an arbitrary parameter iterable of any schema."},
+    {"batch_from_python_rows", batch_from_python_rows, METH_VARARGS,
+     "Build a native columnar batch from decoded Python rows."},
+    {"insert_columns_native", insert_columns_native, METH_VARARGS,
+     "Insert contiguous columnar buffers through the compact C ABI."},
+    {"fetch_columns_native", fetch_columns_native, METH_VARARGS,
+     "Fetch the remaining rows into a native columnar batch."},
+    {"arrow_schema_capsule", ddb_arrow_schema_capsule, METH_VARARGS,
+     "Export a column batch as an Arrow C schema PyCapsule."},
+    {"arrow_stream_capsule", ddb_arrow_stream_capsule, METH_VARARGS,
+     "Export a column batch as an Arrow C stream PyCapsule."},
     {NULL, NULL, 0, NULL},
 };
 
@@ -4149,6 +4161,12 @@ static struct PyModuleDef module = {
 PyMODINIT_FUNC PyInit__fastdecode(void) {
     PyDateTime_IMPORT;
     if (PyDateTimeAPI == NULL) {
+        return NULL;
+    }
+    if (PyType_Ready(&DdbColumnBufferType) < 0) {
+        return NULL;
+    }
+    if (PyType_Ready(&DdbColumnBatchType) < 0) {
         return NULL;
     }
     return PyModule_Create(&module);

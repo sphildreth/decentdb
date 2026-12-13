@@ -1231,7 +1231,11 @@ impl EngineRuntime {
         self.apply_row_policies(table, &mut dataset)?;
         Ok(dataset)
     }
-    fn apply_row_policies(&self, table: &TableSchema, dataset: &mut Dataset) -> Result<()> {
+    pub(super) fn apply_row_policies(
+        &self,
+        table: &TableSchema,
+        dataset: &mut Dataset,
+    ) -> Result<()> {
         if table.temporary || crate::security::is_security_internal_table(&table.name) {
             return Ok(());
         }

@@ -2513,7 +2513,7 @@ impl EngineRuntime {
                 order_by,
                 within_group,
             } => match name.as_str() {
-                "array_agg" | "median" | "percentile_cont" | "percentile_disc" => {
+                "array_agg" | "median" | "percentile_cont" | "percentile_disc" | "mode" => {
                     match name.as_str() {
                         "array_agg" => {
                             if *within_group {
@@ -2600,11 +2600,82 @@ impl EngineRuntime {
                                 ctes,
                             )
                         }
+                        "mode" => {
+                            if !*within_group {
+                                return Err(DbError::sql(
+                                    "MODE requires WITHIN GROUP (ORDER BY ...)",
+                                ));
+                            }
+                            if *distinct {
+                                return Err(DbError::sql("MODE does not support DISTINCT"));
+                            }
+                            if *star || !args.is_empty() {
+                                return Err(DbError::sql(
+                                    "MODE expects no direct arguments; use MODE() WITHIN GROUP (ORDER BY expr)",
+                                ));
+                            }
+                            if order_by.len() != 1 {
+                                return Err(DbError::sql(
+                                    "MODE requires exactly one WITHIN GROUP (ORDER BY ...) expression",
+                                ));
+                            }
+                            aggregate_mode(
+                                &aggregate_ctx,
+                                group_row_indexes,
+                                &order_by[0].expr,
+                                order_by[0].descending,
+                            )
+                        }
                         _ => Err(DbError::sql(format!(
                             "unsupported aggregate function {}",
                             name.to_ascii_uppercase()
                         ))),
                     }
+                }
+                "corr" | "covar_samp" | "covar_pop" | "regr_count" | "regr_slope"
+                | "regr_intercept" | "regr_r2" | "regr_avgx" | "regr_avgy" | "regr_sxx"
+                | "regr_syy" | "regr_sxy" => {
+                    if *within_group {
+                        return Err(DbError::sql(format!(
+                            "{} does not support WITHIN GROUP",
+                            name.to_ascii_uppercase()
+                        )));
+                    }
+                    if *star || args.len() != 2 {
+                        return Err(DbError::sql(format!(
+                            "{} expects exactly 2 arguments",
+                            name.to_ascii_uppercase()
+                        )));
+                    }
+                    if !order_by.is_empty() {
+                        return Err(DbError::sql(format!(
+                            "{} does not support aggregate ORDER BY",
+                            name.to_ascii_uppercase()
+                        )));
+                    }
+                    let kind = match name.as_str() {
+                        "corr" => BivariateAgg::Corr,
+                        "covar_samp" => BivariateAgg::CovarSamp,
+                        "covar_pop" => BivariateAgg::CovarPop,
+                        "regr_count" => BivariateAgg::RegrCount,
+                        "regr_slope" => BivariateAgg::RegrSlope,
+                        "regr_intercept" => BivariateAgg::RegrIntercept,
+                        "regr_r2" => BivariateAgg::RegrR2,
+                        "regr_avgx" => BivariateAgg::RegrAvgX,
+                        "regr_avgy" => BivariateAgg::RegrAvgY,
+                        "regr_sxx" => BivariateAgg::RegrSxx,
+                        "regr_syy" => BivariateAgg::RegrSyy,
+                        "regr_sxy" => BivariateAgg::RegrSxy,
+                        _ => unreachable!("bivariate aggregate name was matched above"),
+                    };
+                    aggregate_bivariate(
+                        &aggregate_ctx,
+                        group_row_indexes,
+                        &args[0],
+                        &args[1],
+                        kind,
+                        *distinct,
+                    )
                 }
                 name if *within_group => Err(DbError::sql(format!(
                     "{} does not support WITHIN GROUP",

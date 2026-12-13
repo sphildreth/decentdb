@@ -1496,6 +1496,7 @@ impl Db {
             simple_row_id_join_projection: bundle.simple_row_id_join_projection,
             simple_scalar_filtered_aggregate: bundle.simple_scalar_filtered_aggregate,
             prepared_insert: bundle.prepared_insert,
+            prepared_insert_returning: bundle.prepared_insert_returning,
             prepared_update: bundle.prepared_update,
             prepared_delete: bundle.prepared_delete,
             read_only: bundle.read_only,
@@ -2101,6 +2102,23 @@ impl Db {
                 || runtime.prepare_simple_insert(statement),
             )
     }
+    pub(crate) fn prepared_simple_insert_returning(
+        &self,
+        sql: &str,
+        statement: &crate::sql::ast::InsertStatement,
+        runtime: &EngineRuntime,
+    ) -> Result<Option<Arc<PreparedSimpleInsert>>> {
+        self.inner
+            .prepared_insert_cache
+            .lock()
+            .map_err(|_| DbError::internal("prepared insert cache lock poisoned"))?
+            .get_or_prepare(
+                sql,
+                runtime.catalog.schema_cookie,
+                runtime.temp_schema_cookie,
+                || runtime.prepare_simple_insert_with_returning(statement, true),
+            )
+    }
     pub(crate) fn prepared_plan_accounted_size(bundle: &PreparedPlanBundle) -> u64 {
         fn string_bytes(value: &str) -> u64 {
             value.len() as u64
@@ -2229,6 +2247,50 @@ impl Db {
         let result = runtime.execute_prepared_simple_insert(
             insert_plan.as_ref(),
             params,
+            self.inner.config.page_size,
+        )?;
+        *persistent_changed |=
+            Self::prepared_insert_changes_persistent_table(runtime, insert_plan.as_ref());
+        Ok(Some(result))
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_execute_prepared_insert_returning_in_runtime_state(
+        &self,
+        prepared: &PreparedStatement,
+        params: &[Value],
+        runtime: &mut EngineRuntime,
+        snapshot_lsn: u64,
+        persistent_changed: &mut bool,
+        indexes_maybe_stale: &mut bool,
+    ) -> Result<Option<QueryResult>> {
+        let Some(insert_plan) = prepared.prepared_insert_returning.as_ref() else {
+            return Ok(None);
+        };
+        let SqlStatement::Insert(insert) = prepared.statement.as_ref() else {
+            return Ok(None);
+        };
+        if insert.returning.is_empty() {
+            return Ok(None);
+        }
+        if *indexes_maybe_stale {
+            runtime.rebuild_stale_indexes(self.inner.config.page_size)?;
+            *indexes_maybe_stale = false;
+        }
+        if !runtime.can_reuse_prepared_simple_insert(insert_plan.as_ref()) {
+            return Ok(None);
+        }
+        self.validate_prepared_schema_cookie(
+            prepared,
+            runtime.catalog.schema_cookie,
+            runtime.temp_schema_cookie,
+        )?;
+        let table_names = self.insert_dependency_table_names(runtime, &insert_plan.table_name)?;
+        let table_refs = table_names.iter().map(String::as_str).collect::<Vec<_>>();
+        self.load_runtime_table_row_sources_at_snapshot(runtime, &table_refs, snapshot_lsn)?;
+        let result = runtime.execute_prepared_simple_insert_with_returning(
+            insert_plan.as_ref(),
+            params,
+            &insert.returning,
             self.inner.config.page_size,
         )?;
         *persistent_changed |=

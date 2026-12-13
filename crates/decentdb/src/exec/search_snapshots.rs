@@ -1040,9 +1040,42 @@ fn intersect_row_id_lists(lists: &[Vec<u64>]) -> Vec<u64> {
         return Vec::new();
     };
     let mut intersection = first.clone();
+    if !intersection.windows(2).all(|pair| pair[0] <= pair[1]) {
+        intersection.sort_unstable();
+        intersection.dedup();
+    }
     for list in lists.iter().skip(1) {
-        let set = list.iter().copied().collect::<BTreeSet<_>>();
-        intersection.retain(|row_id| set.contains(row_id));
+        if intersection.is_empty() || list.is_empty() {
+            intersection.clear();
+            break;
+        }
+        let sorted_buf: Vec<u64>;
+        let right: &[u64] = if list.windows(2).all(|pair| pair[0] <= pair[1]) {
+            list.as_slice()
+        } else {
+            let mut copy = list.clone();
+            copy.sort_unstable();
+            copy.dedup();
+            sorted_buf = copy;
+            sorted_buf.as_slice()
+        };
+        let mut write = 0usize;
+        let mut j = 0usize;
+        for i in 0..intersection.len() {
+            let target = intersection[i];
+            while j < right.len() && right[j] < target {
+                j += 1;
+            }
+            if j == right.len() {
+                break;
+            }
+            if right[j] == target {
+                intersection[write] = target;
+                write += 1;
+                j += 1;
+            }
+        }
+        intersection.truncate(write);
         if intersection.is_empty() {
             break;
         }

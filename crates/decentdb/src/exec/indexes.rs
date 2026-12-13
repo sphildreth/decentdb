@@ -194,6 +194,54 @@ pub(crate) fn build_runtime_index(
                     None
                 };
                 let has_virtual_generated = !generated_columns_are_stored(table);
+                if let TableRowSource::Paged(manifest) = source
+                    && predicate_expr.is_none()
+                    && covering.is_none()
+                    && !has_virtual_generated
+                    && let Some(position) = single_column_position
+                    && table
+                        .columns
+                        .get(position)
+                        .is_some_and(|column| column.column_type == ColumnType::Text)
+                {
+                    manifest.visit_row_bytes(|row_id, row_bytes| {
+                        let key = match crate::record::row::Row::text_slice_at(row_bytes, position)?
+                        {
+                            crate::record::row::TextSliceAt::Text(text) => {
+                                crate::record::key::encode_runtime_index_key_text(text)
+                            }
+                            crate::record::row::TextSliceAt::NullOrNonText => {
+                                let projected = Row::decode_projection_sorted_unique_with_overflow::<
+                                    page::InMemoryPageStore,
+                                >(
+                                    row_bytes, None, &[position]
+                                )?;
+                                encode_runtime_index_key(&projected[0])?
+                            }
+                            crate::record::row::TextSliceAt::NeedsFallback => {
+                                let decoded = Row::decode(row_bytes)?;
+                                let val = decoded.values().get(position).unwrap_or(&Value::Null);
+                                encode_runtime_index_key(val)?
+                            }
+                        };
+                        match keys.entry(key) {
+                            std::collections::btree_map::Entry::Vacant(entry) => {
+                                entry.insert(RuntimeEncodedRowIds::one(row_id));
+                            }
+                            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                                entry.get_mut().push(row_id);
+                            }
+                        }
+                        Ok(())
+                    })?;
+                    return Ok(RuntimeIndex::Btree {
+                        keys: RuntimeBtreeKeys::NonUniqueEncoded(
+                            Arc::new(RuntimeEncodedPostings::new(keys)),
+                            BTreeSet::new(),
+                        ),
+                        covering,
+                    });
+                }
                 for row in source.rows() {
                     let row = row?;
                     let values = row.values();
@@ -735,13 +783,16 @@ impl EngineRuntime {
                     if !row_satisfies_index_predicate(self, &index, &table, &row.values)? {
                         continue;
                     }
-                    let text = compute_index_values(self, &index, &table, &row.values)?
+                    let Some(text) = compute_index_values(self, &index, &table, &row.values)?
                         .into_iter()
                         .next()
-                        .ok_or_else(|| {
-                            DbError::constraint("trigram index requires a single text expression")
-                        })?;
+                    else {
+                        continue;
+                    };
                     let Value::Text(text) = text else {
+                        if matches!(text, Value::Null) {
+                            continue;
+                        }
                         return Err(DbError::constraint(
                             "trigram index requires a single text expression",
                         ));

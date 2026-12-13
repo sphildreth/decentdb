@@ -377,6 +377,8 @@ fn dummy_prepared_insert(table_name: &str) -> PreparedSimpleInsert {
         insert_indexes: Vec::new(),
         use_generic_validation: false,
         use_generic_index_updates: false,
+        check_exprs: Vec::new(),
+        check_dataset: crate::exec::Dataset::empty(),
         direct_positional_param_count: Some(1),
         has_auto_increment: false,
         compiled_index_state_epoch: 0,

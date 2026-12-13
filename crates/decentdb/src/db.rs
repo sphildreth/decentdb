@@ -334,6 +334,7 @@ pub struct PreparedStatement {
     simple_row_id_join_projection: Option<PreparedSimpleRowIdJoinProjection>,
     simple_scalar_filtered_aggregate: Option<PreparedSimpleScalarFilteredAggregate>,
     prepared_insert: Option<Arc<PreparedSimpleInsert>>,
+    prepared_insert_returning: Option<Arc<PreparedSimpleInsert>>,
     prepared_update: Option<Arc<PreparedSimpleUpdate>>,
     prepared_delete: Option<Arc<PreparedSimpleDelete>>,
     read_only: bool,
@@ -349,6 +350,7 @@ pub(crate) struct PreparedPlanBundle {
     simple_row_id_join_projection: Option<PreparedSimpleRowIdJoinProjection>,
     simple_scalar_filtered_aggregate: Option<PreparedSimpleScalarFilteredAggregate>,
     prepared_insert: Option<Arc<PreparedSimpleInsert>>,
+    prepared_insert_returning: Option<Arc<PreparedSimpleInsert>>,
     prepared_update: Option<Arc<PreparedSimpleUpdate>>,
     prepared_delete: Option<Arc<PreparedSimpleDelete>>,
     read_only: bool,
@@ -5332,6 +5334,12 @@ impl Db {
                     .as_ref()
                     .ok_or_else(|| DbError::internal("runtime guard missing"))?;
                 self.validate_prepared_against_runtime(prepared, runtime)?;
+                if let Some(result) = EngineRuntime::try_execute_simple_integer_series_query(query)
+                {
+                    crate::exec::record_execution_path("fast-path simple_integer_series");
+                    drop(runtime_guard);
+                    return self.finalize_row_source_autocommit_statement(statement, Ok(result));
+                }
                 if let Some(result) = runtime.try_execute_simple_deferred_count_query(
                     query,
                     &self.inner.pager,
@@ -5983,18 +5991,55 @@ impl Db {
                             prepared_insert.as_ref(),
                             param_count,
                         ) {
-                            let mut candidate = Vec::with_capacity(prepared_insert.columns.len());
-                            for row_index in 0..row_count {
-                                build_params(row_index, &mut params)?;
-                                let affected = state
+                            let mut cached_next_row_id = state
+                                .runtime
+                                .prepared_insert_initial_next_row_id(prepared_insert.as_ref())?;
+                            if state
+                                .runtime
+                                .can_use_append_only_paged_batch_insert(prepared_insert.as_ref())
+                            {
+                                total_affected = state
+                                    .runtime
+                                    .execute_prepared_simple_insert_batch_append_only(
+                                        prepared_insert.as_ref(),
+                                        row_count,
+                                        &mut params,
+                                        &mut build_params,
+                                        &mut cached_next_row_id,
+                                        self.inner.config.page_size,
+                                    )?;
+                            } else {
+                                let mut candidate =
+                                    Vec::with_capacity(prepared_insert.columns.len());
+                                let mut encoded_values = Vec::new();
+                                for row_index in 0..row_count {
+                                    build_params(row_index, &mut params)?;
+                                    let affected = state
                                         .runtime
-                                        .execute_prepared_simple_insert_positional_params_in_place_with_candidate(
+                                        .execute_prepared_simple_insert_positional_params_in_place_with_reusable_buffers(
                                             prepared_insert.as_ref(),
                                             &mut params,
                                             &mut candidate,
+                                            &mut encoded_values,
+                                            &mut cached_next_row_id,
                                             self.inner.config.page_size,
                                         )?;
-                                total_affected = total_affected.saturating_add(affected);
+                                    total_affected = total_affected.saturating_add(affected);
+                                }
+                            }
+                            if let Some(table_name) = prepared_insert.catalog_table_name.as_deref()
+                            {
+                                let catalog = std::sync::Arc::make_mut(&mut state.runtime.catalog);
+                                catalog
+                                    .tables
+                                    .get_mut(table_name)
+                                    .ok_or_else(|| {
+                                        DbError::sql(format!(
+                                            "unknown table {}",
+                                            prepared_insert.table_name
+                                        ))
+                                    })?
+                                    .next_row_id = cached_next_row_id;
                             }
                             state.persistent_changed = true;
                             return Ok(total_affected);
@@ -7238,6 +7283,7 @@ impl Db {
                 simple_row_id_join_projection: bundle.simple_row_id_join_projection,
                 simple_scalar_filtered_aggregate: bundle.simple_scalar_filtered_aggregate,
                 prepared_insert: bundle.prepared_insert,
+                prepared_insert_returning: bundle.prepared_insert_returning,
                 prepared_update: bundle.prepared_update,
                 prepared_delete: bundle.prepared_delete,
                 read_only: bundle.read_only,
@@ -7261,6 +7307,7 @@ impl Db {
                 simple_row_id_join_projection: None,
                 simple_scalar_filtered_aggregate: None,
                 prepared_insert: None,
+                prepared_insert_returning: None,
                 prepared_update: None,
                 prepared_delete: Some(Arc::new(prepared_delete)),
                 read_only: false,
@@ -7285,6 +7332,7 @@ impl Db {
                 simple_row_id_join_projection: None,
                 simple_scalar_filtered_aggregate: None,
                 prepared_insert: None,
+                prepared_insert_returning: None,
                 prepared_update: None,
                 prepared_delete: bundle.prepared_delete,
                 read_only: false,
@@ -7322,6 +7370,12 @@ impl Db {
             Self::prepared_simple_row_id_join_projection(statement.as_ref(), runtime);
         let simple_scalar_filtered_aggregate =
             Self::prepared_simple_scalar_filtered_aggregate(statement.as_ref(), runtime);
+        let prepared_insert_returning = match statement.as_ref() {
+            SqlStatement::Insert(insert) if !insert.returning.is_empty() => {
+                self.prepared_simple_insert_returning(&prepared_sql, insert, runtime)?
+            }
+            _ => None,
+        };
         let bundle = PreparedPlanBundle {
             statement: Arc::clone(&statement),
             simple_row_id_projection,
@@ -7331,6 +7385,7 @@ impl Db {
             simple_row_id_join_projection,
             simple_scalar_filtered_aggregate,
             prepared_insert,
+            prepared_insert_returning,
             prepared_update,
             prepared_delete,
             read_only,
@@ -7357,6 +7412,7 @@ impl Db {
             simple_row_id_join_projection: bundle.simple_row_id_join_projection,
             simple_scalar_filtered_aggregate: bundle.simple_scalar_filtered_aggregate,
             prepared_insert: bundle.prepared_insert,
+            prepared_insert_returning: bundle.prepared_insert_returning,
             prepared_update: bundle.prepared_update,
             prepared_delete: bundle.prepared_delete,
             read_only,
@@ -9895,6 +9951,16 @@ impl Db {
         )? {
             return Ok(result);
         }
+        if let Some(result) = self.try_execute_prepared_insert_returning_in_runtime_state(
+            prepared,
+            params,
+            &mut state.runtime,
+            snapshot_lsn,
+            &mut state.persistent_changed,
+            &mut state.indexes_maybe_stale,
+        )? {
+            return Ok(result);
+        }
         if let Some(prepared_update) = prepared.prepared_update.as_deref()
             && let Some(result) = self.try_execute_prepared_update_in_runtime_state(
                 prepared,
@@ -9970,6 +10036,16 @@ impl Db {
             &mut state.persistent_changed,
             &mut state.indexes_maybe_stale,
             &mut state.prepared_insert_runtime_cache,
+        )? {
+            return Ok(result);
+        }
+        if let Some(result) = self.try_execute_prepared_insert_returning_in_runtime_state(
+            prepared,
+            params,
+            &mut state.runtime,
+            snapshot_lsn,
+            &mut state.persistent_changed,
+            &mut state.indexes_maybe_stale,
         )? {
             return Ok(result);
         }

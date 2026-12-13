@@ -5,9 +5,10 @@ use super::*;
 pub(crate) fn compact_paged_table_state_for_checkpoint<S: PageStore>(
     store: &mut S,
     state: PersistedTableState,
-) -> Result<(PersistedTableState, bool)> {
+    collect_chunk_payloads: bool,
+) -> Result<(PersistedTableState, bool, Vec<TablePageManifestChunk>)> {
     if state.pointer.head_page_id == 0 || !state.pointer.is_table_paged_manifest() {
-        return Ok((state, false));
+        return Ok((state, false, Vec::new()));
     }
 
     let manifest_payload = read_overflow(store, state.pointer)?;
@@ -22,9 +23,11 @@ pub(crate) fn compact_paged_table_state_for_checkpoint<S: PageStore>(
     let mut freed_pointers: Vec<OverflowPointer> = Vec::new();
     let mut rebuilt_chunks: Vec<PersistedTableChunkState> =
         Vec::with_capacity(manifest.chunks.len());
+    let mut rebuilt_payloads: Vec<Option<Arc<Vec<u8>>>> = Vec::with_capacity(manifest.chunks.len());
     for mut chunk in std::mem::take(&mut manifest.chunks) {
         let needs_merge = !chunk.tombstoned_row_ids.is_empty() || chunk.overlay_pointer.is_some();
         if !needs_merge {
+            let mut cached_payload = None;
             if chunk.pointer.head_page_id != 0
                 && !chunk.pointer.is_compressed()
                 && usize::try_from(chunk.pointer.logical_len)
@@ -42,8 +45,12 @@ pub(crate) fn compact_paged_table_state_for_checkpoint<S: PageStore>(
                     chunk.pointer = pointer;
                     changed = true;
                 }
+                if collect_chunk_payloads {
+                    cached_payload = Some(Arc::new(payload));
+                }
             }
             rebuilt_chunks.push(chunk);
+            rebuilt_payloads.push(cached_payload);
             continue;
         }
 
@@ -103,28 +110,39 @@ pub(crate) fn compact_paged_table_state_for_checkpoint<S: PageStore>(
                 overlay_pointer: None,
                 overlay_checksum: None,
             });
+            rebuilt_payloads.push(if collect_chunk_payloads {
+                Some(Arc::new(encoded.payload))
+            } else {
+                None
+            });
         }
         if !reused_base && base_pointer.head_page_id != 0 {
             freed_pointers.push(base_pointer);
         }
         changed = true;
     }
-    manifest.chunks = rebuilt_chunks;
 
     // A chunk that has been fully deleted has no persisted payload and no
     // overlay: persisting it would leave a zero-length chunk entry in the
     // manifest. Such entries cannot be represented by the runtime reader (an
     // empty payload is not a decodable chunk) and previously caused
     // `truncated catalog state` errors on the next INSERT after a checkpoint.
-    let chunks_before_retain = manifest.chunks.len();
-    manifest.chunks.retain(|chunk| {
-        chunk.pointer.head_page_id != 0
+    let chunks_before_retain = rebuilt_chunks.len();
+    let mut retained_chunks = Vec::with_capacity(rebuilt_chunks.len());
+    let mut retained_payloads = Vec::with_capacity(rebuilt_payloads.len());
+    for (chunk, payload) in rebuilt_chunks.into_iter().zip(rebuilt_payloads) {
+        let keep = chunk.pointer.head_page_id != 0
             || chunk
                 .overlay_pointer
                 .is_some_and(|pointer| pointer.head_page_id != 0)
             || !chunk.tombstoned_row_ids.is_empty()
-            || chunk.row_count != 0
-    });
+            || chunk.row_count != 0;
+        if keep {
+            retained_chunks.push(chunk);
+            retained_payloads.push(payload);
+        }
+    }
+    manifest.chunks = retained_chunks;
     if manifest.chunks.len() != chunks_before_retain {
         changed = true;
     }
@@ -151,6 +169,7 @@ pub(crate) fn compact_paged_table_state_for_checkpoint<S: PageStore>(
                 pk_index_root: state.pk_index_root,
             },
             true,
+            Vec::new(),
         ));
     }
 
@@ -160,7 +179,7 @@ pub(crate) fn compact_paged_table_state_for_checkpoint<S: PageStore>(
                 .ok()
                 .is_some_and(|len| len >= AUTO_MIN_PAYLOAD_BYTES));
     if !should_rewrite_manifest {
-        return Ok((state, false));
+        return Ok((state, false, Vec::new()));
     }
 
     let manifest_payload = encode_paged_table_manifest_payload(&manifest)?;
@@ -195,7 +214,51 @@ pub(crate) fn compact_paged_table_state_for_checkpoint<S: PageStore>(
         }
     }
 
-    Ok((new_state, new_state != state || changed))
+    let table_changed = new_state != state || changed;
+    let collected_chunks = if collect_chunk_payloads && table_changed {
+        let mut chunks = Vec::with_capacity(manifest.chunks.len());
+        for (chunk, cached_payload) in manifest.chunks.into_iter().zip(retained_payloads) {
+            if persisted_table_chunk_is_empty_entry(&chunk) {
+                continue;
+            }
+            let payload = if let Some(payload) = cached_payload {
+                payload
+            } else {
+                let loaded = Arc::new(read_overflow(store, chunk.pointer)?);
+                if crc32c_parts(&[loaded.as_slice()]) != chunk.checksum {
+                    return Err(DbError::corruption("paged table chunk checksum mismatch"));
+                }
+                loaded
+            };
+            let tombstoned_row_ids = Arc::new(chunk.tombstoned_row_ids.into_iter().collect());
+            let overlay_payload = if let Some(overlay_pointer) = chunk.overlay_pointer {
+                let loaded = Arc::new(read_overflow(store, overlay_pointer)?);
+                if Some(crc32c_parts(&[loaded.as_slice()])) != chunk.overlay_checksum {
+                    return Err(DbError::corruption(
+                        "paged table overlay chunk checksum mismatch",
+                    ));
+                }
+                Some(loaded)
+            } else {
+                None
+            };
+            chunks.push(TablePageManifestChunk {
+                pointer: chunk.pointer,
+                checksum: chunk.checksum,
+                row_count: chunk.row_count,
+                payload,
+                tombstoned_row_ids,
+                overlay_pointer: chunk.overlay_pointer,
+                overlay_checksum: chunk.overlay_checksum,
+                overlay_payload,
+            });
+        }
+        chunks
+    } else {
+        Vec::new()
+    };
+
+    Ok((new_state, table_changed, collected_chunks))
 }
 
 impl EngineRuntime {
@@ -957,14 +1020,17 @@ impl EngineRuntime {
                     continue;
                 }
                 if previous_pointer.is_table_paged_manifest() {
-                    let (new_state, table_changed) =
-                        compact_paged_table_state_for_checkpoint(&mut store, previous_state)?;
+                    let collect_pk_chunks = db.config().persistent_pk_index;
+                    let (new_state, table_changed, chunk_payloads) =
+                        compact_paged_table_state_for_checkpoint(
+                            &mut store,
+                            previous_state,
+                            collect_pk_chunks,
+                        )?;
                     if table_changed {
                         self.persisted_tables_mut()
                             .insert(table_name.clone(), new_state);
-                        if db.config().persistent_pk_index {
-                            let chunk_payloads =
-                                read_paged_table_chunk_payloads(&store, new_state)?;
+                        if collect_pk_chunks {
                             let pk_index_root = build_persistent_pk_index_root_from_chunk_payloads(
                                 db,
                                 &chunk_payloads,
