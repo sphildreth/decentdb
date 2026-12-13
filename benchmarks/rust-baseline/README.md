@@ -157,8 +157,10 @@ counts are reported as `Plan: artists=… total_albums=… total_songs=…`.
 
 ## Build & run
 
+From the repository root:
+
 ```bash
-cd /home/steven/src/github/decentdb/benchmarks/rust-baseline
+cd benchmarks/rust-baseline
 # Canonical DecentDB-only build: this is the binary used for RustRaw records.
 cargo build --release
 ./target/release/rust-baseline --engine decentdb --scale smoke
@@ -440,7 +442,7 @@ is suitable for side-by-side timing, but not for a canonical `RustRaw` RSS
 record:
 
 ```bash
-cd /home/steven/src/github/decentdb/benchmarks/rust-baseline
+cd benchmarks/rust-baseline
 cargo build --release --features sqlite,extended-suites
 OUT="$PWD/../../.tmp/rust-baseline-compare/results"
 mkdir -p "$OUT"

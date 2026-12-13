@@ -513,21 +513,21 @@ runs, `wal_sync_full`, Linux/AMD Ryzen 9 3900X) measured:
 
 | Profile | Insert rows/sec | Checkpointed size |
 |---|---:|---:|
-| balanced/default mapping | 2,553,816 | 4.02 MB |
-| low_memory | 2,622,933 | 4.02 MB |
-| tuned_durable | 3,147,021 | 4.45 MB |
-| SQLite WAL + `synchronous=FULL` | 1,993,300 | 2.39 MB |
+| balanced/default mapping | 2,143,474 | 4.04 MB |
+| low_memory | 2,134,883 | 4.04 MB |
+| tuned_durable | 2,663,463 | 4.46 MB |
+| SQLite WAL + `synchronous=FULL` | 2,042,948 | 2.39 MB |
 
 All DecentDB profiles exceed the 1,779,000 rows/sec target, so the former
 insert-throughput gap is closed on this lane. Auto-commit commit p95 remains
-about 7.5 ms and is dominated by durable WAL sync, which is reported
-separately from the transaction-body insert loop.
+about 4.3 ms and is dominated by durable WAL sync, which is reported separately
+from the transaction-body insert loop.
 
 Cold open on a checkpointed 100k-row fixture is sub-millisecond for the durable
 default because tables materialize lazily; the tuned profile retains resident
 rows and trades a ~10 ms cold open for a smaller checkpointed file.
 
-DecentDB's file is about 68% larger than SQLite on this fixture. Page/key/layout
+DecentDB's file is about 69% larger than SQLite on this fixture. Page/key/layout
 compression is deliberately deferred: it would require a format-version bump,
 an ADR 0131 migration parser, and crash/recovery coverage. See ADR 0225 for the
 full measurement and decision.

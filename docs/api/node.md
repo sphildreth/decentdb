@@ -7,9 +7,9 @@ DecentDB ships two in-tree Node packages under `bindings/node/`:
 
 ## Native library requirement
 
-Both packages load the DecentDB shared library at runtime.
-
-Build it from the repository root:
+Both packages load the DecentDB shared library at runtime. They are maintained
+in this repository and are not currently published to npm; install them from a
+checkout. Build the native library from the repository root:
 
 ```bash
 cargo build -p decentdb

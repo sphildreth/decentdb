@@ -104,7 +104,7 @@ DecentDB treats snapshots and branches as database workflows:
 decentdb snapshot create --db local.ddb --name before-sync
 decentdb branch create --db local.ddb --name sync-test --from before-sync
 decentdb branch diff --db local.ddb --left main --right sync-test --format json
-decentdb branch restore --db local.ddb --branch main --snapshot before-sync --dry-run
+decentdb branch restore --db local.ddb --name sync-test --to before-sync --dry-run
 ```
 
 PGlite users can use Postgres-compatible dumps, filesystem copies, or

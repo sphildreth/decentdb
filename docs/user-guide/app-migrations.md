@@ -47,19 +47,13 @@ to regenerate it, or create a new migration version.
 ## Commands
 
 ```bash
-# Create the next versioned file
+# Create the next versioned file. End the SQL body with a semicolon so
+# `migrate apply` can split statements unambiguously.
 decentdb migrate create --dir migrations --name create_users \
-  --sql "CREATE TABLE users (id INT64 PRIMARY KEY, name TEXT NOT NULL)"
+  --sql "CREATE TABLE users (id INT64 PRIMARY KEY, name TEXT NOT NULL);"
 
-# Review without mutating the database
-decentdb migrate apply --db app.ddb --dir migrations
-
-# Refuse exclusive schema changes before applying anything
-decentdb migrate apply --db app.ddb --dir migrations --online --dry-run
-decentdb migrate apply --db app.ddb --dir migrations
-
-# Refuse exclusive schema changes before applying anything
-decentdb migrate apply --db app.ddb --dir migrations --online --plan
+# Review the pending statements without mutating the database
+decentdb migrate apply --db app.ddb --dir migrations --plan
 
 # Apply pending files
 decentdb migrate apply --db app.ddb --dir migrations
@@ -96,9 +90,6 @@ again.
 ## Branch rehearsal and promotion
 
 ```bash
-decentdb migrate apply --db app.ddb --dir migrations
-
-# Refuse exclusive schema changes before applying anything
 decentdb migrate apply --db app.ddb --dir migrations --online \
   --branch migration-rehearsal
 ```
@@ -108,9 +99,6 @@ prints the branch diff, and leaves `main` untouched. Review the output, then
 promote explicitly:
 
 ```bash
-decentdb migrate apply --db app.ddb --dir migrations
-
-# Refuse exclusive schema changes before applying anything
 decentdb migrate apply --db app.ddb --dir migrations --online \
   --branch migration-rehearsal --promote
 ```

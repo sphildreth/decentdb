@@ -30,8 +30,8 @@ The cleanup removed 112 generated files and reduced tracked content from
 
 | Area | Toolchain / package line | Notes |
 | --- | --- | --- |
-| Rust engine | Rust 1.100.1, edition 2024, `pg_query` 18.1.0, `rusqlite` 0.43, `windows-sys` 0.101 | Parser now follows PostgreSQL 18; database/WAL formats unchanged |
-| Native benchmarks | DuckDB 1.20001.0, criterion 0.8, gungraun 0.20.1 | Benchmark-only dependencies |
+| Rust engine | Rust 1.100.1, edition 2024, `pg_query` 18.1.0, `windows-sys` 0.101 | Parser now follows PostgreSQL 18; database/WAL formats unchanged |
+| Native benchmarks | DuckDB 1.20001.0, `rusqlite` 0.43, criterion 0.8, gungraun 0.20.1 | Benchmark and SQLite-differential dependencies only |
 | Node/web | Node 24.23.0, npm 12.2.3, TypeScript 7.0.2, Playwright 1.65.2 | `packageManager` pins npm 12.2.3 |
 | .NET | .NET SDK 10.0.404, EF Core 10.0.13, Dapper 2.1.100, xUnit v3 4.0.4 | EF Core 11 requires `net11.0`; intentionally held |
 | Java | Java 25, Gradle 9.9.3, JUnit 6.1.3 | JDBC/DBeaver bytecode remains Java 17/21 |
@@ -60,8 +60,8 @@ Install the binding's test extras with `python -m pip install -e
 
 `rust-toolchain.toml` pins channel `1.100.1` with `clippy` and `rustfmt`.
 That is both the current stable release and the workspace `rust-version`, so
-the CI job named `toolchain-contract` verifies the declared compiler rather
-than claiming an older MSRV. A future MSRV reduction requires a release
+the `msrv` job's **Toolchain Contract Check** step verifies the declared
+compiler rather than claiming an older MSRV. A future MSRV reduction requires a release
 decision and a genuinely older compiler in that job.
 
 The vendored `pg_query` build uses bindgen, so a C/C++ toolchain and libclang

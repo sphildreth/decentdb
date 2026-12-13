@@ -221,8 +221,10 @@ UPDATE accounts SET balance = balance + 100 WHERE id = 2;
 `BEGIN`/`COMMIT` works normally: if a statement fails and you `ROLLBACK`, all changes in the transaction are discarded.
 
 Notes for the CLI:
-- `decentdb exec --sql` may contain multiple statements separated by `;` and they run on a single connection.
-- All statements are **parsed/bound up front** against the schema at the start of the call. That means `CREATE TABLE ...; INSERT INTO that_table ...;` in the same `--sql` will fail with “table not found”. Run schema changes as separate `exec` calls or use [`decentdb repl`](repl.md).
+
+- `decentdb exec --sql` may contain multiple `;`-separated statements. They run
+  in order on a single connection, and later statements see earlier DDL/DML.
+  Wrap the batch in `BEGIN`/`COMMIT` when it must be atomic.
 
 ```bash
 # Assuming users table already exists:
@@ -245,4 +247,3 @@ decentdb info --db=my.ddb
   `BEGIN`/`COMMIT` workflows; queued writes are for self-contained SQL work.
 - Foreign keys enforced at statement time, not commit time
 - Savepoints are only supported within explicit `BEGIN`/`COMMIT` blocks
-- Multi-statement `exec` strings are bound against the starting schema (DDL in the same string doesn't affect later statements)

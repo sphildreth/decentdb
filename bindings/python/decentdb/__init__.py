@@ -733,7 +733,7 @@ class Cursor:
         if self._batch_rows <= 0:
             self._batch_rows = 32768
         self._fetchall_chunk_rows = int(
-            os.environ.get("DECENTDB_PY_FETCHALL_CHUNK_ROWS", "0") or "0"
+            os.environ.get("DECENTDB_PY_FETCHALL_CHUNK_ROWS", "1000") or "0"
         )
         if self._fetchall_chunk_rows < 0:
             self._fetchall_chunk_rows = 0
@@ -909,6 +909,47 @@ class Cursor:
             if _fastdecode_native is not None
             else None
         )
+        self._native_decode_row_generic = (
+            getattr(_fastdecode_native, "decode_row_generic", None)
+            if _fastdecode_native is not None
+            else None
+        )
+        self._native_decode_matrix_generic = (
+            getattr(_fastdecode_native, "decode_matrix_generic", None)
+            if _fastdecode_native is not None
+            else None
+        )
+        self._native_execute_generic = (
+            getattr(_fastdecode_native, "execute_generic", None)
+            if _fastdecode_native is not None
+            else None
+        )
+        self._native_execute_generic_fast = (
+            getattr(_fastdecode_native, "execute_generic_fast", None)
+            if _fastdecode_native is not None
+            else None
+        )
+        self._native_execute_fetchone_generic = (
+            getattr(_fastdecode_native, "execute_fetchone_generic", None)
+            if _fastdecode_native is not None
+            else None
+        )
+        self._native_fetch_one_generic = (
+            getattr(_fastdecode_native, "fetch_one_generic", None)
+            if _fastdecode_native is not None
+            else None
+        )
+        self._native_fetch_rows_generic = (
+            getattr(_fastdecode_native, "fetch_rows_generic", None)
+            if _fastdecode_native is not None
+            else None
+        )
+        self._native_executemany_generic = (
+            getattr(_fastdecode_native, "executemany_generic", None)
+            if _fastdecode_native is not None
+            else None
+        )
+        self._native_decode_generic_unsupported_sql = set()
         self._native_reset_step_fetch_all_row_views = (
             getattr(_fastdecode_native, "reset_step_fetch_all_row_views", None)
             if _fastdecode_native is not None
@@ -1133,6 +1174,14 @@ class Cursor:
                 self._lib.ddb_string_free(ctypes.byref(name))
             desc.append((column_name, None, None, None, None, None, None))
         self.description = desc
+
+    def _native_bind_param(self, index_1_based, param):
+        """Bind one parameter for the C generic binder (exotic Python types)."""
+        self._bind_param(int(index_1_based), param, self._last_sql, None)
+
+    def _native_raise_error(self, code, context):
+        """Raise the DB-API exception for a native status code from C."""
+        _raise_error(int(code), sql=self._last_sql, params=None)
 
     def _bind_param(self, index_1_based, param, sql, params):
         if param is None:
@@ -1615,6 +1664,22 @@ class Cursor:
                 has_row, bound_count, affected_rowcount = (
                     self._execute_current_statement_bind_text_i64_step(sql, params)
                 )
+        elif (
+            self._native_execute_generic is not None
+            and (type(params) is tuple or type(params) is list)
+        ):
+            clear_bindings = 0 if self._bound_param_count == param_count else 1
+            affected_rowcount = int(
+                self._native_execute_generic(
+                    self._stmt.value,
+                    params,
+                    self,
+                    clear_bindings,
+                    0 if self._connection._in_explicit_txn else 1,
+                )
+            )
+            has_row = 0
+            bound_count = param_count
         else:
             return None
 
@@ -1709,6 +1774,13 @@ class Cursor:
             elif t0 is int and t1 is str:
                 if self._native_reset_bind_i64_text_step_affected_enabled:
                     code = 3
+        if (
+            not code
+            and self._native_execute_generic is not None
+            and self._last_sql is not None
+            and self._get_cached_metadata(self._last_sql) == (0, None)
+        ):
+            code = 8
         if code:
             self._fast_repeat_cache[id(operation)] = (code, operation, self._last_sql)
 
@@ -2094,6 +2166,29 @@ class Cursor:
         self._bound_param_count = expected_count
         return total_affected
 
+    def _executemany_native_generic(
+        self, sql, expected_count, first_params, iterator
+    ):
+        """Run executemany() entirely in C for arbitrary schemas and types."""
+        native = self._native_executemany_generic
+        if native is None or self._stmt is None:
+            return None
+        first_type = type(first_params)
+        if first_type is not tuple and first_type is not list:
+            return None
+        try:
+            return int(
+                native(
+                    self._stmt.value,
+                    first_params,
+                    iterator,
+                    expected_count,
+                    self,
+                )
+            )
+        except ValueError as exc:
+            raise ProgrammingError(str(exc)) from None
+
     def _executemany_typed_iter(
         self, sql, expected_count, first_params, iterator, signature, row_predicate
     ):
@@ -2328,6 +2423,39 @@ class Cursor:
         return total_affected
 
     def execute(self, operation, parameters=None):
+        if parameters is not None and self._fast_repeat_cache:
+            cached = self._fast_repeat_cache.get(id(operation))
+            if cached is not None:
+                frc, op_ref, cached_sql = cached
+                if (
+                    frc == 8
+                    and op_ref is operation
+                    and self._last_sql == cached_sql
+                    and self._stmt is not None
+                ):
+                    # Minimal repeated-DML fast path: one native call covers
+                    # reset, generic binding, execution, and affected rows.
+                    try:
+                        fast_execute = self._native_execute_generic_fast
+                        if fast_execute is not None:
+                            affected = fast_execute(
+                                self._stmt.value, parameters, self
+                            )
+                            if affected is not None:
+                                self.rowcount = affected
+                                self._has_buffered_row = False
+                                self._query_active = False
+                                return self
+                        self.rowcount = self._native_execute_generic(
+                            self._stmt.value, parameters, self, 0, 0
+                        )
+                        self._has_buffered_row = False
+                        self._query_active = False
+                        return self
+                    except Exception as exc:
+                        self._fast_repeat_cache.clear()
+                        if isinstance(exc, Error):
+                            raise
         if parameters is None and self._fast_repeat_cache:
             cached = self._fast_repeat_cache.get(id(operation))
             if cached is not None:
@@ -2349,8 +2477,10 @@ class Cursor:
                                 self._col_count = sel_info[1]
                                 self.rowcount = -1
                                 return self
-                        except Exception:
+                        except Exception as exc:
                             self._fast_repeat_cache.clear()
+                            if isinstance(exc, Error):
+                                raise
         if parameters is not None and self._fast_repeat_cache:
             cached = self._fast_repeat_cache.get(id(operation))
             if cached is not None:
@@ -2397,6 +2527,25 @@ class Cursor:
                                         sv, parameters[0], parameters[1]
                                     )
                                 )
+                            elif frc == 8:
+                                param_count = len(parameters)
+                                clear_bindings = (
+                                    0
+                                    if self._bound_param_count == param_count
+                                    else 1
+                                )
+                                affected = int(
+                                    self._native_execute_generic(
+                                        sv,
+                                        parameters,
+                                        self,
+                                        clear_bindings,
+                                        0
+                                        if self._connection._in_explicit_txn
+                                        else 1,
+                                    )
+                                )
+                                self._bound_param_count = param_count
                             elif frc == 4:
                                 rows = (
                                     self._native_reset_bind_int64_fetch_all_row_views(
@@ -2419,8 +2568,10 @@ class Cursor:
                                 self._has_buffered_row = False
                                 self._query_active = False
                                 return self
-                        except Exception:
+                        except Exception as exc:
                             self._fast_repeat_cache.clear()
+                            if isinstance(exc, Error):
+                                raise
 
         self._ensure_open()
         self._has_buffered_row = False
@@ -2558,6 +2709,23 @@ class Cursor:
                     self._execute_current_statement_bind_text_i64_step(sql, params)
                 )
                 buffered_row = None
+            elif (
+                self._native_execute_fetchone_generic is not None
+                and (type(params) is tuple or type(params) is list)
+                and self._should_buffer_first_row(sql)
+            ):
+                # Combined reset + generic bind + step + decode in one native
+                # call: the point-lookup fast path for arbitrary schemas.
+                try:
+                    buffered_row = self._native_execute_fetchone_generic(
+                        self._stmt.value, params, self
+                    )
+                    has_row = buffered_row is not None
+                except ValueError:
+                    self._native_decode_generic_unsupported_sql.add(sql)
+                    buffered_row = self._decode_current_row()
+                    has_row = True
+                bound_count = param_count
             else:
                 has_row, bound_count = self._execute_current_statement(sql, params)
                 buffered_row = None
@@ -2699,6 +2867,18 @@ class Cursor:
         self.rowcount = -1
 
         self._activate_statement(sql, normalized_first, expected_count)
+
+        fast_rowcount = self._executemany_native_generic(
+            sql, expected_count, normalized_first, iterator
+        )
+        if fast_rowcount is not None:
+            self._col_count = 0
+            self.description = None
+            self._store_cached_non_query_metadata(sql)
+            self._query_active = False
+            self._has_buffered_row = False
+            self.rowcount = fast_rowcount
+            return self
 
         fast_rowcount = self._executemany_i64(
             sql, expected_count, normalized_first, iterator
@@ -3014,6 +3194,16 @@ class Cursor:
         if count == 0:
             return ()
 
+        generic = self._native_decode_row_generic
+        if (
+            generic is not None
+            and self._last_sql not in self._native_decode_generic_unsupported_sql
+        ):
+            try:
+                return generic(ctypes.addressof(values_ptr.contents), count)
+            except ValueError:
+                self._native_decode_generic_unsupported_sql.add(self._last_sql)
+
         string_at = ctypes.string_at
 
         if count == 3:
@@ -3204,6 +3394,18 @@ class Cursor:
             return []
         if col_count == 0:
             return [()] * row_count
+
+        generic = self._native_decode_matrix_generic
+        if (
+            generic is not None
+            and self._last_sql not in self._native_decode_generic_unsupported_sql
+        ):
+            try:
+                return generic(
+                    ctypes.addressof(values_ptr.contents), row_count, col_count
+                )
+            except ValueError:
+                self._native_decode_generic_unsupported_sql.add(self._last_sql)
 
         rows = []
         append_rows = rows.append
@@ -3818,6 +4020,17 @@ class Cursor:
                 self._buffered_row = None
                 return row
             return self._decode_current_row()
+
+        if (
+            self._native_fetch_one_generic is not None
+            and self._stmt is not None
+            and self._last_sql not in self._native_decode_generic_unsupported_sql
+        ):
+            try:
+                return self._native_fetch_one_generic(self._stmt.value, self)
+            except ValueError:
+                self._native_decode_generic_unsupported_sql.add(self._last_sql)
+                return self._decode_current_row()
 
         if self._use_step_row_view:
             values_ptr = ctypes.POINTER(DdbValueView)()

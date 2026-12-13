@@ -207,12 +207,9 @@ COMMIT;
 
 ## DDL Followed By DML
 
-`decentdb exec --sql` can run multiple statements, but it parses and binds the
-whole SQL string before execution. That means a single `exec` call can fail when
-it creates a table and then immediately inserts into that new table.
-
-The REPL is the recommended path for that workflow because each completed
-statement is executed before the next one is parsed:
+`decentdb exec --sql` can run multiple statements in order on a single
+connection, including a `CREATE TABLE` followed by inserts into that new table.
+The REPL is useful when you want to inspect results between statements:
 
 ```sql
 CREATE TABLE projects (

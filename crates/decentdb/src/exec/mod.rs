@@ -1927,6 +1927,31 @@ pub(crate) fn take_execution_path() -> Option<String> {
     LAST_EXECUTION_PATH.with(|slot| slot.borrow_mut().take())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Total row pairs visited by the generic nested-loop join since the last
+    /// reset. Executor tests use this to prove a join took a bounded
+    /// index/hash path instead of a cross-product scan.
+    static NESTED_LOOP_JOIN_PAIR_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn add_nested_loop_join_pairs(pairs: u64) {
+    NESTED_LOOP_JOIN_PAIR_COUNT.with(|count| {
+        count.set(count.get().saturating_add(pairs));
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn reset_nested_loop_join_pair_count() {
+    NESTED_LOOP_JOIN_PAIR_COUNT.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn nested_loop_join_pair_count() -> u64 {
+    NESTED_LOOP_JOIN_PAIR_COUNT.with(std::cell::Cell::get)
+}
+
 #[derive(Debug)]
 pub(crate) struct EngineRuntime {
     pub(crate) catalog: Arc<CatalogState>,

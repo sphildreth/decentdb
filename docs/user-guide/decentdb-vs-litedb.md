@@ -150,7 +150,7 @@ DecentDB supports local database branch workflows:
 decentdb snapshot create --db app.ddb --name before-repair
 decentdb branch create --db app.ddb --name repair-test --from before-repair
 decentdb branch diff --db app.ddb --left main --right repair-test --format table
-decentdb branch restore --db app.ddb --branch main --snapshot before-repair --dry-run
+decentdb branch restore --db app.ddb --name repair-test --to before-repair --dry-run
 ```
 
 LiteDB users can copy files, rebuild datafiles, and use application-level

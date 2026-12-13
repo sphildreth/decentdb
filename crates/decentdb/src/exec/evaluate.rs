@@ -328,21 +328,9 @@ impl EngineRuntime {
                     kind,
                     JoinKind::Inner | JoinKind::Left | JoinKind::Right | JoinKind::Full
                 ) {
-                    // The right-table probe path rewrites the dataset with
-                    // visible columns only. Full-text predicates need the
-                    // hidden row-id bindings, so use the general join path
-                    // whenever either side owns a full-text index.
-                    let right_table_name = match right.as_ref() {
-                        FromItem::Table { name, .. } => Some(name.as_str()),
-                        _ => None,
-                    };
-                    let needs_fts_bindings = self.dataset_has_fulltext_hidden(&left)
-                        || right_table_name.is_some_and(|name| self.table_has_fulltext_index(name));
-                    if !needs_fts_bindings
-                        && let Some(dataset) = self.try_indexed_equi_join_with_right_table(
-                            &left, right, *kind, constraint, ctes,
-                        )?
-                    {
+                    if let Some(dataset) = self.try_indexed_equi_join_with_right_table(
+                        &left, right, *kind, constraint, ctes,
+                    )? {
                         return Ok(dataset);
                     }
                     if let Some(dataset) = self.try_indexed_equi_join_with_right_cte(
@@ -1199,24 +1187,7 @@ impl EngineRuntime {
         }
         Ok(Dataset::with_rows(columns, rows))
     }
-    fn table_has_fulltext_index(&self, table_name: &str) -> bool {
-        self.catalog.indexes.values().any(|index| {
-            identifiers_equal(&index.table_name, table_name) && index.kind == IndexKind::FullText
-        })
-    }
-
-    fn dataset_has_fulltext_hidden(&self, dataset: &Dataset) -> bool {
-        dataset.columns.iter().any(|column| {
-            column.hidden
-                && identifiers_equal(&column.name, FTS_HIDDEN_ROW_ID_COLUMN)
-                && column
-                    .source_table
-                    .as_deref()
-                    .is_some_and(|source| self.table_has_fulltext_index(source))
-        })
-    }
-
-    fn dataset_from_visible_row_source(
+    pub(super) fn dataset_from_visible_row_source(
         &self,
         table: &TableSchema,
         row_source: VisibleTableRowSource<'_>,

@@ -5,10 +5,10 @@ browser (Playwright) and OPFS-backed owner runtime.
 
 ## Automated OPFS smoke (S9 coverage)
 
-From `bindings/web`:
+From the repository root:
 
 ```bash
-cd /home/steven/src/github/decentdb/bindings/web
+cd bindings/web
 npm ci
 npm run build
 ```
@@ -16,7 +16,7 @@ npm run build
 Build the DecentDB wasm artifact for `worker.js`/`decentdb_wasm.js`, then run:
 
 ```bash
-cd /home/steven/src/github/decentdb
+cd ../..
 cargo build -p decentdb --target wasm32-unknown-unknown --release
 wasm-bindgen target/wasm32-unknown-unknown/release/decentdb.wasm \
   --target web \

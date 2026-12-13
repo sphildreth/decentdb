@@ -5,7 +5,7 @@ This page describes the path from SQL text to results in DecentDB.
 ## End-to-end pipeline
 
 1. **Parse and normalize** (`crates/decentdb/src/sql/parser.rs`, `crates/decentdb/src/sql/normalize.rs`):
-   SQL text is split with `libpg_query`, then normalized into DecentDB's internal `Statement` AST.
+   SQL text is split with the `pg_query` crate (bundled libpg_query), then normalized into DecentDB's internal `Statement` AST.
 2. **Catalog load / refresh** (`crates/decentdb/src/db.rs`, `crates/decentdb/src/exec/mod.rs`):
    each `Db` handle refreshes its in-memory relational runtime from the WAL-backed catalog root when the shared WAL LSN advances.
 3. **Plan** (`crates/decentdb/src/planner/mod.rs`):

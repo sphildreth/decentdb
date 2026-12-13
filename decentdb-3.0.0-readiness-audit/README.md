@@ -62,10 +62,10 @@ sed -i 's#path = "../../../crates/decentdb"#path = "../engine-v3.0.0/crates/dece
   ../.tmp/audit/harness-v3.0.0/Cargo.toml
 (cd ../.tmp/audit/harness-v3.0.0 && \
   AUDIT_GIT_COMMIT=$(git -C ../../../ rev-parse 'v3.0.0^{}') \
-  CARGO_TARGET_DIR=/home/steven/src/github/decentdb/.tmp/target-v3.0.0 \
+  CARGO_TARGET_DIR="$(git -C .. rev-parse --show-toplevel)/.tmp/target-v3.0.0" \
   cargo build --release --offline)
 (cd ../.tmp/audit/engine-v3.0.0 && \
-  CARGO_TARGET_DIR=/home/steven/src/github/decentdb/.tmp/target-v3.0.0 \
+  CARGO_TARGET_DIR="$(git -C .. rev-parse --show-toplevel)/.tmp/target-v3.0.0" \
   cargo build --release --offline -p decentdb-cli)
 
 # 3. Main matrices (each ~5-15 minutes; 15 GB scale is separate)

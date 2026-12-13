@@ -1,5 +1,18 @@
 # DecentDB Python Bindings
 
+## Install
+
+The package is not currently published to PyPI. Install it from a checkout:
+
+```bash
+python3 -m pip install -e bindings/python
+```
+
+The driver still needs the DecentDB shared library at runtime; build it with
+`cargo build -p decentdb` or use a release bundle that includes it.
+
+## What is included
+
 This package provides:
 1. `decentdb`: A DB-API 2.0 compliant driver for DecentDB. Like `sqlite3`,
    `Connection.execute(...)` returns a new cursor for each call.

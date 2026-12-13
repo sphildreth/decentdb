@@ -27,14 +27,19 @@ it. Track new lanes before promoting a row.
 |---|---|---|---|
 | Rust engine | `decentdb` crate | `crates-smoke.yml`, `cargo add decentdb@<version>` | Published crate |
 | CLI/native | `decentdb-<tag>-<os>-<arch>.tar.gz/.zip` | Release workflow + checksums | Contains CLI and native library |
-| Python | Source package + native library | Python binding suite, FFI smoke | SQLAlchemy dialect certification is DDB-29 |
-| Node | `decentdb` npm package | Node tests, Knex tests | |
+| Python | Source package + native library | Python binding suite, FFI smoke | Not published to PyPI; SQLAlchemy dialect certification is DDB-29 |
+| Node | In-tree `decentdb-native` package | Node tests, Knex tests | Not published to npm |
 | Go | `bindings/go/decentdb-go` | Go driver tests, Linux/macOS smoke | Windows cgo is DDB-57 |
-| .NET | NuGet `DecentDB.*` | .NET tests, NuGet package-content checks | |
-| Java/JDBC | `decentdb-jdbc-*.jar` + DBeaver plugin | Java/JDBC/DBeaver tests | |
-| Dart/Flutter | Native-assets package/artifacts | Dart/Flutter tests | Windows tests are DDB-58 |
+| .NET | NuGet `DecentDB.*` | .NET tests, NuGet package-content checks | Published registry packages |
+| Java/JDBC | `decentdb-jdbc-*.jar` + DBeaver plugin | Java/JDBC/DBeaver tests | Published as GitHub release assets |
+| Dart/Flutter | Native-assets package/artifacts | Dart/Flutter tests | Not published to pub.dev; Windows tests are DDB-58 |
 | C | `decentdb.h` + native library | C smoke/FFI tests | Stable C ABI |
-| Web | `@decentdb/web` WASM/OPFS | Web typecheck/build, browser smoke | |
+| Web | `@decentdb/web` WASM/OPFS | Web typecheck/build, browser smoke | Built from the repository; not published to npm |
+
+Only the Rust `decentdb` crate (crates.io) and the `DecentDB.*` .NET packages
+(NuGet) are published to package registries. Go is consumed as a Go module from
+this repository; the other binding packages are consumed from this repository
+or from GitHub release assets.
 
 ## Budgets
 
@@ -69,23 +74,30 @@ reviewing the attestation and checksum assets before announcing the release.
 Before announcing a release, verify at minimum:
 
 ```bash
-# Rust
-cargo add decentdb@<version> && cargo run --example ...   # crates-smoke workflow
+# Rust: fresh crate, then build/run the smoke program
+cargo new --bin decentdb-smoke && cd decentdb-smoke
+cargo add decentdb@<version>
+# replace src/main.rs with the create/insert/select smoke, then:
+cargo run --release
 
 # .NET
-dotnet add package DecentDB --version <version>
-
-# Node
-npm install decentdb@<version>
+dotnet add package DecentDB.AdoNet --version <version>
 
 # Java
 java -cp decentdb-jdbc-<version>-<os>.jar <smoke-main>
 ```
 
+The `Fresh crates.io install smoke` workflow performs the Rust steps on Linux,
+macOS, and Windows; use it for the release gate rather than relying on a local
+`cargo add` alone.
+
 Native archive install can be checked with:
 
 ```bash
-scripts/release_native_smoke.sh decentdb-<tag>-<os>-<arch>.tar.gz
+# Linux/macOS
+scripts/release_native_smoke.sh decentdb-<tag>-Linux-x64.tar.gz
+# Windows
+scripts/release_native_smoke.sh decentdb-<tag>-Windows-x64.zip
 ```
 
 It extracts into a temporary directory, runs `decentdb version`, creates a

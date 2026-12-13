@@ -38,10 +38,20 @@ See [Project Management](project-management.md) for details.
 For most Rust changes, run:
 
 ```bash
-cargo fmt --all
-cargo clippy --workspace --all-targets --all-features
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace
 ```
+
+Before reporting a change complete, run the full pre-commit gate:
+
+```bash
+python scripts/do-pre-commit-checks.py --mode paranoid
+```
+
+The full suite is the required completion gate. A run with `--skip CHECK` is
+reported as incomplete and does not count as a pass. The fast mode is only an
+iteration aid.
 
 If you touched bindings or integration tooling, also run the relevant
 package-local suite and matching `tests/bindings/` smoke path described in the

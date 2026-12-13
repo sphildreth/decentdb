@@ -1,10 +1,17 @@
 # DecentDB PRD (Product Requirements Document)
-**Date:** 2026-01-27  
-**Status:** Draft (v0.1)
 
-> Note: This repo is past the initial milestone. This document describes the
-> current Rust-native 2.x product baseline and still preserves some phased
-> roadmap context from the original planning document.
+**Date:** 2026-01-27
+
+**Status:** Historical 2.x baseline
+
+> This document is retained for historical context. It describes the Rust-native
+> 2.x product baseline and preserves phased roadmap context from the original
+> planning document; it is **not** the current 3.x product contract.
+>
+> Current product priorities are summarized in `AGENTS.md`; current behavior is
+> documented in the [user guide](../user-guide/sql-reference.md) and
+> [API reference](../api/rust-api.md); planned work and acceptance criteria live
+> in [Hamstik DDB](https://hamstik.com/t/sph/projects/DDB).
 
 ## 1. Product summary
 DecentDB is an embedded, single-machine relational database engine focused on:

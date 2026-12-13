@@ -19,6 +19,8 @@ const DDB_OK: u32 = 0;
 const DDB_ABI_VERSION: u32 = 7;
 #[cfg(test)]
 const DDB_ERR_SQL: u32 = 5;
+#[cfg(test)]
+const DDB_ERR_CONSTRAINT: u32 = 3;
 const DDB_WRITE_QUEUE_TIMEOUT_DEFAULT: u64 = u64::MAX;
 
 #[repr(u32)]
@@ -3663,6 +3665,61 @@ pub extern "C" fn ddb_stmt_rebind_int64_execute(
     })
 }
 
+/// Combined reset+bind(mixed typed row)+execute+affected_rows in a single FFI
+/// boundary crossing.
+///
+/// The parameter array is a borrowed `ddb_value_t` slice; TEXT/BLOB payloads
+/// are copied into engine-owned values before this function returns, so the
+/// caller may release its buffers immediately.
+#[unsafe(no_mangle)]
+pub extern "C" fn ddb_stmt_rebind_values_execute(
+    stmt: *mut StmtHandle,
+    values: *const DdbValue,
+    value_count: usize,
+    out_affected: *mut u64,
+) -> u32 {
+    ffi_boundary(|| {
+        let stmt = handle_mut(stmt, "stmt")?;
+        let values = ptr_slice(values, value_count, "values")?;
+        stmt.result = None;
+        stmt.current_row = None;
+        stmt.next_row_index = 0;
+        stmt.row_views.clear();
+        stmt.row_i64_text_f64_views.clear();
+        if stmt.bindings.len() != value_count {
+            stmt.bindings.resize(value_count, Value::Null);
+        }
+        for (index, value) in values.iter().enumerate() {
+            let bound = match value.tag {
+                tag if tag == DdbValueTag::Null as u32 => Value::Null,
+                tag if tag == DdbValueTag::Int64 as u32 => Value::Int64(value.int64_value),
+                tag if tag == DdbValueTag::Float64 as u32 => Value::Float64(value.float64_value),
+                tag if tag == DdbValueTag::Bool as u32 => Value::Bool(value.bool_value != 0),
+                tag if tag == DdbValueTag::Text as u32 => {
+                    let bytes = borrowed_bytes(value.data, value.len)?;
+                    let text = std::str::from_utf8(bytes).map_err(|error| {
+                        DbError::sql(format!("TEXT parameter is not valid UTF-8: {error}"))
+                    })?;
+                    Value::Text(text.to_string())
+                }
+                tag if tag == DdbValueTag::Blob as u32 => {
+                    Value::Blob(borrowed_bytes(value.data, value.len)?.to_vec())
+                }
+                other => {
+                    return Err(DbError::internal(format!(
+                        "unsupported mixed-row parameter tag {other}"
+                    )));
+                }
+            };
+            stmt.bindings[index] = bound;
+        }
+        execute_stmt_if_needed(stmt)?;
+        *out_ptr(out_affected, "out_affected")? =
+            stmt.result.as_ref().map_or(0, QueryResult::affected_rows);
+        Ok(())
+    })
+}
+
 /// Combined reset+bind(text,int64)+execute+affected_rows in a single FFI
 /// boundary crossing.
 #[unsafe(no_mangle)]
@@ -5668,6 +5725,175 @@ mod tests {
         assert_eq!(affected_rows, 1);
         assert_eq!(run_count(db, "t"), 1);
         assert_eq!(ddb_stmt_free(&mut stmt), DDB_OK);
+        assert_eq!(ddb_db_free(&mut db), DDB_OK);
+    }
+
+    #[test]
+    fn ffi_stmt_rebind_values_execute_binds_mixed_rows() {
+        let mut db = ptr::null_mut();
+        let path = CString::new(":memory:").expect("path");
+        assert_eq!(ddb_db_open_or_create(path.as_ptr(), &mut db), DDB_OK);
+        run_sql(
+            db,
+            "CREATE TABLE t (id INT64, name TEXT, score FLOAT64, active BOOL, payload BLOB, note TEXT)",
+        );
+        let insert = CString::new("INSERT INTO t VALUES ($1, $2, $3, $4, $5, $6)").expect("insert");
+        let mut stmt = ptr::null_mut();
+        assert_eq!(ddb_db_prepare(db, insert.as_ptr(), &mut stmt), DDB_OK);
+
+        let name = b"alpha";
+        let payload = [1_u8, 2, 3, 4];
+        let mut values = [DdbValue::default(); 6];
+        values[0].tag = DdbValueTag::Int64 as u32;
+        values[0].int64_value = 7;
+        values[1].tag = DdbValueTag::Text as u32;
+        values[1].data = name.as_ptr().cast_mut();
+        values[1].len = name.len();
+        values[2].tag = DdbValueTag::Float64 as u32;
+        values[2].float64_value = 1.5;
+        values[3].tag = DdbValueTag::Bool as u32;
+        values[3].bool_value = 1;
+        values[4].tag = DdbValueTag::Blob as u32;
+        values[4].data = payload.as_ptr().cast_mut();
+        values[4].len = payload.len();
+        values[5].tag = DdbValueTag::Null as u32;
+
+        let mut affected = 0_u64;
+        assert_eq!(
+            ddb_stmt_rebind_values_execute(stmt, values.as_ptr(), values.len(), &mut affected,),
+            DDB_OK
+        );
+        assert_eq!(affected, 1);
+        assert_eq!(
+            ddb_stmt_rebind_values_execute(stmt, values.as_ptr(), values.len(), &mut affected,),
+            DDB_OK
+        );
+        assert_eq!(affected, 1);
+        assert_eq!(run_count(db, "t"), 2);
+        assert_eq!(ddb_stmt_free(&mut stmt), DDB_OK);
+        assert_eq!(ddb_db_free(&mut db), DDB_OK);
+    }
+
+    #[test]
+    fn ffi_stmt_execute_batch_typed_foreign_key_after_paged_parent_commit_and_reopen() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let path = dir.path().join("typed-fk-paged.ddb");
+        let path_c = CString::new(path.to_str().expect("utf8 path")).expect("path");
+        let options = CString::new(
+            "cache_size=64MB;paged_row_storage=true;wal_sync_mode=full;retain_paged_row_sources_after_commit=false",
+        )
+        .expect("options");
+        let mut db = ptr::null_mut();
+        assert_eq!(
+            ddb_db_open_or_create_with_options(path_c.as_ptr(), options.as_ptr(), &mut db),
+            DDB_OK
+        );
+        run_sql(db, "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)");
+        run_sql(
+            db,
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), amount REAL)",
+        );
+
+        let user_insert =
+            CString::new("INSERT INTO users (id, name) VALUES ($1, $2)").expect("insert");
+        let mut user_stmt = ptr::null_mut();
+        assert_eq!(
+            ddb_db_prepare(db, user_insert.as_ptr(), &mut user_stmt),
+            DDB_OK
+        );
+        assert_eq!(ddb_db_begin_transaction(db), DDB_OK);
+        let mut has_row = 0_u8;
+        for id in 0_i64..1200 {
+            let name = CString::new(format!("user-{id}")).expect("name");
+            assert_eq!(ddb_stmt_bind_int64(user_stmt, 1, id), DDB_OK);
+            assert_eq!(
+                ddb_stmt_bind_text(user_stmt, 2, name.as_ptr(), name.as_bytes().len()),
+                DDB_OK
+            );
+            assert_eq!(ddb_stmt_step(user_stmt, &mut has_row), DDB_OK);
+            assert_eq!(has_row, 0);
+            assert_eq!(ddb_stmt_reset(user_stmt), DDB_OK);
+        }
+        let mut lsn = 0_u64;
+        assert_eq!(ddb_db_commit_transaction(db, &mut lsn), DDB_OK);
+        assert_eq!(ddb_stmt_free(&mut user_stmt), DDB_OK);
+
+        let child_insert =
+            CString::new("INSERT INTO orders (id, user_id, amount) VALUES ($1, $2, $3)")
+                .expect("insert");
+        let signature = CString::new("iif").expect("signature");
+        let mut child_stmt = ptr::null_mut();
+        assert_eq!(
+            ddb_db_prepare(db, child_insert.as_ptr(), &mut child_stmt),
+            DDB_OK
+        );
+        let mut affected = 0_u64;
+        let child_i64 = [1_i64, 5, 2, 6];
+        let child_f64 = [1.5_f64, 2.5];
+        assert_eq!(
+            ddb_stmt_execute_batch_typed(
+                child_stmt,
+                2,
+                signature.as_ptr(),
+                child_i64.as_ptr(),
+                child_f64.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                &mut affected,
+            ),
+            DDB_OK,
+            "typed child batch insert after paged parent commit"
+        );
+        assert_eq!(affected, 2);
+        assert_eq!(run_count(db, "orders"), 2);
+        assert_eq!(ddb_stmt_free(&mut child_stmt), DDB_OK);
+        assert_eq!(ddb_db_free(&mut db), DDB_OK);
+
+        assert_eq!(
+            ddb_db_open_or_create_with_options(path_c.as_ptr(), options.as_ptr(), &mut db),
+            DDB_OK
+        );
+        assert_eq!(
+            ddb_db_prepare(db, child_insert.as_ptr(), &mut child_stmt),
+            DDB_OK
+        );
+        let reopened_i64 = [3_i64, 7, 4, 8];
+        let reopened_f64 = [3.5_f64, 4.5];
+        assert_eq!(
+            ddb_stmt_execute_batch_typed(
+                child_stmt,
+                2,
+                signature.as_ptr(),
+                reopened_i64.as_ptr(),
+                reopened_f64.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                &mut affected,
+            ),
+            DDB_OK,
+            "typed child batch insert after reopen"
+        );
+        assert_eq!(affected, 2);
+        assert_eq!(run_count(db, "orders"), 4);
+
+        let missing_i64 = [5_i64, 99_999];
+        let missing_f64 = [1.0_f64];
+        assert_eq!(
+            ddb_stmt_execute_batch_typed(
+                child_stmt,
+                1,
+                signature.as_ptr(),
+                missing_i64.as_ptr(),
+                missing_f64.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                &mut affected,
+            ),
+            DDB_ERR_CONSTRAINT,
+            "missing parent key must be rejected"
+        );
+        assert_eq!(run_count(db, "orders"), 4);
+        assert_eq!(ddb_stmt_free(&mut child_stmt), DDB_OK);
         assert_eq!(ddb_db_free(&mut db), DDB_OK);
     }
 

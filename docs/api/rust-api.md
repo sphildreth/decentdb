@@ -4,16 +4,32 @@ The native Rust API lives in the `decentdb` crate, published on
 [crates.io](https://crates.io/crates/decentdb) with API documentation on
 [docs.rs](https://docs.rs/decentdb).
 
+!!! note "Version scope"
+    This page tracks the repository's `main` branch. The latest published
+    crate is **3.0.0** ([docs.rs](https://docs.rs/decentdb/3.0.0/decentdb/));
+    sections marked **Unreleased** below require the next published release
+    and are not part of 3.0.0.
+
 ## Installation
 
 ```bash
 cargo add decentdb
-# or pin the first published release
+# or pin the current release
 cargo add decentdb@3.0.0
 ```
 
-Rust 1.100.1 or newer is required. The default `lua-extensions` feature builds
-vendored Lua 5.4. Disable it when extensions are not needed:
+Rust 1.100.1 or newer is required. Rust applications should depend on the
+published crate rather than a Git or path dependency.
+
+Building the crate compiles the bundled PostgreSQL parser and, with default
+features, vendored Lua 5.4, so a C/C++ toolchain and libclang are required:
+
+- Debian/Ubuntu: `sudo apt install build-essential clang libclang-dev`
+- macOS: install the Xcode Command Line Tools
+- Windows: install Visual Studio Build Tools plus LLVM
+
+The default `lua-extensions` feature builds vendored Lua 5.4. Disable it when
+extensions are not needed (the parser still requires a native toolchain):
 
 ```bash
 cargo add decentdb --no-default-features
@@ -61,6 +77,10 @@ assert_eq!(result.rows().len(), 1);
 `Db::execute_batch` and `Db::execute_batch_with_params` accept semicolon-delimited batches.
 
 ## Statement cancellation and deadlines
+
+!!! warning "Unreleased API"
+    Statement cancellation is on `main` and is not part of the published 3.0.0
+    crate.
 
 `CancellationToken` is cloneable and may be signalled from another thread while a
 statement runs. Long scans, joins, sorts, aggregates, and subqueries check the
@@ -285,15 +305,58 @@ Maintenance helpers:
 
 - `Db::checkpoint()`
 - `Db::begin_bulk_load(...)` / `BulkLoadSession::push_row` / `BulkLoadSession::finish`
-  for bounded-memory streaming ingestion. Each batch is committed as paged
-  chunks; see the example below. The target table must be empty and have no
-  secondary indexes, foreign keys, CHECK constraints, triggers, or generated
-  columns.
+  for bounded-memory streaming ingestion (unreleased; not part of 3.0.0). Each
+  batch is committed as paged chunks; see the example below. The target table
+  must be empty and have no secondary indexes, foreign keys, CHECK constraints,
+  triggers, or generated columns.
 - `Db::bulk_load_rows(...)`
 - `Db::rebuild_index(name)`
 - `Db::rebuild_indexes()`
 - `Db::save_as(path)`
 - `decentdb::evict_shared_wal(path)`
+
+## Backup and restore
+
+!!! warning "Unreleased API"
+    The Rust backup/restore methods are on `main` and are not part of the
+    published 3.0.0 crate.
+
+Backup and point-in-time restore are available without the CLI:
+
+- `Db::backup_create(dir, &BackupCreateOptions)` writes a checkpointed base
+  backup plus manifest.
+- `Db::backup_incremental(dir, &BackupCreateOptions)` captures the current WAL
+  as the next restore point.
+- `Db::backup_verify(dir)` verifies manifest hashes and base metadata.
+- `Db::backup_restore(dir, dest, &BackupRestoreTarget, config)` restores to a
+  new path by marker, LSN, or timestamp.
+- `Db::backup_retention_with_policy(dir, &BackupRetentionOptions)` prunes old
+  increments, snapshots, branches, and sync-journal history.
+
+See [Backup and Restore](../user-guide/backup-restore.md) for the on-disk
+layout, restore targets, and retention semantics.
+
+## Sync and changesets
+
+Local-first sync is exposed through `Db::sync_*` methods. Common entry points
+are `sync_init_replica`, `sync_set_enabled`, `sync_status`,
+`sync_create_changeset`, `sync_apply_changeset`, `sync_inspect_changeset`,
+`sync_invert_changeset`, and the peer, scope, shape, and relay helpers. See
+[Local-first sync](../user-guide/sync/index.md) for the protocol and
+operational model.
+
+## Resource governance and diagnostics
+
+- `Db::quota_usage()` reports logical database/WAL bytes and quota percentage
+  (unreleased; not part of 3.0.0).
+- `Db::plan_cache_summary()` and `Db::flush_plan_cache()` inspect and reset the
+  per-handle plan cache.
+- `DbError::diagnostic()` returns the structured, redacted diagnostic payload
+  suitable for logs and support handoff.
+
+See [Resource Governance](../user-guide/resource-governance.md),
+[Performance Tuning](../user-guide/performance.md), and
+[Error Diagnostics](../user-guide/error-diagnostics.md).
 
 ## Results
 
@@ -336,6 +399,10 @@ All fallible operations return `decentdb::Result<T>`, which aliases `std::result
   C callers and C++ callers that want to consume DecentDB through C linkage.
 
 ### Streaming bulk ingestion
+
+!!! warning "Unreleased API"
+    `begin_bulk_load` and `BulkLoadStreamOptions` are on `main` and are not
+    part of the published 3.0.0 crate.
 
 ```rust
 use decentdb::{BulkLoadStreamOptions, Db, DbConfig, Value};

@@ -2,6 +2,15 @@
 
 Go `database/sql` driver for DecentDB.
 
+## Install
+
+```bash
+go get github.com/sphildreth/decentdb/bindings/go/decentdb-go
+```
+
+The driver loads the DecentDB shared library at runtime; build it with
+`cargo build -p decentdb` or install a release bundle that includes it.
+
 ## Type notes
 
 Semantic result values decode as Go-native shapes:

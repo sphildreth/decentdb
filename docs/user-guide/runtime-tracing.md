@@ -38,14 +38,14 @@ family.
 | `sys.lock_waits` | SQL write-lock and process-coordination waits |
 | `sys.index_usage` | Planner/executor index usage and maintenance counters |
 | `sys.doctor_findings` | Latest Doctor/advisor findings |
-| `sys.fix_plan` / `tracing --view fix_plan` | Safe/manual actions; never applied automatically |
+| `sys.fix_plan` / `tracing --view fix-plan` | Safe/manual actions; never applied automatically |
 
 ```bash
-decentdb tracing --db app.ddb --view slow_queries
-decentdb tracing --db app.ddb --view lock_waits --format table
-decentdb tracing --db app.ddb --view index_usage --reset
-decentdb tracing --db app.ddb --view doctor_findings
-decentdb tracing --db app.ddb --view fix_plan
+decentdb tracing --db app.ddb --view slow-queries
+decentdb tracing --db app.ddb --view lock-waits --format table
+decentdb tracing --db app.ddb --view index-usage --reset
+decentdb tracing --db app.ddb --view doctor-findings
+decentdb tracing --db app.ddb --view fix-plan
 ```
 
 `--reset` queries first, then clears the selected trace store. Buffers evict
@@ -58,8 +58,9 @@ not recursive SQL under internal locks. Findings carry stable identity,
 severity, confidence, evidence, and a recommendation. Advisor families include
 plan/query, missing-index, conservative unused/redundant index, schema lint,
 contention, WAL/storage, JSON path, and sync/branch/browser/mobile guidance.
-No advisor performs automatic schema changes; `doctor --fix-plan` reports safe
-and manual actions only.
+No advisor performs automatic schema changes. Inspect suggested safe and manual
+actions with `decentdb tracing --view fix-plan` (or apply the separate v1 fix
+catalog with `decentdb doctor --fix`).
 
 ## Privacy and overhead
 

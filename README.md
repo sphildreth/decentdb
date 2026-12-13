@@ -173,13 +173,24 @@ cargo run --release -- --engine sqlite --benchmark --out-dir ../../.tmp/rust-bas
 ### Rust crate
 
 Published on [crates.io](https://crates.io/crates/decentdb); API docs are on
-[docs.rs](https://docs.rs/decentdb).
+[docs.rs](https://docs.rs/decentdb). Rust applications should depend on the
+published crate rather than a Git or path dependency. The latest published
+crate is **3.0.0**; this README and the documentation site track `main`, so
+features and on-disk format changes added after that tag require the next
+published release.
 
 ```bash
 cargo add decentdb
-# or pin the first published release
+# or pin the current release
 cargo add decentdb@3.0.0
 ```
+
+Building the crate compiles the bundled PostgreSQL parser and, with the default
+features, vendored Lua 5.4. A C/C++ toolchain and libclang are required: on
+Debian/Ubuntu install `build-essential clang libclang-dev`, on macOS install the
+Xcode Command Line Tools, and on Windows install Visual Studio Build Tools plus
+LLVM. Use `--no-default-features` to skip the Lua build (Rust 1.100.1 or newer
+is still required).
 
 ```rust
 use decentdb::{Db, DbConfig};
@@ -197,9 +208,10 @@ fn main() -> decentdb::Result<()> {
 }
 ```
 
-The crate requires Rust 1.100.1 or newer. The default `lua-extensions` feature
-builds vendored Lua 5.4; use `--no-default-features` when extensions are not
-needed. See the [crate README](crates/decentdb/README.md) for details.
+The default `lua-extensions` feature builds vendored Lua 5.4; use
+`--no-default-features` when extensions are not needed. See the
+[crate README](crates/decentdb/README.md) and
+[Rust API reference](docs/api/rust-api.md) for details.
 
 
 ### Download a prebuilt release
@@ -217,7 +229,8 @@ Each archive contains the DecentDB CLI plus the native C API library. Extract th
 
 JDBC and DBeaver assets are published alongside the CLI/native library bundles as
 `decentdb-jdbc-<tag>-...` and `decentdb-dbeaver-<tag>-...`, including Linux `arm64` variants for
-Raspberry Pi.
+Raspberry Pi. Check the release page for the assets attached to a specific tag;
+if an archive is unavailable, build from source below or consume the Rust crate.
 
 ### Build from source
 
@@ -370,7 +383,7 @@ Use Hamstik as the source of truth for planned work. Retired roadmap and design 
 ## Development
 
 ```bash
-# Run the main test suite (engine + harness + .NET/Go/Node/Python/Dart bindings)
+# Run the Rust workspace test suite
 cargo test
 
 cargo test -p decentdb
@@ -380,6 +393,9 @@ cargo bench -p decentdb-benches
 
 # Lint code
 cargo clippy
+
+# Run the full gate (harness and language bindings included)
+python scripts/do-pre-commit-checks.py --mode paranoid
 ```
 
 See [Contributing Guide](https://decentdb.org/development/contributing/) for development workflow and guidelines.

@@ -6,15 +6,32 @@ The engine is published as the [`decentdb`](https://crates.io/crates/decentdb)
 crate. API documentation is available on
 [docs.rs](https://docs.rs/decentdb).
 
+!!! note "Version scope"
+    This documentation site tracks the `main` branch. The latest published
+    crate is **3.0.0**; APIs, CLI commands, and on-disk format changes added
+    after that tag are documented here but require the next published release.
+    The published surface is on
+    [docs.rs](https://docs.rs/decentdb/3.0.0/decentdb/).
+
 ```bash
 cargo add decentdb
-# or pin the first published release
+# or pin the current release
 cargo add decentdb@3.0.0
 ```
 
-Rust 1.100.1 or newer is required. The default `lua-extensions` feature builds
-vendored Lua 5.4; use `--no-default-features` when extensions are not needed.
-The [Rust API reference](../api/rust-api.md) and
+Rust 1.100.1 or newer is required. Rust applications should depend on the
+published crate rather than a Git or path dependency.
+
+Building the crate compiles the bundled PostgreSQL parser and, with default
+features, vendored Lua 5.4, so a C/C++ toolchain and libclang are required:
+
+- Debian/Ubuntu: `sudo apt install build-essential clang libclang-dev`
+- macOS: install the Xcode Command Line Tools
+- Windows: install Visual Studio Build Tools plus LLVM
+
+The default `lua-extensions` feature builds vendored Lua 5.4; use
+`--no-default-features` when extensions are not needed (the parser still
+requires a native toolchain). The [Rust API reference](../api/rust-api.md) and
 [crate README](https://github.com/sphildreth/decentdb/blob/main/crates/decentdb/README.md)
 cover opening a database and executing SQL.
 
@@ -24,6 +41,7 @@ GitHub Releases publish native archives for:
 
 - `decentdb-<tag>-Linux-x64.tar.gz`
 - `decentdb-<tag>-Linux-arm64.tar.gz`
+- `decentdb-<tag>-macOS-x64.tar.gz`
 - `decentdb-<tag>-macOS-arm64.tar.gz`
 - `decentdb-<tag>-Windows-x64.zip`
 
@@ -32,6 +50,7 @@ archives:
 
 - `decentdb-dart-native-<tag>-Linux-x64.tar.gz`
 - `decentdb-dart-native-<tag>-Linux-arm64.tar.gz`
+- `decentdb-dart-native-<tag>-macOS-x64.tar.gz`
 - `decentdb-dart-native-<tag>-macOS-arm64.tar.gz`
 - `decentdb-dart-native-<tag>-Windows-x64.zip`
 
@@ -40,6 +59,10 @@ library used by bindings. The `decentdb-dart-native-<tag>-...` archives contain
 only the shared library for Flutter/Dart desktop packaging. Extract the archive
 that matches your use case and place `decentdb` (or `decentdb.exe`) on your
 `PATH` when you install the full CLI archive.
+
+Check the [release page](https://github.com/sphildreth/decentdb/releases) for
+the assets attached to a specific tag. If an archive is unavailable for a
+release, build from source below or consume the published Rust crate.
 
 ## Build from source
 

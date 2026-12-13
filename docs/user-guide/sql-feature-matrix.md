@@ -106,7 +106,7 @@ or external tools; DecentDB exposes these as named database operations.
 | ALTER TABLE DROP COLUMN | ✅ | ✅ | ✅ | ✅ |
 | ALTER TABLE RENAME TO | ✅ | ✅ | ✅ | ✅ |
 | ALTER TABLE RENAME COLUMN | ✅ | ✅ (via ALTER TABLE RENAME) | ✅ | ✅ |
-| ALTER TABLE ALTER COLUMN TYPE | ✅ | ✅ | ✅ | ✅ |
+| ALTER TABLE ALTER COLUMN TYPE | ✅ | ❌ | ✅ | ✅ |
 | ALTER TABLE ADD CONSTRAINT (CHECK) | ✅ | ✅ | ✅ | ✅ |
 | ALTER TABLE DROP CONSTRAINT (CHECK) | ✅ | ⚠️ (limited support) | ✅ | ✅ |
 | CREATE VIEW | ✅ | ✅ | ✅ | ✅ |
@@ -117,7 +117,7 @@ or external tools; DecentDB exposes these as named database operations.
 | CREATE TEMP VIEW | ✅ | ✅ | ✅ | ✅ |
 | Generated columns (STORED, VIRTUAL) | ✅ | ✅ | ✅ | ✅ |
 | Table-level FOREIGN KEY | ✅ | ✅ | ✅ | ⚠️ (parsed, not enforced) |
-| CREATE SCHEMA | ✅ (catalog registration) | ✅ | ✅ | ✅ |
+| CREATE SCHEMA | ✅ (catalog registration) | ❌ | ✅ | ✅ |
 
 DecentDB note: `ALTER TABLE ... ADD/DROP CONSTRAINT` supports named `CHECK`, `FOREIGN KEY`, and `UNIQUE` constraints, validates existing rows before commit, persists across reopen, and rejects duplicate constraint names.
 
@@ -193,9 +193,9 @@ END;
 | INSERT | ✅ | ✅ | ✅ | ✅ |
 | UPDATE | ✅ | ✅ | ✅ | ✅ |
 | DELETE | ✅ | ✅ | ✅ | ✅ |
-| INSERT ... RETURNING | ✅ | ❌ | ✅ | ✅ |
-| UPDATE ... RETURNING | ✅ | ❌ | ✅ | ✅ |
-| DELETE ... RETURNING | ✅ | ❌ | ✅ | ✅ |
+| INSERT ... RETURNING | ✅ | ✅ (3.35+) | ✅ | ✅ |
+| UPDATE ... RETURNING | ✅ | ✅ (3.35+) | ✅ | ✅ |
+| DELETE ... RETURNING | ✅ | ✅ (3.35+) | ✅ | ✅ |
 | TRUNCATE TABLE | ✅ | ❌ | ✅ | ✅ |
 | INSERT ... ON CONFLICT | ✅ (DO NOTHING/DO UPDATE) | ✅ (ON CONFLICT) | ✅ (ON CONFLICT) | ✅ (ON CONFLICT) |
 | Bulk INSERT | ✅ | ✅ | ✅ | ✅ |
@@ -981,9 +981,9 @@ CREATE TABLE posts (
 | UNION | ✅ | ✅ | ✅ | ✅ |
 | UNION ALL | ✅ | ✅ | ✅ | ✅ |
 | INTERSECT | ✅ | ✅ | ✅ | ✅ |
-| INTERSECT ALL | ✅ | ✅ | ✅ | ✅ |
+| INTERSECT ALL | ✅ | ❌ | ✅ | ✅ |
 | EXCEPT | ✅ | ✅ | ✅ | ✅ |
-| EXCEPT ALL | ✅ | ✅ | ✅ | ✅ |
+| EXCEPT ALL | ✅ | ❌ | ✅ | ✅ |
 
 ### Examples
 

@@ -1,6 +1,6 @@
 # Releases
 
-Release readiness is gated through the Phase 4 workflows, benchmark binary, and
+Release readiness is gated through the release workflows, benchmark binary, and
 binding matrix.
 
 ## Artifact matrix, budgets, and provenance
@@ -65,7 +65,7 @@ published-release trigger and a manual `workflow_dispatch` path.
 For manual recovery or validation of an existing tag, start `nuget.yml` from
 `main`, with:
 
-- `release_tag` set to the existing release tag, such as `v2.1.0`
+- `release_tag` set to the existing release tag, such as `<tag>`
 - `publish_to_nuget` left at `false` for a safe dry run that builds, packs, and
   verifies package contents without publishing
 
@@ -108,8 +108,13 @@ File `nuget-manual.yml` if you use it.
 
 ## crates.io publication
 
-The `decentdb` engine crate is published to crates.io. The CLI, migration,
-benchmark, and former parser wrapper crates are unpublished internals.
+The `decentdb` engine crate is published to crates.io (currently 3.0.0, first
+published 2026-12-08). The CLI, migration, benchmark, and former parser wrapper
+crates are unpublished internals. Check the live version with:
+
+```bash
+cargo search decentdb --limit 1
+```
 
 Publishing is automated by `.github/workflows/crates-publish.yml`:
 
@@ -117,28 +122,37 @@ Publishing is automated by `.github/workflows/crates-publish.yml`:
   `cargo publish -p decentdb --locked`.
 - `workflow_dispatch` defaults to a dry run; set `dry_run` to `false` to publish.
 - The workflow skips the upload when the crate version already exists.
-- `CARGO_REGISTRY_TOKEN` must be a repository or environment secret with
-  `publish-new` and `publish-update` scopes.
+- `CARGO_REGISTRY_TOKEN` must be a repository secret with `publish-new` and
+  `publish-update` scopes; the publish job does not declare an environment.
 
 After publishing, run the `Fresh crates.io install smoke` workflow with the
 published version. It executes `cargo add decentdb@<version>` and a
-create/insert/select smoke test on Linux, macOS, and Windows.
+create/insert/select smoke test on Linux, macOS, and Windows. Confirm the
+docs.rs build and installed API metadata at:
+
+```bash
+curl -sS -A 'decentdb-release-check' \
+  https://crates.io/api/v1/crates/decentdb | \
+  python3 -c 'import json,sys; c=json.load(sys.stdin)["crate"]; print(c["max_version"], c["documentation"])'
+curl -sSI https://docs.rs/decentdb | head -n 1
+```
 
 ## CI lanes
 
 - `CI`: `.github/workflows/ci.yml`
-  - format
-  - clippy
-  - engine tests
-  - CLI tests
-  - C ABI binding validation and smoke matrix
-  - rustdoc + doctests
-- `Nightly Extended`: `.github/workflows/nightly-extended.yml`
-  - workspace clippy and tests
+  - format, clippy, MSRV/toolchain contract, and supply-chain checks
+  - engine and CLI tests
+  - web WASM browser smoke
+- `Release (GitHub)`: `.github/workflows/release.yml`
+  - full validation and docs build
+  - C ABI and binding smoke matrix
   - storage soak harness
-  - release benchmark run
-  - full binding matrix
-  - docs build
+  - release benchmarks
+  - native/CLI, Dart native, JDBC, and DBeaver artifacts
+- Nightly: `.github/workflows/coverage-nightly.yml`,
+  `.github/workflows/differential-crash-nightly.yml`,
+  `.github/workflows/memory-safety-nightly.yml`, and
+  `.github/workflows/web-wasm-nightly.yml`
 
 ## Release benchmark workloads
 
@@ -163,7 +177,7 @@ cargo bench -p decentdb-benches --bench release_metrics
 
 ## Binding verification
 
-The Phase 4 compatibility matrix is documented in:
+The binding compatibility matrix is documented in:
 
 ```text
 docs/api/bindings-matrix.md
@@ -174,7 +188,12 @@ Each listed binding is validated or smoke-tested directly against the stable C A
 ## Release checklist
 
 1. `CI` is green on `main`.
-2. The nightly soak and benchmark jobs are green.
+2. The release validation soak and benchmark jobs are green.
 3. The benchmark output is captured for the named workloads.
 4. The binding matrix remains green.
 5. The docs build cleanly.
+6. `Publish to crates.io` succeeded and `Fresh crates.io install smoke` passed
+   for the published version.
+7. The release assets (CLI/native archives, JDBC, DBeaver, Dart native) are
+   attached to the GitHub release, or the release notes explain any missing
+   assets.

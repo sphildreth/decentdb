@@ -2,7 +2,7 @@
 
 This document helps developers decide between **DecentDB** and **sled** for embedded storage workloads in the Rust ecosystem. Both are written in Rust, but they serve different purposes.
 
-> **Versions compared:** DecentDB 2.15.x vs sled 0.34.x.
+> **Versions compared:** DecentDB 3.0.0 vs sled 0.34.x.
 >
 > **See also:** [SQL Feature Matrix](sql-feature-matrix.md) for DecentDB's full SQL surface, and [DecentDB vs SQLite](decentdb-vs-sqlite.md) for the comparison with SQLite.
 
@@ -237,8 +237,8 @@ DecentDB's C ABI enables access from Python, .NET, Go, Java, Node.js, and Dart. 
 
 ### 5. You need a stable, production-ready release
 
-DecentDB has had a stable file-format baseline since 2.0.0. sled is still
-pre-1.0 with potential API changes.
+DecentDB has a stable 3.0.0 release line with versioned file formats and a
+migration path. sled is still pre-1.0 with potential API changes.
 
 ### 6. You need JOINs
 

@@ -8,9 +8,19 @@ writes, snapshot-isolation reads, a stable C ABI, and optional Lua extensions.
 
 ```bash
 cargo add decentdb
+# or pin the current release
+cargo add decentdb@3.0.0
 ```
 
-Rust 1.100.1 or newer is required.
+Rust 1.100.1 or newer is required. The crate is published on
+[crates.io](https://crates.io/crates/decentdb) and documented on
+[docs.rs](https://docs.rs/decentdb). Depend on the published crate rather than a
+Git or path dependency in applications.
+
+Building the crate compiles the bundled PostgreSQL parser and, with default
+features, vendored Lua 5.4. Install a C/C++ toolchain and libclang before
+building: on Debian/Ubuntu `build-essential clang libclang-dev`, on macOS the
+Xcode Command Line Tools, and on Windows Visual Studio Build Tools plus LLVM.
 
 ## Quick start
 
@@ -35,8 +45,12 @@ application should create the file on first use.
 
 ## Features
 
-- **Default:** `lua-extensions` (vendored Lua 5.4)
-- `bench-internals` and `fuzz-internals` are test-only surfaces.
+| Feature | Default | Purpose |
+|---|---|---|
+| `lua-extensions` | yes | Vendored Lua 5.4 extension runtime |
+| `bench-internals` | no | Benchmark-only internals |
+| `fuzz-internals` | no | Fuzz-target internals |
+| `test-internals` | no | In-tree testing internals |
 
 Disable default features with `cargo add decentdb --no-default-features` when
 Lua extensions are not needed.
@@ -46,6 +60,7 @@ Lua extensions are not needed.
 - [API documentation](https://docs.rs/decentdb)
 - [Project README](https://github.com/sphildreth/decentdb)
 - [SQL reference](https://decentdb.org/user-guide/sql-reference/)
+- [Rust API reference](https://decentdb.org/api/rust-api/)
 - [Benchmark methodology](https://decentdb.org/user-guide/benchmark-methodology/)
 
 ## License

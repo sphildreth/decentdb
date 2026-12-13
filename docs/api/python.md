@@ -36,8 +36,8 @@ available as `Connection.execute_queued(...)` or `Cursor.execute_queued(...)`.
 For application development, prefer the packaged `decentdb` Python binding
 instead of calling the raw FFI validation script directly.
 
-If you are consuming a published release, install `decentdb` from your package
-index. From a source checkout, the equivalent is:
+The Python package is not currently published to PyPI. Install it from a source
+checkout:
 
 ```bash
 python3 -m pip install -e bindings/python
@@ -219,8 +219,8 @@ contract = conn.describe_query_contract(
 ## Version introspection
 
 ```python
-abi = decentdb.abi_version()        # e.g. 4
-ver = decentdb.engine_version()     # e.g. "2.0.0"
+abi = decentdb.abi_version()        # e.g. 7
+ver = decentdb.engine_version()     # e.g. "3.0.0"
 ```
 
 ## Native Result Types

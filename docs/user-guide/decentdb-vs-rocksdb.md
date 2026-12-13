@@ -2,7 +2,7 @@
 
 This document helps developers decide between **DecentDB** and **RocksDB** for embedded storage workloads. These two systems operate at different abstraction levels, so the choice is less about features and more about what you want to build *on top* of your storage layer.
 
-> **Versions compared:** DecentDB 2.15.x vs RocksDB 9.x.
+> **Versions compared:** DecentDB 3.0.0 vs RocksDB 9.x.
 >
 > **See also:** [SQL Feature Matrix](sql-feature-matrix.md) for DecentDB's full SQL surface, and [DecentDB vs SQLite](decentdb-vs-sqlite.md) for the comparison with SQLite.
 

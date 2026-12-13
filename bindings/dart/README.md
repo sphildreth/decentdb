@@ -74,6 +74,7 @@ platform-native archives that contain just the FFI library:
 
 - `decentdb-dart-native-<tag>-Linux-x64.tar.gz`
 - `decentdb-dart-native-<tag>-Linux-arm64.tar.gz`
+- `decentdb-dart-native-<tag>-macOS-x64.tar.gz`
 - `decentdb-dart-native-<tag>-macOS-arm64.tar.gz`
 - `decentdb-dart-native-<tag>-Windows-x64.zip`
 

@@ -1,5 +1,10 @@
 # CLI Reference
 
+!!! note "Version scope"
+    This reference tracks the repository's `main` branch. The latest published
+    release is **3.0.0**; commands added after that tag require the next
+    release. Downloadable CLI archives are listed on the release page.
+
 The Rust CLI is implemented in `crates/decentdb-cli` and shipped as the `decentdb` binary.
 
 Most commands take `--db=<path>`. Use `:memory:` for an ephemeral in-memory database.
@@ -21,8 +26,9 @@ decentdb exec --db=<path> --sql="<sql>" [options]
 ```
 
 Supported options:
-- `--params=<type:value>` repeatable positional parameters (`int:1`, `float:1.5`, `bool:true`, `text:hello`, `blob:deadbeef`, `timestamp:1700000000`, `null`)
-- `--format=<json|csv|table>` output format, default `json`
+- `--params=<type:value>` repeatable positional parameters (`int:1`, `float:1.5`, `bool:true`, `text:hello`, `blob:deadbeef`, `timestamp:1700000000000000` for microseconds since the Unix epoch, `null`)
+- `--format=<json|csv|table|markdown>` output format, default `json`
+- `--timing` print per-statement timing information
 - `--checkpoint` checkpoint after execution, or checkpoint-and-exit if `--sql` is omitted
 - `--openClose` open and close the database without executing SQL
 - `--dbInfo` print storage info and exit
@@ -182,10 +188,10 @@ Examples:
 ```bash
 # Headerless PostgreSQL COPY TSV streamed from stdin.
 tar -xOjf musicbrainz-artist.tar.bz2 \
-  | decentdb bulk-load --db=music.ddb --table=artist --input=- \
+  | decentdb import --db=music.ddb --table=artist --input=- \
       --format=pg-copy --no-header \
       --columns=id,name,sort_name,type,area,begin_date,end_date \
-      --cacheMb=256 --batch-size=50000 --defer-indexes
+      --cacheMb=256 --batch-size=50000
 
 # CSV with an explicit column order and a headerless input file.
 decentdb import --db=app.ddb --table=events --input=events.csv \
@@ -220,6 +226,13 @@ decentdb bulk-load --db=<path> --table=<name> --input=<file|-> [options]
   not support `DROP INDEX` for unique indexes); a warning is printed for each
   index that is not deferred. The final checkpoint runs after the indexes are
   recreated.
+
+Example:
+
+```bash
+decentdb bulk-load --db=music.ddb --table=artist --input=artist.csv \
+  --cacheMb=256 --batch-size=50000 --defer-indexes
+```
 
 ### checkpoint
 
@@ -283,7 +296,7 @@ non-`main` branch head to a branch, snapshot, or head target.
 Application schema migrations and legacy format upgrades.
 
 ```bash
-decentdb migrate create --dir migrations --name create_users --sql "CREATE TABLE ..."
+decentdb migrate create --dir migrations --name create_users --sql "CREATE TABLE ...;"
 decentdb migrate apply --db app.ddb --dir migrations [--dry-run|--plan]
 decentdb migrate apply --db app.ddb --dir migrations --branch rehearsal [--promote]
 decentdb migrate apply --db app.ddb --dir migrations --online
@@ -292,7 +305,7 @@ decentdb migrate status --db app.ddb --dir migrations
 decentdb migrate verify --db app.ddb --dir migrations
 
 # Legacy on-disk format helper
-decentdb migrate format --source old.ddb --dest new.ddb
+decentdb migrate format old.ddb new.ddb
 ```
 
 `apply --branch` rehearses on an isolated branch and prints the diff; `--promote`
@@ -421,10 +434,11 @@ decentdb completion [--shell=<bash|zsh>]
 
 ### stats
 
-Show page and cache sizing information.
+Show logical/storage statistics, table/index counts, cache/page sizing, and
+storage fragmentation.
 
 ```bash
-decentdb stats --db=<path> [--format=<json|csv|table>]
+decentdb stats --db=<path> [--format=<json|csv|table|markdown>]
 ```
 
 ### vacuum
@@ -462,13 +476,16 @@ decentdb doctor --db=<path> [options]
 
 Supported options:
 
-- `--format=<json|markdown>` output format, default `markdown`
-- `--checks=<all|header,storage,wal,fragmentation,schema,statistics,indexes,compatibility>` limit checks to selected categories, default `all`
+- `--format=<json|csv|table|markdown>` output format, default `markdown`
 - `--verify-index=<name>` repeatable, run expensive logical verification for named indexes
 - `--verify-indexes` run expensive logical verification for all indexes up to `--max-index-verify`
 
 - `--max-index-verify=<n>` safety cap for `--verify-indexes`, default `32`
+- `--max-db-bytes=<n>` optional logical database quota for quota-pressure findings
 - `--fail-on=<info|warning|error>` minimum severity that makes the process exit non-zero, default `error`
+- `--checks=<list>` comma-separated categories
+  (`header,storage,wal,fragmentation,schema,statistics,indexes,compatibility,quota`)
+  or `all`, default `all`
 - `--include-recommendations[=true|false]` include safe recommendation text and commands, default `true`
 - `--path-mode=<absolute|basename|redacted>` controls path rendering in output, default `absolute`
 - `--fix` apply v1 auto-fixable actions after diagnosis, then re-run diagnosis
@@ -501,7 +518,7 @@ Overall status: WARNING
 | Field | Value |
 |---|---|
 | Path | my.ddb |
-| Format version | 10 |
+| Format version | 16 |
 | Page size | 4096 |
 ...
 
@@ -559,64 +576,40 @@ Doctor findings, and safe fix plans. Tracing is **disabled by default** and must
 be enabled through `DbConfig::tracing` at open time.
 
 ```bash
-decentdb tracing --db=<path> --view=<view> [--format=<json|table|markdown>] [--reset]
+decentdb tracing --db=<path> --view=<view> [--format=<json|csv|table|markdown>] [--reset]
 ```
 
 Supported views:
 
 - `sessions` — active session state
-- `slow_queries` — captured slow query events
-- `lock_waits` — captured lock-wait events
-- `index_usage` — per-index read/write counters
-- `doctor_findings` — merged static and runtime advisor findings
-- `fix_plan` — safe-to-apply fix plans
+- `slow-queries` — captured slow query events
+- `lock-waits` — captured lock-wait events
+- `index-usage` — per-index read/write counters
+- `doctor-findings` — merged static and runtime advisor findings
+- `fix-plan` — safe-to-apply fix plans
 
 Supported options:
 
-- `--format=<json|table|markdown>` output format, default `json`
+- `--format=<json|csv|table|markdown>` output format, default `json`
 - `--reset` clear the selected trace buffer after displaying it
-
-**Examples:**
-
-### plan-cache (new in 2.13.0)
-
-Inspect or reset the connection-local plan cache. The plan cache is
-**enabled by default** and reduces redundant parse, resolve, and
-planner work for repeated prepared statements within a `Db` handle.
-See `design/HISTORY.md` and
-ADR 0190-0194.
-
-```bash
-decentdb plan-cache stats --db=<path> [--format=<json|table|markdown>]
-decentdb plan-cache list  --db=<path> [--format=<json|table|markdown>]
-decentdb plan-cache reset --db=<path>
-```
-
-Subcommands:
-
-- `stats` — display `sys.plan_cache_summary` (one row, aggregate
-  counters and the configured memory budget)
-- `list`  — display `sys.plan_cache` (one row per cached entry)
-- `reset` — execute `PRAGMA flush_plan_cache` on a writer connection
-  and exit
 
 **Examples:**
 
 ```bash
 # Query slow queries as JSON
-decentdb tracing --db=my.ddb --view=slow_queries
+decentdb tracing --db=my.ddb --view=slow-queries
 
 # Query lock waits as a table
-decentdb tracing --db=my.ddb --view=lock_waits --format=table
+decentdb tracing --db=my.ddb --view=lock-waits --format=table
 
 # Query index usage and reset the buffer
-decentdb tracing --db=my.ddb --view=index_usage --reset
+decentdb tracing --db=my.ddb --view=index-usage --reset
 
 # Query doctor findings (merged static + runtime)
-decentdb tracing --db=my.ddb --view=doctor_findings
+decentdb tracing --db=my.ddb --view=doctor-findings
 
 # Query safe fix plans
-decentdb tracing --db=my.ddb --view=fix_plan --format=table
+decentdb tracing --db=my.ddb --view=fix-plan --format=table
 ```
 
 **v1 auto-fixable findings:**
@@ -657,6 +650,53 @@ writes a separate output database. Use `decentdb vacuum` for that case.
 - Doctor never overwrites or replaces the source database.
 - No destructive operations (source-overwriting vacuum, unsafe compaction) are
   performed.
+
+### plan-cache (new in 2.13.0)
+
+Inspect or reset the connection-local plan cache. The plan cache is
+**enabled by default** and reduces redundant parse, resolve, and
+planner work for repeated prepared statements within a `Db` handle.
+See `design/HISTORY.md` and ADR 0190-0194.
+
+```bash
+decentdb plan-cache stats --db=<path> [--format=<json|csv|table|markdown>]
+decentdb plan-cache list  --db=<path> [--format=<json|csv|table|markdown>]
+decentdb plan-cache reset --db=<path>
+```
+
+Subcommands:
+
+- `stats` — display `sys.plan_cache_summary` (one row, aggregate
+  counters and the configured memory budget)
+- `list`  — display `sys.plan_cache` (one row per cached entry)
+- `reset` — execute `PRAGMA flush_plan_cache` on a writer connection
+  and exit
+
+**Examples:**
+
+```bash
+decentdb plan-cache stats --db=my.ddb --format=table
+decentdb plan-cache list --db=my.ddb --format=json
+decentdb plan-cache reset --db=my.ddb
+```
+
+### observability
+
+Export the current runtime traces and metrics as an OpenTelemetry (OTLP) JSON
+document for external tooling.
+
+```bash
+decentdb observability export --db=<path> [--out=<file>] [--enable-tracing] [--sql=<sql>]
+```
+
+Options:
+
+- `--out=<file>` write to a file instead of stdout
+- `--enable-tracing` enable runtime tracing for this handle while exporting
+- `--sql=<sql>` execute a query under tracing before exporting
+
+See [OpenTelemetry Export](../development/observability-export.md) for the
+document shape and collector setup.
 
 ## Sync commands
 

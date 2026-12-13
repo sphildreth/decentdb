@@ -371,6 +371,19 @@ ddb_status_t ddb_stmt_rebind_int64_text_execute(
     size_t text_len,
     uint64_t *out_affected);
 /*
+ * Combined reset+bind(mixed typed row)+execute+affected_rows in a single FFI
+ * boundary crossing. `values` holds `value_count` entries whose tags are
+ * DDB_VALUE_NULL, DDB_VALUE_INT64, DDB_VALUE_FLOAT64, DDB_VALUE_BOOL,
+ * DDB_VALUE_TEXT, or DDB_VALUE_BLOB; TEXT/BLOB payloads are copied before the
+ * call returns. This is the schema-agnostic single-row fast path used by
+ * language drivers that cannot specialize on a fixed parameter signature.
+ */
+ddb_status_t ddb_stmt_rebind_values_execute(
+    ddb_stmt_t *stmt,
+    const ddb_value_t *values,
+    size_t value_count,
+    uint64_t *out_affected);
+/*
  * Performance note: for read-heavy workloads, prefer ddb_stmt_*_row_view
  * functions, which return borrowed pointers into the result set without heap
  * allocation. Use ddb_*_value_copy functions when ownership transfer is

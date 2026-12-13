@@ -124,7 +124,7 @@ Operations:
 
 Notes:
 - This workload is intended to mirror the simpler shape from
-    [bindings/python/benchmarks/bench_fetch.py](/home/steven/source/decentdb/bindings/python/benchmarks/bench_fetch.py)
+    [bindings/python/benchmarks/bench_fetch.py](../../bindings/python/benchmarks/bench_fetch.py)
     more closely than the OLTP-style workloads.
 - `orders_n` controls the row count for this workload; `customers_n` and `events_n`
     are ignored after dataset generation.

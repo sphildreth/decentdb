@@ -505,12 +505,14 @@ let options = BulkLoadOptions {
 
 ## File Permissions
 
-On POSIX systems (Linux, macOS), DecentDB creates database and WAL files with
-mode `0600` (owner read/write only). This prevents other users on the same
-machine from reading the database contents.
+On POSIX systems (Linux, macOS), DecentDB creates database and sidecar (`.wal`
+and `.coord`) files using the process umask, so the common `022` umask produces
+mode `0644` (readable by other local users).
 
-To use different permissions, set the desired umask before opening the database,
-or change permissions on the files after creation.
+If other local users must not read the database, start the process with a
+restrictive umask such as `umask 077` before opening the database, or `chmod
+600` the database and sidecar files after creation. On Windows, access is
+governed by the destination directory's ACLs.
 
 ## Resource Limits
 
@@ -518,11 +520,11 @@ DecentDB enforces the following internal limits:
 
 | Resource | Limit | Notes |
 |----------|-------|-------|
-| SQL text length | 1 MB | Rejected at `prepare()` with `ERR_SQL` |
+| SQL text length | No default cap | Optional `DbConfig::max_query_bytes` (`max_query_bytes`) rejects oversized SQL before parse/planning |
 | AST node count | 10,000 | Prevents excessively complex queries |
 | CTE/view expansion depth | 16 | Prevents infinite recursion |
 | Trigger recursion depth | 16 | Prevents infinite trigger chains |
-| Bind text/blob size | ~2 GB | Limited by `int32` byte length parameter |
+| Bind text/blob size | No documented ABI cap | `ddb_stmt_bind_text` / `ddb_stmt_bind_blob` take a `size_t` length; bounded by memory and engine limits |
 
 The following resources are **not** limited by default:
 

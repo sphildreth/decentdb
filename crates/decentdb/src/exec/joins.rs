@@ -172,6 +172,10 @@ pub(crate) fn nested_loop_join(
     params: &[Value],
     ctes: &BTreeMap<String, Dataset>,
 ) -> Result<Dataset> {
+    #[cfg(test)]
+    super::add_nested_loop_join_pairs(
+        u64::try_from(left.rows.len().saturating_mul(right.rows.len())).unwrap_or(u64::MAX),
+    );
     let using_columns = resolve_join_using_columns(&left, &right, constraint)?;
 
     let mut eval_columns = left.columns.clone();
@@ -2011,17 +2015,29 @@ impl EngineRuntime {
                         .visible_view(name, NameResolutionScope::Session)
                         .is_none()
                     && !self.visible_table_is_temporary(name)
-                    && let Some(dataset) = self.indexed_table_lookup(
+                {
+                    if let Some(dataset) = self.indexed_table_lookup(
                         name,
                         alias,
                         filter_column,
                         value_expr,
                         params,
                         ctes,
-                    )?
-                {
-                    *applied_prefilter = true;
-                    return Ok(dataset);
+                    )? {
+                        *applied_prefilter = true;
+                        return Ok(dataset);
+                    }
+                    if let Some(dataset) = self.equality_prefiltered_table_scan(
+                        name,
+                        alias,
+                        filter_column,
+                        value_expr,
+                        params,
+                        ctes,
+                    )? {
+                        *applied_prefilter = true;
+                        return Ok(dataset);
+                    }
                 }
                 self.evaluate_from_item(item, params, ctes)
             }
@@ -2139,6 +2155,64 @@ impl EngineRuntime {
         let row_ids = keys.row_ids_for_value_set(&value)?;
         self.dataset_from_row_id_set(table, row_source, alias, row_ids, false)
             .map(Some)
+    }
+    fn table_has_fulltext_index(&self, table_name: &str) -> bool {
+        self.catalog.indexes.values().any(|index| {
+            identifiers_equal(&index.table_name, table_name) && index.kind == IndexKind::FullText
+        })
+    }
+
+    /// Non-indexed equality prefilter for inner join trees.
+    ///
+    /// When a join tree is filtered by `column = <literal|parameter>` and no
+    /// B-tree index can serve that predicate, scanning the single filtered
+    /// table and dropping non-matching rows before the join is still much
+    /// cheaper than materializing every row and evaluating the predicate
+    /// after the join. Only exact type matches are filtered here; the caller
+    /// keeps the original predicate, so any mismatch simply falls back to
+    /// post-join filtering.
+    fn equality_prefiltered_table_scan(
+        &self,
+        table_name: &str,
+        alias: &Option<String>,
+        column_name: &str,
+        value_expr: &Expr,
+        params: &[Value],
+        ctes: &BTreeMap<String, Dataset>,
+    ) -> Result<Option<Dataset>> {
+        let Some(table) = self.table_schema(table_name) else {
+            return Ok(None);
+        };
+        if !generated_columns_are_stored(table) {
+            return Ok(None);
+        }
+        let Some(column_index) = super::schema_column_index(table, column_name) else {
+            return Ok(None);
+        };
+        let Some(row_source) = self.visible_table_row_source(table_name) else {
+            return Ok(None);
+        };
+        let value = self.eval_expr(value_expr, &Dataset::empty(), &[], params, ctes, None)?;
+        let column_type = table.columns[column_index].column_type;
+        let exact_type_match = matches!(
+            (&value, column_type),
+            (Value::Text(_), ColumnType::Text)
+                | (Value::Int64(_), ColumnType::Int64)
+                | (Value::Float64(_), ColumnType::Float64)
+                | (Value::Bool(_), ColumnType::Bool)
+        );
+        if !exact_type_match {
+            return Ok(None);
+        }
+        let mut dataset = self.dataset_from_visible_row_source(table, row_source, alias)?;
+        if matches!(value, Value::Null) {
+            dataset.set_rows(Vec::new());
+            return Ok(Some(dataset));
+        }
+        dataset
+            .rows_mut()
+            .retain(|row| row.get(column_index).is_some_and(|cell| *cell == value));
+        Ok(Some(dataset))
     }
     pub(crate) fn indexed_inner_join_filtered(
         &self,
@@ -2536,6 +2610,7 @@ impl EngineRuntime {
         } else {
             None
         };
+        let include_right_row_id = self.table_has_fulltext_index(right_name);
         let right_hash_rows = if let Some(right_join_indexes) = right_hash_join_indexes.as_ref() {
             let Some(right_source) = right_source else {
                 return Ok(None);
@@ -2548,47 +2623,45 @@ impl EngineRuntime {
                 else {
                     continue;
                 };
+                let mut right_values = right_row.values().to_vec();
+                if include_right_row_id {
+                    right_values.push(Value::Int64(right_row.row_id()));
+                }
                 hashed
                     .entry(join_key)
                     .or_default()
-                    .push((right_row.row_id(), right_row.values().to_vec()));
+                    .push((right_row.row_id(), right_values));
             }
             Some(hashed)
         } else {
             None
         };
 
-        let use_right_row_position_map = right_hash_rows.is_none()
-            && right_source
-                .map_or(0, |source| source.row_count())
-                .saturating_mul(left.rows.len())
-                > 8_192;
-        let right_row_positions = if use_right_row_position_map {
-            let mut positions = Int64Map::<usize>::default();
-            for (position, row) in right_source
-                .map(|source| source.rows())
-                .unwrap_or_else(TableRowIter::empty)
-                .enumerate()
-            {
-                positions.insert(row?.row_id(), position);
-            }
-            Some(positions)
-        } else {
-            None
-        };
-
         let right_binding_name = right_alias.clone().unwrap_or_else(|| right_name.clone());
-        let left_visible_indexes = left
+        // Base-table datasets always carry a hidden full-text row-id binding.
+        // That binding is only observable through full-text predicates, which
+        // can only exist for tables owning a full-text index, so preserve
+        // hidden columns only for those tables. Keeping the projection in
+        // sync with the general nested-loop join keeps expression binding
+        // positions identical on both paths.
+        let keep_left_hidden = |column: &ColumnBinding| {
+            !column.hidden
+                || column
+                    .source_table
+                    .as_deref()
+                    .is_some_and(|source| self.table_has_fulltext_index(source))
+        };
+        let left_join_output_indexes = left
             .columns
             .iter()
             .enumerate()
-            .filter(|(_, column)| !column.hidden)
+            .filter(|(_, column)| keep_left_hidden(column))
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
         let mut columns = left
             .columns
             .iter()
-            .filter(|column| !column.hidden)
+            .filter(|column| keep_left_hidden(column))
             .cloned()
             .collect::<Vec<_>>();
         columns.extend(right_table.columns.iter().map(|column| {
@@ -2599,7 +2672,14 @@ impl EngineRuntime {
             )
             .with_type(column.column_type)
         }));
-        let right_column_count = right_table.columns.len();
+        if include_right_row_id {
+            columns.push(ColumnBinding::hidden_source(
+                Some(right_binding_name.clone()),
+                Some(right_name.clone()),
+                FTS_HIDDEN_ROW_ID_COLUMN.to_string(),
+            ));
+        }
+        let right_column_count = right_table.columns.len() + usize::from(include_right_row_id);
         let is_left_outer = matches!(kind, JoinKind::Left | JoinKind::Full);
         let is_right_outer = matches!(kind, JoinKind::Right | JoinKind::Full);
         let mut rows = Vec::new();
@@ -2619,8 +2699,8 @@ impl EngineRuntime {
             {
                 if is_left_outer {
                     let mut row =
-                        Vec::with_capacity(left_visible_indexes.len() + right_column_count);
-                    for index in &left_visible_indexes {
+                        Vec::with_capacity(left_join_output_indexes.len() + right_column_count);
+                    for index in &left_join_output_indexes {
                         row.push(left_row[*index].clone());
                     }
                     row.extend(std::iter::repeat_n(Value::Null, right_column_count));
@@ -2643,8 +2723,8 @@ impl EngineRuntime {
                             matched_right_row_ids.insert(*row_id, ());
                         }
                         let mut row =
-                            Vec::with_capacity(left_visible_indexes.len() + right_values.len());
-                        for index in &left_visible_indexes {
+                            Vec::with_capacity(left_join_output_indexes.len() + right_values.len());
+                        for index in &left_join_output_indexes {
                             row.push(left_row[*index].clone());
                         }
                         row.extend_from_slice(right_values);
@@ -2671,34 +2751,23 @@ impl EngineRuntime {
                     RuntimeRowIdSet::Empty
                 };
                 row_ids.for_each(|row_id| {
-                    let right_values = if let Some(positions) = right_row_positions.as_ref() {
-                        let Some(right_position) = positions.get(&row_id).copied() else {
-                            return;
-                        };
-                        match right_source
-                            .map(|source| source.row_at_position(right_position))
-                            .transpose()
-                        {
-                            Ok(Some(Some(right_row))) => right_row.values().to_vec(),
-                            Ok(Some(None)) | Ok(None) => return,
-                            Err(_) => return,
-                        }
-                    } else {
-                        match right_source
-                            .map(|source| source.row_by_id(row_id))
-                            .transpose()
-                        {
-                            Ok(Some(Some(right_row))) => right_row.values().to_vec(),
-                            Ok(Some(None)) | Ok(None) => return,
-                            Err(_) => return,
-                        }
+                    let mut right_values = match right_source
+                        .map(|source| source.row_by_id(row_id))
+                        .transpose()
+                    {
+                        Ok(Some(Some(right_row))) => right_row.values().to_vec(),
+                        Ok(Some(None)) | Ok(None) => return,
+                        Err(_) => return,
                     };
+                    if include_right_row_id {
+                        right_values.push(Value::Int64(row_id));
+                    }
                     if let Some(matched_right_row_ids) = matched_right_row_ids.as_mut() {
                         matched_right_row_ids.insert(row_id, ());
                     }
                     let mut row =
-                        Vec::with_capacity(left_visible_indexes.len() + right_values.len());
-                    for index in &left_visible_indexes {
+                        Vec::with_capacity(left_join_output_indexes.len() + right_values.len());
+                    for index in &left_join_output_indexes {
                         row.push(left_row[*index].clone());
                     }
                     row.extend_from_slice(&right_values);
@@ -2706,8 +2775,9 @@ impl EngineRuntime {
                 });
             }
             if is_left_outer && rows.len() == rows_before {
-                let mut row = Vec::with_capacity(left_visible_indexes.len() + right_column_count);
-                for index in &left_visible_indexes {
+                let mut row =
+                    Vec::with_capacity(left_join_output_indexes.len() + right_column_count);
+                for index in &left_join_output_indexes {
                     row.push(left_row[*index].clone());
                 }
                 row.extend(std::iter::repeat_n(Value::Null, right_column_count));
@@ -2715,7 +2785,7 @@ impl EngineRuntime {
             }
         }
         if let Some(matched_right_row_ids) = matched_right_row_ids.as_ref() {
-            let left_nulls = vec![Value::Null; left_visible_indexes.len()];
+            let left_nulls = vec![Value::Null; left_join_output_indexes.len()];
             for right_row in right_source
                 .map(|source| source.rows())
                 .unwrap_or_else(TableRowIter::empty)
@@ -2724,9 +2794,12 @@ impl EngineRuntime {
                 if matched_right_row_ids.contains_key(&right_row.row_id()) {
                     continue;
                 }
-                let mut row = Vec::with_capacity(left_nulls.len() + right_row.values().len());
+                let mut row = Vec::with_capacity(left_nulls.len() + right_column_count);
                 row.extend_from_slice(&left_nulls);
                 row.extend_from_slice(right_row.values());
+                if include_right_row_id {
+                    row.push(Value::Int64(right_row.row_id()));
+                }
                 rows.push(row);
             }
         }

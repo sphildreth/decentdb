@@ -13,12 +13,12 @@ The status values are intentionally limited to:
 | Prepared statements | supported | supported | partial | supported | supported | partial | partial | supported | partial |
 | Parameter binding | supported | supported | supported | supported | supported | supported | partial | supported | supported |
 | Row iteration | supported | supported | supported | supported | supported | supported | partial | supported | partial |
-| Row-view or batch fetch | supported | supported | unknown | partial | unknown | partial | partial | partial | partial |
-| Branch API | supported | supported | unknown | partial | unknown | unknown | unknown | unknown | not applicable |
+| Row-view or batch fetch | supported | supported | supported | partial | unknown | partial | partial | partial | partial |
+| Branch API | supported | supported | unknown | partial | unknown | unknown | supported | unknown | not applicable |
 | Geometry helpers | supported | supported | partial | partial | partial | partial | partial | partial | not applicable |
 | Error codes | supported | supported | partial | supported | partial | partial | partial | supported | partial |
-| Watch / change notification | supported | supported | partial | supported | unknown | unknown | unknown | partial | not applicable |
-| Sync or write queue | not applicable | supported | partial | supported | unknown | unknown | not applicable | partial | not applicable |
+| Watch / change notification | supported | supported | partial | supported | unknown | unknown | unknown | not supported | not applicable |
+| Sync or write queue | not applicable | supported | partial | supported | not supported | supported | supported | partial | partial |
 | Package-level smoke tests | supported | supported | supported | supported | supported | supported | supported | supported | not applicable |
 
 Notes:

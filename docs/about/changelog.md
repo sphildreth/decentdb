@@ -88,6 +88,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Documentation audit: Rust install guidance now centers on the published
+  `decentdb` 3.0.0 crate and docs.rs, including the native toolchain needed to
+  build the crate. Release docs record the published artifact and package
+  registry status, historical design documents are labeled as historical, and
+  stale version examples, host-specific paths, duplicate navigation entries, and
+  package-install claims were corrected.
+- Corrected user-guide and API-reference drift against current behavior:
+  window frame/function support, multi-statement `exec`, migration command
+  syntax, tracing view names, database file permissions, SQL examples, binding
+  capability matrices, and benchmark figures.
 - Database format is now **16**. `decentdb-migrate` supports format 3 and
   formats 8–15, including 14→15 (JSONB) and 15→16 (VECTOR) header migrations.
 - Benchmark-only crates and the SQLite differential harness moved out of

@@ -226,7 +226,7 @@ ALTER TABLE users ALTER COLUMN age TYPE TEXT;
 ```
 
 **Notes:**
-- Supported `ALTER TABLE` operations in 0.x: `ADD COLUMN`, `DROP COLUMN`, `RENAME TO`, `RENAME COLUMN`, `ALTER COLUMN TYPE`, `ADD CONSTRAINT`, `DROP CONSTRAINT`
+- Supported `ALTER TABLE` operations: `ADD COLUMN`, `DROP COLUMN`, `RENAME TO`, `RENAME COLUMN`, `ALTER COLUMN TYPE`, `ADD CONSTRAINT`, `DROP CONSTRAINT`
 - `ALTER TABLE` operations are currently rejected for tables that define `CHECK` constraints
 - `ALTER TABLE` operations are currently rejected for tables that define expression indexes
 - `RENAME COLUMN` is rejected when dependent views exist
@@ -292,12 +292,12 @@ EXECUTE FUNCTION decentdb_exec_sql('INSERT INTO audit(tag) VALUES (''I'')');
 ```
 
 **Notes:**
-- v0 trigger support is intentionally narrow:
+- Trigger support is intentionally narrow:
   - timing: `AFTER` (tables) and `INSTEAD OF` (views)
   - events: `INSERT`, `UPDATE`, `DELETE`
   - scope: `FOR EACH ROW` only
 - Trigger action SQL must be exactly one DML statement (`INSERT`, `UPDATE`, or `DELETE`) and cannot use parameters.
-- Trigger actions do not support `NEW`/`OLD` row references in 0.x.
+- Trigger actions do not support `NEW`/`OLD` row references.
 - View DML without a matching `INSTEAD OF` trigger remains read-only.
 
 ## Data Manipulation Language (DML)
@@ -487,7 +487,7 @@ Supported scalar functions:
 - `REPEAT(str, n)` — repeat string `n` times
 - `REVERSE(str)` — reverse a string
 - `CHR(n)` / `CHAR(n)` — returns the character for ASCII code point `n`
-- `HEX(val)` — returns uppercase hexadecimal encoding of an integer, text, or blob
+- `HEX(val)` — returns uppercase hexadecimal encoding of text, a BLOB, or a UUID
 
 **Math:**
 - `ABS`
@@ -596,7 +596,7 @@ SELECT RANDOM();  -- Random float in [0, 1)
 SELECT 17 % 5;  -- Modulo operator, returns 2
 SELECT INSTR('hello world', 'world');  -- Returns 7
 SELECT CHR(65);  -- Returns 'A'
-SELECT HEX(255);  -- Returns 'FF'
+SELECT HEX('ABC');  -- Returns '414243'
 SELECT GEN_RANDOM_UUID();
 SELECT UUID_TO_STRING(id) FROM users;
 SELECT CAST('550e8400-e29b-41d4-a716-446655440000' AS UUID);
@@ -765,11 +765,18 @@ Supported window functions:
 - `FIRST_VALUE(expr) OVER (...)` — first value in the partition
 - `LAST_VALUE(expr) OVER (...)` — last value in the partition
 - `NTH_VALUE(expr, n) OVER (...)` — nth value in the partition (1-based)
+- `NTILE(n) OVER (...)` — distribute rows into `n` buckets
+- `PERCENT_RANK() OVER (...)` — relative rank as a fraction
+- `CUME_DIST() OVER (...)` — cumulative distribution
 
 All functions support:
 
 - `PARTITION BY` (optional) — divides rows into groups
-- `ORDER BY` inside `OVER (...)` (required) — determines row ordering within partitions
+- `ORDER BY` inside `OVER (...)` — determines row ordering within partitions;
+  ranking/analytic functions require it, while aggregate windows may omit it
+- `ROWS` frame clauses (`BETWEEN ... PRECEDING/FOLLOWING ...`) and `RANGE`
+  frames with `CURRENT ROW` or `UNBOUNDED` bounds. `RANGE` with numeric offset
+  bounds is rejected with an explicit error.
 
 ```sql
 -- ROW_NUMBER: sequential numbering
@@ -1163,8 +1170,6 @@ decentdb exec --db=my.ddb --sql="SELECT * FROM users WHERE id = \$1" --params=in
 ## Unsupported Features
 
 Not currently supported:
-- Window frame clauses (`ROWS BETWEEN ...`, `RANGE BETWEEN ...`)
-- Additional window functions (`NTILE`, `PERCENT_RANK`, `CUME_DIST`)
 - Stored procedures
 - Distributed transactions
 

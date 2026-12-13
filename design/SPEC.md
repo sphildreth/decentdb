@@ -13,10 +13,11 @@ current feature surface.
 
 ### Authoritative documents now are:
 
-- `design/PRD.md` for product priorities and engineering constraints
-- `docs/design/spec.md` for the actively maintained design-facing spec
-- `design/RUST_MISSING_FEATURE_PLAN.md` for documented feature drift and
-  implementation backlog
+- `AGENTS.md` and [Hamstik DDB](https://hamstik.com/t/sph/projects/DDB) for
+  product priorities and planned work
+- `docs/design/spec.md` for the historical 2.x engineering baseline (not the
+  current 3.x feature contract)
+- `docs/` for the current user, API, and architecture documentation
 - `design/TESTING_STRATEGY.md` for validation expectations
 - `design/adr/` for accepted architecture decisions and superseding details
 
@@ -33,7 +34,7 @@ Historical role: broad engineering baseline for the embedded Rust engine.
 Current guidance:
 
 - Product priorities and constraints: `design/PRD.md`
-- Current design scope: `docs/design/spec.md`
+- Historical design scope: `docs/design/spec.md`
 - Known implementation/documentation drift: `design/RUST_MISSING_FEATURE_PLAN.md`
 
 Do not treat this file as the canonical statement of the current SQL surface.

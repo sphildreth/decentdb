@@ -1643,4 +1643,3 @@ fn simple_grouped_count_having_keeps_deferred_table_unloaded() {
         "expected zero resident rows after grouped count with having, got: {json_after}"
     );
 }
-

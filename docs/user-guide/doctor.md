@@ -156,7 +156,7 @@ Overall status: WARNING
 | Field | Value |
 |---|---|
 | Path | app.ddb |
-| Format version | 10 |
+| Format version | 16 |
 | Page size | 4096 |
 | Page count | 128 |
 | Schema cookie | 4 |
@@ -202,7 +202,7 @@ Minimal example:
   "database": {
     "path": "app.ddb",
     "wal_path": "app.ddb.wal",
-    "format_version": 10,
+    "format_version": 16,
     "page_size": 4096,
     "page_count": 128,
     "schema_cookie": 4

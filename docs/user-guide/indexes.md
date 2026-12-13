@@ -116,7 +116,6 @@ WITH (
     language = 'simple',
     stopwords = 'none',
     stemming = 'none',
-    case_folded = true,
     diacritics = 'preserve',
     prefix = '2,3'
 );

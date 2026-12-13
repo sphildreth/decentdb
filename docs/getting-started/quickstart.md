@@ -8,7 +8,13 @@ Add the published crate:
 
 ```bash
 cargo add decentdb
+# or pin the current release
+cargo add decentdb@3.0.0
 ```
+
+Building the crate compiles the bundled PostgreSQL parser and, with default
+features, vendored Lua 5.4, so install a C/C++ toolchain and libclang first; see
+[Installation](installation.md#rust-crate) for platform commands.
 
 ```rust
 use decentdb::{Db, DbConfig};
@@ -29,8 +35,8 @@ security, and reactive subscriptions. The rest of this page uses the CLI.
 
 ## Use the CLI
 
-Install the CLI from the latest release or with `cargo install --path
-crates/decentdb-cli` from a checkout; see [Installation](installation.md).
+Install the CLI from a release archive or, from a checkout, with
+`cargo install --path crates/decentdb-cli`; see [Installation](installation.md).
 Then create your first database:
 
 ## Create Your First Database

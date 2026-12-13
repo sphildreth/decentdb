@@ -44,7 +44,7 @@ DecentDB is designed with a modular architecture emphasizing correctness, perfor
 
 ### SQL Module (`sql/`)
 
-- **Parser**: Converts SQL text to AST using libpg_query
+- **Parser**: Converts SQL text to AST using the `pg_query` crate (bundled libpg_query)
 - **Binder**: Resolves table/column names, validates types
 - **SQL Types**: Expression trees, statement representations
 
@@ -99,6 +99,22 @@ DecentDB is designed with a modular architecture emphasizing correctness, perfor
 - OS file abstraction
 - Error injection for testing
 - Platform independence
+
+### Ecosystem modules
+
+- `sync.rs` and `db/sync_*.rs`: durable change journal, changesets, scopes,
+  peers, shapes, relay sessions, and conflict workflows
+- `backup.rs`: base/incremental backups, manifests, verification, and
+  point-in-time restore
+- `quota.rs` and resource-governance checks: logical database/query/result
+  budgets and `sys.quota`
+- `extensions.rs`: manifest validation, content hashes, signatures, and the Lua
+  extension runtime
+- `reactive.rs` and `db/reactive_ops.rs`: table, range, query, and change-stream
+  watches
+- `metadata.rs` and `doctor.rs`: schema/tooling metadata, diagnostics, and
+  operational doctor reports
+- `c_api.rs`: the stable C ABI implemented with `include/decentdb.h`
 
 ## Data Flow
 
@@ -182,8 +198,8 @@ Page 2-N: B+Tree pages, overflow pages, etc.
 ### WAL File Structure
 
 ```
-Frame 1: [header][payload][checksum]
-Frame 2: [header][payload][checksum]
+Frame 1: [header][payload][8-byte trailer]
+Frame 2: [header][payload][8-byte trailer]
 ...
 Frame N: [commit marker]
 ```
@@ -192,6 +208,7 @@ Frame types:
 - **PAGE**: Modified page data
 - **COMMIT**: Transaction commit
 - **CHECKPOINT**: Checkpoint completed
+- **PAGE_DELTA**: Delta-encoded page update
 
 ## Memory Management
 
@@ -204,9 +221,10 @@ Frame types:
 
 ### Sort Buffers
 
-- Bounded in-memory sort for ORDER BY (no external spill)
-- Spills to disk when memory limit exceeded
-- Default: 16MB buffer, 64 spill files max
+- `ORDER BY` sorts are in-memory and bounded by `max_temp_rows`; exceeding the
+  budget returns a `temporary row budget exceeded` error instead of spilling
+- Index builds use bounded external-sort runs (`INDEX_BUILD_RUN_BUDGET_BYTES`,
+  64 MiB) and spill to temporary files
 
 ### Row Buffers
 

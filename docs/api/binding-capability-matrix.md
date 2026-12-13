@@ -14,7 +14,7 @@ sequence, and early close.
 | .NET | `DbDataReader` (`Read`/`ReadAsync`), `AsAsyncEnumerable` | ADO.NET batch and MicroOrm helpers | `Dispose`/`DisposeAsync` | `ToList`/Dapper materialize; reader is forward-only. |
 | Go | `database/sql` `Rows.Next`, `FetchRowViews` | `FetchRowViews`, batch statement helpers | `Rows.Close` / `Stmt.Close` | `database/sql` cursors are forward-only; `Next` copies into `driver.Value`. |
 | Java/JDBC | `ResultSet.next` forward cursor | `PreparedStatement.executeBatch`, typed batch helpers | `ResultSet.close` / statement close | JDBC result sets are forward-only; `last`/scroll not supported. |
-| Dart | `Statement.step`/`stepRowView`, native fetch helpers | `fetchRowViews`, batch helpers | statement dispose/close | Materializes only for list-returning convenience APIs. |
+| Dart | `Statement.step` / `readRow` / `nextPage` | Native batch helpers (`executeBatchInt64`, `executeBatchI64TextF64`, `executeBatchTyped`) | statement dispose/close | Materializes only for list-returning convenience APIs. |
 | WASM/browser | Query results are JS arrays | batch helpers where the wasm protocol exposes them | result object GC / close | Documented materialization fallback: the wasm protocol returns a decoded result matrix, not borrowed native row views. |
 
 ## Shared row-view lifetime rules

@@ -1,10 +1,19 @@
 # DecentDB SPEC (Engineering Specification)
-**Date:** 2026-01-27  
-**Status:** Draft (v0.1)
 
-> Note: This repo is past the initial milestone. This document describes the
-> current Rust-native 2.x implementation baseline and still preserves some
-> phased roadmap context from the original planning document.
+**Date:** 2026-01-27
+
+**Status:** Historical 2.x baseline
+
+> This document is retained for historical context and for the section anchors
+> referenced by older ADRs. It describes the Rust-native 2.x implementation
+> baseline and preserves phased roadmap context from the original planning
+> document; it is **not** the current 3.x feature contract.
+>
+> Current SQL behavior lives in the [user guide](../user-guide/sql-reference.md),
+> public surfaces in the [API reference](../api/rust-api.md), validation
+> expectations in `design/TESTING_STRATEGY.md`, and accepted design decisions in
+> `design/adr/`. Planned work and acceptance criteria live in
+> [Hamstik DDB](https://hamstik.com/t/sph/projects/DDB).
 
 ## 1. Overview
 This document defines the baseline engineering design for DecentDB:

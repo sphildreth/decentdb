@@ -6531,30 +6531,40 @@ fn validate_prepared_insert(
                 prepared.table_name, foreign_key.parent_table_name
             )));
         }
-        let Some(parent_rows) = runtime.visible_table_row_source(&foreign_key.parent_table_name)
-        else {
+        // The parent row source may have been re-deferred after commit
+        // (`paged_row_storage=true` with
+        // `retain_paged_row_sources_after_commit=false`). A deferred table
+        // cannot hold in-memory tombstones or pending mutations, so when the
+        // parent is clean in this transaction the persisted foreign-key index
+        // we just probed is authoritative and we can accept the match without
+        // materializing the entire parent table.
+        let parent_row_source = runtime.visible_table_row_source(&foreign_key.parent_table_name);
+        let parent_index_is_authoritative = match parent_row_source {
+            Some(parent_rows) => {
+                !parent_rows.has_tombstoned_rows()
+                    && (!runtime
+                        .dirty_tables
+                        .contains(&foreign_key.parent_table_name)
+                        || runtime
+                            .paged_mutations
+                            .get(&foreign_key.parent_table_name)
+                            .is_some_and(|delta| {
+                                delta.updated_rows.is_empty() && delta.deleted_rows.is_empty()
+                            }))
+            }
+            None => !runtime
+                .dirty_tables
+                .contains(&foreign_key.parent_table_name),
+        };
+        if parent_index_is_authoritative {
+            continue;
+        }
+        let Some(parent_rows) = parent_row_source else {
             return Err(DbError::constraint(format!(
                 "foreign key parent table {} has no row store",
                 foreign_key.parent_table_name
             )));
         };
-        // When the parent table has not been modified in this transaction,
-        // the index is guaranteed to be consistent with the actual rows.
-        // Also safe when the parent table only had append-only inserts:
-        // inserts never remove rows, so any indexed row_id still exists.
-        if !parent_rows.has_tombstoned_rows()
-            && (!runtime
-                .dirty_tables
-                .contains(&foreign_key.parent_table_name)
-                || runtime
-                    .paged_mutations
-                    .get(&foreign_key.parent_table_name)
-                    .is_some_and(|delta| {
-                        delta.updated_rows.is_empty() && delta.deleted_rows.is_empty()
-                    }))
-        {
-            continue;
-        }
         let mut exists = false;
         for row_id in matched_row_ids {
             if parent_rows.row_by_id(row_id)?.is_some() {
