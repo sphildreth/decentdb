@@ -2,14 +2,39 @@
 
 ## Install
 
-The package is not currently published to PyPI. Install it from a checkout:
-
 ```bash
-python3 -m pip install -e bindings/python
+python3 -m pip install decentdb
+# optional integrations
+python3 -m pip install 'decentdb[sqlalchemy]'
+python3 -m pip install 'decentdb[tools]'
+python3 -m pip install 'decentdb[numpy]'
+python3 -m pip install 'decentdb[all]'
 ```
 
-The driver still needs the DecentDB shared library at runtime; build it with
-`cargo build -p decentdb` or use a release bundle that includes it.
+The published wheels bundle the platform native library in
+`decentdb/_native/` and the compiled `_fastdecode` accelerator, so `pip install
+decentdb` needs no Rust toolchain and no manual native-library download. Core
+installs have zero mandatory third-party dependencies.
+
+Supported wheel targets are Linux x86_64/aarch64 (`manylinux_2_28`), macOS
+x86_64/arm64, and Windows x86_64 for CPython 3.12–3.15. Source distributions
+keep the pure `ctypes` driver and need `DECENTDB_NATIVE_LIB` or a release bundle
+that includes the native library.
+
+To override the bundled library:
+
+```bash
+DECENTDB_NATIVE_LIB=/path/to/libdecentdb.so python3 app.py
+```
+
+For development from a checkout:
+
+```bash
+python3 -m pip install -e 'bindings/python[test]'
+```
+
+The driver validates the native C ABI when it loads and reports a clear error
+when the Python package and native library versions do not match.
 
 ## What is included
 

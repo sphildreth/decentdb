@@ -162,7 +162,7 @@ db, err := sql.Open("decentdb", "file:/tmp/app.ddb?mode=open")
 
 ```go
 abi := decentdb.AbiVersion()       // e.g. 7
-ver := decentdb.EngineVersion()    // e.g. "3.0.0"
+ver := decentdb.EngineVersion()    // e.g. "3.1.0"
 ```
 
 ## Direct API access

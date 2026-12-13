@@ -237,7 +237,7 @@ DecentDB's C ABI enables access from Python, .NET, Go, Java, Node.js, and Dart. 
 
 ### 5. You need a stable, production-ready release
 
-DecentDB has a stable 3.0.0 release line with versioned file formats and a
+DecentDB has a stable 3.x release line with versioned file formats and a
 migration path. sled is still pre-1.0 with potential API changes.
 
 ### 6. You need JOINs

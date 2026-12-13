@@ -1,9 +1,5 @@
 # Backup and Point-in-Time Restore
 
-!!! note "Unreleased"
-    This feature is on `main` and is not part of the latest published 3.0.0
-    release; it will ship in the next release.
-
 `decentdb backup` creates a consistent base copy plus retained WAL snapshots
 and restores to the latest, a marker, an LSN, or a timestamp. Backup files are
 ordinary DecentDB database files plus JSON manifests; restore verifies every

@@ -31,23 +31,51 @@ The DB-API layer also declares the C ABI write-queue entry points. Queue
 configuration can be passed through `connect(...)`, and queued execution is
 available as `Connection.execute_queued(...)` or `Cursor.execute_queued(...)`.
 
-## Use the packaged Python binding
+## Install the packaged Python binding
 
 For application development, prefer the packaged `decentdb` Python binding
 instead of calling the raw FFI validation script directly.
 
-The Python package is not currently published to PyPI. Install it from a source
-checkout:
-
 ```bash
-python3 -m pip install -e bindings/python
+python3 -m pip install decentdb
+# or with one of the optional integrations
+python3 -m pip install 'decentdb[sqlalchemy]'
+python3 -m pip install 'decentdb[tools]'
+python3 -m pip install 'decentdb[numpy]'
+python3 -m pip install 'decentdb[all]'
 ```
 
-The Python package still needs the DecentDB shared library at runtime. The
-easiest ways to satisfy that are:
+The PyPI wheels are self-contained: they bundle the platform native library in
+`decentdb/_native/` and the compiled `_fastdecode` accelerator. Supported wheel
+targets are Linux x86_64/aarch64 (`manylinux_2_28`), macOS x86_64/arm64, and
+Windows x86_64 for CPython 3.12–3.15. The core package has no mandatory
+third-party dependencies; `SQLAlchemy`, `rich`, and `numpy` live behind the
+extras above.
 
-- use a DecentDB release bundle that includes the native library
-- or build it locally with `cargo build -p decentdb`
+To override the bundled library, point `DECENTDB_NATIVE_LIB` at a specific
+shared library:
+
+```bash
+DECENTDB_NATIVE_LIB=/path/to/libdecentdb.so python3 app.py
+```
+
+The Python package checks the native C ABI at load time. A mismatched native
+library raises a clear error naming the package version, the library path, and
+both ABI versions instead of failing later with an `AttributeError`.
+
+Source installs (the sdist) do not bundle a native library. They keep the pure
+`ctypes` driver and therefore need `DECENTDB_NATIVE_LIB` or a DecentDB release
+bundle that includes the shared library:
+
+```bash
+python3 -m pip install --no-binary decentdb decentdb
+```
+
+For development from a checkout use an editable install instead:
+
+```bash
+python3 -m pip install -e 'bindings/python[test]'
+```
 
 ## Connecting to a database
 
@@ -220,7 +248,7 @@ contract = conn.describe_query_contract(
 
 ```python
 abi = decentdb.abi_version()        # e.g. 7
-ver = decentdb.engine_version()     # e.g. "3.0.0"
+ver = decentdb.engine_version()     # e.g. "3.1.0"
 ```
 
 ## Native Result Types

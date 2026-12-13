@@ -15,11 +15,18 @@ Both tools follow the same pattern:
 
 ### Installation
 
-The tool is included with the Python bindings:
+The tool is included with the Python bindings. From PyPI, install the
+`tools` extra so the Rich progress UI is available:
+
+```bash
+python3 -m pip install 'decentdb[tools]'
+```
+
+For development from a checkout:
 
 ```bash
 cd bindings/python
-pip install -e .
+python3 -m pip install -e '.[tools]'
 ```
 
 ### Usage

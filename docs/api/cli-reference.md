@@ -2,7 +2,7 @@
 
 !!! note "Version scope"
     This reference tracks the repository's `main` branch. The latest published
-    release is **3.0.0**; commands added after that tag require the next
+    release is **3.1.0**; commands added after that tag require the next
     release. Downloadable CLI archives are listed on the release page.
 
 The Rust CLI is implemented in `crates/decentdb-cli` and shipped as the `decentdb` binary.

@@ -251,7 +251,7 @@ The current in-tree provider validation covers:
 
 ```csharp
 uint abi = DecentDB.AbiVersion();       // e.g. 7
-string ver = DecentDB.EngineVersion();  // e.g. "3.0.0"
+string ver = DecentDB.EngineVersion();  // e.g. "3.1.0"
 
 // Via ADO.NET
 uint abi = DecentDBConnection.AbiVersion();

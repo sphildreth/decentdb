@@ -1,9 +1,5 @@
 # Resource Governance and Quotas
 
-!!! note "Unreleased"
-    This feature is on `main` and is not part of the latest published 3.0.0
-    release; it will ship in the next release.
-
 DecentDB supports a logical database byte quota that rejects growth before a
 write is committed. The quota covers allocated database pages; WAL bytes are
 reported separately in `quota_usage` but do not silently discard committed

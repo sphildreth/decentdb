@@ -9,7 +9,7 @@ Add the published crate:
 ```bash
 cargo add decentdb
 # or pin the current release
-cargo add decentdb@3.0.0
+cargo add decentdb@3.1.0
 ```
 
 Building the crate compiles the bundled PostgreSQL parser and, with default
@@ -31,7 +31,32 @@ fn main() -> decentdb::Result<()> {
 ```
 
 See the [Rust API reference](../api/rust-api.md) for transactions, branching,
-security, and reactive subscriptions. The rest of this page uses the CLI.
+security, and reactive subscriptions.
+
+## Use from Python
+
+Install the published driver:
+
+```bash
+python3 -m pip install decentdb
+```
+
+The wheel bundles the native engine and the `_fastdecode` accelerator; no Rust
+toolchain or repository checkout is needed. Optional integrations are extras
+such as `decentdb[sqlalchemy]`, `decentdb[tools]`, and `decentdb[numpy]`.
+
+```python
+import decentdb
+
+with decentdb.connect("quickstart.ddb") as conn:
+    conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")
+    conn.execute("INSERT INTO users (name) VALUES ('Alice')")
+    row = conn.execute("SELECT id, name FROM users").fetchone()
+    print(row)
+```
+
+See the [Python API reference](../api/python.md) for DB-API 2.0, SQLAlchemy,
+columnar/NumPy fetch, and native library resolution.
 
 ## Use the CLI
 

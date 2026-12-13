@@ -15,6 +15,9 @@
     <a href="https://docs.rs/decentdb">
         <img src="https://img.shields.io/docsrs/decentdb" alt="docs.rs" />
     </a>
+    <a href="https://pypi.org/project/decentdb/">
+        <img src="https://img.shields.io/pypi/v/decentdb.svg" alt="PyPI" />
+    </a>
     <a href="https://github.com/sphildreth/decentdb/actions/workflows/ci.yml">
         <img src="https://github.com/sphildreth/decentdb/actions/workflows/ci.yml/badge.svg" alt="Build Tests" />
     </a>
@@ -175,14 +178,14 @@ cargo run --release -- --engine sqlite --benchmark --out-dir ../../.tmp/rust-bas
 Published on [crates.io](https://crates.io/crates/decentdb); API docs are on
 [docs.rs](https://docs.rs/decentdb). Rust applications should depend on the
 published crate rather than a Git or path dependency. The latest published
-crate is **3.0.0**; this README and the documentation site track `main`, so
+crate is **3.1.0**; this README and the documentation site track `main`, so
 features and on-disk format changes added after that tag require the next
 published release.
 
 ```bash
 cargo add decentdb
 # or pin the current release
-cargo add decentdb@3.0.0
+cargo add decentdb@3.1.0
 ```
 
 Building the crate compiles the bundled PostgreSQL parser and, with the default
@@ -213,6 +216,31 @@ The default `lua-extensions` feature builds vendored Lua 5.4; use
 [crate README](crates/decentdb/README.md) and
 [Rust API reference](docs/api/rust-api.md) for details.
 
+### Python package
+
+The Python driver is published on [PyPI](https://pypi.org/project/decentdb/):
+
+```bash
+python3 -m pip install decentdb
+```
+
+Wheels bundle the native engine and the `_fastdecode` accelerator for Linux
+x86_64/aarch64, macOS x86_64/arm64, and Windows x86_64 on CPython 3.12+; no Rust
+toolchain is required. Optional integrations are extras:
+`decentdb[sqlalchemy]`, `decentdb[tools]`, `decentdb[numpy]`, and
+`decentdb[all]`.
+
+```python
+import decentdb
+
+with decentdb.connect("example.ddb") as conn:
+    conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+    conn.execute("INSERT INTO items (name) VALUES ('first')")
+    print(conn.execute("SELECT id, name FROM items").fetchone())
+```
+
+See the [Python API reference](docs/api/python.md) for DB-API 2.0, SQLAlchemy,
+columnar/NumPy fetch, and native library resolution.
 
 ### Download a prebuilt release
 

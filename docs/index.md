@@ -81,13 +81,13 @@ queries, syncable offline data, and language bindings that feel native.
 ```bash
 cargo add decentdb
 # or pin the current release
-cargo add decentdb@3.0.0
+cargo add decentdb@3.1.0
 ```
 
 The engine is published as [`decentdb`](https://crates.io/crates/decentdb) with
 API documentation on [docs.rs](https://docs.rs/decentdb). Rust applications
 should use the published crate rather than a Git or path dependency. The latest
-published crate is **3.0.0**; this site tracks `main`, so features and on-disk
+published crate is **3.1.0**; this site tracks `main`, so features and on-disk
 format changes added after that tag require the next release. Building it
 requires a C/C++ toolchain and libclang; see
 [Installation](getting-started/installation.md#rust-crate) for platform

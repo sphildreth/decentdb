@@ -47,8 +47,11 @@ For a normal release:
    builds the native/CLI, Dart native, JDBC, and DBeaver packages, and attaches
    the completed packages to the published release. Assets arrive after the
    workflow succeeds.
+5. Confirm `Publish to crates.io` and `Publish to PyPI` both succeed, then wait
+   for their install-smoke workflows/checks to pass for the published version.
 
-Publishing also starts the NuGet and Mobile Native Artifacts workflows.
+Publishing also starts the crates.io, PyPI, NuGet, and Mobile Native Artifacts
+workflows.
 NuGet builds and publishes the .NET packages using NuGet Trusted Publishing
 (short-lived GitHub OIDC credentials); mobile builds are uploaded as workflow
 artifacts. These workflows run independently of the GitHub release workflow's
@@ -108,7 +111,7 @@ File `nuget-manual.yml` if you use it.
 
 ## crates.io publication
 
-The `decentdb` engine crate is published to crates.io (currently 3.0.0, first
+The `decentdb` engine crate is published to crates.io (currently 3.1.0, first
 published 2026-12-08). The CLI, migration, benchmark, and former parser wrapper
 crates are unpublished internals. Check the live version with:
 
@@ -136,6 +139,91 @@ curl -sS -A 'decentdb-release-check' \
   python3 -c 'import json,sys; c=json.load(sys.stdin)["crate"]; print(c["max_version"], c["documentation"])'
 curl -sSI https://docs.rs/decentdb | head -n 1
 ```
+
+## PyPI publication
+
+The Python driver is published to PyPI as the `decentdb` package (currently
+3.1.0, first real release 2026-12-13). It is a required release destination
+alongside crates.io and NuGet, not an optional follow-up. Check the live
+version with:
+
+```bash
+curl -sS https://pypi.org/pypi/decentdb/json | \
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["info"]["version"])'
+```
+
+Publishing is automated by `.github/workflows/pypi-publish.yml`:
+
+- Publishing a GitHub Release builds and publishes the platform wheels and
+  sdist, then verifies `pip install decentdb==<version>` on the five supported
+  platforms.
+- `workflow_dispatch` accepts `target=none|testpypi|pypi` and builds/validates
+  without publishing when `build_only` is true or `target` is `none`.
+- Pull requests touching `bindings/python/**` build a single-CPython wheel on
+  each platform without publishing.
+- Publishing uses PyPI Trusted Publishing (GitHub OIDC) and PEP 740
+  attestations. No PyPI API token or repository secret is stored.
+- `skip-existing` is enabled so a partial upload can be resumed without
+  replacing immutable files. A published version is never overwritten.
+
+### Trusted Publishing setup
+
+Create the GitHub environments `pypi` and `testpypi` (no secrets needed), then
+bind Trusted Publishers on both indexes:
+
+| Field | Value |
+| --- | --- |
+| PyPI project | `decentdb` |
+| Owner | `sphildreth` |
+| Repository | `decentdb` |
+| Workflow File | `pypi-publish.yml` |
+| Environment (PyPI) | `pypi` |
+| Environment (TestPyPI) | `testpypi` |
+
+The workflow file must be on `main` before a `workflow_dispatch` run can be
+started. To validate the OIDC path before creating the GitHub Release, run:
+
+```bash
+gh workflow run pypi-publish.yml -f target=testpypi
+```
+
+TestPyPI is a validation gate only: its artifacts are not a deliverable and
+`skip-existing` may leave an earlier TestPyPI build in place. The real PyPI
+publication happens when the GitHub Release is published.
+
+### PyPI release checks
+
+The workflow builds CPython 3.12–3.15 wheels for:
+
+- Linux x86_64 and aarch64 (`manylinux_2_28`)
+- macOS x86_64 and arm64
+- Windows x86_64
+
+Each wheel bundles the platform native engine under `decentdb/_native/` plus
+the compiled `_fastdecode` accelerator; the sdist keeps the pure-ctypes
+fallback and requires `DECENTDB_NATIVE_LIB` or a release bundle that includes
+the shared library. Every wheel must stay under PyPI's 100 MB per-file limit
+(the engine is roughly 20 MB).
+
+The publication workflow verifies, from the index rather than the checkout:
+
+```bash
+python -m pip install --only-binary=decentdb "decentdb==<version>"
+python scripts/verify_python_wheel.py \
+  --version <version> --require-fastdecode --expect-bundled
+python -m pip install "decentdb[sqlalchemy]==<version>"
+python scripts/verify_python_wheel.py \
+  --version <version> --require-sqlalchemy --skip-numpy
+```
+
+It also installs the sdist, checks the ctypes fallback error, and then verifies
+the driver with an explicit `DECENTDB_NATIVE_LIB`. Record the PyPI URL and the
+workflow run in the release checklist.
+
+If a published wheel is wrong, do not delete or replace the immutably published
+files: yank `3.1.0` on PyPI and fix forward in the next patch release. The
+`0.0.0.dev0` / `0.0.0.dev1` placeholder releases can be deleted from the PyPI
+UI once the real release is live.
 
 ## CI lanes
 
@@ -194,6 +282,9 @@ Each listed binding is validated or smoke-tested directly against the stable C A
 5. The docs build cleanly.
 6. `Publish to crates.io` succeeded and `Fresh crates.io install smoke` passed
    for the published version.
-7. The release assets (CLI/native archives, JDBC, DBeaver, Dart native) are
+7. `Publish to PyPI` succeeded; `Verify PyPI install` passed on Linux
+   x86_64/aarch64, macOS x86_64/arm64, and Windows x86_64; and the sdist
+   ctypes-fallback check passed.
+8. The release assets (CLI/native archives, JDBC, DBeaver, Dart native) are
    attached to the GitHub release, or the release notes explain any missing
    assets.

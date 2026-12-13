@@ -6,16 +6,15 @@ The native Rust API lives in the `decentdb` crate, published on
 
 !!! note "Version scope"
     This page tracks the repository's `main` branch. The latest published
-    crate is **3.0.0** ([docs.rs](https://docs.rs/decentdb/3.0.0/decentdb/));
-    sections marked **Unreleased** below require the next published release
-    and are not part of 3.0.0.
+    crate is **3.1.0** ([docs.rs](https://docs.rs/decentdb/3.1.0/decentdb/));
+    sections that were previously marked **Unreleased** are part of 3.1.0.
 
 ## Installation
 
 ```bash
 cargo add decentdb
 # or pin the current release
-cargo add decentdb@3.0.0
+cargo add decentdb@3.1.0
 ```
 
 Rust 1.100.1 or newer is required. Rust applications should depend on the
@@ -78,9 +77,8 @@ assert_eq!(result.rows().len(), 1);
 
 ## Statement cancellation and deadlines
 
-!!! warning "Unreleased API"
-    Statement cancellation is on `main` and is not part of the published 3.0.0
-    crate.
+!!! note "Availability"
+    Statement cancellation is available in the published 3.1.0 crate.
 
 `CancellationToken` is cloneable and may be signalled from another thread while a
 statement runs. Long scans, joins, sorts, aggregates, and subqueries check the
@@ -305,7 +303,7 @@ Maintenance helpers:
 
 - `Db::checkpoint()`
 - `Db::begin_bulk_load(...)` / `BulkLoadSession::push_row` / `BulkLoadSession::finish`
-  for bounded-memory streaming ingestion (unreleased; not part of 3.0.0). Each
+  for bounded-memory streaming ingestion (available in 3.1.0). Each
   batch is committed as paged chunks; see the example below. The target table
   must be empty and have no secondary indexes, foreign keys, CHECK constraints,
   triggers, or generated columns.
@@ -317,9 +315,8 @@ Maintenance helpers:
 
 ## Backup and restore
 
-!!! warning "Unreleased API"
-    The Rust backup/restore methods are on `main` and are not part of the
-    published 3.0.0 crate.
+!!! note "Availability"
+    The Rust backup/restore methods are available in the published 3.1.0 crate.
 
 Backup and point-in-time restore are available without the CLI:
 
@@ -348,7 +345,7 @@ operational model.
 ## Resource governance and diagnostics
 
 - `Db::quota_usage()` reports logical database/WAL bytes and quota percentage
-  (unreleased; not part of 3.0.0).
+  (available in 3.1.0).
 - `Db::plan_cache_summary()` and `Db::flush_plan_cache()` inspect and reset the
   per-handle plan cache.
 - `DbError::diagnostic()` returns the structured, redacted diagnostic payload
@@ -400,9 +397,9 @@ All fallible operations return `decentdb::Result<T>`, which aliases `std::result
 
 ### Streaming bulk ingestion
 
-!!! warning "Unreleased API"
-    `begin_bulk_load` and `BulkLoadStreamOptions` are on `main` and are not
-    part of the published 3.0.0 crate.
+!!! note "Availability"
+    `begin_bulk_load` and `BulkLoadStreamOptions` are available in the published
+    3.1.0 crate.
 
 ```rust
 use decentdb::{BulkLoadStreamOptions, Db, DbConfig, Value};
