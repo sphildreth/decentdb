@@ -162,6 +162,340 @@ pub(crate) fn compute_single_column_index_key_fast<'a>(
     Ok(Some(value))
 }
 
+/// Pre-parsed index-key and partial-predicate evaluator.
+///
+/// Index builds and maintenance call this once per transaction (or once per
+/// `CREATE INDEX`) instead of re-parsing the index expression SQL and
+/// rebuilding a one-row dataset for every row. Plain-column keys read values
+/// directly by position; expressions reuse a columns-only dataset; and the
+/// common partial-index predicate shapes (`IS NOT NULL`, `= literal`,
+/// `<> literal`, `AND`) are compiled to direct value checks (DDB-114).
+pub(crate) struct PreparedIndexKeyEval<'a> {
+    index: &'a IndexSchema,
+    table: &'a TableSchema,
+    int64_typed: bool,
+    uuid_typed: bool,
+    plain_positions: Option<Vec<usize>>,
+    expressions: Vec<Option<Expr>>,
+    dataset: Dataset,
+    predicate: Option<CompiledIndexPredicate>,
+    needed_columns: Vec<usize>,
+}
+
+enum CompiledIndexPredicate {
+    IsNotNull(usize),
+    EqualLiteral(usize, Value),
+    NotEqualLiteral(usize, Value),
+    And(Vec<CompiledIndexPredicate>),
+    Expr(Expr),
+}
+
+impl<'a> PreparedIndexKeyEval<'a> {
+    /// Builds a prepared evaluator, returning `None` when the index uses a
+    /// shape the projection collector cannot resolic (for example a subquery
+    /// in an expression).
+    pub(crate) fn new(index: &'a IndexSchema, table: &'a TableSchema) -> Result<Option<Self>> {
+        if !generated_columns_are_stored(table) {
+            return Ok(None);
+        }
+        let int64_typed = btree_uses_typed_int64_keys(index, table);
+        let uuid_typed = btree_uses_typed_uuid_keys(index, table);
+        let plain_positions = plain_index_column_positions(index, table);
+        let mut expressions = Vec::with_capacity(index.columns.len());
+        let mut names = Vec::new();
+        let mut decode_all_columns = false;
+        for column in &index.columns {
+            if let Some(expression_sql) = &column.expression_sql {
+                let expr = crate::sql::parser::parse_expression_sql(expression_sql)?;
+                if !collect_expr_column_names(&expr, &mut names) {
+                    decode_all_columns = true;
+                }
+                expressions.push(Some(expr));
+            } else if let Some(column_name) = &column.column_name {
+                names.push(column_name.clone());
+                expressions.push(None);
+            } else {
+                return Ok(None);
+            }
+        }
+        let predicate = match index.predicate_sql.as_ref() {
+            Some(predicate_sql) => {
+                let expr = crate::sql::parser::parse_expression_sql(predicate_sql)?;
+                if !collect_expr_column_names(&expr, &mut names) {
+                    decode_all_columns = true;
+                }
+                Some(compile_index_predicate(&expr, table))
+            }
+            None => None,
+        };
+        let dataset = Dataset::with_rows(index_dataset_columns(table), Vec::new());
+        let mut needed_columns = Vec::with_capacity(names.len());
+        for name in names {
+            let Some(position) = column_position(table, &name) else {
+                return Ok(None);
+            };
+            needed_columns.push(position);
+        }
+        if decode_all_columns {
+            needed_columns = (0..table.columns.len()).collect();
+        }
+        needed_columns.sort_unstable();
+        needed_columns.dedup();
+        Ok(Some(Self {
+            index,
+            table,
+            int64_typed,
+            uuid_typed,
+            plain_positions,
+            expressions,
+            dataset,
+            predicate,
+            needed_columns,
+        }))
+    }
+
+    /// Column indexes the scan must decode to evaluate this index.
+    pub(crate) fn needed_columns(&self) -> &[usize] {
+        &self.needed_columns
+    }
+
+    pub(crate) fn row_satisfies(
+        &self,
+        runtime: &EngineRuntime,
+        row_values: &[Value],
+    ) -> Result<bool> {
+        let Some(predicate) = self.predicate.as_ref() else {
+            return Ok(true);
+        };
+        evaluate_compiled_index_predicate(runtime, &self.dataset, predicate, row_values)
+    }
+
+    pub(crate) fn key(
+        &self,
+        runtime: &EngineRuntime,
+        row_values: &[Value],
+    ) -> Result<Option<RuntimeBtreeKey>> {
+        if self.int64_typed {
+            let [column] = self.index.columns.as_slice() else {
+                return Err(DbError::internal(
+                    "typed INT64 runtime indexes require exactly one indexed column",
+                ));
+            };
+            let position = column
+                .column_name
+                .as_ref()
+                .and_then(|name| column_position(self.table, name))
+                .ok_or_else(|| DbError::constraint("index column does not exist"))?;
+            let Value::Int64(value) = row_values
+                .get(position)
+                .ok_or_else(|| DbError::internal("row is shorter than table schema"))?
+            else {
+                return Err(DbError::internal(
+                    "typed INT64 runtime index expected an INT64 row value",
+                ));
+            };
+            return Ok(Some(RuntimeBtreeKey::Int64(*value)));
+        }
+        if self.uuid_typed {
+            let [column] = self.index.columns.as_slice() else {
+                return Err(DbError::internal(
+                    "typed UUID runtime indexes require exactly one indexed column",
+                ));
+            };
+            let position = column
+                .column_name
+                .as_ref()
+                .and_then(|name| column_position(self.table, name))
+                .ok_or_else(|| DbError::constraint("index column does not exist"))?;
+            let Value::Uuid(value) = row_values
+                .get(position)
+                .ok_or_else(|| DbError::internal("row is shorter than table schema"))?
+            else {
+                return Err(DbError::internal(
+                    "typed UUID runtime index expected a UUID row value",
+                ));
+            };
+            return Ok(Some(RuntimeBtreeKey::Uuid(*value)));
+        }
+        if let Some(positions) = self.plain_positions.as_ref() {
+            if positions.len() == 1 {
+                let value = row_values
+                    .get(positions[0])
+                    .ok_or_else(|| DbError::internal("row is shorter than table schema"))?;
+                if self.index.unique && matches!(value, Value::Null) {
+                    return Ok(None);
+                }
+                return Ok(Some(RuntimeBtreeKey::Encoded(encode_runtime_index_key(
+                    value,
+                )?)));
+            }
+            let values = positions
+                .iter()
+                .map(|position| {
+                    row_values
+                        .get(*position)
+                        .cloned()
+                        .ok_or_else(|| DbError::internal("row is shorter than table schema"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if self.index.unique && values.iter().any(|value| matches!(value, Value::Null)) {
+                return Ok(None);
+            }
+            return Ok(Some(RuntimeBtreeKey::Encoded(RuntimeEncodedKey::from_vec(
+                Row::new(values).encode()?,
+            ))));
+        }
+
+        let mut values = Vec::with_capacity(self.index.columns.len());
+        for (column_index, column) in self.index.columns.iter().enumerate() {
+            if let Some(column_name) = &column.column_name {
+                let position = column_position(self.table, column_name)
+                    .ok_or_else(|| DbError::constraint("index column does not exist"))?;
+                values.push(
+                    row_values
+                        .get(position)
+                        .cloned()
+                        .ok_or_else(|| DbError::internal("row is shorter than table schema"))?,
+                );
+            } else if let Some(expr) = self.expressions.get(column_index).and_then(Option::as_ref) {
+                values.push(runtime.eval_expr(
+                    expr,
+                    &self.dataset,
+                    row_values,
+                    &[],
+                    &BTreeMap::new(),
+                    None,
+                )?);
+            } else {
+                return Err(DbError::constraint("index column definition is empty"));
+            }
+        }
+        if self.index.unique && values.iter().any(|value| matches!(value, Value::Null)) {
+            return Ok(None);
+        }
+        let key = if values.len() == 1 {
+            encode_runtime_index_key(&values[0])?
+        } else {
+            RuntimeEncodedKey::from_vec(Row::new(values).encode()?)
+        };
+        Ok(Some(RuntimeBtreeKey::Encoded(key)))
+    }
+}
+
+fn index_dataset_columns(table: &TableSchema) -> Vec<ColumnBinding> {
+    table
+        .columns
+        .iter()
+        .map(|column| {
+            ColumnBinding::visible(Some(table.name.clone()), column.name.clone())
+                .with_type(column.column_type)
+        })
+        .collect()
+}
+
+fn readable_column_position(expr: &Expr, table: &TableSchema, binding_name: &str) -> Option<usize> {
+    let Expr::Column {
+        table: qualifier,
+        column,
+    } = expr
+    else {
+        return None;
+    };
+    if qualifier.as_deref().is_some_and(|qualifier| {
+        !identifiers_equal(qualifier, binding_name) && !identifiers_equal(qualifier, &table.name)
+    }) {
+        return None;
+    }
+    column_position(table, column)
+}
+
+fn compile_index_predicate(expr: &Expr, table: &TableSchema) -> CompiledIndexPredicate {
+    let binding_name = table.name.as_str();
+    match expr {
+        Expr::IsNull {
+            expr,
+            negated: true,
+        } => {
+            if let Some(position) = readable_column_position(expr, table, binding_name) {
+                return CompiledIndexPredicate::IsNotNull(position);
+            }
+        }
+        Expr::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => {
+            let left = compile_index_predicate(left, table);
+            let right = compile_index_predicate(right, table);
+            if !matches!(left, CompiledIndexPredicate::Expr(_))
+                && !matches!(right, CompiledIndexPredicate::Expr(_))
+            {
+                return CompiledIndexPredicate::And(vec![left, right]);
+            }
+        }
+        Expr::Binary { left, op, right } if matches!(op, BinaryOp::Eq | BinaryOp::NotEq) => {
+            for (column_expr, literal_expr) in [(left, right), (right, left)] {
+                let Some(position) = readable_column_position(column_expr, table, binding_name)
+                else {
+                    continue;
+                };
+                let Expr::Literal(literal) = literal_expr.as_ref() else {
+                    continue;
+                };
+                return if *op == BinaryOp::Eq {
+                    CompiledIndexPredicate::EqualLiteral(position, literal.clone())
+                } else {
+                    CompiledIndexPredicate::NotEqualLiteral(position, literal.clone())
+                };
+            }
+        }
+        _ => {}
+    }
+    CompiledIndexPredicate::Expr(expr.clone())
+}
+
+fn evaluate_compiled_index_predicate(
+    runtime: &EngineRuntime,
+    dataset: &Dataset,
+    predicate: &CompiledIndexPredicate,
+    row_values: &[Value],
+) -> Result<bool> {
+    match predicate {
+        CompiledIndexPredicate::IsNotNull(position) => Ok(!matches!(
+            row_values.get(*position),
+            None | Some(Value::Null)
+        )),
+        CompiledIndexPredicate::EqualLiteral(position, literal) => {
+            match row_values.get(*position) {
+                Some(value) if !matches!(value, Value::Null) && !matches!(literal, Value::Null) => {
+                    Ok(compare_values(value, literal)? == std::cmp::Ordering::Equal)
+                }
+                _ => Ok(false),
+            }
+        }
+        CompiledIndexPredicate::NotEqualLiteral(position, literal) => {
+            match row_values.get(*position) {
+                Some(value) if !matches!(value, Value::Null) && !matches!(literal, Value::Null) => {
+                    Ok(compare_values(value, literal)? != std::cmp::Ordering::Equal)
+                }
+                _ => Ok(false),
+            }
+        }
+        CompiledIndexPredicate::And(terms) => {
+            for term in terms {
+                if !evaluate_compiled_index_predicate(runtime, dataset, term, row_values)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        CompiledIndexPredicate::Expr(expr) => Ok(matches!(
+            runtime.eval_expr(expr, dataset, row_values, &[], &BTreeMap::new(), None)?,
+            Value::Bool(true)
+        )),
+    }
+}
+
 pub(super) fn compute_index_values(
     runtime: &EngineRuntime,
     index: &IndexSchema,

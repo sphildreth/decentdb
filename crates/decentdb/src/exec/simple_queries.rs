@@ -2969,6 +2969,11 @@ struct PersistedJoinProbe {
     left_column: usize,
     right_column: usize,
     index_root: PageId,
+    /// Snapshot metadata validated once during join setup so every probe does
+    /// not re-read the directory's metadata row (DDB-112).
+    metadata: Option<persisted_indexes::IndexSnapshotMetadata>,
+    /// Native page-level secondary B+Tree root (ADR 0236), when present.
+    native_root: Option<PageId>,
 }
 
 /// Small-table fallback for probe tables that have no usable B-tree index.
@@ -3231,9 +3236,19 @@ fn walk_persisted_join_chain(
     {
         if let Some(probe) = table.probe.as_ref() {
             let key = encode_runtime_index_key(&key_value)?;
-            for row_id in
-                persisted_indexes::lookup_index_row_ids(store, probe.index_root, key.as_slice())?
-            {
+            let probe_row_ids = if let Some(native_root) = probe.native_root {
+                persisted_indexes::native_row_ids_for_exact_key(store, native_root, key.as_slice())?
+            } else if let Some(metadata) = probe.metadata {
+                persisted_indexes::lookup_index_row_ids_with_metadata(
+                    store,
+                    probe.index_root,
+                    metadata,
+                    key.as_slice(),
+                )?
+            } else {
+                Vec::new()
+            };
+            for row_id in probe_row_ids {
                 let Some(stored) = read_deferred_stored_row_by_id(
                     store,
                     table.state,
@@ -4469,45 +4484,124 @@ impl EngineRuntime {
         plan: &SimpleGroupedCountPlan<'_>,
         params: &[Value],
     ) -> Result<QueryResult> {
-        let mut groups = Vec::<SimpleGroupedCountAggregate>::new();
-        let mut group_positions = BTreeMap::<Vec<u8>, usize>::new();
-        let group_dataset = Dataset::with_rows(plan.group_eval_bindings.clone(), Vec::new());
-        visit_persisted_table_rows(store, state, |_, values| {
-            if let Some(filter_expr) = plan.filter_expr.as_ref()
-                && !matches!(
-                    self.eval_expr(
-                        filter_expr,
-                        &group_dataset,
-                        values,
-                        params,
-                        &BTreeMap::new(),
-                        None,
-                    )?,
-                    Value::Bool(true)
-                )
-            {
-                return Ok(());
-            }
-
-            let group_values = evaluate_simple_grouped_values(
-                self,
-                plan.group_exprs,
-                &group_dataset,
-                values,
-                params,
+        let column_count = plan.group_eval_bindings.len();
+        let projection_indexes = grouped_scan_projection_indexes(
+            &plan.group_eval_bindings,
+            plan.filter_expr.as_ref(),
+            plan.group_exprs,
+        );
+        let group_column_indexes =
+            grouped_direct_column_indexes(&plan.group_eval_bindings, plan.group_exprs);
+        // When every group key is a plain column and there is no filter, the
+        // scan never needs decoded row values: the equality key is built
+        // straight from the stored row bytes and existing groups are probed
+        // without any per-row allocation (DDB-113).
+        if plan.filter_expr.is_none()
+            && let Some(group_column_indexes) = group_column_indexes.as_deref()
+            && group_column_indexes
+                .windows(2)
+                .all(|window| window[0] < window[1])
+        {
+            let mut groups = Vec::<SimpleGroupedCountAggregate>::new();
+            let mut group_positions = HashMap::<Vec<u8>, usize>::new();
+            let outcome = visit_persisted_table_group_key_rows(
+                store,
+                state,
+                group_column_indexes,
+                |row_bytes, group_key| {
+                    if let Some(group_index) = group_positions.get(group_key).copied() {
+                        groups[group_index].count += 1;
+                        return Ok(());
+                    }
+                    let group_values = Row::decode_projection_sorted_unique_with_overflow::<
+                        crate::storage::page::InMemoryPageStore,
+                    >(row_bytes, None, group_column_indexes)?;
+                    groups.push(SimpleGroupedCountAggregate::new(group_values));
+                    let group_index = groups.len() - 1;
+                    group_positions.insert(group_key.to_vec(), group_index);
+                    groups[group_index].count += 1;
+                    Ok(())
+                },
             )?;
-            let group_key = row_identity(&group_values)?;
-            let group_index = if let Some(group_index) = group_positions.get(&group_key).copied() {
-                group_index
-            } else {
-                groups.push(SimpleGroupedCountAggregate::new(group_values));
-                let group_index = groups.len() - 1;
-                group_positions.insert(group_key, group_index);
-                group_index
-            };
-            groups[group_index].count += 1;
-            Ok(())
-        })?;
+            if outcome.is_some() {
+                return render_simple_grouped_count_groups(self, groups, plan, params);
+            }
+        }
+
+        let mut groups = Vec::<SimpleGroupedCountAggregate>::new();
+        // A hash map over the encoded group key lets existing groups be probed
+        // with a reused byte buffer instead of allocating a key `Vec` per row
+        // (DDB-113).
+        let mut group_positions = HashMap::<Vec<u8>, usize>::new();
+        let group_dataset = Dataset::with_rows(plan.group_eval_bindings.clone(), Vec::new());
+        let mut key_buffer = Vec::with_capacity(64);
+        visit_persisted_table_rows_projected(
+            store,
+            state,
+            column_count,
+            &projection_indexes,
+            |_, values| {
+                if let Some(filter_expr) = plan.filter_expr.as_ref()
+                    && !matches!(
+                        self.eval_expr(
+                            filter_expr,
+                            &group_dataset,
+                            values,
+                            params,
+                            &BTreeMap::new(),
+                            None,
+                        )?,
+                        Value::Bool(true)
+                    )
+                {
+                    return Ok(());
+                }
+
+                if let Some(group_column_indexes) = group_column_indexes.as_deref() {
+                    let mut group_refs: SmallVec<[&Value; 4]> =
+                        SmallVec::with_capacity(group_column_indexes.len());
+                    for column_index in group_column_indexes {
+                        let Some(value) = values.get(*column_index) else {
+                            return Err(DbError::internal(
+                                "grouped scan row is missing a group column",
+                            ));
+                        };
+                        group_refs.push(value);
+                    }
+                    encode_group_key_into(&group_refs, &mut key_buffer)?;
+                    if let Some(group_index) = group_positions.get(key_buffer.as_slice()).copied() {
+                        groups[group_index].count += 1;
+                        return Ok(());
+                    }
+                    let group_values = group_refs.iter().map(|value| (*value).clone()).collect();
+                    groups.push(SimpleGroupedCountAggregate::new(group_values));
+                    let group_index = groups.len() - 1;
+                    group_positions.insert(key_buffer.clone(), group_index);
+                    groups[group_index].count += 1;
+                    return Ok(());
+                }
+
+                let group_values = evaluate_simple_grouped_values(
+                    self,
+                    plan.group_exprs,
+                    &group_dataset,
+                    values,
+                    params,
+                )?;
+                let group_key = row_identity(&group_values)?;
+                let group_index =
+                    if let Some(group_index) = group_positions.get(&group_key).copied() {
+                        group_index
+                    } else {
+                        groups.push(SimpleGroupedCountAggregate::new(group_values));
+                        let group_index = groups.len() - 1;
+                        group_positions.insert(group_key, group_index);
+                        group_index
+                    };
+                groups[group_index].count += 1;
+                Ok(())
+            },
+        )?;
 
         render_simple_grouped_count_groups(self, groups, plan, params)
     }
@@ -5325,9 +5419,14 @@ impl EngineRuntime {
             return Ok(result);
         }
 
+        let column_count = plan.group_eval_bindings.len();
+        let projection_indexes = grouped_numeric_scan_projection_indexes(plan);
+        let group_column_indexes =
+            grouped_direct_column_indexes(&plan.group_eval_bindings, plan.group_exprs);
         let mut groups = Vec::<SimpleGroupedNumericAggregate>::new();
-        let mut group_positions = BTreeMap::<Vec<u8>, usize>::new();
+        let mut group_positions = HashMap::<Vec<u8>, usize>::new();
         let group_dataset = Dataset::with_rows(plan.group_eval_bindings.clone(), Vec::new());
+        let mut key_buffer = Vec::with_capacity(64);
         if plan.group_exprs.is_empty() {
             groups.push(SimpleGroupedNumericAggregate::new(
                 Vec::new(),
@@ -5335,209 +5434,251 @@ impl EngineRuntime {
             ));
             group_positions.insert(row_identity(&[])?, 0);
         }
-        visit_persisted_table_rows(store, state, |_, values| {
-            if let Some(filter_expr) = plan.filter_expr.as_ref()
-                && !matches!(
-                    self.eval_expr(
-                        filter_expr,
-                        &group_dataset,
-                        values,
-                        params,
-                        &BTreeMap::new(),
-                        None,
-                    )?,
-                    Value::Bool(true)
-                )
-            {
-                return Ok(());
-            }
-
-            let group_values = evaluate_simple_grouped_values(
-                self,
-                plan.group_exprs,
-                &group_dataset,
-                values,
-                params,
-            )?;
-            let group_key = row_identity(&group_values)?;
-            let group_index = if let Some(group_index) = group_positions.get(&group_key).copied() {
-                group_index
-            } else {
-                groups.push(SimpleGroupedNumericAggregate::new(
-                    group_values,
-                    plan.aggregate_bindings.len(),
-                ));
-                let group_index = groups.len() - 1;
-                group_positions.insert(group_key, group_index);
-                group_index
-            };
-            groups[group_index].count += 1;
-            for (aggregate_index, aggregate) in plan.aggregate_bindings.iter().enumerate() {
-                match aggregate.kind {
-                    SimpleGroupedNumericAggregateKind::CountNonNull => {
-                        if let Some(source_column_index) = aggregate.source_column_index {
-                            groups[group_index]
-                                .count_non_null(aggregate_index, &values[source_column_index]);
-                        } else if let Some(source_expr) = aggregate.source_expr.as_ref() {
-                            let value = self.eval_expr(
-                                source_expr,
-                                &group_dataset,
-                                values,
-                                params,
-                                &BTreeMap::new(),
-                                None,
-                            )?;
-                            groups[group_index].count_non_null(aggregate_index, &value);
-                        }
-                    }
-                    SimpleGroupedNumericAggregateKind::CountDistinct => {
-                        if let Some(source_column_index) = aggregate.source_column_index {
-                            groups[group_index]
-                                .count_distinct(aggregate_index, &values[source_column_index])?;
-                        } else if let Some(source_expr) = aggregate.source_expr.as_ref() {
-                            let value = self.eval_expr(
-                                source_expr,
-                                &group_dataset,
-                                values,
-                                params,
-                                &BTreeMap::new(),
-                                None,
-                            )?;
-                            groups[group_index].count_distinct(aggregate_index, &value)?;
-                        }
-                    }
-                    SimpleGroupedNumericAggregateKind::Sum
-                    | SimpleGroupedNumericAggregateKind::SumDistinct
-                    | SimpleGroupedNumericAggregateKind::Avg
-                    | SimpleGroupedNumericAggregateKind::AvgDistinct
-                    | SimpleGroupedNumericAggregateKind::Total
-                    | SimpleGroupedNumericAggregateKind::TotalDistinct => {
-                        if let Some(source_column_index) = aggregate.source_column_index {
-                            if matches!(
-                                aggregate.kind,
-                                SimpleGroupedNumericAggregateKind::SumDistinct
-                                    | SimpleGroupedNumericAggregateKind::AvgDistinct
-                                    | SimpleGroupedNumericAggregateKind::TotalDistinct
-                            ) {
-                                groups[group_index].add_numeric_distinct(
-                                    aggregate_index,
-                                    &values[source_column_index],
-                                )?;
-                            } else {
-                                groups[group_index]
-                                    .add_numeric(aggregate_index, &values[source_column_index])?;
-                            }
-                        } else if let Some(source_expr) = aggregate.source_expr.as_ref() {
-                            let value = self.eval_expr(
-                                source_expr,
-                                &group_dataset,
-                                values,
-                                params,
-                                &BTreeMap::new(),
-                                None,
-                            )?;
-                            if matches!(
-                                aggregate.kind,
-                                SimpleGroupedNumericAggregateKind::SumDistinct
-                                    | SimpleGroupedNumericAggregateKind::AvgDistinct
-                                    | SimpleGroupedNumericAggregateKind::TotalDistinct
-                            ) {
-                                groups[group_index]
-                                    .add_numeric_distinct(aggregate_index, &value)?;
-                            } else {
-                                groups[group_index].add_numeric(aggregate_index, &value)?;
-                            }
-                        }
-                    }
-                    SimpleGroupedNumericAggregateKind::StddevSamp
-                    | SimpleGroupedNumericAggregateKind::StddevSampDistinct
-                    | SimpleGroupedNumericAggregateKind::StddevPop
-                    | SimpleGroupedNumericAggregateKind::StddevPopDistinct
-                    | SimpleGroupedNumericAggregateKind::VarSamp
-                    | SimpleGroupedNumericAggregateKind::VarSampDistinct
-                    | SimpleGroupedNumericAggregateKind::VarPop
-                    | SimpleGroupedNumericAggregateKind::VarPopDistinct => {
-                        if let Some(source_column_index) = aggregate.source_column_index {
-                            if aggregate.kind.uses_distinct() {
-                                groups[group_index].add_variance_distinct(
-                                    aggregate_index,
-                                    &values[source_column_index],
-                                )?;
-                            } else {
-                                groups[group_index]
-                                    .add_variance(aggregate_index, &values[source_column_index])?;
-                            }
-                        } else if let Some(source_expr) = aggregate.source_expr.as_ref() {
-                            let value = self.eval_expr(
-                                source_expr,
-                                &group_dataset,
-                                values,
-                                params,
-                                &BTreeMap::new(),
-                                None,
-                            )?;
-                            if aggregate.kind.uses_distinct() {
-                                groups[group_index]
-                                    .add_variance_distinct(aggregate_index, &value)?;
-                            } else {
-                                groups[group_index].add_variance(aggregate_index, &value)?;
-                            }
-                        }
-                    }
-                    SimpleGroupedNumericAggregateKind::BoolAnd
-                    | SimpleGroupedNumericAggregateKind::BoolAndDistinct
-                    | SimpleGroupedNumericAggregateKind::BoolOr
-                    | SimpleGroupedNumericAggregateKind::BoolOrDistinct => {
-                        if let Some(source_column_index) = aggregate.source_column_index {
-                            if aggregate.kind.uses_distinct() {
-                                groups[group_index].add_bool_distinct(
-                                    aggregate_index,
-                                    &values[source_column_index],
-                                )?;
-                            } else {
-                                groups[group_index]
-                                    .add_bool(aggregate_index, &values[source_column_index])?;
-                            }
-                        } else if let Some(source_expr) = aggregate.source_expr.as_ref() {
-                            let value = self.eval_expr(
-                                source_expr,
-                                &group_dataset,
-                                values,
-                                params,
-                                &BTreeMap::new(),
-                                None,
-                            )?;
-                            if aggregate.kind.uses_distinct() {
-                                groups[group_index].add_bool_distinct(aggregate_index, &value)?;
-                            } else {
-                                groups[group_index].add_bool(aggregate_index, &value)?;
-                            }
-                        }
-                    }
-                    SimpleGroupedNumericAggregateKind::Min
-                    | SimpleGroupedNumericAggregateKind::Max => {
-                        let Some(source_expr) = aggregate.source_expr.as_ref() else {
-                            continue;
-                        };
-                        let value = self.eval_expr(
-                            source_expr,
+        visit_persisted_table_rows_projected(
+            store,
+            state,
+            column_count,
+            &projection_indexes,
+            |_, values| {
+                if let Some(filter_expr) = plan.filter_expr.as_ref()
+                    && !matches!(
+                        self.eval_expr(
+                            filter_expr,
                             &group_dataset,
                             values,
                             params,
                             &BTreeMap::new(),
                             None,
-                        )?;
-                        update_simple_min_max_value(
-                            &mut groups[group_index].extreme_values[aggregate_index],
-                            value,
-                            matches!(aggregate.kind, SimpleGroupedNumericAggregateKind::Max),
-                        )?;
-                    }
-                    SimpleGroupedNumericAggregateKind::CountRows => {}
+                        )?,
+                        Value::Bool(true)
+                    )
+                {
+                    return Ok(());
                 }
-            }
-            Ok(())
-        })?;
+
+                let group_index = if let Some(group_column_indexes) =
+                    group_column_indexes.as_deref()
+                {
+                    let mut group_refs: SmallVec<[&Value; 4]> =
+                        SmallVec::with_capacity(group_column_indexes.len());
+                    for column_index in group_column_indexes {
+                        let Some(value) = values.get(*column_index) else {
+                            return Err(DbError::internal(
+                                "grouped scan row is missing a group column",
+                            ));
+                        };
+                        group_refs.push(value);
+                    }
+                    encode_group_key_into(&group_refs, &mut key_buffer)?;
+                    if let Some(group_index) = group_positions.get(key_buffer.as_slice()).copied() {
+                        group_index
+                    } else {
+                        let group_values =
+                            group_refs.iter().map(|value| (*value).clone()).collect();
+                        groups.push(SimpleGroupedNumericAggregate::new(
+                            group_values,
+                            plan.aggregate_bindings.len(),
+                        ));
+                        let group_index = groups.len() - 1;
+                        group_positions.insert(key_buffer.clone(), group_index);
+                        group_index
+                    }
+                } else {
+                    let group_values = evaluate_simple_grouped_values(
+                        self,
+                        plan.group_exprs,
+                        &group_dataset,
+                        values,
+                        params,
+                    )?;
+                    let group_key = row_identity(&group_values)?;
+                    if let Some(group_index) = group_positions.get(&group_key).copied() {
+                        group_index
+                    } else {
+                        groups.push(SimpleGroupedNumericAggregate::new(
+                            group_values,
+                            plan.aggregate_bindings.len(),
+                        ));
+                        let group_index = groups.len() - 1;
+                        group_positions.insert(group_key, group_index);
+                        group_index
+                    }
+                };
+                groups[group_index].count += 1;
+                for (aggregate_index, aggregate) in plan.aggregate_bindings.iter().enumerate() {
+                    match aggregate.kind {
+                        SimpleGroupedNumericAggregateKind::CountNonNull => {
+                            if let Some(source_column_index) = aggregate.source_column_index {
+                                groups[group_index]
+                                    .count_non_null(aggregate_index, &values[source_column_index]);
+                            } else if let Some(source_expr) = aggregate.source_expr.as_ref() {
+                                let value = self.eval_expr(
+                                    source_expr,
+                                    &group_dataset,
+                                    values,
+                                    params,
+                                    &BTreeMap::new(),
+                                    None,
+                                )?;
+                                groups[group_index].count_non_null(aggregate_index, &value);
+                            }
+                        }
+                        SimpleGroupedNumericAggregateKind::CountDistinct => {
+                            if let Some(source_column_index) = aggregate.source_column_index {
+                                groups[group_index].count_distinct(
+                                    aggregate_index,
+                                    &values[source_column_index],
+                                )?;
+                            } else if let Some(source_expr) = aggregate.source_expr.as_ref() {
+                                let value = self.eval_expr(
+                                    source_expr,
+                                    &group_dataset,
+                                    values,
+                                    params,
+                                    &BTreeMap::new(),
+                                    None,
+                                )?;
+                                groups[group_index].count_distinct(aggregate_index, &value)?;
+                            }
+                        }
+                        SimpleGroupedNumericAggregateKind::Sum
+                        | SimpleGroupedNumericAggregateKind::SumDistinct
+                        | SimpleGroupedNumericAggregateKind::Avg
+                        | SimpleGroupedNumericAggregateKind::AvgDistinct
+                        | SimpleGroupedNumericAggregateKind::Total
+                        | SimpleGroupedNumericAggregateKind::TotalDistinct => {
+                            if let Some(source_column_index) = aggregate.source_column_index {
+                                if matches!(
+                                    aggregate.kind,
+                                    SimpleGroupedNumericAggregateKind::SumDistinct
+                                        | SimpleGroupedNumericAggregateKind::AvgDistinct
+                                        | SimpleGroupedNumericAggregateKind::TotalDistinct
+                                ) {
+                                    groups[group_index].add_numeric_distinct(
+                                        aggregate_index,
+                                        &values[source_column_index],
+                                    )?;
+                                } else {
+                                    groups[group_index].add_numeric(
+                                        aggregate_index,
+                                        &values[source_column_index],
+                                    )?;
+                                }
+                            } else if let Some(source_expr) = aggregate.source_expr.as_ref() {
+                                let value = self.eval_expr(
+                                    source_expr,
+                                    &group_dataset,
+                                    values,
+                                    params,
+                                    &BTreeMap::new(),
+                                    None,
+                                )?;
+                                if matches!(
+                                    aggregate.kind,
+                                    SimpleGroupedNumericAggregateKind::SumDistinct
+                                        | SimpleGroupedNumericAggregateKind::AvgDistinct
+                                        | SimpleGroupedNumericAggregateKind::TotalDistinct
+                                ) {
+                                    groups[group_index]
+                                        .add_numeric_distinct(aggregate_index, &value)?;
+                                } else {
+                                    groups[group_index].add_numeric(aggregate_index, &value)?;
+                                }
+                            }
+                        }
+                        SimpleGroupedNumericAggregateKind::StddevSamp
+                        | SimpleGroupedNumericAggregateKind::StddevSampDistinct
+                        | SimpleGroupedNumericAggregateKind::StddevPop
+                        | SimpleGroupedNumericAggregateKind::StddevPopDistinct
+                        | SimpleGroupedNumericAggregateKind::VarSamp
+                        | SimpleGroupedNumericAggregateKind::VarSampDistinct
+                        | SimpleGroupedNumericAggregateKind::VarPop
+                        | SimpleGroupedNumericAggregateKind::VarPopDistinct => {
+                            if let Some(source_column_index) = aggregate.source_column_index {
+                                if aggregate.kind.uses_distinct() {
+                                    groups[group_index].add_variance_distinct(
+                                        aggregate_index,
+                                        &values[source_column_index],
+                                    )?;
+                                } else {
+                                    groups[group_index].add_variance(
+                                        aggregate_index,
+                                        &values[source_column_index],
+                                    )?;
+                                }
+                            } else if let Some(source_expr) = aggregate.source_expr.as_ref() {
+                                let value = self.eval_expr(
+                                    source_expr,
+                                    &group_dataset,
+                                    values,
+                                    params,
+                                    &BTreeMap::new(),
+                                    None,
+                                )?;
+                                if aggregate.kind.uses_distinct() {
+                                    groups[group_index]
+                                        .add_variance_distinct(aggregate_index, &value)?;
+                                } else {
+                                    groups[group_index].add_variance(aggregate_index, &value)?;
+                                }
+                            }
+                        }
+                        SimpleGroupedNumericAggregateKind::BoolAnd
+                        | SimpleGroupedNumericAggregateKind::BoolAndDistinct
+                        | SimpleGroupedNumericAggregateKind::BoolOr
+                        | SimpleGroupedNumericAggregateKind::BoolOrDistinct => {
+                            if let Some(source_column_index) = aggregate.source_column_index {
+                                if aggregate.kind.uses_distinct() {
+                                    groups[group_index].add_bool_distinct(
+                                        aggregate_index,
+                                        &values[source_column_index],
+                                    )?;
+                                } else {
+                                    groups[group_index]
+                                        .add_bool(aggregate_index, &values[source_column_index])?;
+                                }
+                            } else if let Some(source_expr) = aggregate.source_expr.as_ref() {
+                                let value = self.eval_expr(
+                                    source_expr,
+                                    &group_dataset,
+                                    values,
+                                    params,
+                                    &BTreeMap::new(),
+                                    None,
+                                )?;
+                                if aggregate.kind.uses_distinct() {
+                                    groups[group_index]
+                                        .add_bool_distinct(aggregate_index, &value)?;
+                                } else {
+                                    groups[group_index].add_bool(aggregate_index, &value)?;
+                                }
+                            }
+                        }
+                        SimpleGroupedNumericAggregateKind::Min
+                        | SimpleGroupedNumericAggregateKind::Max => {
+                            let Some(source_expr) = aggregate.source_expr.as_ref() else {
+                                continue;
+                            };
+                            let value = self.eval_expr(
+                                source_expr,
+                                &group_dataset,
+                                values,
+                                params,
+                                &BTreeMap::new(),
+                                None,
+                            )?;
+                            update_simple_min_max_value(
+                                &mut groups[group_index].extreme_values[aggregate_index],
+                                value,
+                                matches!(aggregate.kind, SimpleGroupedNumericAggregateKind::Max),
+                            )?;
+                        }
+                        SimpleGroupedNumericAggregateKind::CountRows => {}
+                    }
+                }
+                Ok(())
+            },
+        )?;
 
         render_simple_grouped_numeric_aggregate_groups(self, groups, plan, params)
     }
@@ -8373,6 +8514,7 @@ impl EngineRuntime {
         params: &[Value],
         limit: Option<usize>,
         offset: usize,
+        row_id_filter: Option<&[i64]>,
     ) -> Result<QueryResult> {
         let dataset = Dataset::with_rows(
             table_bindings_with_hidden_row_id(table_schema, binding_name),
@@ -8391,6 +8533,11 @@ impl EngineRuntime {
         let mut rows = Vec::with_capacity(bounded_row_count.unwrap_or(state.row_count));
         let mut seen = BTreeSet::new();
         visit_persisted_table_rows(store, state, |row_id, values| {
+            if let Some(row_ids) = row_id_filter
+                && row_ids.binary_search(&row_id).is_err()
+            {
+                return Ok(());
+            }
             let mut eval_values = values.to_vec();
             eval_values.push(Value::Int64(row_id));
             if let Some(filter) = filter
@@ -12242,22 +12389,56 @@ impl EngineRuntime {
             .table(name)
             .and_then(|table| self.deferred_paged_row_locator_caches.get(&table.name))
             .map(|cache| cache.as_ref());
-        if deferred_rowid_lookup_available(
-            state,
-            table_schema,
-            use_persistent_pk_index,
-            paged_locator_cache,
-        ) && let Some(row_ids) = select
+        let trigram_row_ids = select
             .filter
             .as_ref()
             .map(|filter| {
-                self.trigram_candidate_row_ids_for_filter(name, alias, filter, params, &ctes)
+                self.trigram_candidate_row_ids_for_filter_at_snapshot(
+                    crate::exec::search_snapshots::DeferredTrigramContext {
+                        store: &store,
+                        state,
+                    },
+                    name,
+                    alias,
+                    filter,
+                    params,
+                    &ctes,
+                )
             })
             .transpose()?
-            .flatten()
-        {
+            .flatten();
+        if let Some(row_ids) = trigram_row_ids {
+            if deferred_rowid_lookup_available(
+                state,
+                table_schema,
+                use_persistent_pk_index,
+                paged_locator_cache,
+            ) {
+                return Ok(Some(
+                    self.simple_expression_projection_result_from_deferred_row_ids(
+                        &store,
+                        state,
+                        table_schema,
+                        binding_name,
+                        &select.projection,
+                        &projection_plan,
+                        select.filter.as_ref(),
+                        select.distinct,
+                        &query.order_by,
+                        params,
+                        limit,
+                        offset,
+                        &row_ids,
+                        use_persistent_pk_index,
+                        paged_locator_cache,
+                    )?,
+                ));
+            }
+            let mut sorted_row_ids = row_ids;
+            sorted_row_ids.sort_unstable();
+            sorted_row_ids.dedup();
             return Ok(Some(
-                self.simple_expression_projection_result_from_deferred_row_ids(
+                self.simple_expression_projection_result_from_persisted_state(
                     &store,
                     state,
                     table_schema,
@@ -12270,9 +12451,7 @@ impl EngineRuntime {
                     params,
                     limit,
                     offset,
-                    &row_ids,
-                    use_persistent_pk_index,
-                    paged_locator_cache,
+                    Some(&sorted_row_ids),
                 )?,
             ));
         }
@@ -12290,6 +12469,7 @@ impl EngineRuntime {
                 params,
                 limit,
                 offset,
+                None,
             )?,
         ))
     }
@@ -12822,9 +13002,11 @@ impl EngineRuntime {
         if matches!(self.index(&index.name), Some(RuntimeIndex::Btree { .. })) {
             return Ok(None);
         }
-        let Some(root) = self.catalog.index_roots.get(&index.name).copied() else {
+        let native_root = self.catalog.native_index_roots.get(&index.name).copied();
+        let chunk_root = self.catalog.index_roots.get(&index.name).copied();
+        if native_root.is_none() && chunk_root.is_none() {
             return Ok(None);
-        };
+        }
         let Some(state) = self.persisted_table_state(plan.table_name) else {
             return Ok(None);
         };
@@ -12864,24 +13046,42 @@ impl EngineRuntime {
         } else {
             0
         };
-        if !persisted_indexes::snapshot_matches_table(
-            &store,
-            root,
-            table_row_count,
-            state.checksum,
-        )? {
-            return Ok(None);
-        }
-        let row_ids = match (&exact_key, &prefix_key) {
-            (Some(key), _) => {
-                persisted_indexes::lookup_index_row_ids(&store, root, key.as_slice())?
+        let row_ids = if let Some(native_root) = native_root {
+            let view = crate::btree::secondary::SecondaryBtreeView::new(&store, Some(native_root));
+            match (&exact_key, &prefix_key) {
+                (Some(key), _) => {
+                    persisted_indexes::native_row_ids_for_exact_key(&store, native_root, key)?
+                }
+                (None, Some(prefix)) => view.row_ids_for_prefix(prefix)?,
+                (None, None) => return Ok(None),
             }
-            (None, Some(prefix)) => persisted_indexes::lookup_index_row_ids_with_prefix(
+        } else {
+            let Some(root) = chunk_root else {
+                return Ok(None);
+            };
+            let Some(metadata) = persisted_indexes::load_matching_index_metadata(
                 &store,
                 root,
-                prefix.as_slice(),
-            )?,
-            (None, None) => return Ok(None),
+                table_row_count,
+                state.checksum,
+            )?
+            else {
+                return Ok(None);
+            };
+            match (&exact_key, &prefix_key) {
+                (Some(key), _) => persisted_indexes::lookup_index_row_ids_with_metadata(
+                    &store,
+                    root,
+                    metadata,
+                    key.as_slice(),
+                )?,
+                (None, Some(prefix)) => persisted_indexes::lookup_index_row_ids_with_prefix(
+                    &store,
+                    root,
+                    prefix.as_slice(),
+                )?,
+                (None, None) => return Ok(None),
+            }
         };
         if row_ids.is_empty() {
             return Ok(Some(QueryResult::with_rows(plan.column_names, Vec::new())));
@@ -13065,16 +13265,37 @@ impl EngineRuntime {
                     if self.index(&index_schema.name).is_some() {
                         return Ok(None);
                     }
-                    let Some(index_root) =
-                        self.catalog.index_roots.get(&index_schema.name).copied()
-                    else {
+                    let native_root = self
+                        .catalog
+                        .native_index_roots
+                        .get(&index_schema.name)
+                        .copied();
+                    let chunk_root = self.catalog.index_roots.get(&index_schema.name).copied();
+                    if native_root.is_none() && chunk_root.is_none() {
                         return Ok(None);
+                    }
+                    let metadata = match (native_root, chunk_root) {
+                        (Some(_), _) => None,
+                        (None, Some(index_root)) => Some(
+                            match persisted_indexes::load_matching_index_metadata(
+                                &store,
+                                index_root,
+                                table_row_count,
+                                state.checksum,
+                            )? {
+                                Some(metadata) => metadata,
+                                None => return Ok(None),
+                            },
+                        ),
+                        (None, None) => return Ok(None),
                     };
                     probe = Some(PersistedJoinProbe {
                         left_table,
                         left_column: left_column_index,
                         right_column: right_column_index,
-                        index_root,
+                        index_root: chunk_root.unwrap_or(0),
+                        metadata,
+                        native_root,
                     });
                 } else if table_row_count <= PERSISTED_JOIN_SCAN_TABLE_ROWS {
                     // Tiny lookup tables (e.g. `release_group_primary_type`)
@@ -13097,16 +13318,6 @@ impl EngineRuntime {
                     return Ok(None);
                 }
             }
-            if let Some(probe) = probe.as_ref()
-                && !persisted_indexes::snapshot_matches_table(
-                    &store,
-                    probe.index_root,
-                    table_row_count,
-                    state.checksum,
-                )?
-            {
-                return Ok(None);
-            }
             tables.push(PersistedJoinRuntimeTable {
                 schema,
                 state,
@@ -13128,17 +13339,29 @@ impl EngineRuntime {
         if self.index(&driver_index.name).is_some() {
             return Ok(None);
         }
-        let Some(driver_root) = self.catalog.index_roots.get(&driver_index.name).copied() else {
-            return Ok(None);
-        };
-        if !persisted_indexes::snapshot_matches_table(
-            &store,
-            driver_root,
-            tables[0].row_count,
-            tables[0].state.checksum,
-        )? {
+        let driver_native_root = self
+            .catalog
+            .native_index_roots
+            .get(&driver_index.name)
+            .copied();
+        let driver_root = self.catalog.index_roots.get(&driver_index.name).copied();
+        if driver_native_root.is_none() && driver_root.is_none() {
             return Ok(None);
         }
+        let driver_metadata = match driver_root {
+            Some(driver_root) if driver_native_root.is_none() => {
+                match persisted_indexes::load_matching_index_metadata(
+                    &store,
+                    driver_root,
+                    tables[0].row_count,
+                    tables[0].state.checksum,
+                )? {
+                    Some(metadata) => Some(metadata),
+                    None => return Ok(None),
+                }
+            }
+            _ => None,
+        };
 
         let mut projections = Vec::with_capacity(select.projection.len());
         let mut column_names = Vec::with_capacity(select.projection.len());
@@ -13168,8 +13391,22 @@ impl EngineRuntime {
         }
 
         let driver_key = encode_runtime_index_key(&driver_value)?;
-        let driver_row_ids =
-            persisted_indexes::lookup_index_row_ids(&store, driver_root, driver_key.as_slice())?;
+        let driver_row_ids = if let Some(driver_native_root) = driver_native_root {
+            persisted_indexes::native_row_ids_for_exact_key(
+                &store,
+                driver_native_root,
+                driver_key.as_slice(),
+            )?
+        } else if let (Some(driver_root), Some(driver_metadata)) = (driver_root, driver_metadata) {
+            persisted_indexes::lookup_index_row_ids_with_metadata(
+                &store,
+                driver_root,
+                driver_metadata,
+                driver_key.as_slice(),
+            )?
+        } else {
+            return Ok(None);
+        };
         let mut current = vec![None; tables.len()];
         let mut rows = Vec::new();
         let mut skipped = 0usize;
@@ -13220,6 +13457,12 @@ impl EngineRuntime {
     /// Picks the narrowest fresh plain-column B-tree index whose leading
     /// columns match every equality term of the plan. When the lookup does not
     /// cover all index columns the extra columns form a leading-key prefix.
+    #[must_use]
+    pub(crate) fn index_has_persisted_root(&self, index_name: &str) -> bool {
+        self.catalog.index_roots.contains_key(index_name)
+            || self.catalog.native_index_roots.contains_key(index_name)
+    }
+
     fn persisted_btree_index_for_projection_plan(
         &self,
         plan: &SimpleIndexedProjectionPlan<'_>,
@@ -13252,7 +13495,16 @@ impl EngineRuntime {
             if !leading_matches {
                 continue;
             }
-            if best.is_none_or(|current| index.columns.len() < current.columns.len()) {
+            let rooted = self.index_has_persisted_root(&index.name);
+            let better = match best {
+                None => true,
+                Some(current) => {
+                    let current_rooted = self.index_has_persisted_root(&current.name);
+                    (rooted && !current_rooted)
+                        || (rooted == current_rooted && index.columns.len() < current.columns.len())
+                }
+            };
+            if better {
                 best = Some(index);
             }
         }
@@ -13298,9 +13550,15 @@ impl EngineRuntime {
         ) {
             return Ok(None);
         }
-        let Some(root) = self.catalog.index_roots.get(&plan.index_name).copied() else {
+        let native_root = self
+            .catalog
+            .native_index_roots
+            .get(&plan.index_name)
+            .copied();
+        let chunk_root = self.catalog.index_roots.get(&plan.index_name).copied();
+        if native_root.is_none() && chunk_root.is_none() {
             return Ok(None);
-        };
+        }
         let Some(state) = self.persisted_table_state(plan.table_name) else {
             return Ok(None);
         };
@@ -13316,58 +13574,99 @@ impl EngineRuntime {
         } else {
             0
         };
-        if !persisted_indexes::snapshot_matches_table(
-            &store,
-            root,
-            table_row_count,
-            state.checksum,
-        )? {
-            return Ok(None);
-        }
-        let mut row_ids = match &plan.lookup {
-            SimpleFilterIndexLookup::Values(values) => {
-                let mut row_ids = BTreeSet::new();
-                for value in values {
-                    let key = encode_runtime_index_key(value)?;
-                    row_ids.extend(persisted_indexes::lookup_index_row_ids(
+        let encode_lower = |lower: &Option<(Value, bool)>| -> Result<Option<(Vec<u8>, bool)>> {
+            lower
+                .as_ref()
+                .map(|(value, inclusive)| {
+                    encode_runtime_index_key(value).map(|key| (key.to_vec(), *inclusive))
+                })
+                .transpose()
+        };
+        let encode_upper = |upper: &Option<(Value, bool)>| -> Result<Option<(Vec<u8>, bool)>> {
+            upper
+                .as_ref()
+                .map(|(value, inclusive)| {
+                    encode_runtime_index_key(value).map(|key| (key.to_vec(), *inclusive))
+                })
+                .transpose()
+        };
+        let mut row_ids = if let Some(native_root) = native_root {
+            let view = crate::btree::secondary::SecondaryBtreeView::new(&store, Some(native_root));
+            match &plan.lookup {
+                SimpleFilterIndexLookup::Values(values) => {
+                    let mut row_ids = BTreeSet::new();
+                    for value in values {
+                        let key = encode_runtime_index_key(value)?;
+                        row_ids.extend(view.row_ids_for_exact_key(key.as_slice())?);
+                    }
+                    row_ids.into_iter().collect::<Vec<_>>()
+                }
+                SimpleFilterIndexLookup::Prefix(prefix) => {
+                    let key_prefix = encode_runtime_index_key(&Value::Text(prefix.clone()))?;
+                    view.row_ids_for_prefix(key_prefix.as_slice())?
+                }
+                SimpleFilterIndexLookup::Range { lower, upper } => {
+                    let lower_key = encode_lower(lower)?;
+                    let upper_key = encode_upper(upper)?;
+                    view.row_ids_for_range(
+                        lower_key
+                            .as_ref()
+                            .map(|(key, inclusive)| (key.as_slice(), *inclusive)),
+                        upper_key
+                            .as_ref()
+                            .map(|(key, inclusive)| (key.as_slice(), *inclusive)),
+                    )?
+                }
+            }
+        } else {
+            let Some(root) = chunk_root else {
+                return Ok(None);
+            };
+            let Some(metadata) = persisted_indexes::load_matching_index_metadata(
+                &store,
+                root,
+                table_row_count,
+                state.checksum,
+            )?
+            else {
+                return Ok(None);
+            };
+            match &plan.lookup {
+                SimpleFilterIndexLookup::Values(values) => {
+                    let mut row_ids = BTreeSet::new();
+                    for value in values {
+                        let key = encode_runtime_index_key(value)?;
+                        row_ids.extend(persisted_indexes::lookup_index_row_ids_with_metadata(
+                            &store,
+                            root,
+                            metadata,
+                            key.as_slice(),
+                        )?);
+                    }
+                    row_ids.into_iter().collect::<Vec<_>>()
+                }
+                SimpleFilterIndexLookup::Prefix(prefix) => {
+                    let key_prefix = encode_runtime_index_key(&Value::Text(prefix.clone()))?;
+                    persisted_indexes::lookup_index_row_ids_with_prefix(
                         &store,
                         root,
-                        key.as_slice(),
-                    )?);
+                        key_prefix.as_slice(),
+                    )?
                 }
-                row_ids.into_iter().collect::<Vec<_>>()
-            }
-            SimpleFilterIndexLookup::Prefix(prefix) => {
-                let key_prefix = encode_runtime_index_key(&Value::Text(prefix.clone()))?;
-                persisted_indexes::lookup_index_row_ids_with_prefix(
-                    &store,
-                    root,
-                    key_prefix.as_slice(),
-                )?
-            }
-            SimpleFilterIndexLookup::Range { lower, upper } => {
-                let lower_key = lower
-                    .as_ref()
-                    .map(|(value, inclusive)| {
-                        encode_runtime_index_key(value).map(|key| (key, *inclusive))
-                    })
-                    .transpose()?;
-                let upper_key = upper
-                    .as_ref()
-                    .map(|(value, inclusive)| {
-                        encode_runtime_index_key(value).map(|key| (key, *inclusive))
-                    })
-                    .transpose()?;
-                persisted_indexes::lookup_index_row_ids_in_range(
-                    &store,
-                    root,
-                    lower_key
-                        .as_ref()
-                        .map(|(key, inclusive)| (key.as_slice(), *inclusive)),
-                    upper_key
-                        .as_ref()
-                        .map(|(key, inclusive)| (key.as_slice(), *inclusive)),
-                )?
+                SimpleFilterIndexLookup::Range { lower, upper } => {
+                    let lower_key = encode_lower(lower)?;
+                    let upper_key = encode_upper(upper)?;
+                    persisted_indexes::lookup_index_row_ids_in_range(
+                        &store,
+                        root,
+                        lower_key
+                            .as_ref()
+                            .map(|(key, inclusive)| (key.as_slice(), *inclusive)),
+                        upper_key
+                            .as_ref()
+                            .map(|(key, inclusive)| (key.as_slice(), *inclusive)),
+                    )?
+                }
             }
         };
         if row_ids.is_empty() {
@@ -13993,21 +14292,32 @@ impl EngineRuntime {
         let expression_lookup = self.expression_index_lookup(filter, params)?;
         if let Some((lookup_expr, lookup)) = expression_lookup {
             let expression_sql = lookup_expr.to_sql();
-            let Some(index) = self.catalog.indexes.values().find(|index| {
-                identifiers_equal(&index.table_name, table_schema.name.as_str())
-                    && index.fresh
-                    && index.kind == IndexKind::Btree
-                    && index.columns.len() == 1
-                    && index.columns[0].column_name.is_none()
-                    && index.columns[0]
+            let mut selected: Option<&IndexSchema> = None;
+            for index in self.catalog.indexes.values() {
+                if !identifiers_equal(&index.table_name, table_schema.name.as_str())
+                    || !index.fresh
+                    || index.kind != IndexKind::Btree
+                    || index.columns.len() != 1
+                    || index.columns[0].column_name.is_some()
+                    || !index.columns[0]
                         .expression_sql
                         .as_deref()
                         .is_some_and(|sql| sql.eq_ignore_ascii_case(&expression_sql))
-                    && index
+                    || !index
                         .predicate_sql
                         .as_deref()
                         .is_none_or(|predicate| partial_index_predicate_implied(predicate, filter))
-            }) else {
+                {
+                    continue;
+                }
+                let rooted = self.index_has_persisted_root(&index.name);
+                if selected
+                    .is_none_or(|current| rooted && !self.index_has_persisted_root(&current.name))
+                {
+                    selected = Some(index);
+                }
+            }
+            let Some(index) = selected else {
                 return Ok(None);
             };
             return Ok(Some(SimpleFilterIndexPlan {
@@ -14324,6 +14634,11 @@ impl EngineRuntime {
         if self.index(&index_schema.name).is_some() {
             return Ok(None);
         }
+        if self.catalog.index_roots.contains_key(&index_schema.name) {
+            // A persisted search snapshot serves the query without
+            // materializing the runtime trigram index (DDB-115).
+            return Ok(None);
+        }
         Ok(Some((name.clone(), index_schema.name.clone())))
     }
     pub(crate) fn simple_indexed_projection_missing_runtime_btree(
@@ -14501,18 +14816,29 @@ impl EngineRuntime {
         table_name: &str,
         column_name: &str,
     ) -> Option<&IndexSchema> {
-        self.catalog.indexes.values().find(|index| {
-            identifiers_equal(&index.table_name, table_name)
-                && index.fresh
-                && index.kind == IndexKind::Btree
-                && index.predicate_sql.is_none()
-                && index.columns.len() == 1
-                && index.columns[0]
+        let mut selected: Option<&IndexSchema> = None;
+        for index in self.catalog.indexes.values() {
+            if !identifiers_equal(&index.table_name, table_name)
+                || !index.fresh
+                || index.kind != IndexKind::Btree
+                || index.predicate_sql.is_some()
+                || index.columns.len() != 1
+                || !index.columns[0]
                     .column_name
                     .as_deref()
                     .is_some_and(|index_column| identifiers_equal(index_column, column_name))
-                && index.columns[0].expression_sql.is_none()
-        })
+                || index.columns[0].expression_sql.is_some()
+            {
+                continue;
+            }
+            let rooted = self.index_has_persisted_root(&index.name);
+            if selected
+                .is_none_or(|current| rooted && !self.index_has_persisted_root(&current.name))
+            {
+                selected = Some(index);
+            }
+        }
+        selected
     }
 
     /// Single-column B-tree lookup that also accepts a partial index whose
@@ -14523,21 +14849,32 @@ impl EngineRuntime {
         column_name: &str,
         filter: &Expr,
     ) -> Option<&IndexSchema> {
-        self.catalog.indexes.values().find(|index| {
-            identifiers_equal(&index.table_name, table_name)
-                && index.fresh
-                && index.kind == IndexKind::Btree
-                && index.columns.len() == 1
-                && index.columns[0]
+        let mut selected: Option<&IndexSchema> = None;
+        for index in self.catalog.indexes.values() {
+            if !identifiers_equal(&index.table_name, table_name)
+                || !index.fresh
+                || index.kind != IndexKind::Btree
+                || index.columns.len() != 1
+                || !index.columns[0]
                     .column_name
                     .as_deref()
                     .is_some_and(|index_column| identifiers_equal(index_column, column_name))
-                && index.columns[0].expression_sql.is_none()
-                && index
+                || index.columns[0].expression_sql.is_some()
+                || !index
                     .predicate_sql
                     .as_deref()
                     .is_none_or(|predicate| partial_index_predicate_implied(predicate, filter))
-        })
+            {
+                continue;
+            }
+            let rooted = self.index_has_persisted_root(&index.name);
+            if selected
+                .is_none_or(|current| rooted && !self.index_has_persisted_root(&current.name))
+            {
+                selected = Some(index);
+            }
+        }
+        selected
     }
     fn compound_btree_index_for_lookup_terms(
         &self,
@@ -15357,5 +15694,319 @@ impl EngineRuntime {
             Expr::Literal(Value::Int64(value)) => Some(*value),
             _ => None,
         }
+    }
+}
+
+/// Column indexes a paged grouped scan must decode for `filter` and the group
+/// keys. Returns every column when a reference cannot be resolved, which is
+/// always correct and only gives up the projection speedup.
+fn grouped_scan_projection_indexes(
+    bindings: &[ColumnBinding],
+    filter: Option<&Expr>,
+    group_exprs: &[Expr],
+) -> Vec<usize> {
+    let all_columns = || (0..bindings.len()).collect::<Vec<_>>();
+    let mut names = Vec::new();
+    if let Some(filter) = filter
+        && !collect_expr_column_names(filter, &mut names)
+    {
+        return all_columns();
+    }
+    for expr in group_exprs {
+        if !collect_expr_column_names(expr, &mut names) {
+            return all_columns();
+        }
+    }
+    let mut indexes = Vec::with_capacity(names.len());
+    for name in names {
+        let Some(index) = bindings
+            .iter()
+            .position(|binding| identifiers_equal(&binding.name, &name))
+        else {
+            return all_columns();
+        };
+        indexes.push(index);
+    }
+    indexes.sort_unstable();
+    indexes.dedup();
+    indexes
+}
+
+/// Resolves `GROUP BY` expressions to direct column indexes when every group
+/// expression is a plain column reference. Returns `None` when any group key is
+/// computed, in which case the caller evaluates the expressions per row.
+fn grouped_direct_column_indexes(
+    bindings: &[ColumnBinding],
+    group_exprs: &[Expr],
+) -> Option<Vec<usize>> {
+    let mut indexes = Vec::with_capacity(group_exprs.len());
+    for expr in group_exprs {
+        let Expr::Column { column, .. } = expr else {
+            return None;
+        };
+        let index = bindings
+            .iter()
+            .position(|binding| identifiers_equal(&binding.name, column))?;
+        indexes.push(index);
+    }
+    Some(indexes)
+}
+
+/// Encodes a transient group key exactly like
+/// `row_identity(&group_values)` without cloning the group values.
+fn encode_group_key_into(values: &[&Value], output: &mut Vec<u8>) -> Result<()> {
+    output.clear();
+    crate::record::encode_varint_u64_into(
+        u64::try_from(values.len())
+            .map_err(|_| DbError::constraint("group key exceeds u64 field count"))?,
+        output,
+    );
+    for value in values {
+        match value {
+            Value::TimestampTzMicros(micros) => {
+                Row::encode_value_into(&Value::TimestampMicros(*micros), output)?;
+            }
+            Value::Decimal { scaled, scale } => {
+                let (scaled, scale) = crate::record::value::normalize_decimal(*scaled, *scale);
+                Row::encode_value_into(&Value::Decimal { scaled, scale }, output)?;
+            }
+            other => Row::encode_value_into(other, output)?,
+        }
+    }
+    Ok(())
+}
+
+/// Column indexes a paged grouped numeric-aggregate scan must decode: filter
+/// columns, group keys, and every aggregate source column/expression.
+fn grouped_numeric_scan_projection_indexes(
+    plan: &SimpleGroupedNumericAggregatePlan<'_>,
+) -> Vec<usize> {
+    let all_columns = || (0..plan.group_eval_bindings.len()).collect::<Vec<_>>();
+    let mut names = Vec::new();
+    if let Some(filter) = plan.filter_expr.as_ref()
+        && !collect_expr_column_names(filter, &mut names)
+    {
+        return all_columns();
+    }
+    for expr in plan.group_exprs {
+        if !collect_expr_column_names(expr, &mut names) {
+            return all_columns();
+        }
+    }
+    let mut indexes = Vec::new();
+    for aggregate in &plan.aggregate_bindings {
+        if let Some(source_column_index) = aggregate.source_column_index {
+            indexes.push(source_column_index);
+        }
+        if let Some(source_expr) = aggregate.source_expr.as_ref()
+            && !collect_expr_column_names(source_expr, &mut names)
+        {
+            return all_columns();
+        }
+    }
+    for name in names {
+        let Some(index) = plan
+            .group_eval_bindings
+            .iter()
+            .position(|binding| identifiers_equal(&binding.name, &name))
+        else {
+            return all_columns();
+        };
+        indexes.push(index);
+    }
+    indexes.sort_unstable();
+    indexes.dedup();
+    indexes
+}
+
+impl EngineRuntime {
+    /// Executes `SELECT <columns> FROM t ORDER BY <indexed column> [DESC]
+    /// LIMIT n [OFFSET m]` directly from a native on-disk secondary B+Tree
+    /// cursor (ADR 0236), without materializing the runtime key container
+    /// (DDB-116).
+    pub(crate) fn try_execute_native_ordered_projection_query(
+        &self,
+        query: &Query,
+        params: &[Value],
+        pager: &PagerHandle,
+        wal: &WalHandle,
+        snapshot_lsn: u64,
+        use_persistent_pk_index: bool,
+    ) -> Result<Option<QueryResult>> {
+        if !query.ctes.is_empty() {
+            return Ok(None);
+        }
+        let QueryBody::Select(select) = &query.body else {
+            return Ok(None);
+        };
+        if select.filter.is_some()
+            || select.distinct
+            || !select.distinct_on.is_empty()
+            || !select.group_by.is_empty()
+            || select.having.is_some()
+            || select.from.len() != 1
+            || query.order_by.len() != 1
+        {
+            return Ok(None);
+        }
+        let Some(limit_expr) = query.limit.as_ref() else {
+            return Ok(None);
+        };
+        let FromItem::Table { name, alias } = &select.from[0] else {
+            return Ok(None);
+        };
+        if self
+            .visible_view(name, NameResolutionScope::Session)
+            .is_some()
+            || self.visible_table_is_temporary(name)
+            || self.visible_table_row_source(name).is_some()
+        {
+            return Ok(None);
+        }
+        let Some(table_schema) = self.table_schema(name) else {
+            return Ok(None);
+        };
+        let binding_name = alias.as_deref().unwrap_or(name.as_str());
+        let ctes = BTreeMap::new();
+        let limit = self.eval_constant_i64(limit_expr, params, &ctes)?;
+        if limit <= 0 {
+            let columns = select
+                .projection
+                .iter()
+                .filter_map(|item| match item {
+                    SelectItem::Expr { expr, alias } => Some(
+                        alias
+                            .clone()
+                            .or_else(|| match expr {
+                                Expr::Column { column, .. } => Some(column.clone()),
+                                _ => None,
+                            })
+                            .unwrap_or_default(),
+                    ),
+                    _ => None,
+                })
+                .collect();
+            return Ok(Some(QueryResult::with_rows(columns, Vec::new())));
+        }
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let offset = query
+            .offset
+            .as_ref()
+            .map(|expr| self.eval_constant_i64(expr, params, &ctes))
+            .transpose()?
+            .map(|value| usize::try_from(value.max(0)).unwrap_or(usize::MAX))
+            .unwrap_or(0);
+        let Expr::Column {
+            table: order_table,
+            column: order_column,
+        } = &query.order_by[0].expr
+        else {
+            return Ok(None);
+        };
+        if query.order_by[0].nulls_first.is_some() || query.order_by[0].collation.is_some() {
+            return Ok(None);
+        }
+        let Some(column_index) = simple_expression_projection_column_index(
+            table_schema,
+            name,
+            binding_name,
+            order_table.as_deref(),
+            order_column,
+        ) else {
+            return Ok(None);
+        };
+        let order_column_name = &table_schema.columns[column_index].name;
+        let Some(index) = self.single_column_btree_index(name, order_column_name) else {
+            return Ok(None);
+        };
+        if !index.fresh
+            || index.kind != IndexKind::Btree
+            || index.columns.len() != 1
+            || index.predicate_sql.is_some()
+            || index.columns[0].expression_sql.is_some()
+            || index.columns[0].column_name.is_none()
+        {
+            return Ok(None);
+        }
+        if matches!(self.index(&index.name), Some(RuntimeIndex::Btree { .. })) {
+            return Ok(None);
+        }
+        let Some(root) = self.catalog.native_index_roots.get(&index.name).copied() else {
+            return Ok(None);
+        };
+        let Some(state) = self.persisted_table_state(name) else {
+            return Ok(None);
+        };
+        let mut projection_indexes = Vec::with_capacity(select.projection.len());
+        let mut column_names = Vec::with_capacity(select.projection.len());
+        for item in &select.projection {
+            let SelectItem::Expr { expr, alias } = item else {
+                return Ok(None);
+            };
+            let Expr::Column { table, column } = expr else {
+                return Ok(None);
+            };
+            let Some(index) = simple_expression_projection_column_index(
+                table_schema,
+                name,
+                binding_name,
+                table.as_deref(),
+                column,
+            ) else {
+                return Ok(None);
+            };
+            projection_indexes.push(index);
+            column_names.push(alias.clone().unwrap_or_else(|| column.clone()));
+        }
+        let store = SnapshotPageStore {
+            pager,
+            wal,
+            snapshot_lsn,
+        };
+        let view = crate::btree::secondary::SecondaryBtreeView::new(&store, Some(root));
+        let descending = query.order_by[0].descending;
+        let mut cursor = if descending {
+            view.cursor_from_end()?
+        } else {
+            view.cursor_from_start()?
+        };
+        let mut rows = Vec::with_capacity(limit.min(256));
+        let mut skipped = 0usize;
+        while rows.len() < limit {
+            let entry = if descending {
+                cursor.previous_entry()?
+            } else {
+                cursor.next_entry()?
+            };
+            let Some(entry) = entry else {
+                break;
+            };
+            let Some(row_id) = crate::btree::secondary::secondary_entry_row_id(&entry) else {
+                continue;
+            };
+            if skipped < offset {
+                skipped += 1;
+                continue;
+            }
+            let Some(stored) = read_deferred_stored_row_by_id(
+                &store,
+                state,
+                table_schema,
+                row_id,
+                use_persistent_pk_index,
+                None,
+            )?
+            else {
+                continue;
+            };
+            rows.push(QueryRow::new(
+                projection_indexes
+                    .iter()
+                    .map(|index| stored.values.get(*index).cloned().unwrap_or(Value::Null))
+                    .collect::<Vec<_>>(),
+            ));
+        }
+        crate::exec::record_execution_path("fast-path native_secondary_btree_ordered_scan");
+        Ok(Some(QueryResult::with_rows(column_names, rows)))
     }
 }

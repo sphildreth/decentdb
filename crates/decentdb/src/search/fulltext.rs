@@ -83,6 +83,12 @@ fn document_term<'a>(document: &'a FullTextDocument, term: &str) -> Option<&'a T
     document.terms.get(term)
 }
 
+/// `(row id, term frequency, document length)` posting used by persisted
+/// search snapshots (ADR 0235).
+pub(crate) type FullTextPosting = (u64, u32, u32);
+/// `(term, postings)` pair used when writing a persisted snapshot.
+pub(crate) type FullTextTermPostings = (String, Vec<FullTextPosting>);
+
 #[derive(Clone, Debug)]
 pub(crate) struct FullTextIndex {
     config: AnalyzerConfig,
@@ -375,7 +381,55 @@ impl FullTextIndex {
         Ok(hits)
     }
 
+    /// Canonical analyzer configuration, stored in the persisted snapshot
+    /// metadata (ADR 0235).
     #[must_use]
+    pub(crate) fn snapshot_config(&self) -> AnalyzerConfig {
+        self.config.clone()
+    }
+
+    /// `(non-empty document count, total document length)` for BM25 context.
+    #[must_use]
+    pub(crate) fn snapshot_stats(&self) -> (u64, u64) {
+        (self.non_empty_document_count, self.total_document_len)
+    }
+
+    /// Per-term live postings as `(row id, term frequency, document length)`,
+    /// sorted by term. Embedding the document length in each posting lets a
+    /// cold BM25 query score its candidates from the query terms' posting
+    /// lists alone, without reading a document-length section (ADR 0235).
+    pub(crate) fn snapshot_term_frequencies(&self) -> Vec<FullTextTermPostings> {
+        let mut terms = BTreeMap::<String, Vec<FullTextPosting>>::new();
+        for (row_id, document) in self.documents.iter() {
+            if self.deleted_row_ids.contains(row_id) {
+                continue;
+            }
+            for (term, info) in &document.terms {
+                terms.entry(term.clone()).or_default().push((
+                    *row_id,
+                    info.frequency,
+                    document.doc_len,
+                ));
+            }
+        }
+        for postings in terms.values_mut() {
+            postings.sort_unstable_by_key(|(row_id, _, _)| *row_id);
+        }
+        terms.into_iter().collect()
+    }
+
+    /// Live `(row id, document length)` pairs sorted by row id.
+    pub(crate) fn snapshot_document_lengths(&self) -> Vec<(u64, u32)> {
+        let mut lengths = self
+            .documents
+            .iter()
+            .filter(|(row_id, _)| !self.deleted_row_ids.contains(row_id))
+            .map(|(row_id, document)| (*row_id, document.doc_len))
+            .collect::<Vec<_>>();
+        lengths.sort_unstable_by_key(|(row_id, _)| *row_id);
+        lengths
+    }
+
     pub(crate) fn entry_count(&self) -> usize {
         self.documents
             .len()

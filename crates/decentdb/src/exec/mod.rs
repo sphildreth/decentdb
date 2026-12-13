@@ -31,12 +31,14 @@ pub(crate) mod deferred;
 pub(crate) mod evaluate;
 pub(crate) mod fast_paths;
 pub(crate) mod grouped;
+pub(crate) mod index_build;
 pub(crate) mod indexes;
 pub(crate) mod joins;
 pub(crate) mod manifest;
 pub(crate) mod paged_tables;
 pub(crate) mod persisted_indexes;
 pub(crate) mod runtime_keys;
+pub(crate) mod search_snapshots;
 pub(crate) mod simple_queries;
 pub(crate) mod table_data;
 
@@ -54,6 +56,8 @@ pub(crate) use evaluate::*;
 pub(crate) use fast_paths::*;
 #[allow(unused_imports)]
 pub(crate) use grouped::*;
+#[allow(unused_imports)]
+pub(crate) use index_build::*;
 #[allow(unused_imports)]
 pub(crate) use indexes::*;
 #[allow(unused_imports)]
@@ -192,7 +196,7 @@ static DEFERRED_RUNTIME_BTREE_INDEX_CACHE: OnceLock<Mutex<DeferredRuntimeBtreeIn
 const EXEC_MICROS_PER_DAY: i64 = 86_400_000_000;
 const FTS_HIDDEN_ROW_ID_COLUMN: &str = "__decentdb_fts_rowid";
 
-fn generated_columns_are_stored(table: &TableSchema) -> bool {
+pub(crate) fn generated_columns_are_stored(table: &TableSchema) -> bool {
     table
         .columns
         .iter()
@@ -1863,6 +1867,11 @@ fn runtime_index_entry_count(index: &RuntimeIndex) -> usize {
 
 #[derive(Debug)]
 pub(super) enum PendingIndexInsert {
+    NativeBtree {
+        name: String,
+        key: RuntimeBtreeKey,
+        row_id: i64,
+    },
     Btree {
         name: String,
         key: RuntimeBtreeKey,
@@ -1941,6 +1950,9 @@ pub(crate) struct EngineRuntime {
     /// next checkpoint/persist.
     pub(crate) dirty_indexes: BTreeSet<String>,
     pub(crate) paged_mutations: BTreeMap<String, PagedMutationDelta>,
+    /// Index-key deltas to apply to native on-disk secondary B+Trees in the
+    /// commit that persists the row changes (ADR 0236).
+    pub(crate) native_index_deltas: BTreeMap<String, Vec<NativeIndexDelta>>,
     pub(crate) pending_bulk_chunks: BTreeMap<String, PendingBulkChunks>,
     /// Per-session cache; capped at `cached_payloads_max_entries`. Eviction is LRU.
     payload_cache: Arc<Mutex<PayloadCache>>,
@@ -1964,6 +1976,14 @@ pub(crate) struct EngineRuntime {
     pub(crate) tracing: Option<Arc<crate::tracing::RuntimeTraceState>>,
     fts_eval_context: Arc<Mutex<FtsEvalContext>>,
     in_subquery_cache: Arc<Mutex<InSubqueryCache>>,
+}
+
+/// One incremental change to a native secondary B+Tree.
+#[derive(Clone, Debug)]
+pub(crate) struct NativeIndexDelta {
+    pub(crate) index_key: Vec<u8>,
+    pub(crate) row_id: i64,
+    pub(crate) insert: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2164,6 +2184,7 @@ impl Clone for EngineRuntime {
             // subsequent generic execution path may modify the same rows
             // in ways that invalidate the splice assumption.
             paged_mutations: BTreeMap::new(),
+            native_index_deltas: BTreeMap::new(),
             pending_bulk_chunks: BTreeMap::new(),
             payload_cache: Arc::clone(&self.payload_cache),
             root_state: self.root_state,
@@ -2303,6 +2324,7 @@ impl EngineRuntime {
             dirty_tables: Arc::new(BTreeSet::new()),
             dirty_indexes: BTreeSet::new(),
             paged_mutations: BTreeMap::new(),
+            native_index_deltas: BTreeMap::new(),
             pending_bulk_chunks: BTreeMap::new(),
             payload_cache: Arc::new(Mutex::new(PayloadCache::new(
                 config.cached_payloads_max_entries,
@@ -3505,21 +3527,185 @@ impl EngineRuntime {
 
         self.refresh_planner_row_count_estimates();
 
-        if !self.dirty_indexes.is_empty() {
+        if !self.native_index_deltas.is_empty() || !self.dirty_indexes.is_empty() {
             let mut store = DbTxnPageStore { db };
+            let deltas = std::mem::take(&mut self.native_index_deltas);
+            for (index_name, mutations) in deltas {
+                if self.dirty_indexes.contains(&index_name) {
+                    // The dirty-index loop rebuilds this index from scratch.
+                    continue;
+                }
+                let Some(index) = self.catalog.index(&index_name).cloned() else {
+                    continue;
+                };
+                let Some(root) = self.catalog.native_index_roots.get(&index_name).copied() else {
+                    continue;
+                };
+                if mutations.iter().any(|mutation| {
+                    !crate::btree::secondary::secondary_row_id_supported(mutation.row_id)
+                }) {
+                    // Fall back to the rebuildable snapshot path for row ids
+                    // outside the compact native entry encoding.
+                    self.catalog_mut().native_index_roots.remove(&index_name);
+                    continue;
+                }
+                let mut tree =
+                    crate::btree::secondary::SecondaryBtree::with_root(&mut store, Some(root));
+                for mutation in mutations {
+                    let entry_key = crate::btree::secondary::secondary_entry_key(
+                        &mutation.index_key,
+                        mutation.row_id,
+                    );
+                    if mutation.insert {
+                        if index.unique {
+                            let existing =
+                                tree.view().row_ids_for_exact_key(&mutation.index_key)?;
+                            if existing.iter().any(|row_id| *row_id != mutation.row_id) {
+                                return Err(DbError::constraint(format!(
+                                    "unique constraint {} on {} was violated",
+                                    index.name, index.table_name
+                                )));
+                            }
+                        }
+                        tree.insert_entry(entry_key)?;
+                    } else {
+                        tree.delete_entry(&entry_key)?;
+                    }
+                }
+                let new_root = tree.root_page_id();
+                if let Some(new_root) = new_root {
+                    self.catalog_mut()
+                        .native_index_roots
+                        .insert(index_name, new_root);
+                }
+            }
             let dirty_indexes = self.dirty_indexes.clone();
+            let temp_dir = db.config().temp_dir.clone();
             for index_name in dirty_indexes {
                 let Some(index) = self.catalog.index(&index_name).cloned() else {
                     self.catalog_mut().index_roots.remove(&index_name);
+                    self.catalog_mut().native_index_roots.remove(&index_name);
                     continue;
                 };
+                let table_deferred = !self.tables.contains_key(&index.table_name)
+                    && self.deferred_tables.contains(&index.table_name)
+                    && self.persisted_tables.contains_key(&index.table_name);
+                if index.kind == crate::catalog::IndexKind::Btree && table_deferred {
+                    let old_chunk_root = self.catalog_mut().index_roots.remove(&index.name);
+                    let old_native_root = self.catalog_mut().native_index_roots.remove(&index.name);
+                    for old_root in [old_chunk_root, old_native_root].into_iter().flatten() {
+                        persisted_indexes::free_persisted_index_root(&mut store, old_root)?;
+                    }
+                    let built = index_build::build_native_secondary_btree_from_persisted_state(
+                        &mut store,
+                        self,
+                        &index,
+                        &temp_dir,
+                        index_build::INDEX_BUILD_RUN_BUDGET_BYTES,
+                    )?;
+                    if let Some(root) = built {
+                        self.catalog_mut()
+                            .native_index_roots
+                            .insert(index.name.clone(), root);
+                    } else if let Some(catalog_index) =
+                        self.catalog_mut().indexes.get_mut(&index.name)
+                    {
+                        catalog_index.fresh = false;
+                    }
+                    self.indexes_mut().remove(&index.name);
+                    continue;
+                }
                 if self.tables.contains_key(&index.table_name) {
                     // Small indexes are refreshed synchronously so their
                     // snapshots always reflect the committed row source.
                     self.rebuild_index(&index.name, db.config().page_size)?;
                 }
-                if index.kind != crate::catalog::IndexKind::Btree {
-                    continue;
+                match index.kind {
+                    crate::catalog::IndexKind::FullText => {
+                        let Some(RuntimeIndex::FullText { index: fulltext }) =
+                            self.index(&index.name)
+                        else {
+                            continue;
+                        };
+                        let config = fulltext.snapshot_config();
+                        let (non_empty_document_count, total_document_length) =
+                            fulltext.snapshot_stats();
+                        let term_frequencies = fulltext.snapshot_term_frequencies();
+                        let document_lengths = fulltext.snapshot_document_lengths();
+                        let signature = self
+                            .index(&index.name)
+                            .map(RuntimeIndex::content_signature)
+                            .unwrap_or_default();
+                        let table_row_count = self
+                            .tables
+                            .get(&index.table_name)
+                            .map_or(0, |source| source.row_count() as u64);
+                        let table_checksum = self
+                            .persisted_tables
+                            .get(&index.table_name)
+                            .map_or(0, |state| state.checksum);
+                        let old_root = self.catalog.index_roots.get(&index.name).copied();
+                        if let Some(old_root) = old_root {
+                            search_snapshots::free_search_snapshot(&mut store, old_root)?;
+                        }
+                        let root = search_snapshots::build_fulltext_snapshot(
+                            &mut store,
+                            search_snapshots::FullTextSnapshotInput {
+                                table_name: &index.table_name,
+                                index_name: &index.name,
+                                table_row_count,
+                                table_checksum,
+                                content_signature: signature,
+                                config: &config,
+                                non_empty_document_count,
+                                total_document_length,
+                                term_frequencies: &term_frequencies,
+                                document_lengths: &document_lengths,
+                            },
+                        )?;
+                        self.catalog_mut()
+                            .index_roots
+                            .insert(index.name.clone(), root);
+                        continue;
+                    }
+                    crate::catalog::IndexKind::Trigram => {
+                        let Some(RuntimeIndex::Trigram { index: trigram }) =
+                            self.index(&index.name)
+                        else {
+                            continue;
+                        };
+                        let signature = self
+                            .index(&index.name)
+                            .map(RuntimeIndex::content_signature)
+                            .unwrap_or_default();
+                        let table_row_count = self
+                            .tables
+                            .get(&index.table_name)
+                            .map_or(0, |source| source.row_count() as u64);
+                        let table_checksum = self
+                            .persisted_tables
+                            .get(&index.table_name)
+                            .map_or(0, |state| state.checksum);
+                        let old_root = self.catalog.index_roots.get(&index.name).copied();
+                        if let Some(old_root) = old_root {
+                            search_snapshots::free_search_snapshot(&mut store, old_root)?;
+                        }
+                        let root = search_snapshots::build_trigram_snapshot(
+                            &mut store,
+                            &index.table_name,
+                            &index.name,
+                            table_row_count,
+                            table_checksum,
+                            signature,
+                            trigram,
+                        )?;
+                        self.catalog_mut()
+                            .index_roots
+                            .insert(index.name.clone(), root);
+                        continue;
+                    }
+                    crate::catalog::IndexKind::Btree => {}
+                    _ => continue,
                 }
                 let Some(RuntimeIndex::Btree { keys, .. }) = self.index(&index.name) else {
                     continue;
@@ -3892,7 +4078,7 @@ impl EngineRuntime {
         self.table_data_in_scope(name, NameResolutionScope::Session)
     }
 
-    pub(super) fn persisted_table_state(&self, name: &str) -> Option<PersistedTableState> {
+    pub(crate) fn persisted_table_state(&self, name: &str) -> Option<PersistedTableState> {
         let table_name = self.catalog.table(name)?.name.clone();
         self.persisted_tables.get(&table_name).copied()
     }
@@ -4063,16 +4249,33 @@ impl EngineRuntime {
             .values()
             .filter(|index| {
                 identifiers_equal(&index.table_name, table_name)
-                    && self.catalog.index_roots.contains_key(&index.name)
+                    && (self.catalog.index_roots.contains_key(&index.name)
+                        || self.catalog.native_index_roots.contains_key(&index.name))
             })
             .map(|index| index.name.clone())
             .collect::<Vec<_>>();
+        if stale_indexes.is_empty() {
+            return;
+        }
+        // A stale chunk snapshot is removed; native roots survive DML.
+        let native_roots_present = stale_indexes
+            .iter()
+            .any(|name| self.catalog.native_index_roots.contains_key(name));
         for index_name in stale_indexes {
             // Invalidate only. Rewriting snapshots on every DML commit writes
             // too many WAL pages and can evict hot table pages on concurrent
             // handles; the next CREATE INDEX/ANALYZE refreshes the snapshot.
+            // Native on-disk B+Trees are maintained incrementally by DML and
+            // keep their roots.
             self.catalog_mut().index_roots.remove(&index_name);
         }
+        // The cached manifest template still contains the removed roots;
+        // rebuilding it is what keeps an invalidated snapshot from being
+        // republished by a later commit.
+        if self.manifest_template.is_some() {
+            self.manifest_template = None;
+        }
+        let _ = native_roots_present;
     }
 
     pub(super) fn mark_table_row_dirty(
@@ -4240,6 +4443,11 @@ impl EngineRuntime {
         let table_names = self.catalog.tables.keys().cloned().collect::<Vec<_>>();
         self.dirty_tables_mut().extend(table_names);
         self.paged_mutations.clear();
+        // Wholesale replacement paths do not emit per-row native deltas, so
+        // drop native roots and let the rebuildable snapshot path take over
+        // (ADR 0236).
+        self.catalog_mut().native_index_roots.clear();
+        self.native_index_deltas.clear();
     }
 
     pub(crate) fn execute_statement(
@@ -4292,7 +4500,22 @@ impl EngineRuntime {
             }
             Statement::CreateIndex(statement) => {
                 if let Some(index_name) = self.execute_create_index(statement, page_size)? {
-                    self.rebuild_index(&index_name, page_size)?;
+                    // A deferred table has no resident rows; the persisted
+                    // index snapshot is written at commit from persisted pages
+                    // instead (DDB-114). Resident tables keep the existing
+                    // synchronous build.
+                    let table_deferred = self
+                        .canonical_catalog_table_name(&statement.table_name)
+                        .is_some_and(|name| self.deferred_tables.contains(&name))
+                        && self.table_row_source(&statement.table_name).is_none()
+                        && self.persisted_table_state(&statement.table_name).is_some();
+                    let externally_buildable = self
+                        .catalog
+                        .index(&index_name)
+                        .is_some_and(|index| index.kind == crate::catalog::IndexKind::Btree);
+                    if !(table_deferred && externally_buildable) {
+                        self.rebuild_index(&index_name, page_size)?;
+                    }
                 }
                 Ok(QueryResult::with_affected_rows(0))
             }
@@ -4816,9 +5039,7 @@ impl EngineRuntime {
             .table_stats
             .insert(table_name.to_string(), TableStats { row_count });
         for index in self.catalog.indexes.values() {
-            if identifiers_equal(&index.table_name, table_name)
-                && index.kind == crate::catalog::IndexKind::Btree
-            {
+            if identifiers_equal(&index.table_name, table_name) {
                 self.dirty_indexes.insert(index.name.clone());
             }
         }
@@ -6944,6 +7165,109 @@ pub(super) fn full_text_fields_for_row(
         .collect()
 }
 
+/// Appends the names of every column referenced by `expr` to `out`.
+///
+/// Returns `false` when the expression contains a shape whose column
+/// references cannot be projected safely (today: subqueries). Callers then
+/// fall back to decoding every column.
+pub(crate) fn collect_expr_column_names(expr: &Expr, out: &mut Vec<String>) -> bool {
+    match expr {
+        Expr::Default => false,
+        Expr::Literal(_) | Expr::Parameter(_) => true,
+        Expr::Column { column, .. } => {
+            out.push(column.clone());
+            true
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::IsNull { expr, .. }
+        | Expr::Collate { expr, .. } => collect_expr_column_names(expr, out),
+        Expr::Binary { left, right, .. } => {
+            collect_expr_column_names(left, out) && collect_expr_column_names(right, out)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            collect_expr_column_names(expr, out)
+                && collect_expr_column_names(low, out)
+                && collect_expr_column_names(high, out)
+        }
+        Expr::InList { expr, items, .. } => {
+            collect_expr_column_names(expr, out)
+                && items
+                    .iter()
+                    .all(|item| collect_expr_column_names(item, out))
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            collect_expr_column_names(expr, out)
+                && collect_expr_column_names(pattern, out)
+                && escape
+                    .as_ref()
+                    .is_none_or(|escape| collect_expr_column_names(escape, out))
+        }
+        Expr::Function { args, .. } => args.iter().all(|arg| collect_expr_column_names(arg, out)),
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand
+                .as_ref()
+                .is_none_or(|operand| collect_expr_column_names(operand, out))
+                && branches.iter().all(|(when, then)| {
+                    collect_expr_column_names(when, out) && collect_expr_column_names(then, out)
+                })
+                && else_expr
+                    .as_ref()
+                    .is_none_or(|else_expr| collect_expr_column_names(else_expr, out))
+        }
+        Expr::Row(items) => items
+            .iter()
+            .all(|item| collect_expr_column_names(item, out)),
+        Expr::Aggregate { args, order_by, .. } => {
+            args.iter().all(|arg| collect_expr_column_names(arg, out))
+                && order_by
+                    .iter()
+                    .all(|order| collect_expr_column_names(&order.expr, out))
+        }
+        Expr::RowNumber {
+            partition_by,
+            order_by,
+            ..
+        } => {
+            partition_by
+                .iter()
+                .all(|expr| collect_expr_column_names(expr, out))
+                && order_by
+                    .iter()
+                    .all(|order| collect_expr_column_names(&order.expr, out))
+        }
+        Expr::WindowFunction {
+            args,
+            partition_by,
+            order_by,
+            ..
+        } => {
+            args.iter().all(|arg| collect_expr_column_names(arg, out))
+                && partition_by
+                    .iter()
+                    .all(|expr| collect_expr_column_names(expr, out))
+                && order_by
+                    .iter()
+                    .all(|order| collect_expr_column_names(&order.expr, out))
+        }
+        Expr::InSubquery { .. }
+        | Expr::CompareSubquery { .. }
+        | Expr::ScalarSubquery(_)
+        | Expr::Exists(_) => false,
+    }
+}
+
 pub(super) fn row_satisfies_index_predicate(
     runtime: &EngineRuntime,
     index: &IndexSchema,
@@ -7146,17 +7470,11 @@ fn read_paged_table_chunk_payloads<S: PageStore>(
     if state.pointer.head_page_id == 0 || state.pointer.logical_len == 0 {
         return Ok(Vec::new());
     }
-    let manifest_payload = read_overflow(store, state.pointer)?;
-    if crc32c_parts(&[manifest_payload.as_slice()]) != state.checksum {
-        return Err(DbError::corruption(
-            "paged table manifest checksum mismatch",
-        ));
-    }
-    let manifest = decode_paged_table_manifest_payload(&manifest_payload)?;
+    let manifest = read_cached_paged_table_manifest(store, state)?;
     let mut chunks = Vec::with_capacity(manifest.chunks.len());
     let mut total_row_count = 0usize;
-    for chunk in manifest.chunks {
-        if persisted_table_chunk_is_empty_entry(&chunk) {
+    for chunk in manifest.chunks.iter() {
+        if persisted_table_chunk_is_empty_entry(chunk) {
             continue;
         }
         let payload = Arc::new(read_overflow(store, chunk.pointer)?);
@@ -7787,15 +8105,9 @@ where
         return Ok(row_count);
     }
 
-    let manifest_payload = read_overflow(store, state.pointer)?;
-    if crc32c_parts(&[manifest_payload.as_slice()]) != state.checksum {
-        return Err(DbError::corruption(
-            "paged table manifest checksum mismatch",
-        ));
-    }
-    let manifest = decode_paged_table_manifest_payload(&manifest_payload)?;
+    let manifest = read_cached_paged_table_manifest(store, state)?;
     let mut total_row_count = 0usize;
-    for chunk in manifest.chunks {
+    for chunk in manifest.chunks.iter() {
         let mut count = 0usize;
         let has_tombstones = !chunk.tombstoned_row_ids.is_empty();
 
@@ -7856,16 +8168,10 @@ where
         return Ok(row_count);
     }
 
-    let manifest_payload = read_overflow(store, state.pointer)?;
-    if crc32c_parts(&[manifest_payload.as_slice()]) != state.checksum {
-        return Err(DbError::corruption(
-            "paged table manifest checksum mismatch",
-        ));
-    }
-    let manifest = decode_paged_table_manifest_payload(&manifest_payload)?;
+    let manifest = read_cached_paged_table_manifest(store, state)?;
     let mut visited_row_count = 0usize;
     let mut total_row_count = 0usize;
-    for chunk in manifest.chunks {
+    for chunk in manifest.chunks.iter() {
         let mut count = 0usize;
         let has_tombstones = !chunk.tombstoned_row_ids.is_empty();
 
@@ -7903,6 +8209,182 @@ where
         ));
     }
     Ok(visited_row_count)
+}
+
+/// Visits the live rows of a persisted table while decoding only the columns in
+/// `projection_indexes`. Non-projected columns are filled with `NULL` so the
+/// evaluator can keep using positional column bindings, and one scratch row
+/// buffer is reused for the whole scan (DDB-113).
+///
+/// `projection_indexes` must be sorted and unique. Passing an empty slice
+/// decodes no column payloads at all, which is useful for `COUNT(*)`-style
+/// scans.
+pub(crate) fn visit_persisted_table_rows_projected<S: PageStore, F>(
+    store: &S,
+    state: PersistedTableState,
+    column_count: usize,
+    projection_indexes: &[usize],
+    mut visitor: F,
+) -> Result<usize>
+where
+    F: FnMut(i64, &[Value]) -> Result<()>,
+{
+    if state.pointer.head_page_id == 0 || state.pointer.logical_len == 0 {
+        return Ok(0);
+    }
+    if !state.pointer.is_table_paged_manifest() {
+        return visit_persisted_table_rows(store, state, |row_id, values| visitor(row_id, values));
+    }
+    debug_assert!(
+        projection_indexes
+            .windows(2)
+            .all(|window| window[0] < window[1])
+    );
+    let mut scratch: Vec<Value> = Vec::with_capacity(column_count);
+    visit_paged_table_row_bytes(store, state, |row_id, row_bytes| {
+        Row::decode_projection_scatter_into::<crate::storage::page::InMemoryPageStore>(
+            row_bytes,
+            None,
+            projection_indexes,
+            column_count,
+            &mut scratch,
+        )?;
+        visitor(row_id, &scratch)
+    })
+}
+
+/// Visits the live rows of a persisted table and hands the visitor both the
+/// raw row bytes and the transient equality key for `group_column_indexes`.
+///
+/// This lets a grouped scan probe existing groups without constructing any
+/// `Value` for the group columns (DDB-113). Returns `Ok(None)` when a stored
+/// field needs overflow resolution, in which case the caller falls back to
+/// value decoding.
+pub(crate) fn visit_persisted_table_group_key_rows<S: PageStore, F>(
+    store: &S,
+    state: PersistedTableState,
+    group_column_indexes: &[usize],
+    mut visitor: F,
+) -> Result<Option<usize>>
+where
+    F: FnMut(&[u8], &[u8]) -> Result<()>,
+{
+    if state.pointer.head_page_id == 0 || state.pointer.logical_len == 0 {
+        return Ok(Some(0));
+    }
+    let mut key_buffer = Vec::with_capacity(64);
+    let mut supported = true;
+    let count = visit_paged_table_row_bytes(store, state, |_, row_bytes| {
+        if !supported {
+            return Ok(());
+        }
+        if !Row::encode_equality_key_from_row_into(
+            row_bytes,
+            group_column_indexes,
+            &mut key_buffer,
+        )? {
+            supported = false;
+            return Ok(());
+        }
+        visitor(row_bytes, &key_buffer)
+    })?;
+    Ok(supported.then_some(count))
+}
+
+/// Walks every live row of a paged persisted table, yielding `(row_id, bytes)`
+/// where `bytes` is the stored row encoding. Manifest checksums, tombstones,
+/// overlays, and per-chunk visible counts are validated exactly like
+/// [`visit_persisted_table_rows`].
+fn visit_paged_table_row_bytes<S: PageStore, F>(
+    store: &S,
+    state: PersistedTableState,
+    mut visitor: F,
+) -> Result<usize>
+where
+    F: FnMut(i64, &[u8]) -> Result<()>,
+{
+    if state.pointer.head_page_id == 0 || state.pointer.logical_len == 0 {
+        return Ok(0);
+    }
+    if !state.pointer.is_table_paged_manifest() {
+        let mut count = 0usize;
+        visit_persisted_table_rows(store, state, |row_id, values| {
+            count += 1;
+            let encoded = Row::encode_values(values)?;
+            visitor(row_id, &encoded)
+        })?;
+        return Ok(count);
+    }
+    let manifest = read_cached_paged_table_manifest(store, state)?;
+    let mut total_row_count = 0usize;
+    for chunk in manifest.chunks.iter() {
+        if persisted_table_chunk_is_empty_entry(chunk) {
+            continue;
+        }
+        let base_payload = read_overflow(store, chunk.pointer)?;
+        if crc32c_parts(&[base_payload.as_slice()]) != chunk.checksum {
+            return Err(DbError::corruption("paged table chunk checksum mismatch"));
+        }
+        let mut count =
+            visit_table_payload_row_bytes(&base_payload, &chunk.tombstoned_row_ids, &mut visitor)?;
+        if let Some(overlay_pointer) = chunk.overlay_pointer {
+            let overlay_payload = read_overflow(store, overlay_pointer)?;
+            if Some(crc32c_parts(&[overlay_payload.as_slice()])) != chunk.overlay_checksum {
+                return Err(DbError::corruption(
+                    "paged table overlay chunk checksum mismatch",
+                ));
+            }
+            count = count.saturating_add(visit_table_payload_row_bytes(
+                &overlay_payload,
+                &[],
+                &mut visitor,
+            )?);
+        }
+        if count != chunk.row_count {
+            return Err(DbError::corruption("paged table chunk row count mismatch"));
+        }
+        total_row_count = total_row_count.saturating_add(count);
+    }
+    if state.row_count != 0 && total_row_count != state.row_count {
+        return Err(DbError::corruption(
+            "paged table manifest row count mismatch",
+        ));
+    }
+    Ok(total_row_count)
+}
+
+fn visit_table_payload_row_bytes<F>(
+    bytes: &[u8],
+    tombstoned_row_ids: &[i64],
+    visitor: &mut F,
+) -> Result<usize>
+where
+    F: FnMut(i64, &[u8]) -> Result<()>,
+{
+    if bytes.is_empty() {
+        return Ok(0);
+    }
+    let mut cursor = Cursor::new(bytes);
+    let magic = cursor.read_slice(TABLE_PAYLOAD_MAGIC.len())?;
+    if magic != TABLE_PAYLOAD_MAGIC {
+        return Err(DbError::corruption("table payload magic is invalid"));
+    }
+    let row_count = cursor.read_u32()? as usize;
+    let mut visited = 0usize;
+    for _ in 0..row_count {
+        let row_id = cursor.read_i64()?;
+        let (is_tombstone, row_bytes_len) = split_table_payload_row_len(cursor.read_u32()?);
+        let row_bytes = cursor.read_slice(row_bytes_len)?;
+        if is_tombstone {
+            continue;
+        }
+        if !tombstoned_row_ids.is_empty() && tombstoned_row_ids.binary_search(&row_id).is_ok() {
+            continue;
+        }
+        visitor(row_id, row_bytes)?;
+        visited += 1;
+    }
+    Ok(visited)
 }
 
 pub(crate) fn read_table_payload_row_count_from_bytes(bytes: &[u8]) -> Result<usize> {
@@ -12025,10 +12507,16 @@ fn read_deferred_projected_values_by_cached_paged_locator<S: PageStore>(
     let payload = if let Some(payload) = verified_payload {
         payload
     } else {
-        owned_payload = read_overflow(store, cached.pointer)?;
-        if crc32c_parts(&[owned_payload.as_slice()]) != cached.checksum {
-            return Err(DbError::corruption("paged table chunk checksum mismatch"));
-        }
+        // The locator cache only preloads a bounded slice of a large table's
+        // chunks. Rows in the remaining chunks fall back to the shared bounded
+        // chunk-payload cache instead of re-inflating the same 64 KiB chunk for
+        // every projected row (DDB-112).
+        owned_payload = read_cached_paged_chunk_payload(
+            store,
+            cached.pointer,
+            cached.checksum,
+            "paged table chunk checksum mismatch",
+        )?;
         owned_payload.as_slice()
     };
     decode_projected_values_by_locator_from_payload(
@@ -12343,13 +12831,7 @@ fn read_deferred_row_by_id_from_paged_table_manifest<S: PageStore>(
     state: PersistedTableState,
     row_id: i64,
 ) -> Result<Option<StoredRow>> {
-    let manifest_payload = read_overflow(store, state.pointer)?;
-    if crc32c_parts(&[manifest_payload.as_slice()]) != state.checksum {
-        return Err(DbError::corruption(
-            "paged table manifest checksum mismatch",
-        ));
-    }
-    let manifest = decode_paged_table_manifest_payload(&manifest_payload)?;
+    let manifest = read_cached_paged_table_manifest(store, state)?;
     let total_row_count = manifest
         .chunks
         .iter()
@@ -12405,15 +12887,19 @@ struct RowReadCacheKey {
 #[derive(Debug, Default)]
 struct RowReadCache {
     order: VecDeque<RowReadCacheKey>,
-    entries: HashMap<RowReadCacheKey, Arc<Vec<Value>>>,
+    entries: HashMap<RowReadCacheKey, (Arc<Vec<Value>>, usize)>,
+    bytes: usize,
 }
 
 /// Bounded cache of fully decoded persisted-table rows.
 ///
 /// A multi-hop indexed join reads the same handful of projected rows on every
 /// execution. Caching the decoded values avoids re-decompressing a 64 KiB table
-/// chunk per row and keeps warm join latency low (DDB-108).
-const ROW_READ_CACHE_MAX_ENTRIES: usize = 8192;
+/// chunk per row and keeps warm join latency low (DDB-108). The cache is bounded
+/// by both entry count and estimated bytes so wide rows (large text/blob
+/// values) cannot grow it without limit (DDB-112).
+const ROW_READ_CACHE_MAX_ENTRIES: usize = 32_768;
+const ROW_READ_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 static ROW_READ_CACHE: OnceLock<Mutex<RowReadCache>> = OnceLock::new();
 
@@ -12425,6 +12911,16 @@ fn row_read_cache_key(state: PersistedTableState, row_id: i64) -> RowReadCacheKe
     }
 }
 
+/// Rough in-memory footprint of a decoded row. Exact accounting is not needed;
+/// the bound only has to prevent unbounded growth for wide rows.
+fn estimated_cached_row_bytes(values: &[Value]) -> usize {
+    values.iter().fold(64usize, |total, value| match value {
+        Value::Text(text) => total.saturating_add(text.len()),
+        Value::Blob(blob) => total.saturating_add(blob.len()),
+        _ => total.saturating_add(std::mem::size_of::<Value>()),
+    })
+}
+
 fn cached_row_values(state: PersistedTableState, row_id: i64) -> Option<Arc<Vec<Value>>> {
     ROW_READ_CACHE
         .get_or_init(|| Mutex::new(RowReadCache::default()))
@@ -12432,10 +12928,14 @@ fn cached_row_values(state: PersistedTableState, row_id: i64) -> Option<Arc<Vec<
         .ok()?
         .entries
         .get(&row_read_cache_key(state, row_id))
-        .cloned()
+        .map(|(values, _)| Arc::clone(values))
 }
 
 fn cache_row_values(state: PersistedTableState, row_id: i64, values: &[Value]) {
+    let bytes = estimated_cached_row_bytes(values);
+    if bytes > ROW_READ_CACHE_MAX_BYTES {
+        return;
+    }
     let Ok(mut cache) = ROW_READ_CACHE
         .get_or_init(|| Mutex::new(RowReadCache::default()))
         .lock()
@@ -12446,17 +12946,23 @@ fn cache_row_values(state: PersistedTableState, row_id: i64, values: &[Value]) {
     if cache.entries.contains_key(&key) {
         return;
     }
-    while cache.order.len() >= ROW_READ_CACHE_MAX_ENTRIES {
+    cache.order.push_back(key);
+    cache.bytes = cache.bytes.saturating_add(bytes);
+    cache
+        .entries
+        .insert(key, (Arc::new(values.to_vec()), bytes));
+    while cache.entries.len() > ROW_READ_CACHE_MAX_ENTRIES || cache.bytes > ROW_READ_CACHE_MAX_BYTES
+    {
         let Some(evicted) = cache.order.pop_front() else {
             break;
         };
-        cache.entries.remove(&evicted);
+        if let Some((_, evicted_bytes)) = cache.entries.remove(&evicted) {
+            cache.bytes = cache.bytes.saturating_sub(evicted_bytes);
+        }
     }
-    cache.order.push_back(key);
-    cache.entries.insert(key, Arc::new(values.to_vec()));
 }
 
-fn read_deferred_stored_row_by_id<S: PageStore>(
+pub(crate) fn read_deferred_stored_row_by_id<S: PageStore>(
     store: &S,
     state: PersistedTableState,
     table_schema: &TableSchema,
@@ -12651,6 +13157,84 @@ fn read_table_payload_row_count<S: PageStore>(
     Ok(cursor.read_u32()? as usize)
 }
 
+/// Bounded cache of persisted-table live row counts.
+///
+/// Point-lookup fast paths validate that a persisted index snapshot still
+/// matches its table, which needs the table's live row count. Legacy catalogs
+/// persist `row_count == 0`, and recomputing the count decodes the paged-table
+/// manifest (and, for chunked tables with tombstones or overlays, several chunk
+/// headers) on every probe. The identity of the computation is the immutable
+/// manifest pointer plus its checksum, so a write invalidates the entry
+/// (DDB-112).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct PersistedRowCountCacheKey {
+    head_page_id: u32,
+    logical_len: u32,
+    flags: u8,
+    checksum: u32,
+}
+
+#[derive(Debug, Default)]
+struct PersistedRowCountCache {
+    entries: HashMap<PersistedRowCountCacheKey, (usize, u64)>,
+    clock: u64,
+}
+
+const PERSISTED_ROW_COUNT_CACHE_MAX_ENTRIES: usize = 512;
+
+static PERSISTED_ROW_COUNT_CACHE: OnceLock<Mutex<PersistedRowCountCache>> = OnceLock::new();
+
+fn persisted_row_count_cache_key(state: PersistedTableState) -> PersistedRowCountCacheKey {
+    PersistedRowCountCacheKey {
+        head_page_id: state.pointer.head_page_id,
+        logical_len: state.pointer.logical_len,
+        flags: state.pointer.flags,
+        checksum: state.checksum,
+    }
+}
+
+fn cached_persisted_row_count(state: PersistedTableState) -> Option<usize> {
+    let mut cache = PERSISTED_ROW_COUNT_CACHE
+        .get_or_init(|| Mutex::new(PersistedRowCountCache::default()))
+        .lock()
+        .ok()?;
+    let key = persisted_row_count_cache_key(state);
+    let count = cache.entries.get(&key)?.0;
+    cache.clock = cache.clock.wrapping_add(1);
+    let clock = cache.clock;
+    if let Some(entry) = cache.entries.get_mut(&key) {
+        entry.1 = clock;
+    }
+    Some(count)
+}
+
+fn cache_persisted_row_count(state: PersistedTableState, row_count: usize) {
+    let Ok(mut cache) = PERSISTED_ROW_COUNT_CACHE
+        .get_or_init(|| Mutex::new(PersistedRowCountCache::default()))
+        .lock()
+    else {
+        return;
+    };
+    let key = persisted_row_count_cache_key(state);
+    if cache.entries.contains_key(&key) {
+        return;
+    }
+    cache.clock = cache.clock.wrapping_add(1);
+    let clock = cache.clock;
+    cache.entries.insert(key, (row_count, clock));
+    while cache.entries.len() > PERSISTED_ROW_COUNT_CACHE_MAX_ENTRIES {
+        let Some(oldest) = cache
+            .entries
+            .iter()
+            .min_by_key(|(_, (_, last_used))| *last_used)
+            .map(|(key, _)| *key)
+        else {
+            break;
+        };
+        cache.entries.remove(&oldest);
+    }
+}
+
 pub(crate) fn read_persisted_table_row_count<S: PageStore>(
     store: &S,
     state: PersistedTableState,
@@ -12663,15 +13247,12 @@ pub(crate) fn read_persisted_table_row_count<S: PageStore>(
         return read_table_payload_live_row_count_from_bytes(&payload);
     }
 
-    let manifest_payload = read_overflow(store, state.pointer)?;
-    if crc32c_parts(&[manifest_payload.as_slice()]) != state.checksum {
-        return Err(DbError::corruption(
-            "paged table manifest checksum mismatch",
-        ));
+    if let Some(row_count) = cached_persisted_row_count(state) {
+        return Ok(row_count);
     }
-    let manifest = decode_paged_table_manifest_payload(&manifest_payload)?;
+    let manifest = read_cached_paged_table_manifest(store, state)?;
     let mut row_count = 0usize;
-    for chunk in manifest.chunks {
+    for chunk in manifest.chunks.iter() {
         if chunk.tombstoned_row_ids.is_empty() && chunk.overlay_pointer.is_none() {
             row_count = row_count.saturating_add(chunk.row_count);
             continue;
@@ -12687,6 +13268,7 @@ pub(crate) fn read_persisted_table_row_count<S: PageStore>(
                 .saturating_add(overlay_count),
         );
     }
+    cache_persisted_row_count(state, row_count);
     Ok(row_count)
 }
 

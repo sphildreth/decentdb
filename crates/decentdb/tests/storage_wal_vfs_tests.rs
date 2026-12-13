@@ -483,3 +483,52 @@ fn repeated_small_page_commits_reopen_with_last_image_intact() {
 
     cleanup_db(&path);
 }
+
+#[test]
+fn failed_create_index_commit_leaves_no_partial_index_after_reopen() {
+    let _guard = test_lock().lock().expect("test lock");
+    let path = unique_db_path("failed-create-index");
+    let config = DbConfig::default();
+    {
+        let db = Db::create(&path, config.clone()).expect("create database");
+        db.execute("CREATE TABLE t(id INT64 PRIMARY KEY, gid TEXT NOT NULL)")
+            .expect("create table");
+        db.execute(
+            "INSERT INTO t SELECT value, 'gid-' || CAST(value AS TEXT) \
+             FROM generate_series(1, 8000)",
+        )
+        .expect("seed rows");
+        db.checkpoint().expect("checkpoint");
+    }
+
+    Db::clear_failpoints().expect("clear failpoint state");
+    Db::install_failpoint("wal.write_commit", "error", 1, 0).expect("install commit failpoint");
+    {
+        let db = Db::open(&path, config.clone()).expect("open for index build");
+        let error = db
+            .execute("CREATE INDEX idx_t_gid ON t(gid)")
+            .expect_err("index commit should fail");
+        let _ = error;
+    }
+    Db::clear_failpoints().expect("clear failpoints");
+    decentdb::evict_shared_wal(&path).expect("evict shared wal");
+
+    let db = Db::open(&path, config).expect("reopen after failed index build");
+    assert_eq!(
+        match db
+            .execute("SELECT COUNT(*) FROM t WHERE gid = 'gid-1234'")
+            .expect("data query")
+            .rows()[0]
+            .values()[0]
+        {
+            decentdb::Value::Int64(value) => value,
+            ref other => panic!("unexpected count {other:?}"),
+        },
+        1
+    );
+    // The aborted index must not exist: recreating it must succeed.
+    db.execute("CREATE INDEX idx_t_gid ON t(gid)")
+        .expect("recreate index after failed commit");
+    let verification = db.verify_index("idx_t_gid").expect("verify index");
+    assert!(verification.valid, "{verification:?}");
+}

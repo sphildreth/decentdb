@@ -686,6 +686,7 @@ impl EngineRuntime {
             self.indexes_mut().remove(index_name);
             self.catalog_mut().index_stats.remove(index_name);
             self.catalog_mut().index_roots.remove(index_name);
+            self.catalog_mut().native_index_roots.remove(index_name);
             self.dirty_indexes.remove(index_name);
         }
         self.catalog_mut().triggers.retain(|_, trigger| {
@@ -1444,9 +1445,10 @@ impl EngineRuntime {
                 index.name
             )));
         }
-        if index.kind == crate::catalog::IndexKind::Btree {
-            self.dirty_indexes.insert(index.name.clone());
-        }
+        // Every index kind is refreshed on CREATE INDEX/ANALYZE: B-tree
+        // snapshots are built from persisted pages (DDB-114) and search
+        // snapshots from the freshly rebuilt runtime index (DDB-115).
+        self.dirty_indexes.insert(index.name.clone());
         self.catalog_mut().indexes.insert(index.name.clone(), index);
         Ok(())
     }

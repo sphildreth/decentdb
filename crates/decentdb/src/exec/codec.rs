@@ -431,6 +431,7 @@ pub(crate) fn encode_manifest_payload_with_offsets(
         &mut output,
         &runtime.catalog.tables,
         &runtime.catalog.index_roots,
+        &runtime.catalog.native_index_roots,
         Some(&mut table_pk_index_root_offsets),
     )?;
     Ok(ManifestEncoding {
@@ -1256,18 +1257,20 @@ pub(crate) fn encode_schemas_section(
 }
 
 pub(crate) const PERSISTED_INDEX_ROOT_PREFIX: &str = "__decentdb_index__:";
+pub(crate) const NATIVE_INDEX_ROOT_PREFIX: &str = "__decentdb_native__:";
 
 pub(crate) fn encode_pk_index_roots_section(
     output: &mut Vec<u8>,
     tables: &BTreeMap<String, TableSchema>,
     index_roots: &BTreeMap<String, crate::storage::page::PageId>,
+    native_index_roots: &BTreeMap<String, crate::storage::page::PageId>,
     mut offsets: Option<&mut BTreeMap<String, usize>>,
 ) -> Result<()> {
     output.extend_from_slice(PK_INDEX_ROOTS_SECTION_MAGIC);
     output.push(1);
     encode_u32(
         output,
-        u32::try_from(tables.len() + index_roots.len())
+        u32::try_from(tables.len() + index_roots.len() + native_index_roots.len())
             .map_err(|_| DbError::constraint("pk index root entry count exceeds u32"))?,
     );
     for table in tables.values() {
@@ -1282,6 +1285,10 @@ pub(crate) fn encode_pk_index_roots_section(
             output,
             &format!("{PERSISTED_INDEX_ROOT_PREFIX}{index_name}"),
         )?;
+        encode_u32(output, *root);
+    }
+    for (index_name, root) in native_index_roots {
+        encode_string(output, &format!("{NATIVE_INDEX_ROOT_PREFIX}{index_name}"))?;
         encode_u32(output, *root);
     }
     Ok(())
@@ -1559,6 +1566,14 @@ pub(crate) fn decode_pk_index_roots_section(
         if let Some(index_name) = table_name.strip_prefix(PERSISTED_INDEX_ROOT_PREFIX) {
             if root != 0 {
                 catalog.index_roots.insert(index_name.to_string(), root);
+            }
+            continue;
+        }
+        if let Some(index_name) = table_name.strip_prefix(NATIVE_INDEX_ROOT_PREFIX) {
+            if root != 0 {
+                catalog
+                    .native_index_roots
+                    .insert(index_name.to_string(), root);
             }
             continue;
         }

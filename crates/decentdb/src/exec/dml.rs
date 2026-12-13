@@ -2347,6 +2347,10 @@ impl EngineRuntime {
     }
 
     fn mark_catalog_table_row_appended(&mut self, table_name: &str) {
+        // Persisted index snapshots are invalidated like any other row append
+        // (ADR 0233/0235). The fast catalog paged-append path used to skip
+        // this, so a cold insert could leave a stale snapshot published.
+        self.invalidate_index_snapshots_for_table(table_name);
         if let Some(delta) = self.paged_mutations.get_mut(table_name) {
             delta.append_count += 1;
             return;
@@ -6849,6 +6853,17 @@ fn apply_prepared_insert_index_updates(
                 .as_deref()
                 .and_then(|table_name| runtime.tables.get(table_name))
                 .is_none_or(|row_source| row_source.has_tombstoned_rows());
+    // Native on-disk B+Trees are updated from the same computed keys, even
+    // when the runtime container is also present (ADR 0236).
+    for index in &prepared.insert_indexes {
+        if runtime.has_native_index_root(&index.name) {
+            if index.unique && prepared_index_contains_null(index, &row.values) {
+                continue;
+            }
+            let key = prepared_btree_index_key(index, &row.values)?;
+            runtime.record_native_index_delta(&index.name, &key, row.row_id, true)?;
+        }
+    }
     if !prepared.insert_indexes.is_empty()
         && prepared
             .insert_indexes
@@ -7224,6 +7239,17 @@ fn apply_prepared_btree_index_update_for_row_change(
         new_row_values,
     )?;
 
+    if runtime.has_native_index_root(&index.name) {
+        if let Some(old_key) = old_key.as_ref() {
+            runtime.record_native_index_delta(&index.name, old_key, row_id, false)?;
+        }
+        if let Some(new_key) = new_key.as_ref() {
+            runtime.record_native_index_delta(&index.name, new_key, row_id, true)?;
+        }
+        if runtime.index(&index.name).is_none() {
+            return Ok(true);
+        }
+    }
     let Some(super::RuntimeIndex::Btree { keys, covering }) = runtime.index_mut(&index.name) else {
         return Ok(false);
     };
@@ -9277,6 +9303,17 @@ fn apply_runtime_index_update_for_row_change(
                 }
                 return Ok(true);
             }
+            if runtime.has_native_index_root(&index.name) {
+                if let Some(old_key) = old_key.as_ref() {
+                    runtime.record_native_index_delta(&index.name, old_key, row_id, false)?;
+                }
+                if let Some(new_key) = new_key.as_ref() {
+                    runtime.record_native_index_delta(&index.name, new_key, row_id, true)?;
+                }
+                if runtime.index(&index.name).is_none() {
+                    return Ok(true);
+                }
+            }
             let Some(RuntimeIndex::Btree { keys, covering }) = runtime.index_mut(&index.name)
             else {
                 return Ok(false);
@@ -9387,6 +9424,17 @@ fn incremental_delete_indexes_by_row_id(
         }
         let applied = match index.kind {
             IndexKind::Btree => {
+                let native = runtime.has_native_index_root(&index.name);
+                if native {
+                    for row_id in row_ids {
+                        if let Some(row) = row_source.row_by_id(*row_id)?
+                            && let Some(key) =
+                                compute_index_key(runtime, index, table, row.values())?
+                        {
+                            runtime.record_native_index_delta(&index.name, &key, *row_id, false)?;
+                        }
+                    }
+                }
                 if let Some(RuntimeIndex::Btree { keys, covering }) = runtime.index_mut(&index.name)
                 {
                     keys.mark_row_ids_deleted(row_ids.iter().copied());
@@ -9397,7 +9445,7 @@ fn incremental_delete_indexes_by_row_id(
                     }
                     true
                 } else {
-                    false
+                    native
                 }
             }
             IndexKind::FullText => {
@@ -9528,6 +9576,23 @@ fn apply_runtime_index_delete_for_rows_with_predicate(
             Ok(true)
         }
         IndexKind::Btree => {
+            if runtime.has_native_index_root(&index.name) {
+                let predicate_expr = pre_parsed_predicate.or(shared_predicate);
+                for row in rows {
+                    if let Some(key) = super::compute_index_key_with_predicate(
+                        runtime,
+                        index,
+                        table,
+                        &row.values,
+                        predicate_expr,
+                    )? {
+                        runtime.record_native_index_delta(&index.name, &key, row.row_id, false)?;
+                    }
+                }
+                if runtime.index(&index.name).is_none() {
+                    return Ok(true);
+                }
+            }
             if index.predicate_sql.is_none() && !index.unique {
                 let Some(RuntimeIndex::Btree { keys, covering }) = runtime.index_mut(&index.name)
                 else {

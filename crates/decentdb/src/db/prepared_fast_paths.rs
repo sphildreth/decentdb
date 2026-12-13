@@ -245,6 +245,16 @@ impl Db {
         let Some(plan) = prepared.simple_indexed_projection.as_ref() else {
             return Ok(None);
         };
+        // Deferred tables keep their secondary indexes as persisted on-disk
+        // snapshots instead of resident runtime B-trees. Serving the prepared
+        // projection directly from the snapshot avoids re-analyzing the query
+        // and re-walking the generic deferred dispatch for every warm probe
+        // (DDB-112).
+        if let Some(result) =
+            self.try_execute_prepared_persisted_indexed_projection(prepared, plan, params)?
+        {
+            return Ok(Some(result));
+        }
 
         if !self.inner.config.extension_unsigned_development_mode
             && self.inner.config.extension_trust_anchors.is_empty()
@@ -307,6 +317,203 @@ impl Db {
         drop(reader);
         Ok(result)
     }
+
+    /// Executes a prepared single-column equality projection against a
+    /// persisted secondary-index snapshot.
+    ///
+    /// The prepared plan already holds the table, projection, and index chosen
+    /// at prepare time, so a warm probe only resolves its value, validates the
+    /// snapshot against the table, and reads the matching rows. Returns
+    /// `Ok(None)` whenever the runtime or persisted shape is not an exact fit
+    /// (resident row source, runtime B-tree, stale snapshot, unsupported key
+    /// type), letting the generic dispatcher handle the statement unchanged.
+    fn try_execute_prepared_persisted_indexed_projection(
+        &self,
+        prepared: &PreparedStatement,
+        plan: &PreparedSimpleIndexedProjection,
+        params: &[Value],
+    ) -> Result<Option<QueryResult>> {
+        let PreparedSimpleIndexedProjectionLookup::Index {
+            index_name,
+            value_source,
+        } = &plan.lookup
+        else {
+            return Ok(None);
+        };
+        let lookup_value = resolve_prepared_simple_value(value_source, params)?;
+        if matches!(lookup_value, Value::Null) {
+            return Ok(Some(QueryResult::with_rows(
+                plan.column_names.to_vec(),
+                Vec::new(),
+            )));
+        }
+
+        // Reject the resident/runtime shape before touching the WAL so tables
+        // that are already materialized keep their existing fast path.
+        {
+            let runtime = self
+                .inner
+                .engine
+                .read()
+                .map_err(|_| DbError::internal("engine runtime lock poisoned"))?;
+            self.validate_prepared_schema_cookie(
+                prepared,
+                runtime.catalog.schema_cookie,
+                runtime.temp_schema_cookie,
+            )?;
+            if runtime.temp_table_schema(&plan.table_name).is_some()
+                || runtime.table_row_source(&plan.table_name).is_some()
+                || !runtime.has_deferred_tables()
+                || !runtime
+                    .deferred_table_names()
+                    .any(|candidate| identifiers_equal(candidate, &plan.table_name))
+                || matches!(runtime.index(index_name), Some(RuntimeIndex::Btree { .. }))
+                || !runtime.catalog.index_roots.contains_key(index_name)
+            {
+                return Ok(None);
+            }
+        }
+
+        let reader = self.inner.wal.begin_reader_with_pager(&self.inner.pager)?;
+        let snapshot_lsn = reader.snapshot_lsn();
+        let result = self.execute_prepared_persisted_indexed_projection_at_snapshot(
+            prepared,
+            plan,
+            index_name,
+            lookup_value,
+            snapshot_lsn,
+        );
+        drop(reader);
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_prepared_persisted_indexed_projection_at_snapshot(
+        &self,
+        prepared: &PreparedStatement,
+        plan: &PreparedSimpleIndexedProjection,
+        index_name: &str,
+        lookup_value: Value,
+        snapshot_lsn: u64,
+    ) -> Result<Option<QueryResult>> {
+        self.refresh_engine_from_snapshot(snapshot_lsn)?;
+        // Row-level security must be applied by the generic deferred dispatch;
+        // never serve a persisted snapshot directly while policies are active.
+        if self.ensure_security_tables_loaded_at_snapshot(snapshot_lsn)? {
+            return Ok(None);
+        }
+        let runtime = self
+            .inner
+            .engine
+            .read()
+            .map_err(|_| DbError::internal("engine runtime lock poisoned"))?;
+        self.validate_prepared_schema_cookie(
+            prepared,
+            runtime.catalog.schema_cookie,
+            runtime.temp_schema_cookie,
+        )?;
+        if runtime.temp_table_schema(&plan.table_name).is_some()
+            || runtime.table_row_source(&plan.table_name).is_some()
+            || matches!(runtime.index(index_name), Some(RuntimeIndex::Btree { .. }))
+        {
+            return Ok(None);
+        }
+        let Some(table_schema) = runtime.catalog.table(&plan.table_name) else {
+            return Ok(None);
+        };
+        let Some(index) = runtime.catalog.index(index_name) else {
+            return Ok(None);
+        };
+        let Some(column_name) = index
+            .columns
+            .first()
+            .and_then(|column| column.column_name.as_deref())
+        else {
+            return Ok(None);
+        };
+        if index.columns.len() != 1
+            || index.predicate_sql.is_some()
+            || index.columns[0].expression_sql.is_some()
+        {
+            return Ok(None);
+        }
+        let lookup_value = crate::exec::coerce_lookup_literal(
+            table_schema,
+            column_name,
+            &crate::sql::ast::Expr::Literal(lookup_value.clone()),
+            lookup_value,
+        )?;
+        if !crate::exec::timestamp_lookup_matches_schema(table_schema, column_name, &lookup_value) {
+            return Ok(None);
+        }
+        let Ok(key) = crate::record::key::encode_runtime_index_key(&lookup_value) else {
+            return Ok(None);
+        };
+        let Some(root) = runtime.catalog.index_roots.get(index_name).copied() else {
+            return Ok(None);
+        };
+        let Some(state) = runtime.persisted_table_state(&plan.table_name) else {
+            return Ok(None);
+        };
+        let store = crate::exec::SnapshotPageStore {
+            pager: &self.inner.pager,
+            wal: &self.inner.wal,
+            snapshot_lsn,
+        };
+        let table_row_count = if state.row_count > 0 {
+            state.row_count as u64
+        } else if state.pointer.head_page_id != 0 && state.pointer.logical_len != 0 {
+            read_persisted_table_row_count(&store, state)? as u64
+        } else {
+            0
+        };
+        let Some(metadata) = crate::exec::persisted_indexes::load_matching_index_metadata(
+            &store,
+            root,
+            table_row_count,
+            state.checksum,
+        )?
+        else {
+            return Ok(None);
+        };
+        let row_ids = crate::exec::persisted_indexes::lookup_index_row_ids_with_metadata(
+            &store,
+            root,
+            metadata,
+            key.as_slice(),
+        )?;
+        if row_ids.is_empty() {
+            return Ok(Some(QueryResult::with_rows(
+                plan.column_names.to_vec(),
+                Vec::new(),
+            )));
+        }
+        let paged_locator_cache = runtime.deferred_paged_row_locator_cache(&plan.table_name);
+        let mut rows = Vec::with_capacity(row_ids.len());
+        for row_id in row_ids {
+            let Some(stored_row) = crate::exec::read_deferred_stored_row_by_id(
+                &store,
+                state,
+                table_schema,
+                row_id,
+                self.inner.config.persistent_pk_index,
+                paged_locator_cache,
+            )?
+            else {
+                continue;
+            };
+            rows.push(crate::exec::project_simple_projection_values(
+                &stored_row.values,
+                &plan.projection_indexes,
+            ));
+        }
+        crate::exec::record_execution_path("fast-path prepared_persisted_index_projection");
+        Ok(Some(QueryResult::with_rows(
+            plan.column_names.to_vec(),
+            rows,
+        )))
+    }
+
     pub(crate) fn try_execute_prepared_simple_row_id_range_projection(
         &self,
         prepared: &PreparedStatement,

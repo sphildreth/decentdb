@@ -1401,3 +1401,51 @@ fn general_grouped_distinct() {
         &[Value::Text("b".to_string()), Value::Int64(20)]
     );
 }
+
+#[test]
+fn row_equality_key_encoding_matches_row_identity() {
+    let cases: Vec<Vec<Value>> = vec![
+        vec![Value::Int64(7)],
+        vec![Value::Text("hello".to_string())],
+        vec![Value::Null],
+        vec![Value::Float64(1.5)],
+        vec![Value::Bool(true)],
+        vec![Value::TimestampMicros(-42)],
+        vec![Value::TimestampTzMicros(123_456)],
+        vec![Value::Decimal {
+            scaled: 150,
+            scale: 2,
+        }],
+        vec![Value::Uuid([9; 16])],
+        vec![Value::Int64(1), Value::Text("x".to_string())],
+    ];
+    for values in cases {
+        let mut encoded = Vec::new();
+        super::Row::encode_values_into(&values, &mut encoded).expect("encode row");
+        let indexes = (0..values.len()).collect::<Vec<_>>();
+        let mut key = Vec::new();
+        assert!(
+            super::Row::encode_equality_key_from_row_into(&encoded, &indexes, &mut key)
+                .expect("encode equality key")
+        );
+        let expected = super::row_identity(&values).expect("row identity");
+        assert_eq!(key, expected, "values {values:?}");
+    }
+
+    // Non-contiguous projection keeps the requested column order.
+    let values = vec![
+        Value::Int64(1),
+        Value::Text("x".to_string()),
+        Value::Bool(true),
+    ];
+    let mut encoded = Vec::new();
+    super::Row::encode_values_into(&values, &mut encoded).expect("encode row");
+    let mut key = Vec::new();
+    assert!(
+        super::Row::encode_equality_key_from_row_into(&encoded, &[0, 2], &mut key)
+            .expect("encode projected key")
+    );
+    let expected = super::row_identity(&[values[0].clone(), values[2].clone()])
+        .expect("projected row identity");
+    assert_eq!(key, expected);
+}

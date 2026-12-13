@@ -495,6 +495,178 @@ pub(crate) fn rebuild_table_page_manifest_after_sparse_chunk_changes(
     })
 }
 
+/// Bounded cache of decoded paged-table manifests.
+///
+/// A paged table's manifest lists one descriptor per row chunk. Large tables
+/// produce thousands of chunks, so decoding the manifest (including inflating
+/// its compressed overflow payload and validating its checksum) dominated warm
+/// point-lookup latency: every probe re-decoded the same immutable manifest
+/// (DDB-112).
+///
+/// The cache is keyed by the immutable manifest identity — overflow pointer
+/// plus the CRC32C checksum stored in [`PersistedTableState`]. A write rewrites
+/// the manifest, producing a different checksum (and usually a different
+/// pointer), so stale entries are never returned for a mutated table. Entries
+/// are bounded by both count and estimated bytes.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct PagedManifestCacheKey {
+    head_page_id: u32,
+    logical_len: u32,
+    flags: u8,
+    checksum: u32,
+}
+
+#[derive(Debug)]
+struct CachedPagedManifest {
+    manifest: Arc<PersistedPagedTableManifest>,
+    bytes: usize,
+    last_used: u64,
+}
+
+#[derive(Debug, Default)]
+struct PagedManifestCache {
+    entries: HashMap<PagedManifestCacheKey, CachedPagedManifest>,
+    clock: u64,
+    bytes: usize,
+}
+
+const PAGED_MANIFEST_CACHE_MAX_ENTRIES: usize = 64;
+const PAGED_MANIFEST_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+static PAGED_MANIFEST_CACHE: OnceLock<Mutex<PagedManifestCache>> = OnceLock::new();
+
+fn paged_manifest_cache_key(state: PersistedTableState) -> PagedManifestCacheKey {
+    PagedManifestCacheKey {
+        head_page_id: state.pointer.head_page_id,
+        logical_len: state.pointer.logical_len,
+        flags: state.pointer.flags,
+        checksum: state.checksum,
+    }
+}
+
+fn estimated_paged_manifest_bytes(manifest: &PersistedPagedTableManifest) -> usize {
+    let per_chunk = std::mem::size_of::<PersistedTableChunkState>();
+    manifest.chunks.iter().fold(
+        64usize.saturating_add(per_chunk.saturating_mul(manifest.chunks.len())),
+        |total, chunk| {
+            total.saturating_add(
+                chunk
+                    .tombstoned_row_ids
+                    .len()
+                    .saturating_mul(std::mem::size_of::<i64>()),
+            )
+        },
+    )
+}
+
+fn cached_paged_manifest(key: PagedManifestCacheKey) -> Option<Arc<PersistedPagedTableManifest>> {
+    let mut cache = PAGED_MANIFEST_CACHE
+        .get_or_init(|| Mutex::new(PagedManifestCache::default()))
+        .lock()
+        .ok()?;
+    let manifest = Arc::clone(&cache.entries.get(&key)?.manifest);
+    cache.clock = cache.clock.wrapping_add(1);
+    let clock = cache.clock;
+    if let Some(entry) = cache.entries.get_mut(&key) {
+        entry.last_used = clock;
+    }
+    Some(manifest)
+}
+
+fn cache_paged_manifest(key: PagedManifestCacheKey, manifest: Arc<PersistedPagedTableManifest>) {
+    let bytes = estimated_paged_manifest_bytes(&manifest);
+    if bytes > PAGED_MANIFEST_CACHE_MAX_BYTES {
+        return;
+    }
+    let Ok(mut cache) = PAGED_MANIFEST_CACHE
+        .get_or_init(|| Mutex::new(PagedManifestCache::default()))
+        .lock()
+    else {
+        return;
+    };
+    if let Some(previous) = cache.entries.remove(&key) {
+        cache.bytes = cache.bytes.saturating_sub(previous.bytes);
+    }
+    cache.bytes = cache.bytes.saturating_add(bytes);
+    cache.clock = cache.clock.wrapping_add(1);
+    let last_used = cache.clock;
+    cache.entries.insert(
+        key,
+        CachedPagedManifest {
+            manifest,
+            bytes,
+            last_used,
+        },
+    );
+    while cache.entries.len() > PAGED_MANIFEST_CACHE_MAX_ENTRIES
+        || cache.bytes > PAGED_MANIFEST_CACHE_MAX_BYTES
+    {
+        let Some(oldest) = cache
+            .entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(key, _)| *key)
+        else {
+            break;
+        };
+        if let Some(removed) = cache.entries.remove(&oldest) {
+            cache.bytes = cache.bytes.saturating_sub(removed.bytes);
+        }
+    }
+}
+
+/// Return the decoded paged-table manifest for `state`, reusing a bounded
+/// process-wide cache when the immutable manifest identity is unchanged.
+///
+/// The caller must have checked that `state.pointer` is a paged-table
+/// manifest. Missing payloads are validated exactly like the uncached path:
+/// the overflow payload is read once, its CRC32C must match `state.checksum`,
+/// and every chunk descriptor is decoded from that verified payload.
+pub(crate) fn read_cached_paged_table_manifest<S: PageStore>(
+    store: &S,
+    state: PersistedTableState,
+) -> Result<Arc<PersistedPagedTableManifest>> {
+    let key = paged_manifest_cache_key(state);
+    if let Some(manifest) = cached_paged_manifest(key) {
+        return Ok(manifest);
+    }
+    let manifest_payload = read_overflow(store, state.pointer)?;
+    if crc32c_parts(&[manifest_payload.as_slice()]) != state.checksum {
+        return Err(DbError::corruption(
+            "paged table manifest checksum mismatch",
+        ));
+    }
+    let manifest = Arc::new(decode_paged_table_manifest_payload(&manifest_payload)?);
+    cache_paged_manifest(key, Arc::clone(&manifest));
+    Ok(manifest)
+}
+
+/// Test-only hook reporting `(entry_count, accounted_bytes)` for the bounded
+/// manifest cache.
+#[cfg(test)]
+pub(crate) fn paged_manifest_cache_stats() -> (usize, usize) {
+    PAGED_MANIFEST_CACHE
+        .get()
+        .and_then(|cache| {
+            cache
+                .lock()
+                .ok()
+                .map(|cache| (cache.entries.len(), cache.bytes))
+        })
+        .unwrap_or((0, 0))
+}
+
+/// Test-only hook that clears the manifest cache between unit tests that reuse
+/// page identifiers in independent in-memory stores.
+#[cfg(test)]
+pub(crate) fn clear_paged_manifest_cache() {
+    if let Some(cache) = PAGED_MANIFEST_CACHE.get()
+        && let Ok(mut cache) = cache.lock()
+    {
+        *cache = PagedManifestCache::default();
+    }
+}
+
 pub(crate) fn read_table_page_manifest_from_state<S: PageStore>(
     store: &S,
     state: PersistedTableState,
@@ -547,13 +719,7 @@ where
     {
         return Ok(false);
     }
-    let manifest_payload = read_overflow(store, state.pointer)?;
-    if crc32c_parts(&[manifest_payload.as_slice()]) != state.checksum {
-        return Err(DbError::corruption(
-            "paged table manifest checksum mismatch",
-        ));
-    }
-    let manifest = decode_paged_table_manifest_payload(&manifest_payload)?;
+    let manifest = read_cached_paged_table_manifest(store, state)?;
     if manifest.chunks.is_empty() {
         return Ok(state.row_count == 0);
     }
@@ -2223,6 +2389,18 @@ pub(crate) fn manifest_chunk_index_for_row_position(
 }
 
 impl EngineRuntime {
+    /// Returns the paged row locator cache for `table_name`, when one was
+    /// built for the current persisted state.
+    pub(crate) fn deferred_paged_row_locator_cache(
+        &self,
+        table_name: &str,
+    ) -> Option<&DeferredPagedRowLocatorCache> {
+        self.catalog
+            .table(table_name)
+            .and_then(|table| self.deferred_paged_row_locator_caches.get(&table.name))
+            .map(|cache| cache.as_ref())
+    }
+
     pub(crate) fn deferred_paged_row_locator_caches_mut(
         &mut self,
     ) -> &mut BTreeMap<String, Arc<DeferredPagedRowLocatorCache>> {
@@ -2504,6 +2682,99 @@ impl EngineRuntime {
 mod tests {
     use super::*;
     use crate::storage::page::InMemoryPageStore;
+
+    fn synthetic_manifest(chunks: usize) -> Arc<PersistedPagedTableManifest> {
+        Arc::new(PersistedPagedTableManifest {
+            chunks: (0..chunks)
+                .map(|index| PersistedTableChunkState {
+                    pointer: OverflowPointer {
+                        head_page_id: u32::try_from(index + 1).expect("page id"),
+                        logical_len: 4096,
+                        flags: 0,
+                    },
+                    checksum: 7,
+                    row_count: 32,
+                    tombstoned_row_ids: Vec::new(),
+                    overlay_pointer: None,
+                    overlay_checksum: None,
+                })
+                .collect(),
+        })
+    }
+
+    #[test]
+    fn manifest_cache_is_bounded_and_evicts_oldest_entries() {
+        clear_paged_manifest_cache();
+        for index in 0..(PAGED_MANIFEST_CACHE_MAX_ENTRIES + 16) {
+            let key = PagedManifestCacheKey {
+                head_page_id: u32::try_from(index + 1).expect("page id"),
+                logical_len: 4096,
+                flags: 0,
+                checksum: u32::try_from(index).expect("checksum"),
+            };
+            cache_paged_manifest(key, synthetic_manifest(2));
+        }
+        let (entries, bytes) = paged_manifest_cache_stats();
+        assert!(
+            entries <= PAGED_MANIFEST_CACHE_MAX_ENTRIES,
+            "manifest cache exceeded its entry budget: {entries}"
+        );
+        assert!(
+            bytes <= PAGED_MANIFEST_CACHE_MAX_BYTES,
+            "manifest cache exceeded its byte budget: {bytes}"
+        );
+        clear_paged_manifest_cache();
+        assert_eq!(paged_manifest_cache_stats(), (0, 0));
+    }
+
+    #[test]
+    fn manifest_cache_reuses_verified_manifests_and_observes_rewrites() {
+        clear_paged_manifest_cache();
+        let mut store = InMemoryPageStore::new(4096);
+        let rows = vec![StoredRow {
+            row_id: 1,
+            values: vec![Value::Int64(1), Value::Text("alpha".to_string())],
+        }];
+        let chunks = encode_paged_table_chunks_from_rows(&rows, 4096).expect("encode chunks");
+        let state = persist_paged_table(
+            &mut store,
+            PersistedTableState::default(),
+            &chunks,
+            rows.len(),
+            false,
+        )
+        .expect("persist paged table");
+        let first = read_cached_paged_table_manifest(&store, state).expect("first read");
+        let second = read_cached_paged_table_manifest(&store, state).expect("cached read");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "repeated reads must reuse the decoded manifest"
+        );
+        assert_eq!(first.chunks.len(), 1);
+
+        let more_rows = vec![
+            StoredRow {
+                row_id: 1,
+                values: vec![Value::Int64(1), Value::Text("alpha".to_string())],
+            },
+            StoredRow {
+                row_id: 2,
+                values: vec![Value::Int64(2), Value::Text("beta".to_string())],
+            },
+        ];
+        let rewritten_chunks =
+            encode_paged_table_chunks_from_rows(&more_rows, 4096).expect("encode rewritten");
+        let rewritten = persist_paged_table(&mut store, state, &rewritten_chunks, 2, false)
+            .expect("rewrite paged table");
+        assert_ne!(rewritten.checksum, state.checksum);
+        let third = read_cached_paged_table_manifest(&store, rewritten).expect("rewritten read");
+        assert!(
+            !Arc::ptr_eq(&first, &third),
+            "a rewritten manifest must not be served from the previous cache entry"
+        );
+        assert_eq!(third.chunks.len(), 1);
+        clear_paged_manifest_cache();
+    }
 
     #[test]
     fn verify_persisted_table_state_rejects_empty_chunk_placeholders() {

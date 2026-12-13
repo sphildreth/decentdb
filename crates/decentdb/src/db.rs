@@ -97,6 +97,7 @@ mod schema;
 mod sync_api;
 
 mod branch_ops;
+mod persisted_search;
 mod pragmas;
 mod prepared_fast_paths;
 mod reactive_ops;
@@ -1270,7 +1271,16 @@ impl StatementCache {
             return Ok(statement);
         }
 
-        let statement = Arc::new(parse_sql_statement(sql)?);
+        // Simple literal point-lookup selects dominate many application
+        // workloads. Recognizing them with a hand-written scanner avoids the
+        // general `pg_query` parse on every fresh literal (DDB-112); anything
+        // outside that grammar falls back to the general parser.
+        let statement = Arc::new(
+            match crate::sql::simple_select::parse_simple_select_sql(sql) {
+                Some(statement) => statement,
+                None => parse_sql_statement(sql)?,
+            },
+        );
         if self.capacity == 0 {
             return Ok(statement);
         }
@@ -3635,6 +3645,14 @@ impl Db {
         if statements.is_empty() {
             return Ok(Some(Vec::new()));
         }
+        // A deferred `CREATE INDEX` must not load the table: let the ordinary
+        // write dispatcher take the catalog-only path and build the snapshot
+        // from persisted pages at commit (DDB-114).
+        for statement in &statements {
+            if self.statement_is_externally_buildable_index(statement.as_ref())? {
+                return Ok(None);
+            }
+        }
 
         let lw_start = if self.inner.tracing.config.lock_wait.enabled {
             Some(std::time::Instant::now())
@@ -4581,14 +4599,33 @@ impl Db {
         self.ensure_inspection_table_row_source(&mut runtime, &table_name, snapshot_lsn)?;
         runtime.rebuild_stale_indexes(self.inner.config.page_size)?;
         let existing = runtime.index(name).map_or(0, runtime_index_entry_count);
-        let snapshot_valid = match (runtime.catalog.index_roots.get(name).copied(), snapshot_lsn) {
-            (Some(root), Some(snapshot_lsn)) => {
+        let index_kind = runtime.catalog.index(name).map(|index| index.kind);
+        let chunk_root = runtime.catalog.index_roots.get(name).copied();
+        let native_root = runtime.catalog.native_index_roots.get(name).copied();
+        let snapshot_valid = match (chunk_root, native_root, snapshot_lsn) {
+            (_, Some(root), Some(snapshot_lsn)) => {
                 let store = crate::exec::SnapshotPageStore {
                     pager: &self.inner.pager,
                     wal: &self.inner.wal,
                     snapshot_lsn,
                 };
-                crate::exec::persisted_indexes::validate_index_snapshot(&store, root)?
+                let stats = crate::btree::secondary::SecondaryBtreeView::new(&store, Some(root))
+                    .validate()?;
+                stats.entry_count == existing as u64
+            }
+            (Some(root), None, Some(snapshot_lsn)) => {
+                let store = crate::exec::SnapshotPageStore {
+                    pager: &self.inner.pager,
+                    wal: &self.inner.wal,
+                    snapshot_lsn,
+                };
+                match index_kind {
+                    Some(crate::catalog::IndexKind::FullText)
+                    | Some(crate::catalog::IndexKind::Trigram) => {
+                        crate::exec::search_snapshots::validate_search_snapshot(&store, root)?
+                    }
+                    _ => crate::exec::persisted_indexes::validate_index_snapshot(&store, root)?,
+                }
             }
             _ => true,
         };
@@ -5437,6 +5474,35 @@ impl Db {
                 }
             }
 
+            {
+                let runtime = runtime_guard
+                    .as_ref()
+                    .ok_or_else(|| DbError::internal("runtime guard missing"))?;
+                if let Some(result) = runtime.try_execute_native_ordered_projection_query(
+                    query,
+                    params,
+                    &self.inner.pager,
+                    &self.inner.wal,
+                    snapshot_lsn,
+                    self.inner.config.persistent_pk_index,
+                )? {
+                    drop(runtime_guard);
+                    return self.finalize_row_source_autocommit_statement(statement, Ok(result));
+                }
+            }
+
+            {
+                let runtime = runtime_guard
+                    .as_ref()
+                    .ok_or_else(|| DbError::internal("runtime guard missing"))?;
+                if let Some(result) =
+                    self.try_execute_persisted_fulltext_top_k(runtime, query, params, snapshot_lsn)?
+                {
+                    drop(runtime_guard);
+                    return self.finalize_row_source_autocommit_statement(statement, Ok(result));
+                }
+            }
+
             let missing_runtime_trigram = {
                 let runtime = runtime_guard
                     .as_ref()
@@ -6243,6 +6309,20 @@ impl Db {
             return self
                 .execute_autocommit_temp_only_statement(prepared.statement.as_ref(), params);
         }
+        if self.statement_is_externally_buildable_index(prepared.statement.as_ref())? {
+            // Build the snapshot from persisted pages at commit instead of
+            // materializing the table (DDB-114).
+            let _savepoint = StatementSavepoint::new(self.inner.wal.latest_snapshot());
+            let result = self.execute_autocommit_in_place(|runtime| {
+                runtime.execute_statement(
+                    prepared.statement.as_ref(),
+                    params,
+                    self.inner.config.page_size,
+                )
+            });
+            return self
+                .finalize_row_source_autocommit_statement(prepared.statement.as_ref(), result);
+        }
         if self.can_execute_statement_with_row_sources_at_latest_snapshot(
             prepared.statement.as_ref(),
         )? && self.load_statement_row_sources_at_latest_snapshot(prepared.statement.as_ref())?
@@ -6321,6 +6401,57 @@ impl Db {
             return Err(DbError::sql("database is read-only"));
         }
         Ok(())
+    }
+
+    /// Reports whether a `CREATE INDEX` statement can build its snapshot
+    /// directly from the table's persisted paged state, without materializing
+    /// the whole table in memory (DDB-114).
+    fn statement_is_externally_buildable_index(
+        &self,
+        statement: &crate::sql::ast::Statement,
+    ) -> Result<bool> {
+        let crate::sql::ast::Statement::CreateIndex(create) = statement else {
+            return Ok(false);
+        };
+        if !self.inner.config.defer_table_materialization || !self.inner.config.paged_row_storage {
+            return Ok(false);
+        }
+        let access_method = if create.access_method.is_empty() {
+            "btree"
+        } else {
+            create.access_method.as_str()
+        };
+        if !access_method.eq_ignore_ascii_case("btree")
+            && !access_method.eq_ignore_ascii_case("vector")
+        {
+            return Ok(false);
+        }
+        let runtime = self
+            .inner
+            .engine
+            .read()
+            .map_err(|_| DbError::internal("engine runtime lock poisoned"))?;
+        let Some(table) = runtime.catalog.table(&create.table_name) else {
+            return Ok(false);
+        };
+        if !crate::exec::generated_columns_are_stored(table) {
+            return Ok(false);
+        }
+        if runtime.temp_table_schema(&create.table_name).is_some()
+            || runtime
+                .catalog
+                .views
+                .keys()
+                .any(|view| identifiers_equal(view, &create.table_name))
+            || runtime.table_row_source(&create.table_name).is_some()
+            || runtime.persisted_table_state(&create.table_name).is_none()
+            || !runtime
+                .deferred_table_names()
+                .any(|name| identifiers_equal(name, &create.table_name))
+        {
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     fn execute_write_statement(
@@ -6429,8 +6560,15 @@ impl Db {
         if temp_only {
             return self.execute_autocommit_temp_only_statement(statement, params);
         }
-        if !EngineRuntime::statement_requires_row_sources(statement) {
+        let analyze_table = match statement {
+            crate::sql::ast::Statement::Analyze { table_name } => table_name.as_deref(),
+            _ => None,
+        };
+        let external_index_build = self.statement_is_externally_buildable_index(statement)?;
+        if external_index_build || !EngineRuntime::statement_requires_row_sources(statement) {
             // Catalog-only DDL must not materialize deferred row sources.
+            // Deferred `CREATE INDEX` builds its snapshot from persisted pages
+            // during the commit instead of loading the table (DDB-114).
             // Refresh the catalog from the latest snapshot, then apply the
             // statement in place against the shared runtime.
             if self.inner.config.defer_table_materialization {
@@ -6438,6 +6576,24 @@ impl Db {
                 let snapshot_lsn = reader.snapshot_lsn();
                 self.refresh_engine_from_snapshot(snapshot_lsn)?;
                 drop(reader);
+            }
+            // ANALYZE must see the persisted rows of a deferred table so it
+            // reports a real row count and refreshes index snapshots.
+            if let Some(table_name) = analyze_table {
+                let reader = self.inner.wal.begin_reader_with_pager(&self.inner.pager)?;
+                let snapshot_lsn = reader.snapshot_lsn();
+                self.refresh_engine_from_snapshot(snapshot_lsn)?;
+                drop(reader);
+                let mut runtime = self
+                    .inner
+                    .engine
+                    .write()
+                    .map_err(|_| DbError::internal("engine runtime lock poisoned"))?;
+                self.load_runtime_table_row_sources_at_snapshot(
+                    &mut runtime,
+                    &[table_name],
+                    snapshot_lsn,
+                )?;
             }
             let _savepoint = StatementSavepoint::new(self.inner.wal.latest_snapshot());
             let result = self.execute_autocommit_in_place(|runtime| {
@@ -6585,7 +6741,10 @@ impl Db {
     }
 
     fn runtime_has_persistent_commit_work(&self, runtime: &EngineRuntime) -> Result<bool> {
-        if !runtime.dirty_tables.is_empty() {
+        if !runtime.dirty_tables.is_empty() || !runtime.dirty_indexes.is_empty() {
+            // ANALYZE only marks indexes dirty (it does not change table rows
+            // or the schema cookie), but its refreshed snapshots and index
+            // statistics still need a commit (DDB-115).
             return Ok(true);
         }
         Ok(self.inner.catalog.schema_cookie()? != runtime.catalog.schema_cookie)
@@ -6939,20 +7098,28 @@ impl Db {
     }
 
     fn parsed_statement(&self, sql: &str) -> Result<Arc<SqlStatement>> {
+        let prepared_sql = prepared_statement_sql(sql)?;
+        self.parsed_prepared_statement(&prepared_sql)
+    }
+
+    /// Parses (or reuses) an already-normalized single-statement SQL text.
+    ///
+    /// Callers that already ran [`prepared_statement_sql`] use this to skip a
+    /// redundant statement split on the parse path (DDB-112).
+    fn parsed_prepared_statement(&self, prepared_sql: &str) -> Result<Arc<SqlStatement>> {
         // Try the connection-local plan cache first. The cache is keyed
         // by the prepared SQL text plus the current schema cookies and
         // policy/mask generation; on a hit we still get a fresh
         // `PreparedStatement` (which is cheap to construct) but we
         // skip the parse step.
-        let prepared_sql = prepared_statement_sql(sql)?;
-        let parameter_shape = parameter_shape_for_prepared_sql(&prepared_sql);
+        let parameter_shape = parameter_shape_for_prepared_sql(prepared_sql);
         if parameter_shape.arity() == 0 {
             return self
                 .inner
                 .statement_cache
                 .lock()
                 .map_err(|_| DbError::internal("statement cache lock poisoned"))?
-                .get_or_parse(&prepared_sql);
+                .get_or_parse(prepared_sql);
         }
 
         let temp_cookie = self
@@ -6969,7 +7136,7 @@ impl Db {
             .lock()
             .map_err(|_| DbError::internal("plan cache lock poisoned"))?;
         let key = crate::plan_cache::PlanCacheKey::new(
-            prepared_sql,
+            prepared_sql.to_string(),
             parameter_shape,
             persistent_cookie,
             temp_cookie,
@@ -7089,7 +7256,7 @@ impl Db {
                 read_only: false,
             });
         }
-        let statement = self.parsed_statement(&prepared_sql)?;
+        let statement = self.parsed_prepared_statement(&prepared_sql)?;
         let read_only = statement_is_read_only(statement.as_ref());
         let (prepared_insert, prepared_update, prepared_delete) = match statement.as_ref() {
             SqlStatement::Insert(insert) => (

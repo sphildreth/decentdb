@@ -282,6 +282,20 @@ fn walk_indexed_join_limit_rows(
     Ok(false)
 }
 
+pub(crate) enum FulltextProjection {
+    Column(usize),
+    Score,
+}
+
+pub(crate) struct FulltextTopKPlan {
+    pub(crate) table_name: String,
+    pub(crate) index_name: String,
+    pub(crate) query_text: String,
+    pub(crate) limit: usize,
+    pub(crate) projections: Vec<FulltextProjection>,
+    pub(crate) column_names: Vec<String>,
+}
+
 impl EngineRuntime {
     pub(crate) fn try_execute_left_join_aggregate_query(
         &self,
@@ -1347,7 +1361,11 @@ impl EngineRuntime {
 
         Ok(None)
     }
-    pub(crate) fn try_fulltext_bm25_top_k_select(
+    /// Resolves the query shape of a `fulltext_match(...) ORDER BY bm25(...)
+    /// DESC LIMIT n` select without touching any table rows. Both the runtime
+    /// path and the persisted-snapshot path use this single analysis so their
+    /// behavior can never diverge (DDB-115).
+    pub(crate) fn analyze_fulltext_top_k_plan(
         &self,
         select: &Select,
         order_by: &[crate::sql::ast::OrderBy],
@@ -1355,7 +1373,7 @@ impl EngineRuntime {
         offset: Option<&Expr>,
         params: &[Value],
         ctes: &BTreeMap<String, Dataset>,
-    ) -> Result<Option<Dataset>> {
+    ) -> Result<Option<FulltextTopKPlan>> {
         if offset.is_some()
             || select.distinct
             || !select.distinct_on.is_empty()
@@ -1393,9 +1411,6 @@ impl EngineRuntime {
         if !generated_columns_are_stored(table_schema) {
             return Ok(None);
         }
-        let Some(row_source) = self.table_row_source(name) else {
-            return Ok(None);
-        };
         let binding_name = alias.as_deref().unwrap_or(name.as_str());
         let Some(fulltext_lookup) = exact_fulltext_lookup(select.filter.as_ref()) else {
             return Ok(None);
@@ -1434,36 +1449,24 @@ impl EngineRuntime {
         if !order_by[0].descending {
             return Ok(None);
         }
-        let Some(RuntimeIndex::FullText { index }) = self.index(&index_schema.name) else {
-            return Ok(None);
-        };
-
-        enum ProjectionKind {
-            Column(usize),
-            Score,
-        }
-
-        let mut projection_kinds = Vec::with_capacity(select.projection.len());
+        let mut projections = Vec::with_capacity(select.projection.len());
         let mut column_names = Vec::with_capacity(select.projection.len());
         let mut score_alias = None;
         let mut score_expr = None;
         for (item_index, item) in select.projection.iter().enumerate() {
             match item {
                 SelectItem::Expr { expr, alias } => match expr {
-                    Expr::Column {
-                        table: column_table,
-                        column,
-                    } => {
+                    Expr::Column { table, column } => {
                         let Some(column_index) = simple_expression_projection_column_index(
                             table_schema,
                             name,
                             binding_name,
-                            column_table.as_deref(),
+                            table.as_deref(),
                             column,
                         ) else {
                             return Ok(None);
                         };
-                        projection_kinds.push(ProjectionKind::Column(column_index));
+                        projections.push(FulltextProjection::Column(column_index));
                         column_names.push(alias.clone().unwrap_or_else(|| column.clone()));
                     }
                     Expr::Function { name, args }
@@ -1482,7 +1485,7 @@ impl EngineRuntime {
                         }
                         score_alias = alias.clone();
                         score_expr = Some(expr);
-                        projection_kinds.push(ProjectionKind::Score);
+                        projections.push(FulltextProjection::Score);
                         column_names.push(
                             alias
                                 .clone()
@@ -1513,9 +1516,38 @@ impl EngineRuntime {
         if !identifiers_equal(score_index_name, index_name) {
             return Ok(None);
         }
+        Ok(Some(FulltextTopKPlan {
+            table_name: name.clone(),
+            index_name: index_schema.name.clone(),
+            query_text: query_text.to_string(),
+            limit,
+            projections,
+            column_names,
+        }))
+    }
 
+    pub(crate) fn try_fulltext_bm25_top_k_select(
+        &self,
+        select: &Select,
+        order_by: &[crate::sql::ast::OrderBy],
+        limit: Option<&Expr>,
+        offset: Option<&Expr>,
+        params: &[Value],
+        ctes: &BTreeMap<String, Dataset>,
+    ) -> Result<Option<Dataset>> {
+        let Some(plan) =
+            self.analyze_fulltext_top_k_plan(select, order_by, limit, offset, params, ctes)?
+        else {
+            return Ok(None);
+        };
+        let Some(row_source) = self.table_row_source(&plan.table_name) else {
+            return Ok(None);
+        };
+        let Some(RuntimeIndex::FullText { index }) = self.index(&plan.index_name) else {
+            return Ok(None);
+        };
         let hits = index
-            .search_top_k(query_text, limit)
+            .search_top_k(&plan.query_text, plan.limit)
             .map_err(|error| DbError::sql(error.message))?;
         let mut rows = Vec::with_capacity(hits.len());
         for hit in hits {
@@ -1525,10 +1557,10 @@ impl EngineRuntime {
             let Some(row) = row_source.row_by_id(row_id)? else {
                 continue;
             };
-            let mut values = Vec::with_capacity(projection_kinds.len());
-            for projection_kind in &projection_kinds {
-                match projection_kind {
-                    ProjectionKind::Column(index) => {
+            let mut values = Vec::with_capacity(plan.projections.len());
+            for projection in &plan.projections {
+                match projection {
+                    FulltextProjection::Column(index) => {
                         let Some(value) = row.values().get(*index) else {
                             return Err(DbError::internal(
                                 "fulltext fast path projection index is out of bounds",
@@ -1536,13 +1568,13 @@ impl EngineRuntime {
                         };
                         values.push(value.clone());
                     }
-                    ProjectionKind::Score => values.push(Value::Float64(hit.score)),
+                    FulltextProjection::Score => values.push(Value::Float64(hit.score)),
                 }
             }
             rows.push(values);
         }
-
-        let columns = column_names
+        let columns = plan
+            .column_names
             .into_iter()
             .map(|name| ColumnBinding::visible(None, name))
             .collect();
@@ -1625,6 +1657,69 @@ impl EngineRuntime {
             | TrigramQueryResult::RebuildRequired => return Ok(None),
         };
         Ok(Some(row_ids))
+    }
+    /// Store-aware trigram candidate resolution used by the deferred paged
+    /// execution path. Falls back to a persisted trigram snapshot when the
+    /// runtime index is absent (ADR 0235), and keeps the existing runtime path
+    /// otherwise.
+    pub(crate) fn trigram_candidate_row_ids_for_filter_at_snapshot<S: PageStore>(
+        &self,
+        deferred: crate::exec::search_snapshots::DeferredTrigramContext<'_, S>,
+        table_name: &str,
+        alias: &Option<String>,
+        filter: &Expr,
+        params: &[Value],
+        ctes: &BTreeMap<String, Dataset>,
+    ) -> Result<Option<Vec<i64>>> {
+        let Some(lookup) = simple_trigram_lookup(filter) else {
+            return Ok(None);
+        };
+        let Some(index_schema) = self.trigram_index_for_filter(table_name, alias, filter) else {
+            return Ok(None);
+        };
+        if self.index(&index_schema.name).is_some() {
+            return self
+                .trigram_candidate_row_ids_for_filter(table_name, alias, filter, params, ctes);
+        }
+        let Some(root_page_id) = self.catalog.index_roots.get(&index_schema.name).copied() else {
+            return Ok(None);
+        };
+        let pattern = self.eval_expr(
+            lookup.pattern_expr,
+            &Dataset::empty(),
+            &[],
+            params,
+            ctes,
+            None,
+        )?;
+        let Value::Text(pattern) = pattern else {
+            return Ok(None);
+        };
+        if let Some(ref tracing) = self.tracing {
+            tracing.record_index_usage(
+                table_name,
+                &index_schema.name,
+                "trigram",
+                crate::tracing::index_usage::IndexUsageKind::Read,
+            );
+        }
+        let Some(row_ids) = crate::exec::search_snapshots::persisted_trigram_candidates(
+            deferred.store,
+            root_page_id,
+            deferred.state,
+            table_name,
+            &pattern,
+            lookup.has_additional_filter,
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(
+            row_ids
+                .into_iter()
+                .filter_map(|row_id| i64::try_from(row_id).ok())
+                .collect(),
+        ))
     }
     pub(crate) fn try_spatial_join(
         &self,

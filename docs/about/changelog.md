@@ -9,6 +9,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Native page-level secondary B+Trees** (ADR 0236, DDB-116): secondary
+  indexes can now be stored as incrementally updatable on-disk B+Trees instead
+  of immutable 4,096-entry chunks. Pages are 4 KiB slotted nodes with key
+  prefix compression, 16-bit slot offsets, right/left sibling links, and a
+  compact 40-bit row-id suffix; bulk build packs leaves to ~95% and interior
+  pages bottom-up, while incremental inserts split only the descent path.
+  Deletes remove one cell and leave holes until a rebuild compacts the tree, so
+  readers at older snapshots never lose pages they can still reference. Roots
+  ride the existing `PK_INDEX_ROOTS` catalog section under a reserved
+  `__decentdb_native__:` prefix, so no database format bump or migration parser
+  is required.
+  `CREATE INDEX` bulk-loads the tree from the bounded external-sort stream, and
+  `INSERT`/`UPDATE`/`DELETE` queue index-key deltas that `persist_to_db` applies
+  to the native tree inside the same WAL transaction, publishing the new root
+  with the catalog manifest. Unique indexes reject duplicate keys at commit;
+  paths that cannot be maintained incrementally invalidate the native root and
+  fall back to the rebuildable snapshot/runtime path. Point equality, `IN`,
+  prefix `LIKE`, range scans, and `ORDER BY <indexed column> [DESC] LIMIT n`
+  read the native tree through forward/backward leaf cursors instead of
+  materializing `RuntimeBtreeKeys`, and index selection prefers an index that
+  has a persisted root. `verify-index` walks the tree (page magic, key order,
+  sibling links, parent separators, level consistency, entry count) and
+  `doctor --verify-indexes` reports failures. On the 92.25M-row MusicBrainz
+  database, building 35 native B-tree indexes (unique, composite, partial, and
+  expression) with a checkpoint after each index takes **196 s with a 424 MB
+  peak build RSS** and grows the database by **1.94 GB** (down from the 3.62 GB
+  chunk-snapshot footprint, below the 2.9 GB target). After an `UPDATE` on
+  `artist`, `release`, and `release_meta`, a checkpoint, and a cold reopen, the
+  native indexes stay published and point lookups complete in 0.20-1.43 ms for
+  the first query (engine warm execution 0.020-0.032 ms); range and `ORDER BY
+  ... LIMIT` scans complete in 2.6-2.9 ms cold and 0.06-0.13 ms warm.
+  `verify-index` reports matching entry counts for the native trees and
+  `doctor` exits clean. Crash/recovery failpoint tests cover a failed
+  `CREATE INDEX` and a failed DML commit. Note that native trees are only
+  produced by rebuilds (`CREATE INDEX`/`ANALYZE`) on deferred paged tables;
+  resident-table rebuilds keep the existing chunk snapshot.
 - **Persisted secondary-index snapshots phase 2** (ADR 0233, DDB-106):
   cold-opened databases now serve expression B-tree equality, `IN (...)`, and
   prefix `LIKE` lookups (`WHERE lower(name) = $1`), partial-index equality
@@ -70,6 +106,85 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed cold-start Full-Text (BM25) and Trigram search. `CREATE INDEX ... USING
+  fulltext` and `... USING trigram` now persist their postings in pager pages as
+  immutable search snapshots (ADR 0235) linked from the catalog like the
+  secondary B-tree snapshots. Cold `fulltext_match(...)` + `bm25(...)` queries
+  whose parsed query is a Boolean of positive word terms read the term
+  dictionary and only the query terms' posting lists (each posting carries the
+  term frequency and document length), score BM25 with the same ranking code as
+  the runtime index, and fetch just the top-k rows; cold `LIKE`/`ILIKE`
+  patterns read the required trigrams' posting lists, intersect them, and verify
+  the pattern against the projected rows. Unsupported query shapes (phrases,
+  prefixes, excluded terms) keep the existing in-memory path, so correctness
+  never depends on a snapshot. On the 92.25M-row MusicBrainz database a cold CLI
+  `fulltext_match('idx_rg_name_fts', 'ok computer')` dropped from
+  **80.3 s / 7.7 GiB RSS** to **10 ms / 17.5 MB RSS** (warm 0.077 ms), and a cold
+  `artist WHERE name ILIKE '%radiohead%'` dropped from **7.36 s / 881 MB RSS** to
+  **10 ms / 17.3 MB RSS** (warm 0.943 ms); `verify-index` and `doctor` pass.
+  Snapshot invalidation was also hardened: fast catalog paged appends now
+  invalidate published snapshots, removing a snapshot rewrites the cached
+  manifest template, and `ANALYZE` loads the named table, sees its real row
+  count, commits its dirty indexes, and refreshes both B-tree and search
+  snapshots.
+- Fixed RAM-bound and slow secondary-index builds. `CREATE INDEX` on a deferred
+  paged table now streams persisted rows instead of materializing the table,
+  evaluates index expressions and partial predicates through a pre-parsed
+  key/predicate evaluator (no per-row SQL parsing or one-row dataset
+  construction), accumulates a bounded sorted run buffer, spills sorted runs to
+  temporary files when the budget fills, and k-way merges the runs directly
+  into the persisted snapshot with `UNIQUE` duplicate detection. Runtime key
+  containers are no longer built or retained for the deferred path. On the
+  92.25M-row MusicBrainz database, rebuilding all 35 B-tree indexes (unique,
+  composite, partial, and `LOWER(...)` expression) with a checkpoint after
+  each index completes in **178 s with a 423 MB peak RSS**, down from
+  **1,104 s and 21.6 GiB**; the expression/partial evaluator also speeds up
+  in-memory rebuilds such as `verify-index` (an expression-index verification
+  dropped from 135 s to 37 s). `decentdb verify-index` and `decentdb doctor`
+  pass. Spill files live in the configured temp directory and are removed on
+  completion. Tests cover multi-run spills, `UNIQUE` duplicate rejection during
+  merge, partial/expression snapshots, and recovery from a failed
+  `CREATE INDEX` commit.
+- Fixed full-table grouped analytical scans on paged tables. Paged-table
+  scans now push a column projection into chunk row decoding: only the columns
+  referenced by `WHERE`, `GROUP BY`, and the aggregate inputs are decoded
+  (unreferenced columns are skipped without allocating their `Value`s), and one
+  reused row buffer serves the whole scan. Streaming group aggregation builds
+  the group key directly from the stored row bytes for plain-column `GROUP BY`
+  keys and probes a hash map with that borrowed key, allocating an owned key
+  and group values only when a new group appears; grouped numeric aggregates
+  reuse the same projected scan. Row-field encoding was factored into a shared
+  per-value encoder so transient equality keys stay byte-identical to full row
+  identity. On the 92.25M-row MusicBrainz `release_meta` table,
+  `SELECT cover_art_presence, COUNT(*) FROM release_meta GROUP BY
+  cover_art_presence ORDER BY release_count DESC` dropped from **3,809 ms to
+  ~1,440 ms warm** (SQLite 3.54.1: 1,714 ms) and from 7,657 ms to ~2,800 ms
+  cold, with bounded RSS; grouped `SUM`/`AVG`/`MIN`/`MAX` scans and narrow
+  1M-row readiness-audit `query_group`/`query_group_high` workloads improved as
+  well.
+- Fixed warm point-lookup, join, and prepared-statement latency on large
+  persisted-index databases. Paged-table manifests, decoded secondary-index
+  chunks, persisted row counts, decoded table rows, and index point-lookup
+  results are now served from bounded process-wide caches keyed by immutable
+  snapshot identity (overflow pointer plus CRC32C checksum, or index root plus
+  content signature), so writes, index rebuilds, and checkpoint rewrites
+  invalidate them instead of returning stale data. Cached index chunks keep the
+  verified payload plus a compact entry-offset table and are admitted only on
+  their second probe, which keeps one-shot cold scans from retaining every
+  chunk they touch. Prepared simple literal
+  `SELECT ... WHERE col = <literal>` statements are recognized by a fast
+  scanner that produces the same AST as the general parser, and prepared
+  single-column equality projections execute directly against persisted index
+  snapshots instead of re-analyzing the query and re-walking the generic
+  deferred dispatch; persisted multi-hop joins reuse validated snapshot
+  metadata across every probe. On the 92.25M-row MusicBrainz database, warm
+  medians dropped from 0.52-1.75 ms to 0.03-0.07 ms for single-row lookups
+  (`artist WHERE gid`, `release WHERE gid`, `release_meta WHERE id`, ...), the
+  5-table Artist Discography `LIMIT 25` join from 3.60 ms to 0.23 ms, the
+  9-table `v_release_overview` view from 3.15 ms to 0.27 ms, and the
+  ~690-query Radiohead missing-cover-art workflow from 373.5 ms to about
+  36 ms, while cold CLI RSS held at 14-24 MB and narrow 1M-row readiness-audit
+  point/keyset p50 stayed at ~0.07 ms / ~0.59 ms.
 - Fixed streaming bulk-load storage and checkpoint behaviour. `begin_bulk_load`
   with `checkpoint_every_batches = 0` no longer defers every checkpoint until
   `finish`: it now checkpoints whenever the WAL reaches
