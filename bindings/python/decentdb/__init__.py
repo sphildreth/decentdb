@@ -13,6 +13,7 @@ import warnings
 import weakref
 from collections.abc import Mapping
 
+from ._version import __version__
 from . import native as _native
 
 _native.preload_library_for_extensions()

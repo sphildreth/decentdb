@@ -4,30 +4,61 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "decentdb"
-version = "3.0.0"
+version = "3.1.0"
 description = "Python DB-API 2.0 driver and SQLAlchemy dialect for DecentDB"
 license = "Apache-2.0"
 readme = "README.md"
 authors = [
   { name = "DecentDB Contributors" },
 ]
+keywords = [
+  "database",
+  "embedded",
+  "sql",
+  "sqlite",
+  "wal",
+  "sqlalchemy",
+  "analytics",
+]
 classifiers = [
   "Development Status :: 4 - Beta",
-    "Intended Audience :: Developers",
-    "Programming Language :: Python :: 3",
+  "Intended Audience :: Developers",
+  "Operating System :: MacOS",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
+  "Programming Language :: Python :: Implementation :: CPython",
+  "Topic :: Database",
+  "Typing :: Typed",
 ]
 requires-python = ">=3.12"
-dependencies = [
-    "SQLAlchemy>=2.1.10",
-  "rich>=15.0.0",
-]
+# The driver itself is dependency-free. Optional integrations live in
+# `[project.optional-dependencies]` so `pip install decentdb` stays lean.
+dependencies = []
 
 [project.optional-dependencies]
-test = ["pytest>=9.2.0", "psutil>=7.2.2", "setuptools>=84.2.1"]
+sqlalchemy = ["SQLAlchemy>=2.1.10"]
+tools = ["rich>=15.0.0"]
+numpy = ["numpy>=1.26"]
+all = ["SQLAlchemy>=2.1.10", "rich>=15.0.0", "numpy>=1.26"]
+test = [
+  "pytest>=9.2.0",
+  "psutil>=7.2.2",
+  "setuptools>=84.2.1",
+  "SQLAlchemy>=2.1.10",
+  "rich>=15.0.0",
+  "numpy>=1.26",
+]
 
 [project.urls]
 Homepage = "https://github.com/sphildreth/decentdb"
 Source = "https://github.com/sphildreth/decentdb"
+Documentation = "https://decentdb.org"
+Changelog = "https://github.com/sphildreth/decentdb/blob/main/docs/about/changelog.md"
 # Issues and planning live in Hamstik, not GitHub issues.
 Issues = "https://hamstik.com/t/sph/projects/DDB"
 
@@ -43,7 +74,22 @@ decentdb = "decentdb_sqlalchemy.dialect:DecentDBDialect"
 testpaths = ["tests"]
 python_files = "test_*.py"
 
+[tool.setuptools]
+include-package-data = true
+
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["decentdb*", "decentdb_sqlalchemy*"]
 exclude = ["tests*", "benchmarks*", "__pycache__*"]
+
+[tool.setuptools.package-data]
+decentdb = ["py.typed", "_native/*"]
+
+[tool.setuptools.exclude-package-data]
+decentdb = [
+  "_native/*.lib",
+  "_native/*.pdb",
+  "_native/*.exp",
+  "*.c",
+  "*.h",
+]

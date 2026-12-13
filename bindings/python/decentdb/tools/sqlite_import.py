@@ -6,10 +6,19 @@ import json
 import os
 import re
 import sqlite3
+import sys
 from collections import defaultdict, deque
 from typing import Any, Iterable, Iterator, Sequence
 
 import decentdb
+
+
+def _rich_available() -> bool:
+    try:
+        import rich  # noqa: F401
+    except ImportError:
+        return False
+    return True
 
 
 @dataclasses.dataclass(frozen=True)
@@ -544,6 +553,14 @@ def convert_sqlite_to_decentdb(
     cache_mb: int | None = None,
     detect_uuid: bool = False,
 ) -> ConversionReport:
+    if show_progress and not _rich_available():
+        print(
+            "rich is not installed; continuing without progress output. "
+            "Install it with `pip install 'decentdb[tools]'`.",
+            file=sys.stderr,
+        )
+        show_progress = False
+
     if not os.path.exists(sqlite_path):
         raise FileNotFoundError(sqlite_path)
 

@@ -19,6 +19,14 @@ from typing import Any, Iterator, Sequence
 import decentdb
 
 
+def _rich_available() -> bool:
+    try:
+        import rich  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
 @dataclasses.dataclass(frozen=True)
 class PgColumn:
     name: str
@@ -1192,6 +1200,14 @@ def convert_pg_dump_to_decentdb(
     verbose: bool = False,
 ) -> ConversionReport:
     """Convert a PostgreSQL dump file to DecentDB."""
+    if show_progress and not _rich_available():
+        print(
+            "rich is not installed; continuing without progress output. "
+            "Install it with `pip install 'decentdb[tools]'`.",
+            file=sys.stderr,
+        )
+        show_progress = False
+
     import time
 
     start_time = time.time()
