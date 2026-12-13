@@ -902,6 +902,28 @@ impl<'a, S: PageStore> SecondaryBtreeView<'a, S> {
         }
         Ok(keys)
     }
+
+    /// Streams the tree once and returns `(entry_count, distinct_key_count)`.
+    ///
+    /// `entry_count` counts every `(index key, row id)` entry; the distinct
+    /// count collapses entries that share an index key. `ANALYZE` uses this to
+    /// refresh catalog statistics from a persisted native secondary tree
+    /// without rebuilding it or materializing the base table (DDB-123).
+    pub(crate) fn entry_and_distinct_key_counts(&self) -> Result<(u64, u64)> {
+        let mut cursor = self.cursor_from_start()?;
+        let mut entry_count = 0_u64;
+        let mut distinct_key_count = 0_u64;
+        let mut previous_index_key: Option<Vec<u8>> = None;
+        while let Some(entry) = cursor.next_entry()? {
+            entry_count = entry_count.saturating_add(1);
+            let index_key = secondary_index_key(&entry);
+            if previous_index_key.as_deref() != Some(index_key) {
+                distinct_key_count = distinct_key_count.saturating_add(1);
+                previous_index_key = Some(index_key.to_vec());
+            }
+        }
+        Ok((entry_count, distinct_key_count))
+    }
 }
 
 /// Forward/backward leaf cursor over a native secondary B+Tree.

@@ -1341,17 +1341,20 @@ impl EngineRuntime {
                         break;
                     }
                 }
-                let updated_manifest = if let Some(updated_manifest) =
-                    super::try_apply_single_paged_row_update_to_manifest(
-                        manifest.as_ref(),
+                drop(manifest);
+                let manifest = self.take_owned_paged_manifest(&prepared.table_name)?;
+                let (manifest, applied) =
+                    super::try_apply_single_paged_row_update_to_owned_manifest(
+                        manifest,
                         row_id,
                         &next_values,
-                    )? {
-                    updated_manifest
+                    )?;
+                let updated_manifest = if applied {
+                    manifest
                 } else {
                     let mut row_changes = BTreeMap::new();
                     row_changes.insert(row_id, Some(next_values.clone()));
-                    super::apply_paged_row_changes_to_manifest(manifest.as_ref(), &row_changes)?
+                    super::apply_paged_row_changes_to_owned_manifest(manifest, &row_changes)?
                 };
                 self.replace_table_row_source(
                     &prepared.table_name,
@@ -1692,7 +1695,7 @@ impl EngineRuntime {
             let affected_rows = matching_row_ids.len();
             let deleted_row_ids = matching_row_ids.iter().copied().collect::<BTreeSet<_>>();
             let mut stale_indexes = Vec::new();
-            match self.table_row_source(&prepared.table_name) {
+            match self.table_row_source(&prepared.table_name).cloned() {
                 Some(TableRowSource::Resident(_)) => {
                     let row_source = self
                         .table_row_source(&prepared.table_name)
@@ -1721,7 +1724,7 @@ impl EngineRuntime {
                     self.mark_table_rows_deleted(&prepared.table_name, &deleted_row_ids);
                 }
                 Some(TableRowSource::Paged(manifest)) => {
-                    let row_source = TableRowSource::Paged(Arc::clone(manifest));
+                    let row_source = TableRowSource::Paged(manifest);
                     stale_indexes.extend(incremental_delete_indexes_by_row_id(
                         self,
                         &prepared.table,
@@ -1729,11 +1732,10 @@ impl EngineRuntime {
                         &deleted_row_ids,
                         &row_source,
                     )?);
-                    let TableRowSource::Paged(manifest) = row_source else {
-                        unreachable!("paged table row source variant cannot change");
-                    };
-                    let updated_manifest = super::apply_paged_row_deletions_to_manifest(
-                        manifest.as_ref(),
+                    drop(row_source);
+                    let manifest = self.take_owned_paged_manifest(&prepared.table_name)?;
+                    let updated_manifest = super::apply_paged_row_deletions_to_owned_manifest(
+                        manifest,
                         &deleted_row_ids,
                     )?;
                     self.replace_table_row_source(
@@ -1812,32 +1814,14 @@ impl EngineRuntime {
             })?;
             table_data.mark_rows_deleted(matching_row_ids.iter());
         } else {
-            let manifest = match self.table_row_source(&prepared.table_name) {
-                Some(TableRowSource::Paged(manifest)) => Arc::clone(manifest),
-                Some(TableRowSource::Resident(_)) => {
-                    return Err(DbError::internal(format!(
-                        "table row source for {} changed during DELETE",
-                        prepared.table_name
-                    )));
-                }
-                None => {
-                    return Err(DbError::internal(format!(
-                        "table data for {} is missing",
-                        prepared.table_name
-                    )));
-                }
-            };
-            {
-                let deleted_row_ids = matching_row_ids.iter().copied().collect::<BTreeSet<_>>();
-                let updated_manifest = super::apply_paged_row_deletions_to_manifest(
-                    manifest.as_ref(),
-                    &deleted_row_ids,
-                )?;
-                self.replace_table_row_source(
-                    &prepared.table_name,
-                    TableRowSource::Paged(Arc::new(updated_manifest)),
-                )?;
-            }
+            let manifest = self.take_owned_paged_manifest(&prepared.table_name)?;
+            let deleted_row_ids = matching_row_ids.iter().copied().collect::<BTreeSet<_>>();
+            let updated_manifest =
+                super::apply_paged_row_deletions_to_owned_manifest(manifest, &deleted_row_ids)?;
+            self.replace_table_row_source(
+                &prepared.table_name,
+                TableRowSource::Paged(Arc::new(updated_manifest)),
+            )?;
         }
 
         for index in &prepared.indexes {
@@ -2597,16 +2581,12 @@ impl EngineRuntime {
             Self::apply_row_changes_to_resident_table_data(table_data, row_changes);
             return Ok(());
         }
-        let Some(TableRowSource::Paged(manifest)) = self.table_row_source(table_name) else {
-            return Err(DbError::internal(format!(
-                "table row source for {table_name} is missing"
-            )));
-        };
+        let manifest = self.take_owned_paged_manifest(table_name)?;
         let updated_manifest = if row_changes.values().all(|change| change.is_none()) {
             let deleted_row_ids = row_changes.keys().copied().collect::<BTreeSet<_>>();
-            super::apply_paged_row_deletions_to_manifest(manifest.as_ref(), &deleted_row_ids)?
+            super::apply_paged_row_deletions_to_owned_manifest(manifest, &deleted_row_ids)?
         } else {
-            super::apply_paged_row_changes_to_manifest(manifest.as_ref(), row_changes)?
+            super::apply_paged_row_changes_to_owned_manifest(manifest, row_changes)?
         };
         self.replace_table_row_source(
             table_name,
@@ -2639,13 +2619,9 @@ impl EngineRuntime {
             table_data.mark_existing_row_set_deleted(row_ids);
             return Ok(());
         }
-        let Some(TableRowSource::Paged(manifest)) = self.table_row_source(table_name) else {
-            return Err(DbError::internal(format!(
-                "table row source for {table_name} is missing"
-            )));
-        };
+        let manifest = self.take_owned_paged_manifest(table_name)?;
         let updated_manifest =
-            super::apply_paged_row_deletions_to_manifest(manifest.as_ref(), row_ids)?;
+            super::apply_paged_row_deletions_to_owned_manifest(manifest, row_ids)?;
         self.replace_table_row_source(
             table_name,
             TableRowSource::Paged(Arc::new(updated_manifest)),
@@ -3027,7 +3003,6 @@ impl EngineRuntime {
         else {
             return Ok(None);
         };
-
         let mut matching_rows = Vec::with_capacity(matching_row_ids.len());
         for &row_id in matching_row_ids {
             let row = manifest
@@ -3083,8 +3058,10 @@ impl EngineRuntime {
                 .iter()
                 .map(|row| row.row_id)
                 .collect::<BTreeSet<_>>();
+            drop(manifest);
+            let manifest = self.take_owned_paged_manifest(&table.name)?;
             let updated_manifest =
-                super::apply_paged_row_deletions_to_manifest(manifest.as_ref(), &deleted_row_ids)?;
+                super::apply_paged_row_deletions_to_owned_manifest(manifest, &deleted_row_ids)?;
             self.replace_table_row_source(
                 &table.name,
                 TableRowSource::Paged(Arc::new(updated_manifest)),

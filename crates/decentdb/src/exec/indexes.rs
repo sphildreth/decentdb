@@ -484,6 +484,36 @@ impl EngineRuntime {
             Ok(None)
         }
     }
+    /// Rebuilds runtime indexes whose tombstone sets have grown large.
+    ///
+    /// `RuntimeBtreeKeys` keeps deleted row ids in a separate set so a delete
+    /// never has to copy-on-write the key map itself. An explicit write
+    /// transaction then clones the runtime index (for reader isolation), which
+    /// copies that set. Purging it at commit keeps the per-statement clone
+    /// bounded instead of growing with every delete in the table's lifetime
+    /// (DDB-124).
+    pub(crate) fn compact_runtime_index_tombstones(&mut self) -> Result<()> {
+        const TOMBSTONE_COMPACTION_THRESHOLD: usize = 32;
+        let names = self
+            .catalog
+            .indexes
+            .values()
+            .filter(|index| self.tables.contains_key(&index.table_name))
+            .filter(|index| {
+                self.index(&index.name).is_some_and(|runtime| {
+                    runtime.deleted_row_id_count() > TOMBSTONE_COMPACTION_THRESHOLD
+                })
+            })
+            .map(|index| index.name.clone())
+            .collect::<Vec<_>>();
+        for name in names {
+            if let Some(index) = self.index_mut(&name) {
+                index.purge_deleted_row_ids();
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn rebuild_indexes(&mut self, page_size: u32) -> Result<()> {
         let indexes = self.catalog.indexes.values().cloned().collect::<Vec<_>>();
         let mut rebuilt: BTreeMap<String, Arc<RuntimeIndex>> = BTreeMap::new();
@@ -562,9 +592,11 @@ impl EngineRuntime {
             return;
         }
         let mut changed = false;
+        let mut statistics_removed = false;
         {
             let catalog = self.catalog_mut();
             for name in index_names {
+                statistics_removed |= catalog.index_stats.remove(name).is_some();
                 if let Some(index) = catalog.indexes.get_mut(name)
                     && index.fresh
                 {
@@ -573,7 +605,10 @@ impl EngineRuntime {
                 }
             }
         }
-        if changed {
+        for name in index_names {
+            self.pending_index_stats.remove(name);
+        }
+        if changed || statistics_removed {
             self.manifest_template = None;
         }
         if changed {
@@ -609,6 +644,12 @@ impl EngineRuntime {
             return Ok(());
         }
         let index_key = runtime_btree_key_bytes(key)?;
+        // The incrementally updated native tree no longer matches the catalog
+        // statistics captured by the last snapshot build (DDB-123).
+        if self.catalog_mut().index_stats.remove(index_name).is_some() {
+            self.manifest_template = None;
+        }
+        self.pending_index_stats.remove(index_name);
         self.native_index_deltas
             .entry(index_name.to_string())
             .or_default()

@@ -6253,6 +6253,10 @@ impl Db {
             .lock()
             .map_err(|_| DbError::internal("SQL writer lock poisoned"))?;
         self.record_lock_wait(lw_start, "sql_write", "ok");
+        if let crate::sql::ast::Statement::Analyze { table_name } = prepared.statement.as_ref() {
+            return self
+                .execute_autocommit_analyze(prepared.statement.as_ref(), table_name.as_deref());
+        }
         if let Some(prepared_update) = prepared.prepared_update.as_deref()
             && let Some(result) = self.try_execute_autocommit_prepared_update_in_place(
                 prepared,
@@ -6560,10 +6564,9 @@ impl Db {
         if temp_only {
             return self.execute_autocommit_temp_only_statement(statement, params);
         }
-        let analyze_table = match statement {
-            crate::sql::ast::Statement::Analyze { table_name } => table_name.as_deref(),
-            _ => None,
-        };
+        if let crate::sql::ast::Statement::Analyze { table_name } = statement {
+            return self.execute_autocommit_analyze(statement, table_name.as_deref());
+        }
         let external_index_build = self.statement_is_externally_buildable_index(statement)?;
         if external_index_build || !EngineRuntime::statement_requires_row_sources(statement) {
             // Catalog-only DDL must not materialize deferred row sources.
@@ -6576,24 +6579,6 @@ impl Db {
                 let snapshot_lsn = reader.snapshot_lsn();
                 self.refresh_engine_from_snapshot(snapshot_lsn)?;
                 drop(reader);
-            }
-            // ANALYZE must see the persisted rows of a deferred table so it
-            // reports a real row count and refreshes index snapshots.
-            if let Some(table_name) = analyze_table {
-                let reader = self.inner.wal.begin_reader_with_pager(&self.inner.pager)?;
-                let snapshot_lsn = reader.snapshot_lsn();
-                self.refresh_engine_from_snapshot(snapshot_lsn)?;
-                drop(reader);
-                let mut runtime = self
-                    .inner
-                    .engine
-                    .write()
-                    .map_err(|_| DbError::internal("engine runtime lock poisoned"))?;
-                self.load_runtime_table_row_sources_at_snapshot(
-                    &mut runtime,
-                    &[table_name],
-                    snapshot_lsn,
-                )?;
             }
             let _savepoint = StatementSavepoint::new(self.inner.wal.latest_snapshot());
             let result = self.execute_autocommit_in_place(|runtime| {
@@ -6615,6 +6600,53 @@ impl Db {
         self.execute_autocommit_in_place(|runtime| {
             runtime.execute_statement(statement, params, self.inner.config.page_size)
         })
+    }
+
+    /// Executes autocommit `ANALYZE` without needlessly materializing deferred
+    /// tables or rewriting unchanged index trees (DDB-123).
+    fn execute_autocommit_analyze(
+        &self,
+        statement: &SqlStatement,
+        table_name: Option<&str>,
+    ) -> Result<QueryResult> {
+        let reader = self.inner.wal.begin_reader_with_pager(&self.inner.pager)?;
+        let snapshot_lsn = reader.snapshot_lsn();
+        self.refresh_engine_from_snapshot(snapshot_lsn)?;
+        if self.inner.config.defer_table_materialization {
+            let materialize = {
+                let runtime = self
+                    .inner
+                    .engine
+                    .read()
+                    .map_err(|_| DbError::internal("engine runtime lock poisoned"))?;
+                runtime.analyze_requires_table_materialization(table_name)?
+            };
+            if !materialize.is_empty() {
+                let mut runtime = self
+                    .inner
+                    .engine
+                    .write()
+                    .map_err(|_| DbError::internal("engine runtime lock poisoned"))?;
+                let table_refs = materialize.iter().map(String::as_str).collect::<Vec<_>>();
+                self.load_runtime_table_row_sources_at_snapshot(
+                    &mut runtime,
+                    &table_refs,
+                    snapshot_lsn,
+                )?;
+            }
+        }
+        let _savepoint = StatementSavepoint::new(self.inner.wal.latest_snapshot());
+        let result = self.execute_autocommit_in_place(|runtime| {
+            let store = crate::exec::SnapshotPageStore {
+                pager: &self.inner.pager,
+                wal: &self.inner.wal,
+                snapshot_lsn,
+            };
+            runtime.execute_analyze_with_store(&store, table_name)?;
+            Ok(QueryResult::with_affected_rows(0))
+        });
+        drop(reader);
+        self.finalize_row_source_autocommit_statement(statement, result)
     }
 
     fn try_execute_write_statement_in_active_sql_txn(
@@ -6741,10 +6773,12 @@ impl Db {
     }
 
     fn runtime_has_persistent_commit_work(&self, runtime: &EngineRuntime) -> Result<bool> {
-        if !runtime.dirty_tables.is_empty() || !runtime.dirty_indexes.is_empty() {
-            // ANALYZE only marks indexes dirty (it does not change table rows
-            // or the schema cookie), but its refreshed snapshots and index
-            // statistics still need a commit (DDB-115).
+        if !runtime.dirty_tables.is_empty()
+            || !runtime.dirty_indexes.is_empty()
+            || runtime.stats_dirty
+        {
+            // ANALYZE does not change table rows or the schema cookie, but its
+            // refreshed statistics still need a commit (DDB-115, DDB-123).
             return Ok(true);
         }
         Ok(self.inner.catalog.schema_cookie()? != runtime.catalog.schema_cookie)

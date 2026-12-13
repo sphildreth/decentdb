@@ -61,3 +61,6 @@ include!("part12.rs");
 include!("part13.rs");
 include!("part14.rs");
 include!("part15.rs");
+include!("part16.rs");
+include!("part17.rs");
+include!("part18.rs");

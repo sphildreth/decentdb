@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::btree::table::{TableBtree, TableBtreeView, free_table_btree};
 use crate::error::{DbError, Result};
-use crate::record::overflow::{OverflowPointer, free_overflow, read_overflow, write_overflow};
+use crate::record::overflow::{
+    OverflowPointer, free_overflow, read_overflow, read_overflow_into, write_overflow,
+};
 use crate::record::value::Value;
 use crate::storage::page::{PageId, PageStore};
 
@@ -294,6 +296,51 @@ pub(crate) fn load_index_directory<S: PageStore>(
         .windows(2)
         .all(|window| window[0].first_key <= window[1].first_key);
     Ok(directory)
+}
+
+/// Streams a persisted chunk snapshot and returns
+/// `(entry_count, distinct_key_count)`.
+///
+/// Chunk metadata already records how many distinct keys each chunk holds, so
+/// the distinct count is free. The entry count additionally requires the
+/// per-key posting lengths, which are read from the chunk payload without
+/// decoding the row ids themselves. `ANALYZE` uses this to refresh catalog
+/// statistics from an existing snapshot instead of rebuilding it or
+/// materializing the base table (DDB-123).
+pub(crate) fn snapshot_entry_and_distinct_key_counts<S: PageStore>(
+    store: &S,
+    root_page_id: PageId,
+) -> Result<(u64, u64)> {
+    let directory = load_index_directory(store, root_page_id)?;
+    let mut entry_count = 0_u64;
+    let mut distinct_key_count = 0_u64;
+    let mut payload = Vec::new();
+    for chunk in &directory.chunks {
+        distinct_key_count = distinct_key_count.saturating_add(u64::from(chunk.entry_count));
+        read_overflow_into(store, chunk.pointer, &mut payload)?;
+        let mut cursor = ByteCursor::new(&payload);
+        if cursor.read_exact(8)? != CHUNK_MAGIC {
+            return Err(DbError::corruption("invalid persisted index chunk magic"));
+        }
+        let version = cursor.read_u8()?;
+        if version != SNAPSHOT_VERSION && version != LEGACY_SNAPSHOT_VERSION {
+            return Err(DbError::corruption(
+                "unsupported persisted index chunk version",
+            ));
+        }
+        let count = cursor.read_u32()?;
+        for _ in 0..count {
+            let _key = cursor.read_bytes_slice()?;
+            let row_count = cursor.read_u32()?;
+            entry_count = entry_count.saturating_add(u64::from(row_count));
+            let row_bytes = usize::try_from(row_count)
+                .ok()
+                .and_then(|count| count.checked_mul(std::mem::size_of::<i64>()))
+                .ok_or_else(|| DbError::corruption("persisted index posting length overflow"))?;
+            let _row_ids = cursor.read_exact(row_bytes)?;
+        }
+    }
+    Ok((entry_count, distinct_key_count))
 }
 
 /// Bounded cache of point-lookup results keyed by the immutable snapshot

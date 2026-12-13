@@ -31,7 +31,7 @@ pub(crate) fn build_native_secondary_btree_from_persisted_state<S: PageStore>(
     index: &IndexSchema,
     temp_dir: &Path,
     run_budget_bytes: usize,
-) -> Result<Option<PageId>> {
+) -> Result<(Option<PageId>, IndexStats)> {
     let table = runtime.catalog.table(&index.table_name).ok_or_else(|| {
         DbError::corruption(format!(
             "index {} references missing table {}",
@@ -47,7 +47,13 @@ pub(crate) fn build_native_secondary_btree_from_persisted_state<S: PageStore>(
             ))
         })?;
     let Some(evaluator) = PreparedIndexKeyEval::new(index, table)? else {
-        return Ok(None);
+        return Ok((
+            None,
+            IndexStats {
+                entry_count: 0,
+                distinct_key_count: 0,
+            },
+        ));
     };
     let projection = evaluator.needed_columns().to_vec();
     let mut runs = RunFiles::new(temp_dir, &index.name);
@@ -79,8 +85,16 @@ pub(crate) fn build_native_secondary_btree_from_persisted_state<S: PageStore>(
     )?;
     let mut tree = crate::btree::secondary::SecondaryBtree::new(store);
     let mut previous_index_key: Option<Vec<u8>> = None;
+    let mut entry_count = 0_i64;
+    let mut distinct_key_count = 0_i64;
+    let mut previous_statistics_key: Option<Vec<u8>> = None;
     let mut checked = |index: &IndexSchema, entry: Result<(Vec<u8>, i64)>| -> Result<Vec<u8>> {
         let (key, row_id) = entry?;
+        entry_count = entry_count.saturating_add(1);
+        if previous_statistics_key.as_deref() != Some(key.as_slice()) {
+            distinct_key_count = distinct_key_count.saturating_add(1);
+            previous_statistics_key = Some(key.clone());
+        }
         if index.unique {
             if let Some(previous) = &previous_index_key
                 && previous == &key
@@ -114,7 +128,13 @@ pub(crate) fn build_native_secondary_btree_from_persisted_state<S: PageStore>(
         let merged = MergeIterator::new(runs.open()?)?;
         tree.bulk_build(merged.map(|entry| checked(index, entry)))?;
     }
-    Ok(tree.root_page_id())
+    Ok((
+        tree.root_page_id(),
+        IndexStats {
+            entry_count,
+            distinct_key_count,
+        },
+    ))
 }
 
 /// Encodes a runtime key into the byte form stored in snapshot chunks.

@@ -634,6 +634,21 @@ impl RuntimeEncodedPostings {
         self.adjust_shrinkable_count(was_shrinkable, is_shrinkable);
     }
 
+    pub(crate) fn remove_row_ids(&mut self, deleted: &BTreeSet<i64>) {
+        if deleted.is_empty() {
+            return;
+        }
+        for row_ids in self.entries.values_mut() {
+            row_ids.retain(|row_id| !deleted.contains(row_id));
+        }
+        self.entries.retain(|_, row_ids| !row_ids.is_empty());
+        self.shrinkable_postings = self
+            .entries
+            .values()
+            .filter(|row_ids| row_ids.is_shrinkable())
+            .count();
+    }
+
     pub(crate) fn remove_row_id_everywhere(&mut self, row_id: i64) {
         for row_ids in self.entries.values_mut() {
             row_ids.retain(|existing| *existing != row_id);
@@ -1575,6 +1590,72 @@ impl RuntimeBtreeKeys {
         }
     }
 
+    /// Applies tombstoned row ids to the key maps and clears the tombstone
+    /// set. Called at commit so an explicit writer transaction does not keep
+    /// copy-on-write cloning an ever-growing tombstone set (DDB-124).
+    pub(crate) fn purge_deleted_row_ids(&mut self) {
+        match self {
+            Self::UniqueEncoded(keys, deleted) => {
+                if deleted.is_empty() {
+                    return;
+                }
+                let deleted = std::mem::take(deleted);
+                Arc::make_mut(keys).retain(|_, row_id| !deleted.contains(row_id));
+            }
+            Self::NonUniqueEncoded(keys, deleted) => {
+                if deleted.is_empty() {
+                    return;
+                }
+                let deleted = std::mem::take(deleted);
+                Arc::make_mut(keys).remove_row_ids(&deleted);
+            }
+            Self::UniqueInt64(keys, deleted) => {
+                if deleted.is_empty() {
+                    return;
+                }
+                let deleted = std::mem::take(deleted);
+                Arc::make_mut(keys).remove_row_ids(&deleted);
+            }
+            Self::NonUniqueInt64(keys, deleted) => {
+                if deleted.is_empty() {
+                    return;
+                }
+                let deleted = std::mem::take(deleted);
+                Arc::make_mut(keys).remove_row_ids(&deleted);
+            }
+            Self::UniqueUuid(keys, deleted) => {
+                if deleted.is_empty() {
+                    return;
+                }
+                let deleted = std::mem::take(deleted);
+                Arc::make_mut(keys).retain(|_, row_id| !deleted.contains(row_id));
+            }
+            Self::NonUniqueUuid(keys, deleted) => {
+                if deleted.is_empty() {
+                    return;
+                }
+                let deleted = std::mem::take(deleted);
+                let keys = Arc::make_mut(keys);
+                for row_ids in keys.values_mut() {
+                    row_ids.retain(|row_id| !deleted.contains(row_id));
+                }
+                keys.retain(|_, row_ids| !row_ids.is_empty());
+            }
+        }
+    }
+
+    /// Number of row ids tombstoned in this runtime index but not yet purged.
+    pub(crate) fn deleted_row_id_count(&self) -> usize {
+        match self {
+            Self::UniqueEncoded(_, deleted)
+            | Self::NonUniqueEncoded(_, deleted)
+            | Self::UniqueInt64(_, deleted)
+            | Self::NonUniqueInt64(_, deleted)
+            | Self::UniqueUuid(_, deleted)
+            | Self::NonUniqueUuid(_, deleted) => deleted.len(),
+        }
+    }
+
     pub(crate) fn total_row_id_count(&self) -> usize {
         match self {
             Self::UniqueEncoded(keys, deleted) => keys.len().saturating_sub(deleted.len()),
@@ -1653,6 +1734,12 @@ impl RuntimeBtreeKeys {
 }
 
 impl UniqueInt64Keys {
+    pub(crate) fn remove_row_ids(&mut self, deleted: &BTreeSet<i64>) {
+        for row_id in deleted {
+            self.remove_row_id_mapping(*row_id);
+        }
+    }
+
     /// Keys in ascending order, allocating only the key list for the sparse
     /// hash-backed representation. The dense identity range already iterates
     /// in order.
@@ -1669,6 +1756,35 @@ impl UniqueInt64Keys {
 }
 
 impl NonUniqueInt64Keys {
+    pub(crate) fn remove_row_ids(&mut self, deleted: &BTreeSet<i64>) {
+        match self {
+            Self::Dense { start, postings } => {
+                for posting in postings.iter_mut() {
+                    posting.retain(|row_id| !deleted.contains(row_id));
+                }
+                while postings.last().is_some_and(RuntimeInt64RowIds::is_empty) {
+                    postings.pop();
+                }
+                while postings.first().is_some_and(RuntimeInt64RowIds::is_empty) {
+                    postings.remove(0);
+                    *start = start.saturating_add(1);
+                }
+                if postings.iter().any(RuntimeInt64RowIds::is_empty) {
+                    self.materialize_sparse();
+                    if let Self::Sparse(keys) = self {
+                        keys.retain(|_, posting| !posting.is_empty());
+                    }
+                }
+            }
+            Self::Sparse(keys) => {
+                for posting in keys.values_mut() {
+                    posting.retain(|row_id| !deleted.contains(row_id));
+                }
+                keys.retain(|_, posting| !posting.is_empty());
+            }
+        }
+    }
+
     /// Keys in ascending order, allocating only the key list for the sparse
     /// hash-backed representation. The dense representation already iterates
     /// its contiguous key range in order.

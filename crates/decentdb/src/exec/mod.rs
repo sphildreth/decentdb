@@ -570,6 +570,10 @@ pub(crate) struct TablePageEntry {
 pub(crate) struct SparsePagedRows {
     sorted: Vec<TablePageEntry>,
     pending: BTreeMap<i64, TablePageEntry>,
+    /// Row ids still present in `sorted` but logically deleted. Keeping them
+    /// out of the vector makes single-row deletes O(log N) instead of an O(N)
+    /// `Vec::remove` shift; `flush_pending` compacts them away (DDB-124).
+    deleted: BTreeSet<i64>,
 }
 
 const SPARSE_PENDING_ROWS_MERGE_THRESHOLD: usize = 65536;
@@ -579,11 +583,15 @@ impl SparsePagedRows {
         Self {
             sorted,
             pending: BTreeMap::new(),
+            deleted: BTreeSet::new(),
         }
     }
 
     fn len(&self) -> usize {
-        self.sorted.len().saturating_add(self.pending.len())
+        self.sorted
+            .len()
+            .saturating_sub(self.deleted.len())
+            .saturating_add(self.pending.len())
     }
 
     fn iter(&self) -> SparsePagedRowsIter<'_> {
@@ -591,28 +599,36 @@ impl SparsePagedRows {
             sorted: self.sorted.iter(),
             pending: self.pending.values(),
             pending_next: None,
+            deleted: &self.deleted,
+            remaining: self.len(),
         }
     }
 
     fn entry_at(&self, position: usize) -> Option<TablePageEntry> {
-        if self.pending.is_empty() {
+        if self.pending.is_empty() && self.deleted.is_empty() {
             return self.sorted.get(position).copied();
         }
         self.iter().nth(position)
     }
 
     fn entry_for_row_id(&self, row_id: i64) -> Option<(usize, TablePageEntry)> {
-        if let Ok(index) = self
+        let sorted_index = self
             .sorted
             .binary_search_by_key(&row_id, |entry| entry.row_id)
+            .ok();
+        if let Some(index) = sorted_index
+            && !self.deleted.contains(&row_id)
         {
-            let position = index.saturating_add(self.pending.range(..row_id).count());
+            let position = index
+                .saturating_sub(self.deleted.range(..row_id).count())
+                .saturating_add(self.pending.range(..row_id).count());
             return Some((position, self.sorted[index]));
         }
         let (_, entry) = self.pending.get_key_value(&row_id)?;
         let position = self
             .sorted
             .partition_point(|existing| existing.row_id < row_id)
+            .saturating_sub(self.deleted.range(..row_id).count())
             .saturating_add(self.pending.range(..row_id).count());
         Some((position, *entry))
     }
@@ -630,6 +646,7 @@ impl SparsePagedRows {
             .iter()
             .skip_while(|entry| entry.row_id < low)
             .take_while(|entry| entry.row_id <= high)
+            .filter(|entry| !self.deleted.contains(&entry.row_id))
             .map(|entry| entry.row_id)
             .collect::<Vec<_>>();
         row_ids.extend(self.pending.range(low..=high).map(|(row_id, _)| *row_id));
@@ -668,20 +685,21 @@ impl SparsePagedRows {
     fn insert_entry(&mut self, entry: TablePageEntry) -> Result<()> {
         if let Some(last) = self.sorted.last() {
             if entry.row_id > last.row_id {
+                self.deleted.remove(&entry.row_id);
                 self.sorted.push(entry);
                 return Ok(());
             }
-            if entry.row_id == last.row_id {
+            if entry.row_id == last.row_id && !self.deleted.contains(&entry.row_id) {
                 return Err(DbError::constraint(
                     "duplicate row id in paged table append",
                 ));
             }
-            if self
+            let in_sorted = self
                 .sorted
                 .binary_search_by_key(&entry.row_id, |existing| existing.row_id)
-                .is_ok()
-                || self.pending.contains_key(&entry.row_id)
-            {
+                .is_ok();
+            let already_present = in_sorted && !self.deleted.contains(&entry.row_id);
+            if already_present || self.pending.contains_key(&entry.row_id) {
                 return Err(DbError::constraint(
                     "duplicate row id in paged table append",
                 ));
@@ -699,26 +717,46 @@ impl SparsePagedRows {
     }
 
     fn flush_pending(&mut self) {
-        if self.pending.is_empty() {
+        if self.pending.is_empty() && self.deleted.is_empty() {
             return;
         }
         let pending = std::mem::take(&mut self.pending);
         let sorted_entries = std::mem::take(&mut self.sorted);
-        let mut merged = Vec::with_capacity(sorted_entries.len().saturating_add(pending.len()));
+        let deleted = std::mem::take(&mut self.deleted);
+        let mut merged = Vec::with_capacity(
+            sorted_entries
+                .len()
+                .saturating_sub(deleted.len())
+                .saturating_add(pending.len()),
+        );
         let mut sorted = sorted_entries.into_iter().peekable();
         let mut pending = pending.into_values().peekable();
         loop {
             match (sorted.peek(), pending.peek()) {
                 (Some(left), Some(right)) => {
-                    if left.row_id <= right.row_id {
-                        if let Some(entry) = sorted.next() {
+                    if left.row_id < right.row_id {
+                        let Some(entry) = sorted.next() else { break };
+                        if !deleted.contains(&entry.row_id) {
                             merged.push(entry);
                         }
-                    } else if let Some(entry) = pending.next() {
+                    } else if left.row_id > right.row_id {
+                        if let Some(entry) = pending.next() {
+                            merged.push(entry);
+                        }
+                    } else {
+                        // A re-inserted row id replaces its tombstoned entry.
+                        sorted.next();
+                        if let Some(entry) = pending.next() {
+                            merged.push(entry);
+                        }
+                    }
+                }
+                (Some(_), None) => {
+                    let Some(entry) = sorted.next() else { break };
+                    if !deleted.contains(&entry.row_id) {
                         merged.push(entry);
                     }
                 }
-                (Some(_), None) => merged.extend(sorted.by_ref()),
                 (None, Some(_)) => merged.extend(pending.by_ref()),
                 (None, None) => break,
             }
@@ -735,6 +773,11 @@ impl SparsePagedRows {
                     .len()
                     .saturating_mul(std::mem::size_of::<(i64, TablePageEntry)>()),
             )
+            .saturating_add(
+                self.deleted
+                    .len()
+                    .saturating_mul(std::mem::size_of::<i64>()),
+            )
     }
 
     pub(crate) fn update_entry(&mut self, entry: TablePageEntry) -> bool {
@@ -746,6 +789,9 @@ impl SparsePagedRows {
             .sorted
             .binary_search_by_key(&entry.row_id, |existing| existing.row_id)
         {
+            if self.deleted.contains(&entry.row_id) {
+                return false;
+            }
             self.sorted[index] = entry;
             return true;
         }
@@ -760,8 +806,8 @@ impl SparsePagedRows {
             .sorted
             .binary_search_by_key(&row_id, |existing| existing.row_id)
         {
-            self.sorted.remove(index);
-            return true;
+            let _ = index;
+            return self.deleted.insert(row_id);
         }
         false
     }
@@ -783,42 +829,56 @@ struct SparsePagedRowsIter<'a> {
     sorted: std::slice::Iter<'a, TablePageEntry>,
     pending: std::collections::btree_map::Values<'a, i64, TablePageEntry>,
     pending_next: Option<TablePageEntry>,
+    deleted: &'a BTreeSet<i64>,
+    remaining: usize,
 }
 
 impl Iterator for SparsePagedRowsIter<'_> {
     type Item = TablePageEntry;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.pending_next.is_none() {
-            self.pending_next = self.pending.next().copied();
-        }
-        match (self.sorted.as_slice().first().copied(), self.pending_next) {
-            (Some(sorted), Some(pending)) => {
-                if sorted.row_id <= pending.row_id {
-                    self.sorted.next();
-                    Some(sorted)
-                } else {
-                    self.pending_next = None;
-                    Some(pending)
-                }
+        loop {
+            if self.pending_next.is_none() {
+                self.pending_next = self.pending.next().copied();
             }
-            (Some(sorted), None) => {
-                self.sorted.next();
-                Some(sorted)
+            let (entry, from_sorted) =
+                match (self.sorted.as_slice().first().copied(), self.pending_next) {
+                    (Some(sorted), Some(pending)) => {
+                        if sorted.row_id <= pending.row_id {
+                            self.sorted.next();
+                            (Some(sorted), true)
+                        } else {
+                            self.pending_next = None;
+                            (Some(pending), false)
+                        }
+                    }
+                    (Some(sorted), None) => {
+                        self.sorted.next();
+                        (Some(sorted), true)
+                    }
+                    (None, Some(pending)) => {
+                        self.pending_next = None;
+                        (Some(pending), false)
+                    }
+                    (None, None) => (None, false),
+                };
+            let Some(entry) = entry else {
+                self.remaining = 0;
+                return None;
+            };
+            // Pending entries supersede a tombstoned sorted entry with the same
+            // row id (an update or re-insert), so the delete marker only hides
+            // the sorted copy.
+            if from_sorted && self.deleted.contains(&entry.row_id) {
+                continue;
             }
-            (None, Some(pending)) => {
-                self.pending_next = None;
-                Some(pending)
-            }
-            (None, None) => None,
+            self.remaining = self.remaining.saturating_sub(1);
+            return Some(entry);
         }
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = self.sorted.as_slice().len()
-            + self.pending.len()
-            + usize::from(self.pending_next.is_some());
-        (remaining, Some(remaining))
+        (self.remaining, Some(self.remaining))
     }
 }
 
@@ -1347,21 +1407,25 @@ fn append_encoded_table_payload_row(
     })
 }
 
-fn try_apply_single_paged_row_update_to_manifest(
-    manifest: &TablePageManifest,
+/// Applies a single prepared-update row change to a manifest the caller owns.
+///
+/// Returns the (possibly mutated) manifest and whether the fast path applied.
+/// The caller must hold the only `Arc` reference to the manifest for the
+/// mutation to stay in place (DDB-124).
+pub(crate) fn try_apply_single_paged_row_update_to_owned_manifest(
+    mut manifest: TablePageManifest,
     row_id: i64,
     next_values: &[Value],
-) -> Result<Option<TablePageManifest>> {
+) -> Result<(TablePageManifest, bool)> {
     if manifest.rows.entry_for_row_id(row_id)?.is_none() {
-        return Ok(None);
+        return Ok((manifest, false));
     }
-    let mut updated_manifest = manifest.clone();
-    let sparse = Arc::make_mut(&mut updated_manifest.rows).sparse_rows_mut()?;
+    let sparse = Arc::make_mut(&mut manifest.rows).sparse_rows_mut()?;
     let Some((_, entry)) = sparse.entry_for_row_id(row_id) else {
-        return Ok(None);
+        return Ok((manifest, false));
     };
-    let chunks = Arc::make_mut(&mut updated_manifest.chunks);
-    let tombstoned_row_ids = Arc::make_mut(&mut updated_manifest.tombstoned_row_ids);
+    let chunks = Arc::make_mut(&mut manifest.chunks);
+    let tombstoned_row_ids = Arc::make_mut(&mut manifest.tombstoned_row_ids);
     if !paged_tables::apply_paged_chunk_row_update(
         sparse,
         chunks,
@@ -1369,9 +1433,11 @@ fn try_apply_single_paged_row_update_to_manifest(
         entry,
         next_values,
     )? {
-        return Ok(None);
+        return Err(DbError::internal(
+            "paged chunk row update unexpectedly declined",
+        ));
     }
-    Ok(Some(updated_manifest))
+    Ok((manifest, true))
 }
 
 impl From<TableData> for TableRowSource {
@@ -1850,6 +1916,21 @@ pub(crate) enum RuntimeIndex {
 }
 
 impl RuntimeIndex {
+    /// Applies tombstoned row ids to this runtime index's key maps.
+    pub(crate) fn purge_deleted_row_ids(&mut self) {
+        if let Self::Btree { keys, .. } = self {
+            keys.purge_deleted_row_ids();
+        }
+    }
+
+    /// Number of tombstoned row ids still held by this runtime index.
+    pub(crate) fn deleted_row_id_count(&self) -> usize {
+        match self {
+            Self::Btree { keys, .. } => keys.deleted_row_id_count(),
+            Self::Trigram { .. } | Self::Spatial { .. } | Self::FullText { .. } => 0,
+        }
+    }
+
     pub(crate) fn content_signature(&self) -> u64 {
         match self {
             Self::Btree { keys, covering } => {
@@ -1983,6 +2064,39 @@ pub(crate) fn nested_loop_join_pair_count() -> u64 {
     NESTED_LOOP_JOIN_PAIR_COUNT.with(std::cell::Cell::get)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Number of dirty secondary indexes rebuilt and rewritten to disk since
+    /// the last reset. Tests use this to prove `ANALYZE` leaves clean index
+    /// trees untouched (DDB-123).
+    static PERSISTED_INDEX_REWRITE_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_persisted_index_rewrite_count() {
+    PERSISTED_INDEX_REWRITE_COUNT.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn persisted_index_rewrite_count() -> u64 {
+    PERSISTED_INDEX_REWRITE_COUNT.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn record_persisted_index_rewrite() {
+    PERSISTED_INDEX_REWRITE_COUNT.with(|count| {
+        count.set(count.get().saturating_add(1));
+    });
+}
+
+fn analyze_stat_count(index_name: &str, label: &str, value: impl TryInto<i64>) -> Result<i64> {
+    value.try_into().map_err(|_| {
+        DbError::sql(format!(
+            "index {index_name} exceeds ANALYZE {label}-count limits"
+        ))
+    })
+}
+
 #[derive(Debug)]
 pub(crate) struct EngineRuntime {
     pub(crate) catalog: Arc<CatalogState>,
@@ -2005,6 +2119,15 @@ pub(crate) struct EngineRuntime {
     /// Secondary indexes whose on-disk snapshot must be (re)written at the
     /// next checkpoint/persist.
     pub(crate) dirty_indexes: BTreeSet<String>,
+    /// Set when `ANALYZE` refreshed catalog statistics so the next autocommit
+    /// persists the manifest even though no table row or index root changed
+    /// (DDB-123).
+    pub(crate) stats_dirty: bool,
+    /// Statistics captured when an index snapshot is built. They stay out of
+    /// the catalog (and the manifest) until the next `ANALYZE`, so planner
+    /// behavior before an explicit `ANALYZE` is unchanged while `ANALYZE`
+    /// itself avoids re-walking every index (DDB-123).
+    pub(crate) pending_index_stats: BTreeMap<String, IndexStats>,
     pub(crate) paged_mutations: BTreeMap<String, PagedMutationDelta>,
     /// Index-key deltas to apply to native on-disk secondary B+Trees in the
     /// commit that persists the row changes (ADR 0236).
@@ -2350,6 +2473,8 @@ impl Clone for EngineRuntime {
             // successful persist, so autocommit paths are unaffected.
             dirty_tables: Arc::clone(&self.dirty_tables),
             dirty_indexes: self.dirty_indexes.clone(),
+            stats_dirty: self.stats_dirty,
+            pending_index_stats: self.pending_index_stats.clone(),
             // Escalate paged_mutations to full dirty on clone: the
             // subsequent generic execution path may modify the same rows
             // in ways that invalidate the splice assumption.
@@ -2494,6 +2619,8 @@ impl EngineRuntime {
             deferred_tables: Arc::new(BTreeSet::new()),
             dirty_tables: Arc::new(BTreeSet::new()),
             dirty_indexes: BTreeSet::new(),
+            stats_dirty: false,
+            pending_index_stats: BTreeMap::new(),
             paged_mutations: BTreeMap::new(),
             native_index_deltas: BTreeMap::new(),
             pending_bulk_chunks: BTreeMap::new(),
@@ -2864,6 +2991,15 @@ impl EngineRuntime {
     }
 
     pub(crate) fn persist_to_db(&mut self, db: &crate::db::Db) -> Result<()> {
+        self.compact_runtime_index_tombstones()?;
+        // Invalidate planner statistics and stale index snapshots once per
+        // commit instead of once per write statement.
+        let dirty_tables = self.dirty_tables.iter().cloned().collect::<Vec<_>>();
+        for table_name in dirty_tables {
+            self.invalidate_index_snapshots_for_table(&table_name);
+            self.catalog_mut().table_stats.remove(&table_name);
+            self.catalog_mut().estimated_row_counts.remove(&table_name);
+        }
         let old_root = self.root_state;
         let schema_cookie_changed =
             old_root.is_none_or(|root| root.schema_cookie != self.catalog.schema_cookie);
@@ -3754,6 +3890,48 @@ impl EngineRuntime {
                     self.catalog_mut().native_index_roots.remove(&index_name);
                     continue;
                 }
+                // A large pure-delete batch (for example `DELETE ... WHERE id
+                // BETWEEN`) is cheaper to persist by rewriting the sorted leaf
+                // set in one bulk pass than by performing one B+Tree descent
+                // and WAL page update per row (DDB-124).
+                if mutations.len() >= 64 && mutations.iter().all(|mutation| !mutation.insert) {
+                    let table_row_count = self
+                        .persisted_tables
+                        .get(&index.table_name)
+                        .map_or(0, |state| state.row_count);
+                    if table_row_count > 0 && mutations.len().saturating_mul(4) >= table_row_count {
+                        let deleted_row_ids = mutations
+                            .iter()
+                            .map(|mutation| mutation.row_id)
+                            .collect::<BTreeSet<_>>();
+                        let entries = {
+                            let view = crate::btree::secondary::SecondaryBtreeView::new(
+                                &store,
+                                Some(root),
+                            );
+                            view.collect_all()?
+                        };
+                        let remaining = entries
+                            .into_iter()
+                            .filter(|entry| {
+                                crate::btree::secondary::secondary_entry_row_id(entry)
+                                    .is_some_and(|row_id| !deleted_row_ids.contains(&row_id))
+                            })
+                            .collect::<Vec<_>>();
+                        let mut rebuilt = crate::btree::secondary::SecondaryBtree::new(&mut store);
+                        rebuilt.bulk_build(remaining.into_iter().map(Ok))?;
+                        let rebuilt_root = rebuilt.root_page_id();
+                        crate::btree::secondary::free_secondary_tree(&mut store, root)?;
+                        if let Some(rebuilt_root) = rebuilt_root {
+                            self.catalog_mut()
+                                .native_index_roots
+                                .insert(index_name, rebuilt_root);
+                        } else {
+                            self.catalog_mut().native_index_roots.remove(&index_name);
+                        }
+                        continue;
+                    }
+                }
                 let mut tree =
                     crate::btree::secondary::SecondaryBtree::with_root(&mut store, Some(root));
                 for mutation in mutations {
@@ -3787,6 +3965,8 @@ impl EngineRuntime {
             let dirty_indexes = self.dirty_indexes.clone();
             let temp_dir = db.config().temp_dir.clone();
             for index_name in dirty_indexes {
+                #[cfg(test)]
+                record_persisted_index_rewrite();
                 let Some(index) = self.catalog.index(&index_name).cloned() else {
                     self.catalog_mut().index_roots.remove(&index_name);
                     self.catalog_mut().native_index_roots.remove(&index_name);
@@ -3801,21 +3981,24 @@ impl EngineRuntime {
                     for old_root in [old_chunk_root, old_native_root].into_iter().flatten() {
                         persisted_indexes::free_persisted_index_root(&mut store, old_root)?;
                     }
-                    let built = index_build::build_native_secondary_btree_from_persisted_state(
-                        &mut store,
-                        self,
-                        &index,
-                        &temp_dir,
-                        index_build::INDEX_BUILD_RUN_BUDGET_BYTES,
-                    )?;
+                    let (built, stats) =
+                        index_build::build_native_secondary_btree_from_persisted_state(
+                            &mut store,
+                            self,
+                            &index,
+                            &temp_dir,
+                            index_build::INDEX_BUILD_RUN_BUDGET_BYTES,
+                        )?;
                     if let Some(root) = built {
                         self.catalog_mut()
                             .native_index_roots
                             .insert(index.name.clone(), root);
+                        self.pending_index_stats.insert(index.name.clone(), stats);
                     } else if let Some(catalog_index) =
                         self.catalog_mut().indexes.get_mut(&index.name)
                     {
                         catalog_index.fresh = false;
+                        self.pending_index_stats.remove(&index.name);
                     }
                     self.indexes_mut().remove(&index.name);
                     continue;
@@ -3833,6 +4016,18 @@ impl EngineRuntime {
                             continue;
                         };
                         let config = fulltext.snapshot_config();
+                        let index_stats = IndexStats {
+                            entry_count: analyze_stat_count(
+                                &index.name,
+                                "entry",
+                                fulltext.entry_count(),
+                            )?,
+                            distinct_key_count: analyze_stat_count(
+                                &index.name,
+                                "distinct",
+                                fulltext.term_count(),
+                            )?,
+                        };
                         let (non_empty_document_count, total_document_length) =
                             fulltext.snapshot_stats();
                         let term_frequencies = fulltext.snapshot_term_frequencies();
@@ -3871,6 +4066,8 @@ impl EngineRuntime {
                         self.catalog_mut()
                             .index_roots
                             .insert(index.name.clone(), root);
+                        self.pending_index_stats
+                            .insert(index.name.clone(), index_stats);
                         continue;
                     }
                     crate::catalog::IndexKind::Trigram => {
@@ -3907,6 +4104,7 @@ impl EngineRuntime {
                         self.catalog_mut()
                             .index_roots
                             .insert(index.name.clone(), root);
+                        self.pending_index_stats.remove(&index.name);
                         continue;
                     }
                     crate::catalog::IndexKind::Btree => {}
@@ -3944,6 +4142,21 @@ impl EngineRuntime {
                 self.catalog_mut()
                     .index_roots
                     .insert(index.name.clone(), root);
+                self.pending_index_stats.insert(
+                    index.name.clone(),
+                    IndexStats {
+                        entry_count: analyze_stat_count(
+                            &index.name,
+                            "entry",
+                            keys.total_row_id_count(),
+                        )?,
+                        distinct_key_count: analyze_stat_count(
+                            &index.name,
+                            "distinct",
+                            keys.distinct_key_count(),
+                        )?,
+                    },
+                );
             }
             self.dirty_indexes.clear();
         }
@@ -3999,6 +4212,7 @@ impl EngineRuntime {
         );
         db.write_page_owned(page::CATALOG_ROOT_PAGE_ID, root_page)?;
         self.dirty_tables_mut().clear();
+        self.stats_dirty = false;
         self.paged_mutations.clear();
         self.root_state = Some(RootHeader {
             schema_cookie: self.catalog.schema_cookie,
@@ -4314,6 +4528,42 @@ impl EngineRuntime {
         self.table_data_mut_in_scope(name, NameResolutionScope::Session)
     }
 
+    /// Moves a table's paged manifest out of the runtime so the writer can
+    /// mutate it in place. Falls back to a shallow manifest clone when a
+    /// concurrent reader still shares the `Arc`, preserving snapshot isolation.
+    pub(super) fn take_owned_paged_manifest(
+        &mut self,
+        table_name: &str,
+    ) -> Result<TablePageManifest> {
+        let manifest = match self.take_table_row_source_for_write(table_name) {
+            Some(TableRowSource::Paged(manifest)) => manifest,
+            Some(other) => {
+                self.replace_table_row_source(table_name, other)?;
+                return Err(DbError::internal(format!(
+                    "table row source for {table_name} changed during write"
+                )));
+            }
+            None => {
+                return Err(DbError::internal(format!(
+                    "table data for {table_name} is missing"
+                )));
+            }
+        };
+        Ok(match Arc::try_unwrap(manifest) {
+            Ok(manifest) => manifest,
+            Err(shared) => shared.as_ref().clone(),
+        })
+    }
+
+    /// Removes a table's row source so a write path can take unique ownership
+    /// of its manifest. The decoded-manifest cache entry is dropped first,
+    /// otherwise the cached `Arc` would force a copy-on-write clone (DDB-124).
+    pub(super) fn take_table_row_source_for_write(&mut self, name: &str) -> Option<TableRowSource> {
+        let table_name = self.canonical_catalog_table_name(name)?;
+        self.paged_manifest_cache_remove(&table_name);
+        self.tables_mut().remove(&table_name)
+    }
+
     pub(super) fn replace_table_row_source(
         &mut self,
         name: &str,
@@ -4440,47 +4690,63 @@ impl EngineRuntime {
         let Some(table_name) = self.canonical_catalog_table_name(table_name) else {
             return;
         };
-        self.catalog_mut().table_stats.remove(&table_name);
-        self.catalog_mut().estimated_row_counts.remove(&table_name);
-        self.invalidate_index_snapshots_for_table(&table_name);
+        // Planner statistics and stale index snapshots are invalidated once at
+        // commit for every dirty table (see `persist_to_db`). Doing it per
+        // statement would copy-on-write the shared catalog on every write
+        // inside an explicit transaction (DDB-124).
         self.paged_mutations.remove(&table_name);
         self.dirty_tables_mut().insert(table_name);
     }
 
     fn invalidate_index_snapshots_for_table(&mut self, table_name: &str) {
-        let stale_indexes = self
-            .catalog
-            .indexes
-            .values()
-            .filter(|index| {
-                identifiers_equal(&index.table_name, table_name)
-                    && (self.catalog.index_roots.contains_key(&index.name)
-                        || self.catalog.native_index_roots.contains_key(&index.name))
-            })
-            .map(|index| index.name.clone())
-            .collect::<Vec<_>>();
-        if stale_indexes.is_empty() {
+        // Every index on a mutated table is stale; its catalog statistics are
+        // refreshed by the next ANALYZE (DDB-123). Collect first so a repeated
+        // invalidation in the same statement is a no-op instead of another
+        // copy-on-write catalog clone.
+        let mut statistics_indexes = Vec::new();
+        let mut stale_indexes = Vec::new();
+        for index in self.catalog.indexes.values() {
+            if !identifiers_equal(&index.table_name, table_name) {
+                continue;
+            }
+            if self.catalog.index_stats.contains_key(&index.name)
+                || self.pending_index_stats.contains_key(&index.name)
+            {
+                statistics_indexes.push(index.name.clone());
+            }
+            if self.catalog.index_roots.contains_key(&index.name)
+                || self.catalog.native_index_roots.contains_key(&index.name)
+            {
+                stale_indexes.push(index.name.clone());
+            }
+        }
+        if statistics_indexes.is_empty() && stale_indexes.is_empty() {
             return;
         }
-        // A stale chunk snapshot is removed; native roots survive DML.
-        let native_roots_present = stale_indexes
-            .iter()
-            .any(|name| self.catalog.native_index_roots.contains_key(name));
-        for index_name in stale_indexes {
-            // Invalidate only. Rewriting snapshots on every DML commit writes
-            // too many WAL pages and can evict hot table pages on concurrent
-            // handles; the next CREATE INDEX/ANALYZE refreshes the snapshot.
-            // Native on-disk B+Trees are maintained incrementally by DML and
-            // keep their roots.
-            self.catalog_mut().index_roots.remove(&index_name);
+        {
+            let catalog = self.catalog_mut();
+            for index_name in &statistics_indexes {
+                catalog.index_stats.remove(index_name);
+            }
+            for index_name in &stale_indexes {
+                // Invalidate only. Rewriting snapshots on every DML commit
+                // writes too many WAL pages and can evict hot table pages on
+                // concurrent handles; the next CREATE INDEX/ANALYZE refreshes
+                // the snapshot. Native on-disk B+Trees are maintained
+                // incrementally by DML and keep their roots.
+                catalog.index_roots.remove(index_name);
+            }
         }
+        for index_name in &statistics_indexes {
+            self.pending_index_stats.remove(index_name);
+        }
+        let _ = stale_indexes;
         // The cached manifest template still contains the removed roots;
         // rebuilding it is what keeps an invalidated snapshot from being
         // republished by a later commit.
         if self.manifest_template.is_some() {
             self.manifest_template = None;
         }
-        let _ = native_roots_present;
     }
 
     pub(super) fn mark_table_row_dirty(
@@ -4496,8 +4762,6 @@ impl EngineRuntime {
         let Some(table_name) = self.canonical_catalog_table_name(table_name) else {
             return;
         };
-        self.invalidate_index_snapshots_for_table(&table_name);
-        self.catalog_mut().table_stats.remove(&table_name);
         if self.dirty_tables.contains(&table_name)
             && !self.paged_mutations.contains_key(&table_name)
         {
@@ -4525,8 +4789,6 @@ impl EngineRuntime {
         let Some(table_name) = self.canonical_catalog_table_name(table_name) else {
             return;
         };
-        self.invalidate_index_snapshots_for_table(&table_name);
-        self.catalog_mut().table_stats.remove(&table_name);
         if self.dirty_tables.contains(&table_name)
             && !self.paged_mutations.contains_key(&table_name)
         {
@@ -4570,8 +4832,6 @@ impl EngineRuntime {
         let Some(table_name) = self.canonical_catalog_table_name(table_name) else {
             return;
         };
-        self.invalidate_index_snapshots_for_table(&table_name);
-        self.catalog_mut().table_stats.remove(&table_name);
         if self.dirty_tables.contains(&table_name)
             && !self.paged_mutations.contains_key(&table_name)
         {
@@ -4592,8 +4852,6 @@ impl EngineRuntime {
         let Some(table_name) = self.canonical_catalog_table_name(table_name) else {
             return;
         };
-        self.invalidate_index_snapshots_for_table(&table_name);
-        self.catalog_mut().table_stats.remove(&table_name);
         if self.dirty_tables.contains(&table_name)
             && !self.paged_mutations.contains_key(&table_name)
         {
@@ -4616,9 +4874,6 @@ impl EngineRuntime {
         if self.visible_table_is_temporary(table_name) {
             return;
         }
-        if let Some(canonical) = self.canonical_catalog_table_name(table_name) {
-            self.invalidate_index_snapshots_for_table(&canonical);
-        }
         if let Some(delta) = self.paged_mutations.get_mut(table_name) {
             delta.append_count += 1;
             return;
@@ -4629,7 +4884,6 @@ impl EngineRuntime {
         let Some(table_name) = self.canonical_catalog_table_name(table_name) else {
             return;
         };
-        self.catalog_mut().table_stats.remove(&table_name);
         if let Some(delta) = self.paged_mutations.get_mut(table_name.as_str()) {
             delta.append_count += 1;
             return;
@@ -4652,6 +4906,9 @@ impl EngineRuntime {
         // drop native roots and let the rebuildable snapshot path take over
         // (ADR 0236).
         self.catalog_mut().native_index_roots.clear();
+        self.catalog_mut().index_stats.clear();
+        self.pending_index_stats.clear();
+        self.manifest_template = None;
         self.native_index_deltas.clear();
     }
 
@@ -5047,6 +5304,10 @@ impl EngineRuntime {
                     self.try_execute_indexed_join_grouped_count_query(query, params)?
                 );
                 dispatch_fast_path!(
+                    "three_table_join_grouped_aggregate",
+                    self.try_execute_three_table_join_grouped_aggregate_query(query, params)?
+                );
+                dispatch_fast_path!(
                     "simple_view_projection_limit",
                     self.try_execute_simple_view_projection_limit_query(query, params)?
                 );
@@ -5199,8 +5460,8 @@ impl EngineRuntime {
         }
     }
 
-    fn execute_analyze(&mut self, table_name: Option<&str>) -> Result<()> {
-        let target_tables = if let Some(table_name) = table_name {
+    fn analyze_target_tables(&self, table_name: Option<&str>) -> Result<Vec<String>> {
+        if let Some(table_name) = table_name {
             if self.visible_table_is_temporary(table_name) {
                 return Err(DbError::sql(
                     "ANALYZE is not supported for temporary tables",
@@ -5217,102 +5478,258 @@ impl EngineRuntime {
                 .catalog
                 .table(table_name)
                 .ok_or_else(|| DbError::sql(format!("unknown table {table_name}")))?;
-            vec![table.name.clone()]
+            Ok(vec![table.name.clone()])
         } else {
-            self.catalog.tables.keys().cloned().collect::<Vec<_>>()
-        };
+            Ok(self.catalog.tables.keys().cloned().collect::<Vec<_>>())
+        }
+    }
+
+    fn execute_analyze(&mut self, table_name: Option<&str>) -> Result<()> {
+        let target_tables = self.analyze_target_tables(table_name)?;
         for table_name in target_tables {
-            self.refresh_table_stats(&table_name)?;
+            self.refresh_table_stats_with(&table_name, &mut |_| Ok(None))?;
         }
         Ok(())
     }
 
-    fn refresh_table_stats(&mut self, table_name: &str) -> Result<()> {
+    /// ANALYZE entry point used by the durable write path.
+    ///
+    /// Statistics are refreshed from persisted index metadata whenever a
+    /// snapshot already describes the table image, so `ANALYZE` no longer has
+    /// to materialize deferred row sources or rewrite unchanged index trees
+    /// (DDB-123).
+    pub(crate) fn execute_analyze_with_store<S: PageStore>(
+        &mut self,
+        store: &S,
+        table_name: Option<&str>,
+    ) -> Result<()> {
+        let target_tables = self.analyze_target_tables(table_name)?;
+        let mut persisted_stats: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+        for table_name in &target_tables {
+            let indexes = self
+                .catalog
+                .indexes
+                .values()
+                .filter(|index| identifiers_equal(&index.table_name, table_name))
+                .cloned()
+                .collect::<Vec<_>>();
+            for index in indexes {
+                // Snapshot builds capture accurate statistics, and every
+                // mutation path invalidates them. Fall back to a snapshot walk
+                // only when neither the pending build statistics nor the
+                // catalog has a value (for example databases written before
+                // statistics were captured at build time).
+                if !index.fresh {
+                    continue;
+                }
+                if let Some(stats) = self.pending_index_stats.get(&index.name) {
+                    persisted_stats.insert(
+                        index.name.clone(),
+                        (stats.entry_count, stats.distinct_key_count),
+                    );
+                    continue;
+                }
+                if self.catalog.index_stats.contains_key(&index.name) {
+                    continue;
+                }
+                if let Some(stats) = self.persisted_index_stats(store, &index)? {
+                    persisted_stats.insert(index.name.clone(), stats);
+                }
+            }
+        }
+        for table_name in target_tables {
+            self.refresh_table_stats_with(&table_name, &mut |index| {
+                Ok(persisted_stats.get(&index.name).copied())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Deferred tables whose index metadata cannot supply statistics, so
+    /// `ANALYZE` still has to materialize them (for example spatial indexes,
+    /// which have no persisted snapshot).
+    pub(crate) fn analyze_requires_table_materialization(
+        &self,
+        table_name: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let target_tables = self.analyze_target_tables(table_name)?;
+        Ok(target_tables
+            .into_iter()
+            .filter(|table_name| {
+                self.deferred_tables
+                    .iter()
+                    .any(|deferred| identifiers_equal(deferred, table_name))
+                    && self.catalog.indexes.values().any(|index| {
+                        identifiers_equal(&index.table_name, table_name)
+                            && self.index_needs_analyze_materialization(index)
+                    })
+            })
+            .collect())
+    }
+
+    fn index_needs_analyze_materialization(&self, index: &IndexSchema) -> bool {
+        !index.fresh
+            || index.kind == IndexKind::Spatial
+            || (!self.catalog.index_stats.contains_key(&index.name)
+                && !self.index_has_persisted_stats_source(index))
+    }
+
+    /// Whether `ANALYZE` must rewrite this index snapshot at commit.
+    ///
+    /// Clean, fresh snapshots are left untouched (DDB-123). Search indexes
+    /// need a rebuild when their snapshot was invalidated, because cold
+    /// full-text/trigram queries can only use a persisted snapshot. B-tree
+    /// indexes without a snapshot are rebuilt in memory from the table (or
+    /// served by the persistent PK index), so rewriting them is not required.
+    fn index_needs_analyze_snapshot_rewrite(&self, index: &IndexSchema) -> bool {
+        if !index.fresh {
+            return true;
+        }
+        matches!(index.kind, IndexKind::FullText | IndexKind::Trigram)
+            && !self.index_has_persisted_stats_source(index)
+    }
+
+    fn index_has_persisted_stats_source(&self, index: &IndexSchema) -> bool {
+        if self.catalog.native_index_roots.contains_key(&index.name) {
+            return index.kind == IndexKind::Btree;
+        }
+        if !self.catalog.index_roots.contains_key(&index.name) {
+            return false;
+        }
+        matches!(
+            index.kind,
+            IndexKind::Btree | IndexKind::FullText | IndexKind::Trigram
+        )
+    }
+
+    fn persisted_index_stats<S: PageStore>(
+        &self,
+        store: &S,
+        index: &IndexSchema,
+    ) -> Result<Option<(i64, i64)>> {
+        if let Some(root) = self.catalog.native_index_roots.get(&index.name).copied() {
+            if index.kind != IndexKind::Btree {
+                return Ok(None);
+            }
+            let view = crate::btree::secondary::SecondaryBtreeView::new(store, Some(root));
+            let (entry_count, distinct_key_count) = view.entry_and_distinct_key_counts()?;
+            return Ok(Some((
+                analyze_stat_count(&index.name, "entry", entry_count)?,
+                analyze_stat_count(&index.name, "distinct", distinct_key_count)?,
+            )));
+        }
+        let Some(root) = self.catalog.index_roots.get(&index.name).copied() else {
+            return Ok(None);
+        };
+        let (entry_count, distinct_key_count) = match index.kind {
+            IndexKind::Btree => {
+                persisted_indexes::snapshot_entry_and_distinct_key_counts(store, root)?
+            }
+            IndexKind::FullText => {
+                let Some(counts) = search_snapshots::persisted_fulltext_stats(store, root)? else {
+                    return Ok(None);
+                };
+                counts
+            }
+            IndexKind::Trigram | IndexKind::Spatial => return Ok(None),
+        };
+        Ok(Some((
+            analyze_stat_count(&index.name, "entry", entry_count)?,
+            analyze_stat_count(&index.name, "distinct", distinct_key_count)?,
+        )))
+    }
+
+    fn runtime_index_stats(&self, index: &IndexSchema) -> Result<Option<(i64, i64)>> {
+        let counts = match self.index(&index.name) {
+            Some(RuntimeIndex::Btree { keys, .. }) => {
+                Some((keys.total_row_id_count(), keys.distinct_key_count()))
+            }
+            Some(RuntimeIndex::Spatial { index: spatial }) => Some((spatial.len(), spatial.len())),
+            Some(RuntimeIndex::FullText { index: fulltext }) => {
+                Some((fulltext.entry_count(), fulltext.term_count()))
+            }
+            Some(RuntimeIndex::Trigram { .. }) | None => None,
+        };
+        let Some((entry_count, distinct_key_count)) = counts else {
+            return Ok(None);
+        };
+        Ok(Some((
+            analyze_stat_count(&index.name, "entry", entry_count)?,
+            analyze_stat_count(&index.name, "distinct", distinct_key_count)?,
+        )))
+    }
+
+    fn refresh_table_stats_with<F>(
+        &mut self,
+        table_name: &str,
+        persisted_stats: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(&IndexSchema) -> Result<Option<(i64, i64)>>,
+    {
+        let canonical_table_name = self
+            .catalog
+            .table(table_name)
+            .map_or(table_name, |table| table.name.as_str())
+            .to_string();
         let row_count = self
-            .table_row_source(table_name)
+            .table_row_source(&canonical_table_name)
             .map(TableRowSource::row_count)
-            .or_else(|| self.table_data(table_name).map(|table| table.rows.len()))
+            .or_else(|| {
+                self.persisted_tables
+                    .get(&canonical_table_name)
+                    .map(|state| state.row_count)
+            })
+            .or_else(|| {
+                self.table_data(&canonical_table_name)
+                    .map(|table| table.rows.len())
+            })
             .map(i64::try_from)
             .transpose()
             .map_err(|_| {
                 DbError::sql(format!(
-                    "table {table_name} exceeds ANALYZE row-count limits"
+                    "table {canonical_table_name} exceeds ANALYZE row-count limits"
                 ))
             })?
             .unwrap_or(0);
         self.catalog_mut()
             .table_stats
-            .insert(table_name.to_string(), TableStats { row_count });
-        for index in self.catalog.indexes.values() {
-            if identifiers_equal(&index.table_name, table_name) {
-                self.dirty_indexes.insert(index.name.clone());
-            }
-        }
+            .insert(canonical_table_name.clone(), TableStats { row_count });
 
-        let index_names = self
+        let indexes = self
             .catalog
             .indexes
             .values()
-            .filter(|index| identifiers_equal(&index.table_name, table_name))
-            .map(|index| index.name.clone())
+            .filter(|index| identifiers_equal(&index.table_name, &canonical_table_name))
+            .cloned()
             .collect::<Vec<_>>();
-        for index_name in index_names {
-            self.catalog_mut().index_stats.remove(&index_name);
-            let Some(index) = self.catalog.index(&index_name).cloned() else {
+        for index in indexes {
+            if self.index_needs_analyze_snapshot_rewrite(&index) {
+                self.dirty_indexes.insert(index.name.clone());
+            }
+            if index.kind == IndexKind::Trigram {
+                // Trigram indexes have never carried catalog statistics.
+                self.catalog_mut().index_stats.remove(&index.name);
                 continue;
+            }
+            let stats = match self.runtime_index_stats(&index)? {
+                Some(stats) => Some(stats),
+                None => persisted_stats(&index)?,
             };
-            let (entry_count, distinct_key_count) = match self.index(&index.name) {
-                Some(RuntimeIndex::Btree { keys, .. }) => {
-                    let entry_count = i64::try_from(keys.total_row_id_count()).map_err(|_| {
-                        DbError::sql(format!(
-                            "index {} exceeds ANALYZE entry-count limits",
-                            index.name
-                        ))
-                    })?;
-                    let distinct_key_count =
-                        i64::try_from(keys.distinct_key_count()).map_err(|_| {
-                            DbError::sql(format!(
-                                "index {} exceeds ANALYZE distinct-count limits",
-                                index.name
-                            ))
-                        })?;
-                    (entry_count, distinct_key_count)
-                }
-                Some(RuntimeIndex::Spatial { index: spatial }) => {
-                    let entry_count = i64::try_from(spatial.len()).map_err(|_| {
-                        DbError::sql(format!(
-                            "index {} exceeds ANALYZE entry-count limits",
-                            index.name
-                        ))
-                    })?;
-                    (entry_count, entry_count)
-                }
-                Some(RuntimeIndex::Trigram { .. }) | None => continue,
-                Some(RuntimeIndex::FullText { index: fulltext }) => {
-                    let entry_count = i64::try_from(fulltext.entry_count()).map_err(|_| {
-                        DbError::sql(format!(
-                            "index {} exceeds ANALYZE entry-count limits",
-                            index.name
-                        ))
-                    })?;
-                    let distinct_key_count =
-                        i64::try_from(fulltext.term_count()).map_err(|_| {
-                            DbError::sql(format!(
-                                "index {} exceeds ANALYZE distinct-count limits",
-                                index.name
-                            ))
-                        })?;
-                    (entry_count, distinct_key_count)
-                }
-            };
-            self.catalog_mut().index_stats.insert(
-                index.name.clone(),
-                IndexStats {
-                    entry_count,
-                    distinct_key_count,
-                },
-            );
+            if let Some((entry_count, distinct_key_count)) = stats {
+                self.catalog_mut().index_stats.insert(
+                    index.name,
+                    IndexStats {
+                        entry_count,
+                        distinct_key_count,
+                    },
+                );
+            }
         }
+        self.stats_dirty = true;
+        // Statistics are embedded in the manifest payload; the cached template
+        // still holds the previous values.
+        self.manifest_template = None;
         Ok(())
     }
 

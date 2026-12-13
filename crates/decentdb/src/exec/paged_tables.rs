@@ -304,36 +304,57 @@ pub(crate) fn apply_paged_chunk_row_update(
     Ok(true)
 }
 
-pub(crate) fn try_apply_paged_row_changes_to_manifest_update_only(
-    manifest: &TablePageManifest,
+/// Applies row changes to a manifest the caller owns.
+///
+/// Update-only batches mutate the directory, chunks, and tombstones in place
+/// when the caller holds the only `Arc` references (DDB-124); delete batches
+/// and other shapes fall back to the rebuilding path.
+pub(crate) fn apply_paged_row_changes_to_owned_manifest(
+    mut manifest: TablePageManifest,
     row_changes: &BTreeMap<i64, Option<Vec<Value>>>,
-) -> Result<Option<TablePageManifest>> {
+) -> Result<TablePageManifest> {
     if row_changes.is_empty() {
-        return Ok(None);
+        return Ok(manifest);
+    }
+    if try_apply_paged_row_changes_update_only_in_place(&mut manifest, row_changes)? {
+        return Ok(manifest);
+    }
+    apply_paged_row_changes_to_manifest(&manifest, row_changes)
+}
+
+fn try_apply_paged_row_changes_update_only_in_place(
+    manifest: &mut TablePageManifest,
+    row_changes: &BTreeMap<i64, Option<Vec<Value>>>,
+) -> Result<bool> {
+    if row_changes.is_empty() {
+        return Ok(false);
     }
 
+    // Validate every change before mutating so declining the fast path never
+    // leaves a half-updated manifest behind.
     let mut planned_changes = Vec::with_capacity(row_changes.len());
     for (row_id, change) in row_changes {
         let Some(next_values) = change.as_ref() else {
-            return Ok(None);
+            return Ok(false);
         };
         if manifest.rows.entry_for_row_id(*row_id)?.is_none() {
-            return Ok(None);
+            return Ok(false);
         }
         planned_changes.push((*row_id, next_values));
     }
 
-    let mut updated_manifest = manifest.clone();
-    let sparse = Arc::make_mut(&mut updated_manifest.rows).sparse_rows_mut()?;
-    let chunks = Arc::make_mut(&mut updated_manifest.chunks);
-    let tombstoned_row_ids = Arc::make_mut(&mut updated_manifest.tombstoned_row_ids);
+    let sparse = Arc::make_mut(&mut manifest.rows).sparse_rows_mut()?;
+    let chunks = Arc::make_mut(&mut manifest.chunks);
+    let tombstoned_row_ids = Arc::make_mut(&mut manifest.tombstoned_row_ids);
 
     for (row_id, next_values) in planned_changes {
         // Re-read the live entry because an earlier row in the same chunk may
         // have triggered single-chunk compaction, turning overlay entries back
         // into base entries.
         let Some((_, entry)) = sparse.entry_for_row_id(row_id) else {
-            return Ok(None);
+            return Err(DbError::internal(format!(
+                "paged row {row_id} disappeared during UPDATE"
+            )));
         };
         if !apply_paged_chunk_row_update(
             sparse,
@@ -342,11 +363,13 @@ pub(crate) fn try_apply_paged_row_changes_to_manifest_update_only(
             entry,
             next_values.as_slice(),
         )? {
-            return Ok(None);
+            return Err(DbError::internal(
+                "paged chunk row update unexpectedly declined",
+            ));
         }
     }
 
-    Ok(Some(updated_manifest))
+    Ok(true)
 }
 
 pub(crate) fn patch_manifest_table_next_row_id(
@@ -421,25 +444,38 @@ pub(crate) fn paged_table_chunk_compression_min_bytes(page_size: u32) -> usize {
     (page_size as usize).max(4096)
 }
 
+#[cfg(test)]
 pub(crate) fn apply_paged_row_deletions_to_manifest(
     manifest: &TablePageManifest,
     deleted_row_ids: &BTreeSet<i64>,
 ) -> Result<TablePageManifest> {
+    apply_paged_row_deletions_to_owned_manifest(manifest.clone(), deleted_row_ids)
+}
+
+/// Deletes rows from a manifest the caller owns.
+///
+/// Taking the manifest out of the runtime row-source map (and dropping the
+/// decoded-manifest cache entry) before calling this removes the writer's own
+/// extra `Arc` clones, so the directory, chunk list, and tombstone sets are
+/// mutated in place. Snapshot-isolating clones still happen when concurrent
+/// readers share the manifest (DDB-124).
+pub(crate) fn apply_paged_row_deletions_to_owned_manifest(
+    mut manifest: TablePageManifest,
+    deleted_row_ids: &BTreeSet<i64>,
+) -> Result<TablePageManifest> {
     if deleted_row_ids.is_empty() {
-        return Ok(manifest.clone());
+        return Ok(manifest);
     }
 
-    if let Some(updated) =
-        try_apply_paged_row_deletions_to_manifest_without_base_decode(manifest, deleted_row_ids)?
-    {
-        return Ok(updated);
+    if try_apply_paged_row_deletions_in_place(&mut manifest, deleted_row_ids)? {
+        return Ok(manifest);
     }
 
-    // Partition deleted row ids by the chunk that owns them, using the
-    // manifest entry index. This avoids decoding any base payload row during a
-    // pure bulk delete: base rows are immutable, so tombstoning by id is
-    // sufficient, and only overlay rows that are updated-then-deleted need to
-    // be decoded and dropped.
+    // Fallback: partition deleted row ids by the chunk that owns them, using
+    // the manifest entry index. This avoids decoding any base payload row
+    // during a pure bulk delete: base rows are immutable, so tombstoning by id
+    // is sufficient, and only overlay rows that are updated-then-deleted need
+    // to be decoded and dropped.
     let mut deletes_by_chunk: Vec<BTreeSet<i64>> = (0..manifest.chunks.len())
         .map(|_| BTreeSet::new())
         .collect();
@@ -515,16 +551,16 @@ pub(crate) fn apply_paged_row_deletions_to_manifest(
     }
 
     rebuild_table_page_manifest_after_sparse_chunk_changes(
-        manifest,
+        &manifest,
         new_chunks,
         &changed_chunk_indexes,
     )
 }
 
-pub(crate) fn try_apply_paged_row_deletions_to_manifest_without_base_decode(
-    manifest: &TablePageManifest,
+fn try_apply_paged_row_deletions_in_place(
+    manifest: &mut TablePageManifest,
     deleted_row_ids: &BTreeSet<i64>,
-) -> Result<Option<TablePageManifest>> {
+) -> Result<bool> {
     let mut planned_deletions = Vec::new();
     try_reserve_paged_directory(
         &mut planned_deletions,
@@ -542,16 +578,13 @@ pub(crate) fn try_apply_paged_row_deletions_to_manifest_without_base_decode(
     }
 
     if planned_deletions.is_empty() {
-        return Ok(Some(manifest.clone()));
+        return Ok(false);
     }
 
     planned_deletions.sort_unstable_by_key(|(entry_index, _, _, _)| *entry_index);
 
-    let mut updated_manifest = manifest.clone();
-    if planned_deletions.len() <= SMALL_PAGED_DELETE_INPLACE_LIMIT
-        && updated_manifest.rows.is_sparse()
-    {
-        let sparse = Arc::make_mut(&mut updated_manifest.rows).sparse_rows_mut()?;
+    if planned_deletions.len() <= SMALL_PAGED_DELETE_INPLACE_LIMIT && manifest.rows.is_sparse() {
+        let sparse = Arc::make_mut(&mut manifest.rows).sparse_rows_mut()?;
         for &(_, _, _, row_id) in &planned_deletions {
             sparse.remove_entry(row_id);
         }
@@ -571,13 +604,13 @@ pub(crate) fn try_apply_paged_row_deletions_to_manifest_without_base_decode(
             }
             rebuilt_rows.push(entry);
         }
-        updated_manifest.rows = Arc::new(TablePageDirectory::Sparse(SparsePagedRows::from_sorted(
+        manifest.rows = Arc::new(TablePageDirectory::Sparse(SparsePagedRows::from_sorted(
             rebuilt_rows,
         )));
     }
 
-    let chunks = Arc::make_mut(&mut updated_manifest.chunks);
-    let tombstoned_row_ids = Arc::make_mut(&mut updated_manifest.tombstoned_row_ids);
+    let chunks = Arc::make_mut(&mut manifest.chunks);
+    let tombstoned_row_ids = Arc::make_mut(&mut manifest.tombstoned_row_ids);
     let mut overlay_deletions_by_chunk: BTreeMap<usize, BTreeSet<i64>> = BTreeMap::new();
 
     for &(_, chunk_index, is_overlay, row_id) in &planned_deletions {
@@ -602,7 +635,7 @@ pub(crate) fn try_apply_paged_row_deletions_to_manifest_without_base_decode(
     }
 
     if !overlay_deletions_by_chunk.is_empty() {
-        let sparse = Arc::make_mut(&mut updated_manifest.rows).sparse_rows_mut()?;
+        let sparse = Arc::make_mut(&mut manifest.rows).sparse_rows_mut()?;
         for (chunk_index, skip_row_ids) in overlay_deletions_by_chunk {
             let chunk = chunks.get_mut(chunk_index).ok_or_else(|| {
                 DbError::corruption("paged table chunk index exceeded chunk list length")
@@ -628,7 +661,7 @@ pub(crate) fn try_apply_paged_row_deletions_to_manifest_without_base_decode(
         }
     }
 
-    Ok(Some(updated_manifest))
+    Ok(true)
 }
 
 pub(crate) fn apply_paged_row_changes_to_manifest(
@@ -638,10 +671,9 @@ pub(crate) fn apply_paged_row_changes_to_manifest(
     if row_changes.is_empty() {
         return Ok(manifest.clone());
     }
-    if let Some(updated) =
-        try_apply_paged_row_changes_to_manifest_update_only(manifest, row_changes)?
-    {
-        return Ok(updated);
+    let mut updated_manifest = manifest.clone();
+    if try_apply_paged_row_changes_update_only_in_place(&mut updated_manifest, row_changes)? {
+        return Ok(updated_manifest);
     }
 
     let mut changes_by_chunk: Vec<BTreeMap<i64, &Option<Vec<Value>>>> = (0..manifest.chunks.len())

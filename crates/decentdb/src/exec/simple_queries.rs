@@ -7561,23 +7561,22 @@ impl EngineRuntime {
         if order_by_requires_rowid_range {
             return Ok(None);
         }
-        if order_by.is_none()
-            && let Some(result) = self.try_simple_filtered_projection_range_index_result(
-                row_source,
-                name,
-                table_schema,
-                filter,
-                filter_column_index,
-                filter_column,
-                lower_bound.as_ref(),
-                upper_bound.as_ref(),
-                &residual_plans,
-                &projection_indexes,
-                column_names.clone(),
-                limit,
-                offset,
-            )?
-        {
+        if let Some(result) = self.try_simple_filtered_projection_range_index_result(
+            row_source,
+            name,
+            table_schema,
+            filter,
+            filter_column_index,
+            filter_column,
+            lower_bound.as_ref(),
+            upper_bound.as_ref(),
+            &residual_plans,
+            &projection_indexes,
+            column_names.clone(),
+            order_by.as_deref(),
+            limit,
+            offset,
+        )? {
             return Ok(Some(result));
         }
         if let Some(result) = self.try_simple_filtered_projection_ordered_index_result(
@@ -9497,11 +9496,18 @@ impl EngineRuntime {
         residual_plans: &[SimpleResidualPlan],
         projection_indexes: &[usize],
         column_names: Vec<String>,
+        order_by: Option<&[SimpleOrderByPlan]>,
         limit: Option<usize>,
         offset: usize,
     ) -> Result<Option<QueryResult>> {
         if limit == Some(0) {
             return Ok(Some(QueryResult::with_rows(column_names, Vec::new())));
+        }
+        if order_by.is_some() && limit.is_none() {
+            // Without a bound the caller expects a fully sorted result; the
+            // generic/ordered-index paths handle that, while this path only
+            // maintains a bounded heap.
+            return Ok(None);
         }
         let Some(filter_column) = table_schema.columns.get(filter_column_index) else {
             return Ok(None);
@@ -9528,6 +9534,18 @@ impl EngineRuntime {
         let upper_key = upper_bound
             .map(|bound| encode_runtime_index_key(&bound.value).map(|key| (key, bound.inclusive)))
             .transpose()?;
+        // An inverted range matches nothing. `BTreeMap::range` panics when the
+        // start bound sorts after the end bound, so short-circuit it here.
+        if let (Some((lower, lower_inclusive)), Some((upper, upper_inclusive))) =
+            (lower_key.as_ref(), upper_key.as_ref())
+        {
+            let ordering = lower.as_slice().cmp(upper.as_slice());
+            let empty =
+                ordering.is_gt() || (ordering.is_eq() && (!*lower_inclusive || !*upper_inclusive));
+            if empty {
+                return Ok(Some(QueryResult::with_rows(column_names, Vec::new())));
+            }
+        }
         let lower_range: Bound<&[u8]> = match lower_key.as_ref() {
             Some((key, true)) => Bound::Included(key.as_slice()),
             Some((key, false)) => Bound::Excluded(key.as_slice()),
@@ -9572,6 +9590,7 @@ impl EngineRuntime {
         candidate_row_ids.sort_unstable();
 
         let take = limit.unwrap_or(usize::MAX);
+        let bounded_row_count = limit.map(|limit| limit.saturating_add(offset));
         let mut skipped = 0usize;
         let mut rows = Vec::with_capacity(take.min(candidate_row_ids.len()).min(128));
         for row_id in candidate_row_ids {
@@ -9585,14 +9604,38 @@ impl EngineRuntime {
             {
                 continue;
             }
+            let row = project_simple_projection_values(values, projection_indexes);
+            if let (Some(order_by), Some(bounded_row_count)) = (order_by, bounded_row_count) {
+                // Only the index-range candidates are ranked and the heap keeps
+                // at most `LIMIT + OFFSET` rows (DDB-125).
+                push_bounded_projection_ordered_query_row(
+                    Some(self),
+                    &mut rows,
+                    row,
+                    order_by,
+                    bounded_row_count,
+                )?;
+                continue;
+            }
             if skipped < offset {
                 skipped = skipped.saturating_add(1);
                 continue;
             }
-            rows.push(project_simple_projection_values(values, projection_indexes));
+            rows.push(row);
             if rows.len() >= take {
                 break;
             }
+        }
+        if order_by.is_some() && bounded_row_count.is_some() {
+            return apply_simple_projection_postprocessing_with_order(
+                Some(self),
+                rows,
+                column_names,
+                order_by,
+                limit,
+                offset,
+            )
+            .map(Some);
         }
 
         Ok(Some(QueryResult::with_rows(column_names, rows)))
@@ -9614,16 +9657,37 @@ impl EngineRuntime {
         limit: Option<usize>,
         offset: usize,
     ) -> Result<Option<QueryResult>> {
-        let Some([order_by]) = order_by else {
-            return Ok(None);
+        let (order_key, tie_break_row_id_ascending) = match order_by {
+            Some([first]) => (first, false),
+            Some([first, second]) => {
+                // The scan iterates postings in ascending row-id order within
+                // each key, so `ORDER BY key ..., id ASC` needs no extra sort.
+                let Some(second_index) = projection_indexes.get(second.projection_index) else {
+                    return Ok(None);
+                };
+                let Some(second_column) = table_schema.columns.get(*second_index) else {
+                    return Ok(None);
+                };
+                let Some(row_id_column) = row_id_alias_column_name(table_schema) else {
+                    return Ok(None);
+                };
+                if second.descending
+                    || second.collation.is_some()
+                    || !identifiers_equal(&second_column.name, row_id_column)
+                {
+                    return Ok(None);
+                }
+                (first, true)
+            }
+            _ => return Ok(None),
         };
-        if order_by.collation.is_some() {
+        if order_key.collation.is_some() {
             return Ok(None);
         }
         if limit == Some(0) {
             return Ok(Some(QueryResult::with_rows(column_names, Vec::new())));
         }
-        let Some(order_column_index) = projection_indexes.get(order_by.projection_index).copied()
+        let Some(order_column_index) = projection_indexes.get(order_key.projection_index).copied()
         else {
             return Ok(None);
         };
@@ -9631,8 +9695,8 @@ impl EngineRuntime {
             return Ok(None);
         };
         if !index_order_satisfies_nulls(
-            order_by.descending,
-            order_by.nulls_first,
+            order_key.descending,
+            order_key.nulls_first,
             order_column.nullable,
         ) {
             return Ok(None);
@@ -9645,6 +9709,9 @@ impl EngineRuntime {
         let Some(RuntimeIndex::Btree { keys, .. }) = self.index(&index.name) else {
             return Ok(None);
         };
+        if tie_break_row_id_ascending && !matches!(keys, RuntimeBtreeKeys::NonUniqueEncoded(..)) {
+            return Ok(None);
+        }
         let take = limit.unwrap_or(usize::MAX);
         let mut skipped = 0usize;
         let mut rows = Vec::with_capacity(take.min(64));
@@ -9670,7 +9737,7 @@ impl EngineRuntime {
 
         match keys {
             RuntimeBtreeKeys::UniqueEncoded(entries, deleted) => {
-                if order_by.descending {
+                if order_key.descending {
                     for row_id in entries.values().rev() {
                         if deleted.contains(row_id) {
                             continue;
@@ -9691,12 +9758,21 @@ impl EngineRuntime {
                 }
             }
             RuntimeBtreeKeys::NonUniqueEncoded(entries, deleted) => {
-                if order_by.descending {
+                if order_key.descending {
                     let mut done = false;
                     for row_ids in entries.values().rev() {
-                        for row_id in row_ids {
+                        let mut previous_row_id: Option<i64> = None;
+                        for row_id in row_ids.iter() {
                             if deleted.contains(row_id) {
                                 continue;
+                            }
+                            if tie_break_row_id_ascending {
+                                if previous_row_id.is_some_and(|previous| *row_id < previous) {
+                                    // Postings are no longer in ascending row-id
+                                    // order; defer to the sorting executor.
+                                    return Ok(None);
+                                }
+                                previous_row_id = Some(*row_id);
                             }
                             if push_matching_row(*row_id)? {
                                 done = true;
@@ -9710,9 +9786,16 @@ impl EngineRuntime {
                 } else {
                     let mut done = false;
                     for row_ids in entries.values() {
-                        for row_id in row_ids {
+                        let mut previous_row_id: Option<i64> = None;
+                        for row_id in row_ids.iter() {
                             if deleted.contains(row_id) {
                                 continue;
+                            }
+                            if tie_break_row_id_ascending {
+                                if previous_row_id.is_some_and(|previous| *row_id < previous) {
+                                    return Ok(None);
+                                }
+                                previous_row_id = Some(*row_id);
                             }
                             if push_matching_row(*row_id)? {
                                 done = true;
@@ -9726,7 +9809,7 @@ impl EngineRuntime {
                 }
             }
             RuntimeBtreeKeys::UniqueUuid(entries, deleted) => {
-                if order_by.descending {
+                if order_key.descending {
                     for row_id in entries.values().rev() {
                         if deleted.contains(row_id) {
                             continue;
@@ -9747,7 +9830,7 @@ impl EngineRuntime {
                 }
             }
             RuntimeBtreeKeys::NonUniqueUuid(entries, deleted) => {
-                if order_by.descending {
+                if order_key.descending {
                     let mut done = false;
                     for row_ids in entries.values().rev() {
                         for row_id in row_ids {

@@ -1866,3 +1866,37 @@ fn catalog_only_ddl_after_reopen_keeps_deferred_tables_deferred() {
             .contains("unknown table")
     );
 }
+
+#[test]
+fn sparse_rows_reinsert_over_tombstone_iterates_all_visible_rows() {
+    use super::{RowLocatorV1, SparsePagedRows, TablePageEntry};
+
+    let base = |row_id: i64, byte_offset: u32| TablePageEntry {
+        row_id,
+        chunk_index: 0,
+        is_overlay: false,
+        locator: RowLocatorV1 {
+            byte_offset,
+            byte_len: 8,
+        },
+    };
+    let mut rows = SparsePagedRows::from_sorted(vec![base(1, 0), base(2, 16)]);
+    rows.pending.insert(
+        1,
+        TablePageEntry {
+            row_id: 1,
+            chunk_index: 0,
+            is_overlay: true,
+            locator: RowLocatorV1 {
+                byte_offset: 0,
+                byte_len: 9,
+            },
+        },
+    );
+    rows.deleted.insert(1);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.entry_at(0).map(|entry| entry.row_id), Some(1));
+    assert_eq!(rows.entry_at(1).map(|entry| entry.row_id), Some(2));
+    let visible: Vec<i64> = rows.iter().map(|entry| entry.row_id).collect();
+    assert_eq!(visible, vec![1, 2]);
+}

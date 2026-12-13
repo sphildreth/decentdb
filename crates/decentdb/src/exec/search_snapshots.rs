@@ -702,6 +702,61 @@ fn load_snapshot_meta<S: PageStore>(
     Ok(Some(meta))
 }
 
+/// Returns `(document_count, term_count)` for a persisted full-text snapshot.
+///
+/// `ANALYZE` refreshes `index_stats` from these counts instead of rebuilding
+/// the inverted index or materializing the base table (DDB-123).
+pub(crate) fn persisted_fulltext_stats<S: PageStore>(
+    store: &S,
+    root_page_id: PageId,
+) -> Result<Option<(u64, u64)>> {
+    let view = crate::btree::table::TableBtreeView::new(store, Some(root_page_id));
+    let Some(row) = view.get_row(0)? else {
+        return Ok(None);
+    };
+    let Some(Value::Blob(metadata)) = row.values.first() else {
+        return Ok(None);
+    };
+    if !metadata.starts_with(FTS_METADATA_MAGIC) {
+        return Ok(None);
+    }
+    let mut cursor = Cursor::new(metadata);
+    let _magic = cursor.read_slice(FTS_METADATA_MAGIC.len())?;
+    let version = cursor.read_u8()?;
+    if version != SEARCH_SNAPSHOT_VERSION {
+        return Ok(None);
+    }
+    let _table_name = cursor.read_string()?;
+    let _index_name = cursor.read_string()?;
+    let _table_row_count = cursor.read_u64()?;
+    let _table_checksum = cursor.read_u32()?;
+    let _content_signature = cursor.read_u64()?;
+    let _dictionary_chunk_count = cursor.read_u32()?;
+    let term_count = cursor.read_u64()?;
+    let _config_bytes = read_length_prefixed_bytes(&mut cursor)?;
+    let _non_empty_document_count = cursor.read_u64()?;
+    let _total_document_length = cursor.read_u64()?;
+    let doc_lengths_pointer = decode_pointer(&mut cursor)?;
+    let payload = read_overflow(store, doc_lengths_pointer)?;
+    let document_count = doc_lengths_document_count(&payload)?;
+    Ok(Some((document_count, term_count)))
+}
+
+fn doc_lengths_document_count(payload: &[u8]) -> Result<u64> {
+    let mut cursor = Cursor::new(payload);
+    if cursor.read_slice(FTS_DOC_LENGTHS_MAGIC.len())? != FTS_DOC_LENGTHS_MAGIC {
+        return Err(DbError::corruption("fulltext doc length magic is invalid"));
+    }
+    let version = cursor.read_u8()?;
+    if version != SEARCH_SNAPSHOT_VERSION {
+        return Err(DbError::corruption(
+            "unsupported fulltext doc length version",
+        ));
+    }
+    let _base_row_id = cursor.read_i64()?;
+    Ok(u64::from(cursor.read_u32()?))
+}
+
 fn load_cached_search_snapshot<S: PageStore>(
     store: &S,
     root_page_id: PageId,
