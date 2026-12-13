@@ -152,6 +152,7 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: 1.100.1
           targets: wasm32-unknown-unknown
 
       - name: Rust Cache
