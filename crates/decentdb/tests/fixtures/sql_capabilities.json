@@ -1,5 +1,5 @@
 {
-  "engine_version": "3.0.0",
+  "engine_version": "3.1.0",
   "features": [
     {
       "id": "window.row_number_partition",

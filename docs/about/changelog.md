@@ -7,8 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.1.0] - 2026-12-13
+
+This minor release publishes the Python driver to PyPI, promotes the
+native-indexed search and format-16 capabilities accumulated on `main`, and
+ships the Python columnar/Arrow and bulk-load performance work.
+
+**ABI:** C ABI version remains 7; this release adds functions only
+(`ddb_stmt_rebind_values_execute`, `ddb_stmt_execute_batch_values`,
+`ddb_stmt_rebind_values_step_row_view`, and backup/quota JSON accessors).
+
+**File format:** database format is 16 (up from 14). `decentdb-migrate`
+upgrades format 3 and formats 8–15, including 14→15 (JSONB) and 15→16
+(VECTOR). Backups remain format 1.
+
+**Bindings:** Python 3.1.0 is the first real PyPI release (wheels + sdist,
+optional extras); .NET, Java/JDBC, Dart/Flutter, Node, Go, web, and the C ABI
+are released at 3.1.0 in lockstep.
+
+**Platforms:** Python wheels target Linux x86_64/aarch64 (`manylinux_2_28`),
+macOS x86_64/arm64, and Windows x86_64 for CPython 3.12–3.15; the sdist keeps
+the pure-ctypes fallback.
+
 ### Added
 
+- **Python driver published to PyPI** (DDB-122): `pip install decentdb`
+  installs a self-contained wheel that bundles the platform native engine in
+  `decentdb/_native/` and the compiled `_fastdecode` accelerator. Wheels cover
+  Linux x86_64/aarch64 (`manylinux_2_28`), macOS x86_64/arm64, and Windows
+  x86_64 for CPython 3.12–3.15; the sdist keeps the pure-ctypes fallback. Core
+  installs have zero mandatory third-party dependencies — `SQLAlchemy`, `rich`,
+  and `numpy` moved to `decentdb[sqlalchemy]`, `decentdb[tools]`,
+  `decentdb[numpy]`, and `decentdb[all]`. The package resolves the bundled
+  library, validates `ddb_abi_version()` at load time with an actionable error,
+  and publishes through PyPI Trusted Publishing (GitHub OIDC, PEP 740
+  attestations) with no stored API token.
+- **Python columnar fetch and Arrow interoperability** (DDB-126):
+  `Cursor.fetch_columns()` returns contiguous PEP 3118 buffers with optional
+  null masks, `Cursor.fetchnumpy()` returns NumPy masked arrays, and
+  `__arrow_c_schema__` / `__arrow_c_stream__` expose Arrow C stream capsules
+  for zero-copy consumers. No NumPy or PyArrow dependency is required for the
+  base fetch path.
+- **Python columnar ingestion and statistics** (DDB-127): `Cursor.insert_columns()`
+  accepts NumPy arrays and masked arrays, memoryviews, `array.array`, and
+  `(values, null_mask)` pairs, and the SQL surface adds `CORR`, `COVAR_POP`,
+  `COVAR_SAMP`, `REGR_*`, and `MODE` aggregates.
+- **Batch and step-row C ABI** (`ddb_stmt_rebind_values_execute`,
+  `ddb_stmt_execute_batch_values`, `ddb_stmt_rebind_values_step_row_view`):
+  combined bind/execute/step-entry FFI calls reduce crossings for language
+  drivers; Python `executemany`, typed batches, and fused step paths use them.
 - **Native page-level secondary B+Trees** (ADR 0236, DDB-116): secondary
   indexes can now be stored as incrementally updatable on-disk B+Trees instead
   of immutable 4,096-entry chunks. Pages are 4 KiB slotted nodes with key
@@ -88,6 +135,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Engine and Python hot-path performance** (DDB-128–DDB-130): optimized
+  `INSERT`/`UPDATE ... RETURNING`, `UPSERT`/`ON CONFLICT`, trigram substring
+  `LIKE`, recursive and multi-CTE queries, user-history joins, selective
+  aggregates, multi-table bulk load, and WAL checkpoint latency. The Python
+  driver uses explicit transactions and typed batches for bounded bulk inserts
+  instead of per-row implicit commits.
 - Documentation audit: Rust install guidance now centers on the published
   `decentdb` 3.0.0 crate and docs.rs, including the native toolchain needed to
   build the crate. Release docs record the published artifact and package

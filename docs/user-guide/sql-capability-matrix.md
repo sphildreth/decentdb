@@ -3,7 +3,7 @@
 This page is generated from `crates/decentdb/tests/fixtures/sql_capabilities.json`
 by `scripts/generate_sql_capabilities.py`. Do not edit it by hand.
 
-Engine version: `3.0.0`
+Engine version: `3.1.0`
 
 The same manifest is executed by
 `cargo test -p decentdb --test sql_capability_matrix_tests`, so every
