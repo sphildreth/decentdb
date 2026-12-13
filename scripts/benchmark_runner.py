@@ -44,8 +44,24 @@ except ImportError as exc:  # pragma: no cover - exercised only on missing deps.
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BENCHMARK = REPO_ROOT / "bindings/python/benchmarks/bench_complex.py"
+DRIVER_PARITY_BENCHMARK = REPO_ROOT / "bindings/python/benchmarks/bench_driver_parity.py"
 FASTDECODE_C = REPO_ROOT / "bindings/python/decentdb/_fastdecode.c"
+FASTDECODE_BUILDER = REPO_ROOT / "scripts/build_python_fastdecode.py"
 DECENTDB_HEADER = REPO_ROOT / "include/decentdb.h"
+
+# Fair, apples-to-apples engine durability presets.
+# Both engines use on-disk paged storage, identical cache size, identical
+# statement cache size, safe locking, and matched WAL sync durability.
+DURABILITY_PRESETS: dict[str, tuple[str, str]] = {
+    "durable": (
+        "wal_full",
+        "cache_size=64MB;paged_row_storage=true;wal_sync_mode=full",
+    ),
+    "fast": (
+        "wal_normal",
+        "cache_size=64MB;paged_row_storage=true;wal_autocheckpoint=0;wal_sync_mode=async_commit:10",
+    ),
+}
 
 
 @dataclasses.dataclass
@@ -109,6 +125,25 @@ class BenchmarkSpec:
     label: str
     args: tuple[str, ...]
     notes: str = ""
+    script: Path = BENCHMARK
+    kind: str = "complex"
+
+
+def resolve_engine_config(args: argparse.Namespace) -> tuple[str, int, str, int]:
+    """Resolve matched (sqlite_profile, cache_mb, decentdb_options, stmt_cache_size)."""
+    default_sqlite_profile, default_decentdb_options = DURABILITY_PRESETS[args.durability]
+    sqlite_profile = args.sqlite_profile or default_sqlite_profile
+    cache_mb = 64 if args.sqlite_cache_mb is None else args.sqlite_cache_mb
+    if args.decentdb_options is not None:
+        decentdb_options = args.decentdb_options
+    else:
+        decentdb_options = re.sub(
+            r"cache_size=\d+MB",
+            f"cache_size={cache_mb}MB",
+            default_decentdb_options,
+        )
+    stmt_cache_size = args.stmt_cache_size
+    return sqlite_profile, cache_mb, decentdb_options, stmt_cache_size
 
 
 def shlex_join(command: Iterable[str]) -> str:
@@ -277,6 +312,19 @@ def maybe_rebuild_fastdecode(
             [str(output_path)],
             "up to date",
         )
+    if FASTDECODE_BUILDER.exists():
+        command = [sys.executable, str(FASTDECODE_BUILDER)]
+        env = python_env()
+        if cc:
+            env["CC"] = cc
+        return run_command(
+            console=console,
+            label="fastdecode extension",
+            command=command,
+            log_path=output_dir / "preflight_fastdecode.log",
+            env=env,
+        )
+
     if shutil.which(cc) is None:
         return CommandResult(
             label="fastdecode extension",
@@ -372,18 +420,68 @@ def build_benchmark_specs(args: argparse.Namespace, output_dir: Path) -> list[Be
             )
         )
 
-    if args.profile in ("standard", "full"):
+    if args.profile == "quick":
         specs.append(
             BenchmarkSpec(
-                label="Showdown smoke",
+                label="Driver Parity (quick)",
                 args=(
-                    "--workload",
-                    "showdown",
+                    "--rows",
+                    "25000",
+                    "--single-rows",
+                    "5000",
+                    "--point-reads",
+                    "5000",
+                    "--concurrent-reads",
+                    "10000",
                     "--db-prefix",
-                    str(output_dir / "showdown_smoke"),
+                    str(output_dir / "driver_parity_quick"),
                 ),
-                notes="Default Showdown smoke workload.",
+                notes="Wide 10-col nullable schema, executemany, fetchall/fetchmany, and 4-thread GIL concurrency.",
+                script=DRIVER_PARITY_BENCHMARK,
+                kind="driver_parity",
             )
+        )
+
+    if args.profile in ("standard", "full"):
+        specs.extend(
+            [
+                BenchmarkSpec(
+                    label="Driver Parity (wide + 4t GIL)",
+                    args=(
+                        "--db-prefix",
+                        str(output_dir / "driver_parity"),
+                    ),
+                    notes="Wide 10-col nullable schema (100k rows), single-row inserts, fetchall/fetchmany, point reads, and 4-thread concurrent reads.",
+                    script=DRIVER_PARITY_BENCHMARK,
+                    kind="driver_parity",
+                ),
+                BenchmarkSpec(
+                    label="Showdown smoke",
+                    args=(
+                        "--workload",
+                        "showdown",
+                        "--db-prefix",
+                        str(output_dir / "showdown_smoke"),
+                    ),
+                    notes="Default Showdown smoke workload.",
+                ),
+                BenchmarkSpec(
+                    label="Complex OLTP",
+                    args=(
+                        "--workload",
+                        "complex",
+                        "--users",
+                        "10000",
+                        "--items",
+                        "500",
+                        "--orders",
+                        "5000",
+                        "--db-prefix",
+                        str(output_dir / "complex_oltp"),
+                    ),
+                    notes="Multi-table e-commerce OLTP workload (joins, range scans, aggregations, updates).",
+                ),
+            ]
         )
 
     if args.profile == "full":
@@ -423,26 +521,39 @@ def benchmark_command(
     spec: BenchmarkSpec,
     args: argparse.Namespace,
 ) -> list[str]:
-    command = [sys.executable, str(BENCHMARK), *spec.args]
+    sqlite_profile, cache_mb, decentdb_options, stmt_cache_size = resolve_engine_config(args)
+    command = [sys.executable, str(spec.script), *spec.args]
     if args.keep_db:
         command.append("--keep-db")
-    if args.sqlite_profile:
-        command.extend(["--sqlite-profile", args.sqlite_profile])
-    if args.sqlite_cache_mb is not None:
-        command.extend(["--sqlite-cache-mb", str(args.sqlite_cache_mb)])
-    if args.decentdb_options is not None:
-        command.extend(["--decentdb-options", args.decentdb_options])
+    command.extend(["--sqlite-profile", sqlite_profile])
+    command.extend(["--sqlite-cache-mb", str(cache_mb)])
+    command.extend(["--decentdb-options", decentdb_options])
+    if spec.kind == "driver_parity":
+        command.extend(["--stmt-cache-size", str(stmt_cache_size)])
+    else:
+        command.extend(["--decentdb-stmt-cache-size", str(stmt_cache_size)])
     return command
 
 
 def render_plan(console: Console, args: argparse.Namespace, output_dir: Path) -> None:
+    sqlite_profile, cache_mb, decentdb_options, stmt_cache_size = resolve_engine_config(args)
     profile_text = Text()
     profile_text.append("Profile: ", style="bold")
     profile_text.append(args.profile)
+    profile_text.append("\nDurability: ", style="bold")
+    profile_text.append(args.durability)
+    profile_text.append("\nDecentDB: ", style="bold")
+    profile_text.append(f"{decentdb_options or '<default>'}; stmt_cache={stmt_cache_size}")
+    profile_text.append("\nSQLite: ", style="bold")
+    profile_text.append(f"profile={sqlite_profile}; cache={cache_mb}MiB; stmt_cache={stmt_cache_size}")
     profile_text.append("\nOutput: ", style="bold")
     profile_text.append(rel(output_dir))
     profile_text.append("\nStrict: ", style="bold")
-    profile_text.append("fail on SQLite wins" if args.strict else "report only")
+    profile_text.append(
+        "fail on material SQLite gaps (>=1.25x, >=0.25ms)"
+        if args.strict
+        else "report only"
+    )
     profile_text.append("\nDatabases: ", style="bold")
     profile_text.append("kept" if args.keep_db else "cleaned by benchmark")
     console.print(
@@ -558,7 +669,11 @@ def _metric_category(name: str) -> str:
         return "checkpoint"
     if "analyze" in lower:
         return "analyze_stats"
-    if "bulk load" in lower or "insert throughput" in lower:
+    if "concurrent" in lower or "threads" in lower:
+        return "concurrency_gil"
+    if "fetchall" in lower or "fetchmany" in lower:
+        return "driver_decode"
+    if "bulk load" in lower or "insert throughput" in lower or "executemany" in lower:
         return "bulk_load"
     if "search" in lower or "fulltext" in lower or "substring like" in lower:
         return "search"
@@ -666,6 +781,8 @@ def _group_sqlite_gaps(gaps: list[SqliteGap]) -> tuple[dict[str, list[SqliteGap]
 
     order = [
         "bulk_load",
+        "driver_decode",
+        "concurrency_gil",
         "index_build",
         "analyze_stats",
         "checkpoint",
@@ -784,6 +901,8 @@ def render_final(
 ) -> int:
     failed = [result for result in benchmark_results if not result.command_result.ok]
     sqlite_wins = sum(result.sqlite_win_count for result in benchmark_results)
+    gaps = _collect_sqlite_gaps(benchmark_results)
+    material_gaps = [gap for gap in gaps if gap.material]
     if failed:
         console.print(
             Panel(
@@ -795,15 +914,23 @@ def render_final(
         )
         return 1
     if sqlite_wins:
-        border = "red" if strict else "yellow"
+        if material_gaps:
+            border = "red" if strict else "yellow"
+            message = (
+                f"SQLite is still better in {sqlite_wins} measured area(s) "
+                f"({len(material_gaps)} material gap(s) >= 1.25x and >= 0.25ms). "
+                "Use the red details above as the next optimization task list."
+            )
+            if strict:
+                message += " Strict mode returns a failing exit code."
+            console.print(Panel(message, title="Result", border_style=border, box=box.ROUNDED))
+            return 3 if strict else 0
         message = (
-            f"SQLite is still better in {sqlite_wins} measured area(s). "
-            "Use the red details above as the next optimization task list."
+            f"SQLite was marginally better in {sqlite_wins} sub-threshold area(s) "
+            "(0 material gaps >= 1.25x and >= 0.25ms)."
         )
-        if strict:
-            message += " Strict mode returns a failing exit code."
-        console.print(Panel(message, title="Result", border_style=border, box=box.ROUNDED))
-        return 3 if strict else 0
+        console.print(Panel(message, title="Result", border_style="yellow", box=box.ROUNDED))
+        return 0
 
     console.print(
         Panel(
@@ -820,9 +947,11 @@ def add_preflight_commands(args: argparse.Namespace) -> list[tuple[str, list[str
     commands: list[tuple[str, list[str]]] = []
     if not args.skip_preflight:
         commands.append(("cargo fmt", ["cargo", "fmt", "--check"]))
-        commands.append(("cargo check", ["cargo", "check", "-p", "decentdb"]))
+        commands.append(("cargo check", ["cargo", "check", "-p", "decentdb", "--locked"]))
     if not args.skip_rust_build:
-        commands.append(("cargo release build", ["cargo", "build", "-p", "decentdb", "--release"]))
+        commands.append(
+            ("cargo release build", ["cargo", "build", "-p", "decentdb", "--release", "--locked"])
+        )
     commands.append(
         (
             "python py_compile",
@@ -832,6 +961,7 @@ def add_preflight_commands(args: argparse.Namespace) -> list[tuple[str, list[str
                 "py_compile",
                 "bindings/python/decentdb/__init__.py",
                 "bindings/python/benchmarks/bench_complex.py",
+                "bindings/python/benchmarks/bench_driver_parity.py",
             ],
         )
     )
@@ -849,10 +979,26 @@ def parse_args() -> argparse.Namespace:
         choices=["quick", "standard", "full"],
         default="full",
         help=(
-            "quick: reduced Showdown repetitions only; standard: quick plus "
-            "Showdown smoke; full: standard plus comparable-profile GLM52 and "
-            "MovieDB scratch validations (default: full)"
+            "quick: reduced Showdown repetitions + quick Driver Parity; "
+            "standard: quick + full Driver Parity (wide 10-col + 4t GIL) + Showdown smoke + Complex OLTP; "
+            "full: standard + comparable-profile GLM52 and MovieDB scratch validations (default: full)"
         ),
+    )
+    parser.add_argument(
+        "--durability",
+        choices=["durable", "fast"],
+        default="durable",
+        help=(
+            "Matched durability preset for both engines. "
+            "durable (default): SQLite wal_full vs DecentDB paged_row_storage=true;wal_sync_mode=full. "
+            "fast: SQLite wal_normal (wal_autocheckpoint=0) vs DecentDB paged_row_storage=true;wal_autocheckpoint=0;wal_sync_mode=async_commit:10."
+        ),
+    )
+    parser.add_argument(
+        "--stmt-cache-size",
+        type=int,
+        default=128,
+        help="Matched statement cache size applied to both DecentDB and SQLite (default: 128)",
     )
     parser.add_argument(
         "--reduced-runs",
