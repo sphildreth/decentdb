@@ -62,7 +62,24 @@ jobs:
         shell: pwsh
         run: |
           "C:\msys64\ucrt64\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
-          "LIBCLANG_PATH=C:\msys64\ucrt64\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: Select libclang for bindgen
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "C:\Program Files\LLVM\bin",
+            "C:\Program Files (x86)\LLVM\bin",
+            "C:\msys64\ucrt64\bin"
+          )
+          $libclang = $candidates |
+            Where-Object { Test-Path (Join-Path $_ "libclang.dll") } |
+            Select-Object -First 1
+          if (-not $libclang) {
+            throw "libclang.dll not found; install LLVM or the MSYS2 clang package"
+          }
+          "LIBCLANG_PATH=$libclang" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          Write-Host "LIBCLANG_PATH=$libclang"
       - name: Install native compiler dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y clang libclang-dev pkg-config
