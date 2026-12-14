@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "decentdb"
 version = "3.1.0"
-description = "Python DB-API 2.0 driver and SQLAlchemy dialect for DecentDB"
+description = "Fast, durable Rust-native embedded SQL database for Python with DB-API 2.0, native NumPy columnar I/O, full-text search, and SQLAlchemy 2."
 license = "Apache-2.0"
 readme = "README.md"
 authors = [
@@ -16,9 +16,14 @@ keywords = [
   "embedded",
   "sql",
   "sqlite",
+  "rust",
+  "acid",
   "wal",
-  "sqlalchemy",
+  "numpy",
+  "columnar",
   "analytics",
+  "fulltext",
+  "sqlalchemy",
 ]
 classifiers = [
   "Development Status :: 4 - Beta",

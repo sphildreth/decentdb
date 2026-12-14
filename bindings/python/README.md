@@ -1,234 +1,136 @@
-# DecentDB Python Bindings
+# DecentDB for Python
+
+**DecentDB** is a fast, durable, Rust-native embedded relational SQL database—built for Python applications that want single-file simplicity with strict Postgres-inspired SQL, high-throughput NumPy columnar I/O, built-in full-text search, and zero server administration.
+
+- **Zero mandatory dependencies**: `pip install decentdb` ships self-contained wheels bundling the compiled Rust engine and the C `_fastdecode` row accelerator. No Rust toolchain required.
+- **Familiar Python APIs**: Full **DB-API 2.0** driver (`decentdb`) plus an optional **SQLAlchemy 2.x** dialect (`decentdb[sqlalchemy]`).
+- **Built for Python data & analytics**: Native columnar APIs (`Cursor.fetchnumpy()`, `Cursor.fetch_columns()`, `Cursor.insert_columns()`) bypass per-row Python tuple allocation—delivering **~8x faster** NumPy reads and **~3.4x faster** columnar bulk ingest compared to `sqlite3` under matched durable WAL settings.
+- **Durable ACID storage**: Write-Ahead Logging (WAL) with strict fsync durability, snapshot isolation for concurrent readers, optional OS multi-process coordination, and compact on-disk files (typically 20–30% smaller than SQLite).
+- **Rich SQL & native types**: Postgres-style SQL with window functions, recursive CTEs, `RETURNING`, `UPSERT`, statistical aggregates, BM25 full-text search, and trigram substring indexes—plus native `DATE`, `TIME`, `TIMESTAMPTZ`, `INTERVAL`, `ENUM`, `INET`/`CIDR`, and `MACADDR` decoded directly into Python objects (`datetime`, `ipaddress`, etc.).
+- **Modern embedded ergonomics**: Bounded write queue with group commit, committed-state reactive subscriptions (`watch_query`, `watch_table`, `change_stream`), and built-in CLI importers from SQLite and PostgreSQL dumps.
+
+---
 
 ## Install
 
 ```bash
-python3 -m pip install decentdb
-# optional integrations
-python3 -m pip install 'decentdb[sqlalchemy]'
-python3 -m pip install 'decentdb[tools]'
-python3 -m pip install 'decentdb[numpy]'
-python3 -m pip install 'decentdb[all]'
+pip install decentdb
+
+# Optional extras
+pip install "decentdb[numpy]"       # NumPy columnar fetch/ingest helpers
+pip install "decentdb[sqlalchemy]"  # SQLAlchemy 2.x dialect
+pip install "decentdb[tools]"       # Rich CLI import tooling
+pip install "decentdb[all]"         # Everything
 ```
 
-The published wheels bundle the platform native library in
-`decentdb/_native/` and the compiled `_fastdecode` accelerator, so `pip install
-decentdb` needs no Rust toolchain and no manual native-library download. Core
-installs have zero mandatory third-party dependencies.
+Prebuilt wheels are published for Linux (x86_64, aarch64 / manylinux_2_28), macOS (x86_64, arm64), and Windows (x86_64) on CPython 3.12–3.15. Source installs keep the pure-`ctypes` driver and require `DECENTDB_NATIVE_LIB` or a release bundle that includes the native library.
 
-Supported wheel targets are Linux x86_64/aarch64 (`manylinux_2_28`), macOS
-x86_64/arm64, and Windows x86_64 for CPython 3.12–3.15. Source distributions
-keep the pure `ctypes` driver and need `DECENTDB_NATIVE_LIB` or a release bundle
-that includes the native library.
+---
 
-To override the bundled library:
+## Quick Start
 
-```bash
-DECENTDB_NATIVE_LIB=/path/to/libdecentdb.so python3 app.py
-```
-
-For development from a checkout:
-
-```bash
-python3 -m pip install -e '.[test]'
-```
-
-The driver validates the native C ABI when it loads and reports a clear error
-when the Python package and native library versions do not match.
-
-## What is included
-
-This package provides:
-1. `decentdb`: A DB-API 2.0 compliant driver for DecentDB. Like `sqlite3`,
-   `Connection.execute(...)` returns a new cursor for each call.
-2. `decentdb_sqlalchemy`: A SQLAlchemy 2.x dialect.
-
-## Usage
+### DB-API 2.0
 
 ```python
-import sqlalchemy
-from sqlalchemy import create_engine
+import decentdb
 
-# Use the decentdb dialect
-engine = create_engine("decentdb+pysql:////path/to/database.ddb")
-
-with engine.connect() as conn:
-    conn.execute(sqlalchemy.text("CREATE TABLE IF NOT EXISTS users (id INT, name TEXT)"))
-    conn.execute(sqlalchemy.text("INSERT INTO users VALUES (1, 'Alice')"))
+with decentdb.connect("app.ddb") as conn:
+    conn.execute("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+    conn.execute("BEGIN")
+    conn.cursor().executemany(
+        "INSERT INTO users (id, name) VALUES (?, ?)",
+        [(1, "Alice"), (2, "Bob"), (3, "Charlie")],
+    )
     conn.commit()
 
-    result = conn.execute(sqlalchemy.text("SELECT * FROM users"))
-    for row in result:
-        print(row)
+    rows = conn.execute("SELECT id, name FROM users ORDER BY id").fetchall()
+    print(rows)  # [(1, 'Alice'), (2, 'Bob'), (3, 'Charlie')]
 ```
 
-## Transactions and bulk inserts
+### Fast NumPy Columnar I/O
 
-The Python driver is in autocommit mode by default, so every statement (and
-every row executed by `Cursor.executemany`) is committed by its own implicit
-transaction. For bulk inserts, wrap the batch in an explicit transaction so the
-commit/WAL sync cost is amortized:
+Move 100k+ numeric rows directly between DecentDB and NumPy arrays without constructing Python row tuples (columns with NULLs are returned as `numpy.ma.MaskedArray`):
 
 ```python
-conn = decentdb.connect("data.ddb")
-cur = conn.cursor()
-cur.execute("CREATE TABLE IF NOT EXISTS t (id INTEGER, val TEXT)")
-cur.execute("BEGIN")
-cur.executemany("INSERT INTO t VALUES (?, ?)", [(i, f"v{i}") for i in range(100_000)])
-conn.commit()
-```
+import numpy as np
+import decentdb
 
-`executemany` chooses native typed batches only after validating every row
-against the batch signature. Rows with `None` or mixed types fall back to
-generic bound execution rather than raising `TypeError`, and integer-only rows
-are never coerced to `FLOAT64`.
+with decentdb.connect("metrics.ddb") as conn:
+    conn.execute("CREATE TABLE readings (ts INTEGER, sensor_id INTEGER, value REAL)")
+    cur = conn.cursor()
 
-## Semantic result values
-
-The DB-API driver decodes semantic native types directly:
-
-- `ENUM` -> `decentdb.EnumValue(type_id, label_id)`
-- `IPADDR` / `INET` -> `ipaddress` address objects
-- `CIDR` -> `ipaddress` network objects
-- `DATE`, `TIME`, `TIMESTAMPTZ` -> `datetime.date`, `datetime.time`, and
-  timezone-aware UTC `datetime.datetime`
-- `INTERVAL` -> `decentdb.IntervalValue(months, days, micros)`
-- `MACADDR` / `MACADDR8` -> canonical lowercase `str`
-
-SQLAlchemy `Date`, `Time`, and `DateTime(timezone=True)` now compile to the
-native `DATE`, `TIME`, and `TIMESTAMPTZ` column types.
-
-## Concurrency Model
-
-DecentDB operates as an embedded database with the following concurrency model:
-- **Single Writer**: Only one connection can write to the database at a time.
-- **Multiple Readers**: Multiple connections can read simultaneously (Snapshot Isolation).
-- **Process Model**: Local on-disk databases coordinate native OS processes through the WAL coordination sidecar when the VFS supports file locks.
-
-Use `process_coordination="required"` when multi-process safety is required:
-
-```python
-with connect(
-    "app.ddb",
-    process_coordination="required",
-    process_coordination_timeout_ms=30_000,
-) as con:
-    print(con.execute("SELECT * FROM sys.process_coordination").fetchone())
-```
-
-## Bounded Write Queue (DDB v3)
-
-Python now exposes write-queue execution through both low-level C bindings and the DB-API path.
-
-```python
-from decentdb import connect
-
-with connect(
-    "queue_demo.ddb",
-    write_queue_enabled=True,
-    write_queue_capacity=128,
-    write_queue_default_timeout_ms=500,
-    write_queue_group_commit=True,
-) as con:
-    con.execute("CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, payload TEXT)")
-    con.execute_queued(
-        "INSERT INTO events(id, payload) VALUES (?, ?)",
-        (1, "queued"),
-        timeout_ms=250,
+    conn.execute("BEGIN")
+    cur.insert_columns(
+        "readings",
+        {
+            "ts": np.arange(100_000, dtype=np.int64),
+            "sensor_id": np.arange(100_000, dtype=np.int64) % 64,
+            "value": np.linspace(0.0, 100.0, 100_000, dtype=np.float64),
+        },
     )
-    metrics = con.write_queue_metrics()
-    print(metrics["admitted"], metrics["committed"])
+    conn.commit()
+
+    cur.execute("SELECT ts, sensor_id, value FROM readings WHERE sensor_id = ?", (7,))
+    cols = cur.fetchnumpy()  # dict[str, np.ndarray | np.ma.MaskedArray]
+    print(cols["value"].mean())
 ```
 
-`write_queue_default_timeout_ms` can be omitted to use the engine default; pass
-`DDB_WRITE_QUEUE_TIMEOUT_DEFAULT` to leave a single `execute_queued` call at the native
-default.
-
-- `write_queue_enabled`
-  Enables queued writer mode for the connection.
-- `write_queue_capacity`
-  Maximum in-flight queued write entries.
-- `write_queue_group_commit`
-  Enables queue grouping for durable batching behavior.
-- `write_queue_max_batch`
-  Maximum statements per commit group.
-- `write_queue_max_group_delay_us`
-  Maximum delay before a partial batch is forced to commit.
-- `write_queue_default_timeout_ms`
-  Default timeout applied by direct queued API calls when no explicit timeout is passed.
-
-## Reactive Subscriptions
-
-Python exposes watch handles for committed-state reactive updates:
+### SQLAlchemy 2.x
 
 ```python
-with connect("reactive_demo.ddb") as con:
-    con.execute("CREATE TABLE IF NOT EXISTS events(id INT64 PRIMARY KEY, payload TEXT)")
-    watch = con.watch_query("SELECT id, payload FROM events ORDER BY id")
-    print(watch.next(timeout_ms=1000))  # initial event
+from sqlalchemy import create_engine, text
 
-    con.execute("INSERT INTO events VALUES (?, ?)", (1, "created"))
-    print(watch.next(timeout_ms=1000))  # invalidation event
+engine = create_engine("decentdb+pysql:////path/to/app.ddb")
+
+with engine.begin() as conn:
+    conn.execute(text("CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, label TEXT)"))
+    conn.execute(text("INSERT INTO items VALUES (:id, :label)"), {"id": 1, "label": "widget"})
+
+with engine.connect() as conn:
+    print(conn.execute(text("SELECT id, label FROM items")).all())
+```
+
+### Reactive Subscriptions
+
+Subscribe to committed changes on a table, key range, query, or ordered change stream:
+
+```python
+with decentdb.connect("events.ddb") as conn:
+    conn.execute("CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, payload TEXT)")
+    watch = conn.watch_query("SELECT id, payload FROM events ORDER BY id")
+    print(watch.next(timeout_ms=1000))  # initial snapshot event
+
+    conn.execute("INSERT INTO events VALUES (?, ?)", (1, "created"))
+    print(watch.next(timeout_ms=1000))  # committed invalidation event
     watch.close()
 ```
 
-Use `watch_table`, `watch_range`, `watch_query`, and `change_stream` for table,
-range, query, and ordered change-stream events. `Watch.next` returns `None` on
-timeout.
+### Migrate Existing Databases
 
-## Benchmarks
-
-To run the fetch benchmark:
-```bash
-python benchmarks/bench_fetch.py
-```
-
-## SQLite Import
-
-Convert an existing SQLite database file into a DecentDB database file:
+Convert an existing SQLite database or PostgreSQL backup into a DecentDB file in one command:
 
 ```bash
-decentdb-sqlite-import /path/to/input.sqlite /path/to/output.decentdb
+decentdb-sqlite-import input.sqlite output.ddb
+decentdb-pgbak-import dump.sql output.ddb
 ```
 
-By default, identifiers are normalized to lowercase so you can query without quoting (Postgres-style).
+---
 
-To preserve original SQLite casing (requires quoting identifiers in SQL):
+## Key Capabilities
 
-```bash
-decentdb-sqlite-import --preserve-case /path/to/input.sqlite /path/to/output.decentdb
-```
+| Area | Details |
+| --- | --- |
+| Concurrency | Single writer + multiple concurrent snapshot-isolated readers; optional multi-process WAL coordination (`process_coordination="required"`) and bounded write queue with group commit (`write_queue_enabled=True`) |
+| Native Types | `INTEGER`, `REAL`, `TEXT`, `BLOB`, `BOOLEAN`, `DECIMAL`, `UUID`, `DATE`, `TIME`, `TIMESTAMPTZ`, `INTERVAL`, `ENUM`, `INET`/`CIDR`, `MACADDR` |
+| Indexing & Search | B+Tree indexes, composite & partial indexes, built-in BM25 full-text search, trigram indexes for fast `LIKE '%substr%'` queries |
+| SQL Features | Joins, CTEs & recursive CTEs, window functions (`ROW_NUMBER`, `RANK`, `LAG`, moving frames), `RETURNING`, `ON CONFLICT` upsert, views, triggers, statistical aggregates |
+| License | Apache-2.0 |
 
-To overwrite an existing destination:
+---
 
-```bash
-decentdb-sqlite-import --overwrite /path/to/input.sqlite /path/to/output.decentdb
-```
+## Documentation & Links
 
-Write a machine-readable conversion report:
-
-```bash
-decentdb-sqlite-import /path/to/input.sqlite /path/to/output.decentdb --report-json report.json
-```
-
-Or to stdout:
-
-```bash
-decentdb-sqlite-import /path/to/input.sqlite /path/to/output.decentdb --report-json -
-```
-
-## Statement Cache Statistics
-
-Connections expose `stmt_cache_stats` as a read-only dictionary with:
-
-- `hits`
-- `misses`
-- `size`
-- `capacity`
-
-Low hit rates usually mean SQL strings are being built with embedded literals
-instead of parameters. Prefer parameterized queries so prepared statements can
-be reused.
-
-On `Connection.close()`, DecentDB emits `decentdb.PerformanceWarning` when the
-statement cache sees at least 100 lookups and the hit rate stays below 50%.
+- **Documentation**: <https://decentdb.org>
+- **Source Code**: <https://github.com/sphildreth/decentdb>
+- **Changelog**: <https://github.com/sphildreth/decentdb/blob/main/docs/about/changelog.md>
+- **Issue Tracker**: <https://hamstik.com/t/sph/projects/DDB>
