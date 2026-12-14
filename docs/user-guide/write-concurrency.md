@@ -85,6 +85,19 @@ SELECT * FROM sys.process_lock_metrics;
 `decentdb doctor` includes WAL findings for cross-process reader retention and
 currently held writer/checkpoint locks.
 
+While coordination is active, autocommit and direct write APIs acquire the
+cross-process writer lock before reading the base state and hold it through
+durable publication. Explicit `BEGIN` transactions also acquire that writer
+slot and hold it until `COMMIT` or `ROLLBACK`, so cross-process write
+transactions serialize. Waiting is bounded by
+`process_coordination_timeout_ms`; a timeout is a retryable busy error before
+any WAL write. `COMMIT` still verifies that WAL has not advanced beyond the
+transaction snapshot and returns a retryable transaction-conflict error if it
+has. A writer that cannot refresh because local readers still need their WAL
+versions merges the new versions when possible, or returns a retryable busy
+error before writing any WAL frames. No conflict/busy failure acknowledges the
+transaction.
+
 ## Configuration
 
 Rust `DbConfig` and C ABI open options expose:

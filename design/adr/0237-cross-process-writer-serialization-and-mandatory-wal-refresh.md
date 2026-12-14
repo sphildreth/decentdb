@@ -1,7 +1,7 @@
 # ADR 0237: Cross-Process Writer Serialization and Mandatory WAL Refresh Invariant
 
 **Date:** 2026-12-14
-**Status:** Proposed
+**Status:** Accepted
 **Amends:** ADR 0177 (`0177-cross-process-coordination-sidecar-and-locking.md`), ADR 0178 (`0178-cross-process-reader-retention-and-wal-refresh.md`)
 
 ## Context
@@ -119,8 +119,12 @@ local WAL index is synchronized with the coordination sidecar's current
   matches the existing `begin_process_writer_batch` pattern in `write_queue.rs`
   and eliminates read-modify-write races across processes for autocommit writes.
 - **Explicit SQL transactions (`BEGIN` ... `COMMIT`):**
+  - When coordination is active, acquire the cross-process writer lock before
+    the transaction snapshot and hold it through `COMMIT`/`ROLLBACK`, bounded
+    by `process_coordination_timeout_ms`. This serializes cross-process write
+    transactions and prevents a foreign writer from advancing the snapshot.
   - On `COMMIT` of a persistent-mutating explicit transaction, the engine must
-    verify freshness under the cross-process writer lock via
+    still verify freshness under the cross-process writer lock via
     `commit_pages_if_latest`.
   - If another process committed after this transaction's `BEGIN` snapshot, the
     engine must **not** overwrite those commits. It must return an explicit,

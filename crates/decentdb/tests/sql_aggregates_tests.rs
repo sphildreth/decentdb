@@ -2387,3 +2387,141 @@ fn multi_cte_projection_and_string_agg() {
         ]
     );
 }
+
+fn join_fixture(index_sql: &str, foreign_key: bool) -> Db {
+    let db = mem_db();
+    db.execute("CREATE TABLE customers (id INTEGER PRIMARY KEY, region INTEGER NOT NULL, email TEXT UNIQUE)")
+        .unwrap();
+    let fk = if foreign_key {
+        " REFERENCES customers(id)"
+    } else {
+        ""
+    };
+    db.execute(&format!(
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL{fk}, cents INTEGER NOT NULL)"
+    ))
+    .unwrap();
+    db.execute("INSERT INTO customers VALUES (1,1,'a@x'),(2,1,NULL),(3,2,'c@x'),(4,2,NULL)")
+        .unwrap();
+    db.execute("INSERT INTO orders VALUES (1,1,10),(2,2,10),(3,3,10),(4,1,7)")
+        .unwrap();
+    if !index_sql.is_empty() {
+        db.execute(index_sql).unwrap();
+    }
+    db
+}
+
+#[test]
+fn joined_qualified_group_by_merges_parent_rows() {
+    for index_sql in [
+        "",
+        "CREATE INDEX oc_single ON orders(customer_id)",
+        "CREATE INDEX oc_composite ON orders(customer_id, id)",
+    ] {
+        for foreign_key in [false, true] {
+            let db = join_fixture(index_sql, foreign_key);
+            let qualified = db
+                .execute(
+                    "SELECT c.region, COUNT(*), COUNT(o.id), COUNT(DISTINCT o.cents), \
+                     SUM(o.cents), MIN(o.cents), MAX(o.cents), AVG(o.cents) \
+                     FROM customers c JOIN orders o ON o.customer_id = c.id \
+                     GROUP BY c.region ORDER BY c.region",
+                )
+                .unwrap();
+            assert_eq!(rows(&qualified)[0][4], Value::Int64(27));
+            let unqualified = db
+                .execute(
+                    "SELECT c.region AS region, COUNT(*), SUM(o.cents) \
+                     FROM customers c JOIN orders o ON o.customer_id = c.id \
+                     GROUP BY region ORDER BY region",
+                )
+                .unwrap();
+            assert_eq!(rows(&unqualified)[0][2], Value::Int64(27));
+            let full_name = db
+                .execute(
+                    "SELECT customers.region, COUNT(*), SUM(orders.cents) \
+                     FROM customers JOIN orders ON orders.customer_id = customers.id \
+                     GROUP BY customers.region ORDER BY customers.region",
+                )
+                .unwrap();
+            assert_eq!(rows(&full_name)[0][2], Value::Int64(27));
+            let ordinal = db
+                .execute(
+                    "SELECT c.region, COUNT(*), SUM(o.cents) FROM orders o \
+                     JOIN customers c ON c.id = o.customer_id GROUP BY 1 ORDER BY 1",
+                )
+                .unwrap();
+            assert_eq!(rows(&ordinal)[0][1], Value::Int64(3));
+
+            let left = db
+                .execute(
+                    "SELECT c.region, COUNT(*), SUM(o.cents) FROM customers c \
+                     LEFT JOIN orders o ON o.customer_id = c.id GROUP BY c.region ORDER BY c.region",
+                )
+                .unwrap();
+            let left_rows = rows(&left);
+            assert_eq!(left_rows[0][1], Value::Int64(3), "left join region 1");
+            assert_eq!(left_rows[0][2], Value::Int64(27));
+            assert_eq!(left_rows[1][1], Value::Int64(2), "left join region 2");
+            assert_eq!(left_rows[1][2], Value::Int64(10));
+
+            let status = db
+                .execute(
+                    "SELECT c.region, SUM(CASE WHEN o.cents > 0 THEN 1 ELSE 0 END) \
+                     FROM orders o JOIN customers c ON c.id = o.customer_id \
+                     GROUP BY c.region ORDER BY c.region",
+                )
+                .unwrap();
+            assert_eq!(rows(&status)[0][1], Value::Int64(3));
+        }
+    }
+}
+
+#[test]
+fn joined_group_by_preserves_exact_integer_sum_types() {
+    let db = mem_db();
+    db.execute("CREATE TABLE customers (id INTEGER PRIMARY KEY, region INTEGER NOT NULL)")
+        .unwrap();
+    db.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL REFERENCES customers(id), cents INTEGER NOT NULL)")
+        .unwrap();
+    db.execute("INSERT INTO customers VALUES (1,1),(2,2)")
+        .unwrap();
+    let huge = 4_500_000_000_000_000_i64;
+    db.execute(&format!(
+        "INSERT INTO orders VALUES (1,1,{huge}),(2,1,{huge}),(3,2,10)"
+    ))
+    .unwrap();
+    let unique = db
+        .execute(
+            "SELECT c.id, SUM(o.cents) FROM orders o JOIN customers c ON c.id=o.customer_id \
+             GROUP BY c.id ORDER BY c.id",
+        )
+        .unwrap();
+    assert_eq!(rows(&unique)[0][1], Value::Int64(huge * 2));
+    let grouped = db
+        .execute(
+            "SELECT c.region, SUM(o.cents) FROM orders o JOIN customers c ON c.id=o.customer_id \
+             GROUP BY c.region ORDER BY c.region",
+        )
+        .unwrap();
+    assert_eq!(rows(&grouped)[0][1], Value::Int64(huge * 2));
+}
+
+#[test]
+fn nullable_unique_group_columns_merge_nulls() {
+    let db = join_fixture("", true);
+    db.execute("INSERT INTO orders VALUES (5,4,5)").unwrap();
+    let result = db
+        .execute(
+            "SELECT c.email, COUNT(*) FROM customers c JOIN orders o ON o.customer_id=c.id \
+             GROUP BY c.email ORDER BY c.email",
+        )
+        .unwrap();
+    let values = rows(&result);
+    assert_eq!(values.len(), 3);
+    let null_group = values
+        .iter()
+        .find(|row| matches!(row[0], Value::Null))
+        .unwrap();
+    assert_eq!(null_group[1], Value::Int64(2));
+}

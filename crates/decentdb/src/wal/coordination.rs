@@ -491,9 +491,9 @@ impl ProcessCoordinator {
         })
     }
 
-    pub(crate) fn mark_refresh_result(&self, result: &Result<()>) {
-        match result {
-            Ok(()) => {
+    pub(crate) fn mark_refresh_result(&self, succeeded: bool) {
+        match succeeded {
+            true => {
                 self.inner
                     .metrics
                     .wal_refreshes
@@ -503,7 +503,7 @@ impl ProcessCoordinator {
                     .last_refresh_unix_ms
                     .store(now_unix_ms(), Ordering::Release);
             }
-            Err(_) => {
+            false => {
                 self.inner
                     .metrics
                     .wal_refresh_failures
@@ -770,13 +770,28 @@ impl ProcessCoordinator {
         Ok(header)
     }
 
-    pub(crate) fn publish_commit(&self, wal_end_lsn: u64) -> Result<CoordinationHeaderSnapshot> {
+    pub(crate) fn publish_commit(
+        &self,
+        wal_end_lsn: u64,
+        local_wal_end_before_commit: u64,
+    ) -> Result<CoordinationHeaderSnapshot> {
         // The caller holds the process writer lock. That lock is already the
         // cross-process serialization point for committed WAL publication, so
         // taking the metadata byte lock again only adds a syscall to every
         // durable commit.
         let mut header = self.read_header()?;
         self.validate_header_identity(&header)?;
+        if wal_end_lsn == 0 {
+            return Err(DbError::internal(
+                "cannot publish an empty WAL end position for a commit",
+            ));
+        }
+        if wal_end_lsn < header.wal_end_lsn && header.wal_end_lsn == local_wal_end_before_commit {
+            return Err(DbError::internal(format!(
+                "WAL commit publication regressed from {} to {wal_end_lsn}",
+                header.wal_end_lsn
+            )));
+        }
         header.coordinator_generation = header.coordinator_generation.saturating_add(1);
         header.wal_generation = header.wal_generation.saturating_add(1);
         header.wal_end_lsn = wal_end_lsn;

@@ -293,6 +293,21 @@ fn static_cases() -> Vec<Case> {
             vec![],
         ),
         Case::new(
+            "qualified non-unique join aggregates",
+            "SELECT u.team_id, COUNT(*), COUNT(e.id), COUNT(DISTINCT e.amount), SUM(e.amount), MIN(e.amount), MAX(e.amount), AVG(e.amount) FROM users u JOIN events e ON e.user_id = u.id GROUP BY u.team_id ORDER BY u.team_id NULLS FIRST",
+            vec![],
+        ),
+        Case::new(
+            "qualified non-unique left join aggregates",
+            "SELECT u.team_id, COUNT(*), SUM(e.amount) FROM users u LEFT JOIN events e ON e.user_id = u.id GROUP BY u.team_id ORDER BY u.team_id NULLS FIRST",
+            vec![],
+        ),
+        Case::new(
+            "qualified ordinal join aggregates",
+            "SELECT u.team_id, COUNT(*) FROM users u JOIN events e ON e.user_id = u.id GROUP BY 1 ORDER BY 1 NULLS FIRST",
+            vec![],
+        ),
+        Case::new(
             "indexed join filter",
             "SELECT e.id, e.amount FROM events e JOIN users u ON u.id = e.user_id WHERE u.age = $1 ORDER BY e.id LIMIT $2",
             vec![Value::Int64(31), Value::Int64(10)],

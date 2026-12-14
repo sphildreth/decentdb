@@ -178,6 +178,7 @@ impl EngineRuntime {
                     include_columns: Vec::new(),
                     predicate_sql: None,
                     full_text: None,
+                    composite_key_v2: true,
                     fresh: false,
                 });
             }
@@ -197,6 +198,7 @@ impl EngineRuntime {
                     include_columns: Vec::new(),
                     predicate_sql: None,
                     full_text: None,
+                    composite_key_v2: true,
                     fresh: false,
                 });
             }
@@ -234,6 +236,7 @@ impl EngineRuntime {
                 include_columns: Vec::new(),
                 predicate_sql: None,
                 full_text: None,
+                composite_key_v2: true,
                 fresh: true,
             })?;
         }
@@ -254,6 +257,7 @@ impl EngineRuntime {
                 include_columns: Vec::new(),
                 predicate_sql: None,
                 full_text: None,
+                composite_key_v2: true,
                 fresh: true,
             })?;
         }
@@ -280,6 +284,7 @@ impl EngineRuntime {
                     include_columns: Vec::new(),
                     predicate_sql: None,
                     full_text: None,
+                    composite_key_v2: true,
                     fresh: true,
                 })?;
             }
@@ -569,6 +574,7 @@ impl EngineRuntime {
                 .as_ref()
                 .map(|predicate| predicate.to_sql()),
             full_text: full_text_config,
+            composite_key_v2: true,
             fresh: true,
         })?;
 
@@ -1252,6 +1258,7 @@ impl EngineRuntime {
                         include_columns: Vec::new(),
                         predicate_sql: None,
                         full_text: None,
+                        composite_key_v2: true,
                         fresh: false,
                     })?;
                     self.rebuild_index(&index_name, page_size)?;
@@ -1303,6 +1310,7 @@ impl EngineRuntime {
                     include_columns: Vec::new(),
                     predicate_sql: None,
                     full_text: None,
+                    composite_key_v2: true,
                     fresh: false,
                 };
                 self.insert_index_schema(index)?;

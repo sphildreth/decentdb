@@ -150,6 +150,7 @@ fn runtime_has_stale_indexes_detects_only_missing_or_nonfresh_indexes() {
             include_columns: vec![],
             predicate_sql: None,
             full_text: None,
+            composite_key_v2: false,
             fresh: true,
         },
     );
@@ -206,6 +207,7 @@ fn runtime_has_stale_indexes_detects_only_missing_or_nonfresh_indexes() {
             include_columns: vec![],
             predicate_sql: None,
             full_text: None,
+            composite_key_v2: false,
             fresh: true,
         },
     );
@@ -1421,6 +1423,7 @@ fn temp_schema_apply_is_shallow_when_unmutated() {
         include_columns: Vec::new(),
         predicate_sql: None,
         full_text: None,
+        composite_key_v2: false,
         fresh: false,
     };
     let state = TempSchemaState {

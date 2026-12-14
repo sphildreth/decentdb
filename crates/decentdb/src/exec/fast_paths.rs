@@ -312,6 +312,13 @@ impl EngineRuntime {
         let group_column_indexes =
             indexed_join_group_column_indexes(&select.group_by, parent_binding, parent_schema)
                 .ok_or_else(|| DbError::internal("group column indexes mismatch"))?;
+        if !group_by_determines_parent_row(
+            &group_column_indexes,
+            parent_schema,
+            self.catalog.as_ref(),
+        ) {
+            return Ok(None);
+        }
 
         let num_group_cols = select.group_by.len();
         if select.projection.len() <= num_group_cols {
@@ -546,6 +553,13 @@ impl EngineRuntime {
             ),
             _ => return Ok(None),
         };
+        if !group_by_determines_parent_row(
+            &group_column_indexes,
+            parent_schema,
+            self.catalog.as_ref(),
+        ) {
+            return Ok(None);
+        }
 
         let parent_binding = TableBindingRef {
             name: parent_name,
@@ -1011,6 +1025,13 @@ impl EngineRuntime {
             ),
             _ => return Ok(None),
         };
+        if !group_by_determines_parent_row(
+            &group_column_indexes,
+            parent_schema,
+            self.catalog.as_ref(),
+        ) {
+            return Ok(None);
+        }
 
         let SelectItem::Expr {
             expr: count_expr,
@@ -3233,4 +3254,48 @@ impl EngineRuntime {
             offset,
         }))
     }
+}
+
+/// Returns whether grouping by the supplied parent columns can emit at most one
+/// row per group. A nullable unique key cannot satisfy this because SQL treats
+/// NULLs as distinct for uniqueness but groups all NULLs together.
+pub(crate) fn group_by_determines_parent_row(
+    group_column_indexes: &[usize],
+    parent_schema: &TableSchema,
+    catalog: &CatalogState,
+) -> bool {
+    let groups_column = |name: &str| {
+        parent_schema
+            .columns
+            .iter()
+            .position(|column| identifiers_equal(&column.name, name))
+            .is_some_and(|index| group_column_indexes.contains(&index))
+    };
+
+    if !parent_schema.primary_key_columns.is_empty()
+        && parent_schema
+            .primary_key_columns
+            .iter()
+            .all(|name| groups_column(name))
+    {
+        return true;
+    }
+
+    catalog.indexes.values().any(|index| {
+        identifiers_equal(&index.table_name, &parent_schema.name)
+            && index.kind == IndexKind::Btree
+            && index.unique
+            && index.predicate_sql.is_none()
+            && !index.columns.is_empty()
+            && index.columns.iter().all(|key| {
+                key.expression_sql.is_none()
+                    && key.column_name.as_deref().is_some_and(|name| {
+                        parent_schema.columns.iter().any(|column| {
+                            identifiers_equal(&column.name, name)
+                                && !column.nullable
+                                && groups_column(name)
+                        })
+                    })
+            })
+    })
 }

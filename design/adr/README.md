@@ -2,7 +2,8 @@
 
 This directory contains the historical and active ADRs for DecentDB.
 
-- **0237-cross-process-writer-serialization-and-mandatory-wal-refresh.md**: Proposed amendment to ADR 0177/0178 enforcing explicit coordination refresh outcomes, a hard no-stale-offset WAL append invariant under the process writer lock, cross-process write serialization across autocommit/explicit transactions, and monotonic `publish_commit` LSN guards.
+- **0238-order-preserving-composite-index-keys.md**: Accepted opt-in order-preserving composite index key encoding with optional backward-compatible catalog marker/roots; no format bump or migration parser; legacy index fallback.
+- **0237-cross-process-writer-serialization-and-mandatory-wal-refresh.md**: Accepted amendment to ADR 0177/0178 enforcing explicit coordination refresh outcomes, a hard no-stale-offset WAL append invariant under the process writer lock, cross-process write serialization across autocommit/explicit transactions, and monotonic `publish_commit` LSN guards.
 - **0232-tde-key-rotation.md**: Accepted staged/resumable TDE key rotation, plaintext/encrypted migration, key-store recipes, redaction, and no page-format change.
 - **0231-online-schema-tiers.md**: Accepted metadata-only, online-reader, and exclusive schema tiers, CLI/migration guards, and resumable staged drop-column rewrites for simple tables.
 - **0230-vector-hybrid-search.md**: Accepted VECTOR type, flat exact payload index, distance functions, hybrid ranking/RRF, diagnostics, and vector planning; ANN segments remain future work.

@@ -182,6 +182,7 @@ const PK_INDEX_ROOTS_SECTION_MAGIC: &[u8; 8] = b"DDBPKR01";
 const SPATIAL_COLUMNS_SECTION_MAGIC: &[u8; 8] = b"DDBSPT01";
 const ENUM_COLUMNS_SECTION_MAGIC: &[u8; 8] = b"DDBENU01";
 const FULL_TEXT_OPTIONS_SECTION_MAGIC: &[u8; 8] = b"DDBFTS01";
+const COMPOSITE_INDEX_KEY_SECTION_MAGIC: &[u8; 8] = b"DDBICV01";
 const SIGNED_ROW_ID_BIAS: u64 = 0x8000_0000_0000_0000;
 const DEFERRED_COMPRESSED_LOOKUP_CACHE_LIMIT: usize = 32;
 const DEFERRED_RUNTIME_BTREE_INDEX_CACHE_LIMIT: usize = 16;
@@ -6563,6 +6564,7 @@ struct SimpleIndexedProjectionPlan<'a> {
     filter_column: &'a str,
     lookup_value: Value,
     extra_lookup_terms: Vec<(&'a str, Value)>,
+    composite_key_v2: bool,
     projection_indexes: Vec<usize>,
     column_names: Vec<String>,
     order_by: Option<Vec<SimpleOrderByPlan>>,
@@ -6675,13 +6677,34 @@ struct IndexedJoinAggregateState {
 }
 
 enum IndexedJoinAccumulator {
-    CountRows { count: i64 },
-    CountNonNull { col: usize, count: i64 },
-    CountDistinct { col: usize, seen: BTreeSet<Vec<u8>> },
-    Sum { col: usize, sum: f64, count: i64 },
-    Avg { col: usize, sum: f64, count: i64 },
-    Min { col: usize, value: Option<Value> },
-    Max { col: usize, value: Option<Value> },
+    CountRows {
+        count: i64,
+    },
+    CountNonNull {
+        col: usize,
+        count: i64,
+    },
+    CountDistinct {
+        col: usize,
+        seen: BTreeSet<Vec<u8>>,
+    },
+    Sum {
+        col: usize,
+        state: crate::exec::expressions::NumericAggregateState,
+    },
+    Avg {
+        col: usize,
+        sum: f64,
+        count: i64,
+    },
+    Min {
+        col: usize,
+        value: Option<Value>,
+    },
+    Max {
+        col: usize,
+        value: Option<Value>,
+    },
 }
 
 impl IndexedJoinAggregateState {
@@ -6706,8 +6729,7 @@ impl IndexedJoinAggregateState {
                 }
                 IndexedJoinAggregateKind::Sum(col) => IndexedJoinAccumulator::Sum {
                     col: *col,
-                    sum: 0.0,
-                    count: 0,
+                    state: crate::exec::expressions::NumericAggregateState::default(),
                 },
                 IndexedJoinAggregateKind::Avg(col) => IndexedJoinAccumulator::Avg {
                     col: *col,
@@ -6747,12 +6769,9 @@ impl IndexedJoinAggregateState {
                         seen.insert(row_identity(std::slice::from_ref(value))?);
                     }
                 }
-                IndexedJoinAccumulator::Sum { col, sum, count } => {
-                    if let Some(value) = child_values.get(*col)
-                        && let Some(f) = indexed_join_aggregate_as_f64(value)
-                    {
-                        *sum += f;
-                        *count = count.saturating_add(1);
+                IndexedJoinAccumulator::Sum { col, state } => {
+                    if let Some(value) = child_values.get(*col) {
+                        state.add(value)?;
                     }
                 }
                 IndexedJoinAccumulator::Avg { col, sum, count } => {
@@ -6800,7 +6819,7 @@ impl IndexedJoinAggregateState {
         Ok(())
     }
 
-    fn finalize_into(self, output: &mut Vec<Value>) {
+    fn finalize_into(self, output: &mut Vec<Value>) -> Result<()> {
         for acc in self.accumulators {
             match acc {
                 IndexedJoinAccumulator::CountRows { count } => {
@@ -6812,12 +6831,8 @@ impl IndexedJoinAggregateState {
                 IndexedJoinAccumulator::CountDistinct { seen, .. } => {
                     output.push(Value::Int64(seen.len() as i64));
                 }
-                IndexedJoinAccumulator::Sum { sum, count, .. } => {
-                    if count == 0 {
-                        output.push(Value::Null);
-                    } else {
-                        output.push(Value::Float64(sum));
-                    }
+                IndexedJoinAccumulator::Sum { state, .. } => {
+                    output.push(state.value(crate::exec::expressions::NumericAgg::Sum)?);
                 }
                 IndexedJoinAccumulator::Avg { sum, count, .. } => {
                     if count == 0 {
@@ -6834,6 +6849,7 @@ impl IndexedJoinAggregateState {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -9909,8 +9925,13 @@ fn row_ids_for_simple_indexed_projection_lookup<'a>(
                 .map(|(_, value)| value.clone()),
         )
         .collect::<Vec<_>>();
+    let encoded = if plan.composite_key_v2 {
+        crate::record::key::encode_composite_index_key(&values)?
+    } else {
+        Row::new(values).encode()?
+    };
     Ok(SimpleIndexedProjectionRowIds::Owned(keys.row_ids_for_key(
-        &RuntimeBtreeKey::Encoded(RuntimeEncodedKey::from_vec(Row::new(values).encode()?)),
+        &RuntimeBtreeKey::Encoded(RuntimeEncodedKey::from_vec(encoded)),
     )))
 }
 
@@ -15169,6 +15190,46 @@ pub(super) fn column_schema<'a>(
         .columns
         .iter()
         .find(|column| identifiers_equal(&column.name, column_name))
+}
+
+/// Encodes a multi-column index key using the encoding owned by the index
+/// definition. New indexes use the order-preserving framed encoding; legacy
+/// indexes that were created before that encoding keep their historical
+/// `Row::encode` bytes so upgraded databases remain readable and writable.
+pub(crate) fn encode_composite_index_key_for_index(
+    index: &IndexSchema,
+    values: &[Value],
+) -> Result<Vec<u8>> {
+    if index.composite_key_v2 {
+        crate::record::key::encode_composite_index_key(values)
+    } else {
+        Row::new(values.to_vec()).encode()
+    }
+}
+
+/// Encodes a prefix of a multi-column index key using the index's encoding.
+pub(crate) fn encode_composite_index_key_prefix_for_index(
+    index: &IndexSchema,
+    values: &[Value],
+) -> Result<Vec<u8>> {
+    if index.composite_key_v2 {
+        crate::record::key::composite_index_key_prefix(values)
+    } else {
+        let mut prefix = Vec::new();
+        crate::record::encode_varint_u64_into(
+            u64::try_from(index.columns.len())
+                .map_err(|_| DbError::constraint("composite index column count exceeds u64"))?,
+            &mut prefix,
+        );
+        for value in values {
+            let encoded = Row::new(vec![value.clone()]).encode()?;
+            let field = encoded.get(1..).ok_or_else(|| {
+                DbError::internal("composite index field encoding is missing its header")
+            })?;
+            prefix.extend_from_slice(field);
+        }
+        Ok(prefix)
+    }
 }
 
 #[cfg(test)]

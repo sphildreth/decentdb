@@ -1411,6 +1411,39 @@ impl<'a, S: PageStore> SecondaryBtreeView<'a, S> {
         Ok(row_ids)
     }
 
+    /// Returns `(index_key, row_id)` pairs for entries whose index key falls
+    /// inside the given bounds, in index-key/row-id order. Unlike
+    /// `row_ids_for_range` this retains the encoded index key so callers can
+    /// project covering columns directly from the B+Tree leaf entries.
+    pub(crate) fn entries_for_range(
+        &self,
+        lower: Option<(&[u8], bool)>,
+        upper: Option<(&[u8], bool)>,
+    ) -> Result<Vec<(Vec<u8>, i64)>> {
+        let start_key = lower.map(|(key, _)| key);
+        let mut entries = Vec::new();
+        raw_leaf_stream_from(self.store, self.root_page_id, start_key, |entry| {
+            let index_key = secondary_index_key(entry);
+            if let Some((bound, inclusive)) = lower
+                && (index_key < bound || (!inclusive && index_key == bound))
+            {
+                return Ok(std::ops::ControlFlow::Continue(()));
+            }
+            let stop = match upper {
+                Some((bound, inclusive)) => index_key > bound || (!inclusive && index_key == bound),
+                None => false,
+            };
+            if stop {
+                return Ok(std::ops::ControlFlow::Break(()));
+            }
+            if let Some(row_id) = secondary_entry_row_id(entry) {
+                entries.push((index_key.to_vec(), row_id));
+            }
+            Ok(std::ops::ControlFlow::Continue(()))
+        })?;
+        Ok(entries)
+    }
+
     /// Returns the row ids of every entry whose index key starts with
     /// `prefix`, in index-key/row-id order.
     pub(crate) fn row_ids_for_prefix(&self, prefix: &[u8]) -> Result<Vec<i64>> {

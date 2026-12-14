@@ -1121,6 +1121,7 @@ impl TempSchemaState {
 struct SqlTxnState {
     runtime: EngineRuntime,
     snapshot_reader: ReaderGuard,
+    process_writer: Option<crate::wal::coordination::ProcessWriterGuard>,
     base_lsn: u64,
     base_checkpoint_epoch: u64,
     persistent_changed: bool,
@@ -1133,6 +1134,7 @@ struct SqlTxnState {
 struct ExclusiveSqlTxnState<'a> {
     runtime: RwLockWriteGuard<'a, EngineRuntime>,
     snapshot_reader: Option<ReaderGuard>,
+    _process_writer: Option<crate::wal::coordination::ProcessWriterGuard>,
     base_lsn: u64,
     base_checkpoint_epoch: u64,
     persistent_changed: bool,
@@ -1991,14 +1993,27 @@ impl Db {
                 }
             }
         };
-        if !state.persistent_changed {
-            self.install_temp_runtime(state.runtime)?;
-            return Ok(state.base_lsn);
+        let SqlTxnState {
+            runtime,
+            snapshot_reader,
+            process_writer: _process_writer,
+            base_lsn,
+            base_checkpoint_epoch,
+            persistent_changed,
+            indexes_maybe_stale,
+            ..
+        } = state;
+        // The transaction's own reader must not block the coordination
+        // refresh performed by its commit.
+        drop(snapshot_reader);
+        if !persistent_changed {
+            self.install_temp_runtime(runtime)?;
+            return Ok(base_lsn);
         }
         self.persist_runtime_if_latest(
-            state.runtime,
-            Some((state.base_lsn, state.base_checkpoint_epoch)),
-            state.indexes_maybe_stale,
+            runtime,
+            Some((base_lsn, base_checkpoint_epoch)),
+            indexes_maybe_stale,
         )
     }
 
@@ -2227,7 +2242,15 @@ impl Db {
         {
             self.inner
                 .wal
-                .refresh_from_coordination(&self.inner.pager)?;
+                .refresh_from_coordination(&self.inner.pager)
+                .and_then(|outcome| match outcome {
+                    crate::wal::CoordinationRefreshOutcome::SkippedActiveReaders => {
+                        Err(DbError::busy(
+                            "WAL refresh deferred by active readers; retry after readers finish",
+                        ))
+                    }
+                    _ => Ok(()),
+                })?;
             latest_snapshot = self.inner.wal.latest_snapshot();
         }
         if latest_snapshot != 0 {
@@ -3098,6 +3121,27 @@ impl Db {
         Ok(results)
     }
 
+    /// Conservative, parser-free check used before taking the cross-process
+    /// write lock. Only clearly read-only leading keywords skip the lock; any
+    /// unknown or transaction-control statement takes the writer path.
+    fn sql_batch_may_mutate(sql: &str) -> bool {
+        for statement in split_sql_batch(sql) {
+            let trimmed = statement.trim_start();
+            let keyword = trimmed
+                .split(|c: char| c.is_whitespace() || c == '(')
+                .next()
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            if !matches!(
+                keyword.as_str(),
+                "SELECT" | "VALUES" | "SHOW" | "DESCRIBE" | "EXPLAIN"
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn sql_batch_is_read_only(&self, sql: &str) -> Result<bool> {
         for statement_sql in split_sql_batch(sql) {
             let trimmed = statement_sql.trim();
@@ -3253,6 +3297,17 @@ impl Db {
         sql: &str,
         params: &[Value],
     ) -> Result<Vec<QueryResult>> {
+        // Cross-process direct writers must serialize before taking their
+        // base snapshot and building pages. Explicit transactions instead
+        // retain their snapshot and take the OCC commit path.
+        let _process_scope = if !self.inner.sql_txn_active.load(Ordering::Acquire)
+            && self.inner.wal.process_coordination_snapshot()?.is_some()
+            && Self::sql_batch_may_mutate(sql)
+        {
+            self.begin_autocommit_process_write_scope()?
+        } else {
+            None
+        };
         let _savepoint = StatementSavepoint::new(self.inner.wal.latest_snapshot());
         self.execute_batch_direct_with_params(sql, params)
     }
@@ -3290,6 +3345,25 @@ impl Db {
             }
         }
         Ok(())
+    }
+
+    fn begin_autocommit_process_write_scope(
+        &self,
+    ) -> Result<Option<crate::wal::coordination::ProcessWriterGuard>> {
+        let Some(guard) = self.inner.wal.lock_process_writer()? else {
+            return Ok(None);
+        };
+        match self
+            .inner
+            .wal
+            .refresh_from_coordination(&self.inner.pager)?
+        {
+            crate::wal::CoordinationRefreshOutcome::UpToDate
+            | crate::wal::CoordinationRefreshOutcome::Refreshed => Ok(Some(guard)),
+            crate::wal::CoordinationRefreshOutcome::SkippedActiveReaders => Err(DbError::busy(
+                "WAL refresh deferred by active readers; retry after readers finish",
+            )),
+        }
     }
 
     pub(crate) fn execute_batch_direct_with_params(
@@ -4061,7 +4135,7 @@ impl Db {
     pub(crate) fn begin_process_writer_batch(
         &self,
     ) -> Result<Option<crate::wal::coordination::ProcessWriterGuard>> {
-        self.inner.wal.lock_process_writer()
+        self.begin_autocommit_process_write_scope()
     }
 
     pub(crate) fn flush_deferred_group_commit(&self) -> Result<bool> {
@@ -4113,6 +4187,7 @@ impl Db {
         options: BulkLoadOptions,
     ) -> Result<u64> {
         self.ensure_writable()?;
+        let _process_scope = self.begin_autocommit_process_write_scope()?;
         let lw_start = if self.inner.tracing.config.lock_wait.enabled {
             Some(std::time::Instant::now())
         } else {
@@ -4178,6 +4253,7 @@ impl Db {
 
     /// Rebuilds a single named index from the persisted table state.
     pub fn rebuild_index(&self, name: &str) -> Result<()> {
+        let _process_scope = self.begin_autocommit_process_write_scope()?;
         let lw_start = if self.inner.tracing.config.lock_wait.enabled {
             Some(std::time::Instant::now())
         } else {
@@ -6272,6 +6348,11 @@ impl Db {
         params: &[Value],
     ) -> Result<QueryResult> {
         self.ensure_writable()?;
+        let _process_scope = if self.inner.sql_txn_active.load(Ordering::Acquire) {
+            None
+        } else {
+            self.begin_autocommit_process_write_scope()?
+        };
         if self.inner.sql_txn_active.load(Ordering::Acquire) {
             let mut txn = self
                 .inner
@@ -6404,6 +6485,11 @@ impl Db {
         params: &mut [Value],
     ) -> Result<QueryResult> {
         self.ensure_writable()?;
+        let _process_scope = if self.inner.sql_txn_active.load(Ordering::Acquire) {
+            None
+        } else {
+            self.begin_autocommit_process_write_scope()?
+        };
         if self.inner.sql_txn_active.load(Ordering::Acquire) {
             let mut txn = self
                 .inner
@@ -7424,6 +7510,7 @@ impl Db {
     }
 
     fn build_exclusive_sql_txn_state(&self) -> Result<ExclusiveSqlTxnState<'_>> {
+        let process_writer = self.begin_autocommit_process_write_scope()?;
         let (snapshot_reader, current_lsn, current_epoch) = self.begin_sql_snapshot()?;
         let mut runtime = self
             .inner
@@ -7434,6 +7521,7 @@ impl Db {
         Ok(ExclusiveSqlTxnState {
             runtime,
             snapshot_reader: Some(snapshot_reader),
+            _process_writer: process_writer,
             base_lsn: current_lsn,
             base_checkpoint_epoch: current_epoch,
             persistent_changed: false,
@@ -8067,7 +8155,13 @@ impl Db {
     fn refresh_engine_from_storage(&self) -> Result<()> {
         self.inner
             .wal
-            .refresh_from_coordination(&self.inner.pager)?;
+            .refresh_from_coordination(&self.inner.pager)
+            .and_then(|outcome| match outcome {
+                crate::wal::CoordinationRefreshOutcome::SkippedActiveReaders => Err(DbError::busy(
+                    "WAL refresh deferred by active readers; retry after readers finish",
+                )),
+                _ => Ok(()),
+            })?;
         let latest_lsn = self.inner.wal.latest_snapshot();
         let latest_checkpoint_epoch = self.inner.wal.checkpoint_epoch();
         let last_runtime_lsn = self.inner.last_runtime_lsn.load(Ordering::Acquire);
@@ -9888,6 +9982,10 @@ impl Db {
     }
 
     fn build_sql_txn_state(&self) -> Result<SqlTxnState> {
+        // Serialize the whole transaction when coordination is active. The
+        // writer guard is reentrant, so the commit path can keep using its
+        // existing OCC and freshness checks.
+        let process_writer = self.begin_autocommit_process_write_scope()?;
         let (snapshot_reader, current_lsn, current_epoch) = self.begin_sql_snapshot()?;
 
         let mut runtime = self
@@ -9901,6 +9999,7 @@ impl Db {
         Ok(SqlTxnState {
             runtime,
             snapshot_reader,
+            process_writer,
             base_lsn: current_lsn,
             base_checkpoint_epoch: current_epoch,
             persistent_changed: false,

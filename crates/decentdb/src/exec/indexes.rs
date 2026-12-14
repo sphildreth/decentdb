@@ -287,7 +287,10 @@ pub(crate) fn build_runtime_index(
                         if index.unique && key_values.iter().any(|v| matches!(v, Value::Null)) {
                             continue;
                         }
-                        RuntimeEncodedKey::from_vec(Row::new(key_values).encode()?)
+                        RuntimeEncodedKey::from_vec(encode_composite_index_key_for_index(
+                            index,
+                            &key_values,
+                        )?)
                     } else {
                         let Some(encoded) = compute_key(runtime, values)? else {
                             continue;

@@ -54,6 +54,7 @@ pub(crate) fn plan_query(query: &Query, catalog: &CatalogState) -> Result<Physic
         plan = maybe_vector_search_plan(&plan, query, catalog)
             .or_else(|| maybe_spatial_knn_plan(&plan, query, catalog))
             .or_else(|| maybe_ordered_row_id_scan_plan(query, catalog))
+            .or_else(|| maybe_composite_range_order_scan_plan(query, &plan, catalog))
             .or_else(|| maybe_index_order_scan_plan(query, &plan, catalog))
             .unwrap_or_else(|| PhysicalPlan::Sort {
                 input: Box::new(plan),
@@ -217,7 +218,8 @@ fn plan_select(select: &Select, catalog: &CatalogState) -> Result<PhysicalPlan> 
                 subquery: Box::new(subquery.clone()),
                 estimate: PlanEstimate::ZERO,
             };
-        } else if let Some(index_plan) = maybe_residual_index_seek_plan(select, filter, catalog)
+        } else if let Some(index_plan) = maybe_compound_range_index_plan(select, filter, catalog)
+            .or_else(|| maybe_residual_index_seek_plan(select, filter, catalog))
             .or_else(|| maybe_index_plan(select, filter, catalog))
             .or_else(|| maybe_expression_index_plan(select, filter, catalog))
             .or_else(|| maybe_range_index_plan(select, filter, catalog))
@@ -1893,6 +1895,115 @@ fn leftmost_table_name(item: &FromItem) -> Option<(&str, Option<&str>)> {
     }
 }
 
+/// Elides the outer `Sort` when a bounded composite index scan already emits
+/// rows in the requested trailing-column order. The scan must be the bounded
+/// `IndexRangeScan` over the composite index and every leading column before
+/// the order column must be equality-constrained.
+fn maybe_composite_range_order_scan_plan(
+    query: &Query,
+    input: &PhysicalPlan,
+    catalog: &CatalogState,
+) -> Option<PhysicalPlan> {
+    if query.recursive
+        || !query.ctes.is_empty()
+        || query.order_by.len() != 1
+        || query.order_by[0].collation.is_some()
+    {
+        return None;
+    }
+    let QueryBody::Select(select) = &query.body else {
+        return None;
+    };
+    let (root_name, root_alias) = leftmost_table_name(select.from.first()?)?;
+    let Expr::Column {
+        table,
+        column: order_column,
+    } = &query.order_by[0].expr
+    else {
+        return None;
+    };
+    if table.as_deref().is_some_and(|qualifier| {
+        !identifiers_equal(qualifier, root_name)
+            && !root_alias.is_some_and(|alias| identifiers_equal(qualifier, alias))
+    }) {
+        return None;
+    }
+    let filter = select.filter.as_ref()?;
+    let equality_columns = flattened_and_predicates(filter)
+        .iter()
+        .filter_map(|term| simple_indexable_equality_filter(term))
+        .collect::<Vec<_>>();
+    let scanned_index = plan_index_scan_name(input)?;
+    let index = catalog.index(scanned_index)?;
+    if !identifiers_equal(&index.table_name, root_name)
+        || index.kind != IndexKind::Btree
+        || !index.fresh
+        || !index.composite_key_v2
+        || index.predicate_sql.is_some()
+        || index.columns.len() < 2
+    {
+        return None;
+    }
+    let mut order_position = None;
+    for (position, index_column) in index.columns.iter().enumerate() {
+        if index_column.expression_sql.is_some() {
+            return None;
+        }
+        let name = index_column.column_name.as_deref()?;
+        if identifiers_equal(name, order_column) {
+            order_position = Some(position);
+            break;
+        }
+    }
+    let order_position = order_position?;
+    if order_position == 0 {
+        return None;
+    }
+    for index_column in &index.columns[..order_position] {
+        let name = index_column.column_name.as_deref()?;
+        if !equality_columns
+            .iter()
+            .any(|filter_column| identifiers_equal(filter_column, name))
+        {
+            return None;
+        }
+    }
+    let table_schema = catalog.table(root_name)?;
+    let order_schema_column = table_schema
+        .columns
+        .iter()
+        .find(|candidate| identifiers_equal(&candidate.name, order_column))?;
+    let requested_nulls_first = query.order_by[0]
+        .nulls_first
+        .unwrap_or(query.order_by[0].descending);
+    if order_schema_column.nullable && requested_nulls_first != !query.order_by[0].descending {
+        return None;
+    }
+    Some(PhysicalPlan::IndexOrderScan {
+        table: root_name.to_string(),
+        index: index.name.clone(),
+        order_by: query.order_by.clone(),
+        input: Box::new(input.clone()),
+        estimate: PlanEstimate::ZERO,
+    })
+}
+
+fn plan_index_scan_name(plan: &PhysicalPlan) -> Option<&str> {
+    match plan {
+        PhysicalPlan::IndexSeek { index, .. }
+        | PhysicalPlan::IndexRangeScan { index, .. }
+        | PhysicalPlan::CoveringIndexSeek { index, .. } => Some(index.as_str()),
+        PhysicalPlan::IndexOrderScan { input, .. }
+        | PhysicalPlan::Filter { input, .. }
+        | PhysicalPlan::Window { input, .. }
+        | PhysicalPlan::StreamingAggregate { input, .. }
+        | PhysicalPlan::Project { input, .. }
+        | PhysicalPlan::Sort { input, .. }
+        | PhysicalPlan::Limit { input, .. } => plan_index_scan_name(input),
+        _ => None,
+    }
+}
+
 fn maybe_index_order_scan_plan(
     query: &Query,
     input: &PhysicalPlan,
@@ -1984,6 +2095,120 @@ fn combine_and_conjuncts(terms: &[&Expr]) -> Option<Expr> {
         op: BinaryOp::And,
         right: Box::new((**right).clone()),
     }))
+}
+
+/// Plans a bounded scan of a composite B-tree index whose leading columns are
+/// constrained by equality predicates and whose next column is constrained by a
+/// range predicate (`>`, `>=`, `<`, `<=`, or `BETWEEN`). New order-preserving
+/// composite indexes can seek directly into that bounded interval; the planner
+/// prefers this over a single-column equality index plus residual filter, and
+/// over scanning the whole equality-prefix fanout.
+fn maybe_compound_range_index_plan(
+    select: &Select,
+    filter: &Expr,
+    catalog: &CatalogState,
+) -> Option<PhysicalPlan> {
+    let FromItem::Table { name, .. } = select.from.first()? else {
+        return None;
+    };
+    let table = catalog.table(name)?;
+    let terms = flattened_and_predicates(filter);
+    let equality_columns = terms
+        .iter()
+        .filter_map(|term| simple_indexable_equality_filter(term))
+        .collect::<Vec<_>>();
+    let range_columns = terms
+        .iter()
+        .filter_map(|term| simple_range_filter_column(term))
+        .collect::<Vec<_>>();
+    if equality_columns.is_empty() || range_columns.is_empty() {
+        return None;
+    }
+    let mut best: Option<(&crate::catalog::IndexSchema, usize)> = None;
+    for index in catalog.indexes.values() {
+        if !identifiers_equal(&index.table_name, &table.name)
+            || index.kind != IndexKind::Btree
+            || !index.fresh
+            || !index.composite_key_v2
+            || index.predicate_sql.is_some()
+            || index.columns.len() < 2
+            || index
+                .columns
+                .iter()
+                .any(|column| column.expression_sql.is_some() || column.column_name.is_none())
+        {
+            continue;
+        }
+        let mut equality_prefix = 0usize;
+        for column in &index.columns {
+            let Some(column_name) = column.column_name.as_deref() else {
+                break;
+            };
+            if equality_columns
+                .iter()
+                .any(|filter_column| identifiers_equal(filter_column, column_name))
+            {
+                equality_prefix += 1;
+            } else {
+                break;
+            }
+        }
+        if equality_prefix == 0 || equality_prefix >= index.columns.len() {
+            continue;
+        }
+        let Some(range_column) = index.columns[equality_prefix].column_name.as_deref() else {
+            continue;
+        };
+        if !range_columns
+            .iter()
+            .any(|filter_column| identifiers_equal(filter_column, range_column))
+        {
+            continue;
+        }
+        if best.is_none_or(|(_, current)| equality_prefix > current) {
+            best = Some((index, equality_prefix));
+        }
+    }
+    let (index, _) = best?;
+    Some(PhysicalPlan::IndexRangeScan {
+        table: table.name.clone(),
+        index: index.name.clone(),
+        predicate: filter.clone(),
+        estimate: PlanEstimate::ZERO,
+    })
+}
+
+fn simple_range_filter_column(filter: &Expr) -> Option<&str> {
+    match filter {
+        Expr::Binary {
+            left,
+            op: BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq,
+            right,
+        } => match (&**left, &**right) {
+            (Expr::Column { column, .. }, Expr::Literal(_) | Expr::Parameter(_))
+            | (Expr::Literal(_) | Expr::Parameter(_), Expr::Column { column, .. }) => {
+                Some(column.as_str())
+            }
+            _ => None,
+        },
+        Expr::Between {
+            expr,
+            low,
+            high,
+            negated: false,
+        } => {
+            if !matches!(&**low, Expr::Literal(_) | Expr::Parameter(_))
+                || !matches!(&**high, Expr::Literal(_) | Expr::Parameter(_))
+            {
+                return None;
+            }
+            match &**expr {
+                Expr::Column { column, .. } => Some(column.as_str()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Plan an index seek for one indexable conjunct plus a residual `Filter` for
@@ -4074,6 +4299,7 @@ mod tests {
                 include_columns: Vec::new(),
                 predicate_sql: None,
                 full_text: None,
+                composite_key_v2: false,
                 fresh: true,
             },
         );
@@ -4119,6 +4345,7 @@ mod tests {
                 include_columns: Vec::new(),
                 predicate_sql: None,
                 full_text: None,
+                composite_key_v2: false,
                 fresh: true,
             },
         );
@@ -4323,6 +4550,7 @@ mod tests {
                     include_columns: Vec::new(),
                     predicate_sql: None,
                     full_text: None,
+                    composite_key_v2: false,
                     fresh: true,
                 },
             );
@@ -5023,5 +5251,41 @@ mod tests {
         );
         // estimated_matches = 50, 50*4 = 200 >= 100 => false
         assert!(!should_use_btree_index("t", "idx", &catalog));
+    }
+
+    #[test]
+    fn legacy_composite_index_never_uses_order_preserving_range_plan() {
+        let mut catalog = catalog_with_issue_table();
+        let filter = Expr::Binary {
+            left: Box::new(Expr::Binary {
+                left: Box::new(col("project_id")),
+                op: BinaryOp::Eq,
+                right: Box::new(Expr::Literal(Value::Int64(1))),
+            }),
+            op: BinaryOp::And,
+            right: Box::new(Expr::Binary {
+                left: Box::new(col("status")),
+                op: BinaryOp::LtEq,
+                right: Box::new(Expr::Literal(Value::Int64(5))),
+            }),
+        };
+        let select = single_issues_select(filter.clone());
+        assert!(
+            maybe_compound_range_index_plan(&select, &filter, &catalog).is_none(),
+            "legacy Row::encode keys are not order-preserving and must not use bounded range seeks"
+        );
+        catalog
+            .indexes
+            .get_mut("idx_issues_project_status")
+            .expect("issue composite index")
+            .composite_key_v2 = true;
+        let plan = maybe_compound_range_index_plan(&select, &filter, &catalog)
+            .expect("order-preserving composite index should plan a range scan");
+        let lines = plan.render();
+        assert!(
+            lines.iter().any(|line| line
+                .contains("IndexRangeScan(table=issues, index=idx_issues_project_status")),
+            "expected composite range scan, got: {lines:?}"
+        );
     }
 }

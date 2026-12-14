@@ -58,7 +58,14 @@ pub(crate) fn checkpoint(
     }
 
     let _process_guard = wal.lock_process_checkpoint()?;
-    wal.refresh_from_coordination(pager)?;
+    if matches!(
+        wal.refresh_from_coordination(pager)?,
+        crate::wal::CoordinationRefreshOutcome::SkippedActiveReaders
+    ) {
+        return Err(DbError::busy(
+            "WAL refresh deferred by active readers; retry after readers finish",
+        ));
+    }
     let _writer_guard = wal
         .inner
         .write_lock

@@ -120,6 +120,16 @@ coordination = conn.execute("SELECT * FROM sys.process_coordination").fetchone()
 
 Supported modes are `"auto"`, `"required"`, and `"single_process_unsafe"`.
 
+Under coordination, autocommit calls serialize with other processes, bounded
+by the configured timeout. An explicit `BEGIN` also reserves the cross-process
+writer slot until `commit()` or `rollback()`, so concurrent write transactions
+serialize. Waiting past the timeout raises a retryable busy error. `commit()`
+also checks that no other writer advanced WAL beyond the transaction snapshot
+and raises a retryable transaction-conflict error if it did. If WAL refresh
+cannot safely proceed while local readers are active, the write raises a
+retryable busy error before writing WAL. In these failure cases the transaction
+is not acknowledged as committed; roll it back and retry.
+
 ### Write Queue
 
 ```python
