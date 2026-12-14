@@ -165,7 +165,7 @@ jobs:
         run: cp include/decentdb.h bindings/python/decentdb/_native/decentdb.h
 
       - name: Build wheels
-        uses: pypa/cibuildwheel@v3.4.1
+        uses: pypa/cibuildwheel@v4.3.5
         with:
           package-dir: bindings/python
           output-dir: wheelhouse
@@ -173,7 +173,6 @@ jobs:
           CIBW_ARCHS: ${{ matrix.archs }}
           CIBW_BUILD: ${{ github.event_name == 'pull_request' && 'cp313-*' || 'cp312-* cp313-* cp314-* cp315-*' }}
           CIBW_SKIP: "*-musllinux_* *-manylinux_i686 *-manylinux_ppc64le *-manylinux_s390x"
-          CIBW_ENABLE: cpython-prerelease
           CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
           CIBW_MANYLINUX_AARCH64_IMAGE: manylinux_2_28
           CIBW_BUILD_VERBOSITY: 1
