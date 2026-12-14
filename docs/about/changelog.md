@@ -135,6 +135,9 @@ the pure-ctypes fallback.
 
 ### Changed
 
+- Refreshed the PyPI package summary, keyword set, and long description so the
+  Python project page describes the Rust-native engine, NumPy columnar I/O,
+  SQLAlchemy 2.x support, reactive subscriptions, and migration tools.
 - **Engine and Python hot-path performance** (DDB-128–DDB-130): optimized
   `INSERT`/`UPDATE ... RETURNING`, `UPSERT`/`ON CONFLICT`, trigram substring
   `LIKE`, recursive and multi-CTE queries, user-history joins, selective
