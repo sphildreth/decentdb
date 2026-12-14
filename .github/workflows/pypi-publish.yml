@@ -193,6 +193,7 @@ jobs:
           CIBW_SKIP: "*-musllinux_* *-manylinux_i686 *-manylinux_ppc64le *-manylinux_s390x"
           CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
           CIBW_MANYLINUX_AARCH64_IMAGE: manylinux_2_28
+          CIBW_REPAIR_WHEEL_COMMAND_WINDOWS: ""
           CIBW_BUILD_VERBOSITY: 1
 
       - name: Check wheel size budget
@@ -256,9 +257,51 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
 
+  verify-wheels:
+    name: Verify wheel (${{ matrix.platform }})
+    needs: [plan, build-wheels]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            os: ubuntu-24.04
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+          - platform: macos-x64
+            os: macos-26-intel
+          - platform: macos-arm64
+            os: macos-latest
+          - platform: windows-x64
+            os: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@v7.0.0
+        with:
+          python-version: "3.13"
+
+      - name: Download wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: wheels-${{ matrix.platform }}
+          path: dist
+
+      - name: Install and verify wheel
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          python -m pip install --no-index --find-links dist "decentdb==$VERSION"
+          python scripts/verify_python_wheel.py             --version "$VERSION"             --require-fastdecode             --expect-bundled             --skip-numpy
+
   check-dist:
     name: Validate distributions
-    needs: [plan, build-wheels, build-sdist]
+    needs: [plan, build-wheels, build-sdist, verify-wheels]
     runs-on: ubuntu-latest
     steps:
       - name: Download wheels
