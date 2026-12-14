@@ -5,7 +5,7 @@ This page collects the current Python embedded comparison charts and a plain-lan
 ## Benchmark snapshot metadata
 
 <!-- BENCHMARK_AUTOGEN_METADATA_START -->
-- Document updated: 2026-12-08 21:19:05 UTC
+- Document updated: 2026-12-14 05:42:48 UTC
 - Ranking snapshot: final sweep point at `500` operations from the exported benchmark bundles in `docs/assets/benchmarks/python-embedded-compare/`
 <!-- BENCHMARK_AUTOGEN_METADATA_END -->
 
@@ -90,14 +90,14 @@ The summary table below uses the latest sweep point shown in the charts: `500` o
 <!-- BENCHMARK_AUTOGEN_SUMMARY_START -->
 | Workload | Benchmark | Leader at 500 ops | Leader mean latency (us/op) | DecentDB mean latency (us/op) | DecentDB rank | Reading |
 | --- | --- | --- | ---: | ---: | --- | --- |
-| Workload C | Full scan | SQLite_wal_full | 552.34 | 1486.93 | 3rd of 6 | Trailing |
-| Workload C | Point select | SQLite_wal_full | 6.18 | 17.96 | 2nd of 6 | Near the front |
-| Workload A | Point select | SQLite_wal_full | 6.13 | 22.04 | 2nd of 6 | Near the front |
-| Workload A | Aggregate | SQLite_wal_full | 60.96 | 172.30 | 2nd of 6 | Near the front |
-| Workload A | Join | SQLite_wal_full | 29.96 | 273.11 | 2nd of 6 | Near the front |
-| Workload A | Range scan | SQLite_wal_full | 6.28 | 34.57 | 2nd of 6 | Near the front |
-| Workload A | Delete | H2(JDBC) | 45.02 | 410.92 | 5th of 6 | Trailing |
-| Workload A | Update | H2(JDBC) | 58.52 | 459.07 | 5th of 6 | Trailing |
+| Workload C | Full scan | DecentDB | 294.64 | 294.64 | 1st of 6 | Leading |
+| Workload C | Point select | DecentDB | 3.42 | 3.42 | 1st of 6 | Leading |
+| Workload A | Point select | DecentDB | 3.35 | 3.35 | 1st of 6 | Leading |
+| Workload A | Aggregate | SQLite_wal_full | 45.03 | 114.77 | 2nd of 6 | Near the front |
+| Workload A | Join | SQLite_wal_full | 39.39 | 203.61 | 3rd of 6 | Trailing |
+| Workload A | Range scan | SQLite_wal_full | 6.49 | 191.10 | 5th of 6 | Trailing |
+| Workload A | Delete | H2(JDBC) | 28.80 | 355.19 | 4th of 6 | Trailing |
+| Workload A | Update | H2(JDBC) | 39.62 | 467.25 | 5th of 6 | Trailing |
 <!-- BENCHMARK_AUTOGEN_SUMMARY_END -->
 
 Notes:
@@ -124,9 +124,9 @@ Reading rules:
 Example:
 
 <!-- BENCHMARK_AUTOGEN_EXAMPLES_START -->
-- In `workload_c / full_scan`, DecentDB is `3rd of 6`, so it trails SQLite and DuckDB on that benchmark at `500` ops.
+- In `workload_c / full_scan`, DecentDB is `1st of 6`, so it leads that benchmark at `500` ops.
 - In `workload_a / update`, DecentDB is `5th of 6`, so it trails the pack on that specific write-path measurement.
-- In `workload_a / point_select`, DecentDB is `2nd of 6`, which is a competitive result even though it is not the leader.
+- In `workload_a / point_select`, DecentDB is `1st of 6`, which is a competitive result even though it is not the leader.
 <!-- BENCHMARK_AUTOGEN_EXAMPLES_END -->
 
 ## Workload C: Flat-table binding parity
