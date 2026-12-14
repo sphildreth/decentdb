@@ -106,10 +106,11 @@ public sealed class CompiledQueryTests : IDisposable
         }
         sw.Stop();
 
-        // Use a relaxed threshold on CI shared runners to avoid flaky failures
+        // Use a relaxed threshold on CI shared runners to avoid flaky failures;
+        // arm64 macOS runners regularly exceed 25 ms for these queries.
         var isCi = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("GITHUB_ACTIONS"))
                    || !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CI"));
-        var threshold = isCi ? 25.0 : 5.0;
+        var threshold = isCi ? 50.0 : 5.0;
         var avgMs = sw.ElapsedMilliseconds / 100.0;
         Assert.True(avgMs < threshold,
             $"Average Count() call took {avgMs:F2} ms (total {sw.ElapsedMilliseconds} ms for 100 calls)");
@@ -144,10 +145,11 @@ public sealed class CompiledQueryTests : IDisposable
         }
         sw.Stop();
 
-        // Use a relaxed threshold on CI shared runners to avoid flaky failures
+        // Use a relaxed threshold on CI shared runners to avoid flaky failures;
+        // arm64 macOS runners regularly exceed 25 ms for these queries.
         var isCi = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("GITHUB_ACTIONS"))
                    || !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CI"));
-        var threshold = isCi ? 25.0 : 5.0;
+        var threshold = isCi ? 50.0 : 5.0;
         var avgMs = sw.ElapsedMilliseconds / 100.0;
         Assert.True(avgMs < threshold,
             $"Average FirstOrDefault() call took {avgMs:F2} ms (total {sw.ElapsedMilliseconds} ms for 100 calls)");
