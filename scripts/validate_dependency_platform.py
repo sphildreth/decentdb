@@ -67,6 +67,7 @@ def main() -> None:
         "benchmarks/python_embedded_compare/helpers/litedb/LiteDbBenchmark.csproj",
     ):
         run("dotnet", "build", project, "-c", "Release", "-warnaserror")
+    base_path = ENV["PATH"]
     if system == "Windows":
         # Go's cgo toolchain on Windows is MinGW; build a GNU-target DLL and
         # link Go against it rather than the MSVC static library.
@@ -86,6 +87,12 @@ def main() -> None:
     for module in ("bindings/go/decentdb-go", "bindings/go/examples/bun"):
         run("go", "test", "-count=1", "./...", cwd=module)
         run("go", "vet", "./...", cwd=module)
+    # The Go step switches to MinGW/gcc for cgo. Restore the host toolchain
+    # before Gradle, which rebuilds the JNI bridge with MSVC on Windows.
+    if system == "Windows":
+        ENV["PATH"] = base_path
+        for key in ("CC", "CGO_ENABLED", "CGO_LDFLAGS"):
+            ENV.pop(key, None)
     npm = "npm.cmd" if system == "Windows" else "npm"
     for package in ("bindings/node/decentdb", "bindings/node/knex-decentdb"):
         run(npm, "ci", cwd=package)
