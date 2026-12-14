@@ -1281,7 +1281,9 @@ static int ddb_arrow_fill_child(
         }
     } else {
         child->n_buffers = 2;
-        child->buffers = (const void **)calloc(2, sizeof(void *));
+        /* Text/binary children add a third buffer below; always reserve the
+         * full slot array so the UTF8/BINARY branch never writes past it. */
+        child->buffers = (const void **)calloc(3, sizeof(void *));
         if (child->buffers == NULL || ddb_arrow_alloc_track(list, (void *)child->buffers) < 0) {
             free((void *)child->buffers);
             return -1;

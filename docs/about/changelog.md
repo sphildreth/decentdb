@@ -169,6 +169,9 @@ the pure-ctypes fallback.
 
 ### Fixed
 
+- Fixed the Arrow C stream exporter writing a third buffer pointer into a
+  two-slot allocation for non-null UTF-8/BINARY columns, which corrupted the
+  heap and could crash columnar ingestion on arm64 builds.
 - Fixed cold-start Full-Text (BM25) and Trigram search. `CREATE INDEX ... USING
   fulltext` and `... USING trigram` now persist their postings in pager pages as
   immutable search snapshots (ADR 0235) linked from the catalog like the
