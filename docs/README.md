@@ -33,24 +33,16 @@ Documentation is automatically deployed to GitHub Pages when changes are pushed 
 
 The live site is at: https://decentdb.org
 
-## Custom Domain Setup
+## Custom Domain
 
-To use decentdb.org as the custom domain:
+The site uses the custom domain `https://decentdb.org`. `docs/CNAME` already
+contains `decentdb.org`, and GitHub Pages is configured for the domain; no
+per-deployment action is required.
 
-1. Add a CNAME file to the `docs/` directory:
-   ```
-   echo "decentdb.org" > docs/CNAME
-   ```
-
-2. Configure DNS with your domain provider:
-   - A Record: `@` pointing to GitHub Pages IPs:
-     - 185.199.108.153
-     - 185.199.109.153
-     - 185.199.110.153
-     - 185.199.111.153
-   - Or CNAME Record: `www` pointing to `sphildreth.github.io`
-
-3. Enable custom domain in GitHub repository settings
+If the domain changes, update `docs/CNAME`, configure DNS with the domain
+provider (an `@` A record to the GitHub Pages IPs or a `www` CNAME to
+`sphildreth.github.io`), and update the custom domain in the GitHub repository
+settings.
 
 ## Structure
 

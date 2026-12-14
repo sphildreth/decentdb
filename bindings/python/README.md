@@ -1,5 +1,43 @@
 # DecentDB Python Bindings
 
+## Install
+
+```bash
+python3 -m pip install decentdb
+# optional integrations
+python3 -m pip install 'decentdb[sqlalchemy]'
+python3 -m pip install 'decentdb[tools]'
+python3 -m pip install 'decentdb[numpy]'
+python3 -m pip install 'decentdb[all]'
+```
+
+The published wheels bundle the platform native library in
+`decentdb/_native/` and the compiled `_fastdecode` accelerator, so `pip install
+decentdb` needs no Rust toolchain and no manual native-library download. Core
+installs have zero mandatory third-party dependencies.
+
+Supported wheel targets are Linux x86_64/aarch64 (`manylinux_2_28`), macOS
+x86_64/arm64, and Windows x86_64 for CPython 3.12–3.15. Source distributions
+keep the pure `ctypes` driver and need `DECENTDB_NATIVE_LIB` or a release bundle
+that includes the native library.
+
+To override the bundled library:
+
+```bash
+DECENTDB_NATIVE_LIB=/path/to/libdecentdb.so python3 app.py
+```
+
+For development from a checkout:
+
+```bash
+python3 -m pip install -e '.[test]'
+```
+
+The driver validates the native C ABI when it loads and reports a clear error
+when the Python package and native library versions do not match.
+
+## What is included
+
 This package provides:
 1. `decentdb`: A DB-API 2.0 compliant driver for DecentDB. Like `sqlite3`,
    `Connection.execute(...)` returns a new cursor for each call.
@@ -23,6 +61,27 @@ with engine.connect() as conn:
     for row in result:
         print(row)
 ```
+
+## Transactions and bulk inserts
+
+The Python driver is in autocommit mode by default, so every statement (and
+every row executed by `Cursor.executemany`) is committed by its own implicit
+transaction. For bulk inserts, wrap the batch in an explicit transaction so the
+commit/WAL sync cost is amortized:
+
+```python
+conn = decentdb.connect("data.ddb")
+cur = conn.cursor()
+cur.execute("CREATE TABLE IF NOT EXISTS t (id INTEGER, val TEXT)")
+cur.execute("BEGIN")
+cur.executemany("INSERT INTO t VALUES (?, ?)", [(i, f"v{i}") for i in range(100_000)])
+conn.commit()
+```
+
+`executemany` chooses native typed batches only after validating every row
+against the batch signature. Rows with `None` or mixed types fall back to
+generic bound execution rather than raising `TypeError`, and integer-only rows
+are never coerced to `FLOAT64`.
 
 ## Semantic result values
 

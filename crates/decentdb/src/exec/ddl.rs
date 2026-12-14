@@ -337,7 +337,7 @@ impl EngineRuntime {
             statement.access_method.to_ascii_lowercase()
         };
         let kind = match access_method.as_str() {
-            "btree" => IndexKind::Btree,
+            "btree" | "vector" => IndexKind::Btree,
             "gin" | "trigram" => IndexKind::Trigram,
             "spatial" => IndexKind::Spatial,
             "fulltext" => IndexKind::FullText,
@@ -660,14 +660,43 @@ impl EngineRuntime {
             )));
         }
 
+        let dropped_index_names = self
+            .catalog
+            .indexes
+            .values()
+            .filter(|index| identifiers_equal(&index.table_name, &table_name))
+            .map(|index| index.name.clone())
+            .collect::<Vec<_>>();
         self.catalog_mut().tables.remove(&table_name);
+        self.catalog_mut().table_stats.remove(&table_name);
         self.tables_mut().remove(&table_name);
+        // The dropped table must not be considered deferred any more: its
+        // persisted state is freed at commit, and a later broad load would
+        // otherwise try to materialize a table that no longer exists.
+        self.deferred_tables_mut().remove(&table_name);
+        self.deferred_paged_row_locator_caches_mut()
+            .remove(&table_name);
+        self.resident_tombstone_locators_mut().remove(&table_name);
+        self.cache_payload_remove(&table_name);
+        self.paged_manifest_cache_remove(&table_name);
+        self.overflow_chain_caches.remove(&table_name);
         self.catalog_mut()
             .indexes
             .retain(|_, index| !identifiers_equal(&index.table_name, &table_name));
+        for index_name in &dropped_index_names {
+            self.indexes_mut().remove(index_name);
+            self.catalog_mut().index_stats.remove(index_name);
+            self.catalog_mut().index_roots.remove(index_name);
+            self.catalog_mut().native_index_roots.remove(index_name);
+            self.dirty_indexes.remove(index_name);
+        }
         self.catalog_mut().triggers.retain(|_, trigger| {
             !identifiers_equal(&trigger.target_name, &table_name) || trigger.on_view
         });
+        // Dropping a table invalidates prepared plans that compiled against
+        // its runtime indexes, but unrelated indexes remain fresh and intact.
+        self.index_state_epoch = self.index_state_epoch.wrapping_add(1);
+        self.manifest_template = None;
         self.bump_schema_cookie();
         Ok(())
     }
@@ -705,7 +734,12 @@ impl EngineRuntime {
             )));
         }
         self.catalog_mut().indexes.remove(&index_name);
+        self.catalog_mut().index_stats.remove(&index_name);
         self.indexes_mut().remove(&index_name);
+        // Only the dropped index's runtime state changed; keep every other
+        // runtime index (and its rows) untouched.
+        self.index_state_epoch = self.index_state_epoch.wrapping_add(1);
+        self.manifest_template = None;
         self.bump_schema_cookie();
         Ok(())
     }
@@ -1272,23 +1306,15 @@ impl EngineRuntime {
                     fresh: false,
                 };
                 self.insert_index_schema(index)?;
-                let validation = self
-                    .tables
-                    .get(&table_name)
-                    .ok_or_else(|| {
-                        DbError::internal(format!("table data for {table_name} is missing"))
-                    })?
-                    .resident_data()
-                    .rows
-                    .iter()
-                    .try_for_each(|row| {
-                        self.validate_row(&table_name, &row.values, Some(row.row_id), &[])
-                    });
-                if let Err(error) = validation {
+                if let Err(error) = self.rebuild_index(&index_name, page_size) {
                     self.catalog_mut().indexes.remove(&index_name);
+                    if error.to_string().contains("contains duplicate keys") {
+                        return Err(DbError::constraint(format!(
+                            "unique constraint {index_name} on {table_name} was violated"
+                        )));
+                    }
                     return Err(error);
                 }
-                self.rebuild_index(&index_name, page_size)?;
                 self.bump_schema_cookie();
                 Ok(())
             }
@@ -1420,6 +1446,10 @@ impl EngineRuntime {
                 index.name
             )));
         }
+        // Every index kind is refreshed on CREATE INDEX/ANALYZE: B-tree
+        // snapshots are built from persisted pages (DDB-114) and search
+        // snapshots from the freshly rebuilt runtime index (DDB-115).
+        self.dirty_indexes.insert(index.name.clone());
         self.catalog_mut().indexes.insert(index.name.clone(), index);
         Ok(())
     }

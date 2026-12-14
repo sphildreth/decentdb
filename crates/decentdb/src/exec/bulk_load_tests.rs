@@ -226,9 +226,6 @@ mod tests {
             .collect();
 
         let options = crate::BulkLoadOptions {
-            batch_size: 10,
-            sync_interval: 100,
-            disable_indexes: false,
             checkpoint_on_complete: true,
         };
         let affected = db.bulk_load_rows("batched", &["id", "value"], &rows, options)?;
@@ -236,41 +233,6 @@ mod tests {
 
         let result = db.execute("SELECT COUNT(*) FROM batched")?;
         assert_eq!(result.rows()[0].values(), &[Value::Int64(100)]);
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_bulk_load_invalid_options() -> Result<()> {
-        let (db, _temp) = create_test_db()?;
-
-        db.execute("CREATE TABLE test (id INT64)")?;
-
-        let rows: Vec<Vec<Value>> = vec![vec![Value::Int64(1)]];
-
-        let options = crate::BulkLoadOptions {
-            batch_size: 0,
-            sync_interval: 100,
-            disable_indexes: false,
-            checkpoint_on_complete: true,
-        };
-        let result = db.bulk_load_rows("test", &["id"], &rows, options);
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("batch_size and sync_interval must be greater than zero")
-        );
-
-        let options2 = crate::BulkLoadOptions {
-            batch_size: 10,
-            sync_interval: 0,
-            disable_indexes: false,
-            checkpoint_on_complete: true,
-        };
-        let result2 = db.bulk_load_rows("test", &["id"], &rows, options2);
-        assert!(result2.is_err());
 
         Ok(())
     }
@@ -313,9 +275,6 @@ mod tests {
             .collect();
 
         let options = crate::BulkLoadOptions {
-            batch_size: 100,
-            sync_interval: 500,
-            disable_indexes: false,
             checkpoint_on_complete: true,
         };
         let affected = db.bulk_load_rows("large", &["id", "value", "score"], &rows, options)?;

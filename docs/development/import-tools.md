@@ -15,11 +15,18 @@ Both tools follow the same pattern:
 
 ### Installation
 
-The tool is included with the Python bindings:
+The tool is included with the Python bindings. From PyPI, install the
+`tools` extra so the Rich progress UI is available:
+
+```bash
+python3 -m pip install 'decentdb[tools]'
+```
+
+For development from a checkout:
 
 ```bash
 cd bindings/python
-pip install -e .
+python3 -m pip install -e '.[tools]'
 ```
 
 ### Usage
@@ -117,7 +124,7 @@ PostgreSQL types are mapped to DecentDB types as follows:
 | `varchar`, `char`, `text` | `TEXT` | |
 | `timestamp`, `timestamptz`, `date` | `TEXT` | ISO format preserved |
 | `uuid` | `TEXT` | |
-| `json`, `jsonb` | `TEXT` | |
+| `json`, `jsonb` | `TEXT` | Imported as JSON text; cast to `JSONB` after import if binary storage is desired |
 | `bytea` | `BLOB` | Binary data |
 | Arrays (e.g., `text[]`) | `TEXT` | PostgreSQL array literal format |
 | All other types | `TEXT` | Fallback |

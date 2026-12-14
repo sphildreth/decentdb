@@ -30,6 +30,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   plan_build:
@@ -184,8 +186,8 @@ jobs:
       - name: Workspace Checks
         timeout-minutes: 45
         run: |
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+          cargo test --locked --workspace --all-features
 
       - name: Short Crash Harness
         run: python tests/harness/runner.py tests/harness/scenarios/short_crash.json
@@ -198,7 +200,7 @@ jobs:
           python tests/harness/runner.py tests/harness/scenarios/grouped_commit_crash_after_sync.json
 
       - name: Build cdylib
-        run: cargo build -p decentdb
+        run: cargo build --locked -p decentdb
 
       - name: Python Binding Test Suite
         run: |
@@ -235,7 +237,7 @@ jobs:
           npm ci
           npm run build
           cd ../..
-          cargo build -p decentdb --target wasm32-unknown-unknown --release
+          cargo build --locked -p decentdb --target wasm32-unknown-unknown --release
           wasm-bindgen target/wasm32-unknown-unknown/release/decentdb.wasm \
             --target web \
             --out-dir bindings/web/dist \
@@ -249,12 +251,12 @@ jobs:
         run: python tests/harness/runner.py tests/harness/scenarios/soak_storage.json
 
       - name: Release Benchmarks
-        run: cargo bench -p decentdb --bench release_metrics
+        run: cargo bench --locked -p decentdb-benches --bench release_metrics
 
       - name: Docs Build
         run: |
-          cargo test -p decentdb --doc
-          cargo doc --workspace --no-deps
+          cargo test --locked -p decentdb --doc
+          cargo doc --locked --workspace --no-deps
           mkdocs build --config-file mkdocs.yml --site-dir site
 
   build:
@@ -312,13 +314,13 @@ jobs:
           echo "DBEAVER_PLUGIN_DIR=$dbeaver_dir/dbeaver/plugins" >> "$GITHUB_ENV"
 
       - name: Build native library (Rust cdylib)
-        run: cargo build -p decentdb --release
+        run: cargo build --locked -p decentdb --release
 
       - name: Build CLI (release)
-        run: cargo build -p decentdb-cli --release
+        run: cargo build --locked -p decentdb-cli --release
 
       - name: Build migrate tool (release)
-        run: cargo build -p decentdb-migrate --release
+        run: cargo build --locked -p decentdb-migrate --release
 
       - name: Build JNI bridge native library (Linux/macOS)
         if: runner.os != 'Windows'
@@ -459,6 +461,15 @@ jobs:
         with:
           path: artifacts
 
+      - name: Generate checksums and release manifest
+        run: |
+          python3 scripts/release_artifacts.py generate             --dir artifacts             --version "${{ github.event_name == 'release' && github.event.release.tag_name || github.ref_name }}"
+
+      - name: Attest release artifacts
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: artifacts/**/*
+
       - name: Create release
         uses: softprops/action-gh-release@v3.0.3
         with:
@@ -485,3 +496,5 @@ jobs:
             artifacts/**/decentdb-dbeaver-${{ github.event_name == 'release' && github.event.release.tag_name || github.ref_name }}-macOS-x64.zip
             artifacts/**/decentdb-dbeaver-${{ github.event_name == 'release' && github.event.release.tag_name || github.ref_name }}-macOS.zip
             artifacts/**/decentdb-dbeaver-${{ github.event_name == 'release' && github.event.release.tag_name || github.ref_name }}-Windows.zip
+            artifacts/SHA256SUMS
+            artifacts/release-manifest.json

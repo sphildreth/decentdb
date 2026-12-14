@@ -12,12 +12,26 @@ contributors and native artifacts.
   dependencies (for example `build-essential` on Debian/Ubuntu or Xcode command
   line tools on macOS)
 
+## Repository hygiene
+
+Generated benchmark runs, test coverage, and agent-tool scratch files belong in
+ignored local directories, not in git. The repository ignores nested
+`TestResults/`, `*.coverage`, `build/bench/**`, `benchmarks/rust-baseline/results/**`,
+`.kilo/`, `.kilocode/`, `kilo.jsonc`, and `memories/`.
+
+`scripts/check_tracked_artifacts.py` fails when a generated-artifact glob or a
+tracked file above 5 MiB (outside the intentional image/asset allowlist) is
+committed. It runs in the pre-commit runner. Keep benchmark outputs under
+`.tmp/` or upload them as CI artifacts instead of committing dated reports.
+The cleanup removed 112 generated files and reduced tracked content from
+24.93 MiB to 22.89 MiB.
+
 ## Current dependency matrix
 
 | Area | Toolchain / package line | Notes |
 | --- | --- | --- |
-| Rust engine | Rust 1.100.1, edition 2024, `pg_query` 18.1.0, `rusqlite` 0.43, `windows-sys` 0.101 | Parser now follows PostgreSQL 18; database/WAL formats unchanged |
-| Native benchmarks | DuckDB 1.20001.0, criterion 0.8, gungraun 0.20.1 | Benchmark-only dependencies |
+| Rust engine | Rust 1.100.1, edition 2024, `pg_query` 18.1.0, `windows-sys` 0.101 | Parser now follows PostgreSQL 18; database/WAL formats unchanged |
+| Native benchmarks | DuckDB 1.20001.0, `rusqlite` 0.43, criterion 0.8, gungraun 0.20.1 | Benchmark and SQLite-differential dependencies only |
 | Node/web | Node 24.23.0, npm 12.2.3, TypeScript 7.0.2, Playwright 1.65.2 | `packageManager` pins npm 12.2.3 |
 | .NET | .NET SDK 10.0.404, EF Core 10.0.13, Dapper 2.1.100, xUnit v3 4.0.4 | EF Core 11 requires `net11.0`; intentionally held |
 | Java | Java 25, Gradle 9.9.3, JUnit 6.1.3 | JDBC/DBeaver bytecode remains Java 17/21 |
@@ -42,6 +56,30 @@ Install the binding's test extras with `python -m pip install -e
 3.15 requires a full JDK, Ant, CMake, and a C++ compiler. Use
 `docs/requirements.txt` for the documentation toolchain.
 
+## Toolchain contract and native prerequisites
+
+`rust-toolchain.toml` pins channel `1.100.1` with `clippy` and `rustfmt`.
+That is both the current stable release and the workspace `rust-version`, so
+the `msrv` job's **Toolchain Contract Check** step verifies the declared
+compiler rather than claiming an older MSRV. A future MSRV reduction requires a release
+decision and a genuinely older compiler in that job.
+
+The vendored `pg_query` build uses bindgen, so a C/C++ toolchain and libclang
+are required. There is no hardcoded clang include path in
+`.cargo/config.toml`. If your system installs libclang somewhere unusual,
+point `LIBCLANG_PATH` at its library directory instead of patching repository
+configuration:
+
+```bash
+# Linux/macOS example
+export LIBCLANG_PATH="$(llvm-config --libdir)"
+# Windows (PowerShell) example
+$env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
+```
+
+Workflow YAML is checked with `actionlint` in CI; run `actionlint` locally
+after editing `.github/workflows/*.yml`.
+
 Build the optional Python decoder for the active interpreter with
 `python scripts/build_python_fastdecode.py`; this uses the host C compiler and
 the setuptools version in the test extras. .NET tests use xUnit v3 and the
@@ -49,7 +87,8 @@ Microsoft.Testing.Platform runner selected by `global.json`; invoke them with
 `dotnet test --solution bindings/dotnet/DecentDB.NET.sln`. The pre-commit smoke check builds
 it automatically before importing it.
 
-Run `python scripts/do-pre-commit-checks.py --mode paranoid` for the full local
+CI cargo invocations use `--locked`, and the lint/test jobs enable all
+features. Run `python scripts/do-pre-commit-checks.py --mode paranoid` for the full local
 suite. `python scripts/validate_dependency_platform.py` additionally builds and
 checks every desktop binding, standalone .NET helper, and the DBeaver extension;
 it requires all listed desktop toolchains and downloads the DBeaver 26.2.2 SDK

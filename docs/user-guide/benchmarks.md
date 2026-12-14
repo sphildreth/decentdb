@@ -13,7 +13,7 @@ This page collects the current Python embedded comparison charts and a plain-lan
 
 | Engine | Version stamp | Source |
 | --- | --- | --- |
-| DecentDB | 3.0.0 | Workspace package version |
+| DecentDB | 3.1.0 | Workspace package version |
 | SQLite (`SQLite_wal_full`) | 3.52.0 | Benchmark-reported engine version |
 | DuckDB | 1.5.1 | Benchmark-reported engine version |
 | H2 (`JDBC`) | 2.2.224 | Benchmark-reported engine version |
@@ -124,7 +124,7 @@ Reading rules:
 Example:
 
 <!-- BENCHMARK_AUTOGEN_EXAMPLES_START -->
-- In `workload_c / full_scan`, DecentDB is `3rd of 6`, so it leads that benchmark at `500` ops.
+- In `workload_c / full_scan`, DecentDB is `3rd of 6`, so it trails SQLite and DuckDB on that benchmark at `500` ops.
 - In `workload_a / update`, DecentDB is `5th of 6`, so it trails the pack on that specific write-path measurement.
 - In `workload_a / point_select`, DecentDB is `2nd of 6`, which is a competitive result even though it is not the leader.
 <!-- BENCHMARK_AUTOGEN_EXAMPLES_END -->

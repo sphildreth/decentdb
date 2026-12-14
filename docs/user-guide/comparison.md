@@ -4,14 +4,17 @@ This page summarizes high-level feature differences between **DecentDB**,
 **SQLite**, and **DuckDB**, then points to deeper comparison guides for other
 embedded databases that developers may consider instead of DecentDB.
 
-## Versions (as of 2026-06-28)
+## Versions
 
-This comparison was written against:
+The feature comparisons in this document were written against:
+
 - SQLite `3.51.2` (sqlite3 CLI)
 - DuckDB `v1.4.3` (duckdb CLI)
 
-DecentDB's current workspace version is **v2.15.0**. This document describes the current feature set and constraints; details may change
-as DecentDB continues to evolve.
+DecentDB's current workspace version is **v3.1.0**. The benchmark snapshot uses
+newer engine builds (SQLite `3.52.0` and DuckDB `1.5.1`); see
+[Benchmarks](benchmarks.md) for the versions and measured workloads. Feature
+details may change as DecentDB continues to evolve.
 
 DecentDB is intentionally scoped around:
 - **Priority #1:** durable ACID writes (WAL-based)
@@ -123,14 +126,17 @@ DecentDB's current baseline includes:
 - Compatibility catalog views: `sqlite_schema` / `sqlite_master`, temp schema aliases, and minimal `information_schema.schemata`, `information_schema.tables`, and `information_schema.columns`
 - Query-time compatibility syntax: `main.` / `temp.` qualified names for local objects, and `COLLATE BINARY|NOCASE|RTRIM` for ordering and comparisons
 - Generated columns: `GENERATED ALWAYS AS (expr)` in `STORED` and `VIRTUAL` modes
-- Other functions: `COALESCE`, `NULLIF`, `CAST`, `CASE`, `GEN_RANDOM_UUID`, `UUID_PARSE`, `UUID_TO_STRING`, `PRINTF`, `current_database()`, `current_schema()`, `database()`, `schema()`, `version()`
+- Other functions: `COALESCE`, `NULLIF`, `CAST`, `CASE`, `GEN_RANDOM_UUID`, `UUID_PARSE`, `UUID_TO_STRING`, `current_database()`, `current_schema()`, `database()`, `schema()`, `version()`
+- Not implemented: `PRINTF()` (returns `unsupported scalar function printf`)
 - SQLite-style PRAGMAs for safe configuration probes and schema introspection, including `foreign_keys`, `journal_mode`, `synchronous`, `wal_checkpoint`, `user_version`, `application_id`, `table_xinfo`, `table_list`, `index_list`, `index_info`, `index_xinfo`, and `foreign_key_list`
 - Operators: `+`, `-`, `*`, `/`, `%` (modulo), `||` (string concatenation)
 - Transaction control: `BEGIN`, `BEGIN IMMEDIATE`/`BEGIN EXCLUSIVE` (treated as `BEGIN`), `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE SAVEPOINT`, `ROLLBACK TO SAVEPOINT`
 - Parameters: positional `$1, $2, ...` (Postgres-style)
 - `EXPLAIN` / `EXPLAIN ANALYZE` plan output
 
-SQLite and DuckDB generally include all of the above, plus substantial additional SQL.
+SQLite supports the common OLTP subset but not `DISTINCT ON`, `INTERSECT ALL`, or
+`EXCEPT ALL`; DuckDB includes most of the above plus substantial additional
+analytics SQL.
 
 ### Views
 
@@ -154,8 +160,9 @@ DecentDB has implemented many previously planned baseline features, including:
 - Date/time functions (`NOW()`, `CURRENT_TIMESTAMP`, `CURRENT_DATE`, `CURRENT_TIME`, `date()`, `datetime()`, `strftime()`, `EXTRACT()`, `DATE_TRUNC()`, `DATE_PART()`, `DATE_DIFF()`, `LAST_DAY()`, `NEXT_DAY()`, `MAKE_DATE()`, `MAKE_TIMESTAMP()`, `TO_TIMESTAMP()`, `AGE()`, and timestamp/date `INTERVAL` arithmetic)
 - Math functions (`SQRT`, `POWER`/`POW`, `MOD`, `SIGN`, `LOG`, `LN`, `EXP`, `RANDOM`)
 - String functions (`LTRIM`, `RTRIM`, `LEFT`, `RIGHT`, `LPAD`, `RPAD`, `REPEAT`, `REVERSE`, `CHR`, `HEX`, `INSTR`)
-- JSON functions (`JSON_EXTRACT`, `JSON_ARRAY_LENGTH`, `json_type`, `json_valid`, `json_object`, `json_array`, `->`, `->>`, `json_each()`, `json_tree()`)
-- Indexing options (multi-column, partial v0 subset, expression index v0 subset)
+- JSON functions (`JSON_EXTRACT`, `JSON_ARRAY_LENGTH`, `json_type`, `json_valid`, `json_object`, `json_array`, `->`, `->>`, `json_each()`, `json_tree()`) and binary JSONB with `jsonb_*` aliases/path expression indexes
+- Vector/hybrid search (`VECTOR(dim)`, L2/cosine/dot, RRF, hybrid FTS/vector CTE queries, exact `USING vector` payload indexes; ANN is future work)
+- Indexing options (multi-column, partial-index, and expression-index subsets)
 - `EXPLAIN` / `EXPLAIN ANALYZE` plan output
 - Join types (`INNER`, `LEFT`, `RIGHT`, `FULL OUTER`, `CROSS`, `NATURAL`)
 - `DISTINCT ON`, `DISTINCT` aggregates (`COUNT(DISTINCT ...)`, `SUM(DISTINCT ...)`, `AVG(DISTINCT ...)`, plus supported forms for statistical and collection aggregates)

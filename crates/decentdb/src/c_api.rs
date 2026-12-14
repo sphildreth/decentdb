@@ -19,6 +19,8 @@ const DDB_OK: u32 = 0;
 const DDB_ABI_VERSION: u32 = 7;
 #[cfg(test)]
 const DDB_ERR_SQL: u32 = 5;
+#[cfg(test)]
+const DDB_ERR_CONSTRAINT: u32 = 3;
 const DDB_WRITE_QUEUE_TIMEOUT_DEFAULT: u64 = u64::MAX;
 
 #[repr(u32)]
@@ -831,6 +833,79 @@ fn invalidate_stmt_result(stmt: &mut StmtHandle) {
     stmt.row_i64_text_f64_views.clear();
 }
 
+/// Assigns a core FFI parameter (`Null`, `Int64`, `Float64`, `Bool`, `Text`,
+/// `Blob`) into an existing `Value` slot, reusing `String`/`Vec<u8>` heap
+/// capacity when possible.
+fn assign_core_ddb_value_slot(slot: &mut Value, value: &DdbValue) -> Result<()> {
+    match value.tag {
+        tag if tag == DdbValueTag::Null as u32 => *slot = Value::Null,
+        tag if tag == DdbValueTag::Int64 as u32 => *slot = Value::Int64(value.int64_value),
+        tag if tag == DdbValueTag::Float64 as u32 => *slot = Value::Float64(value.float64_value),
+        tag if tag == DdbValueTag::Bool as u32 => *slot = Value::Bool(value.bool_value != 0),
+        tag if tag == DdbValueTag::Text as u32 => {
+            let bytes = borrowed_bytes(value.data.cast_const(), value.len)?;
+            let text = std::str::from_utf8(bytes).map_err(|error| {
+                DbError::sql(format!("TEXT parameter is not valid UTF-8: {error}"))
+            })?;
+            if let Value::Text(existing) = slot {
+                existing.clear();
+                existing.push_str(text);
+            } else {
+                *slot = Value::Text(text.to_string());
+            }
+        }
+        tag if tag == DdbValueTag::Blob as u32 => {
+            let bytes = borrowed_bytes(value.data.cast_const(), value.len)?;
+            if let Value::Blob(existing) = slot {
+                existing.clear();
+                existing.extend_from_slice(bytes);
+            } else {
+                *slot = Value::Blob(bytes.to_vec());
+            }
+        }
+        other => {
+            return Err(DbError::internal(format!(
+                "unsupported mixed-row parameter tag {other}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn step_stmt_row_view_outputs(
+    stmt: &mut StmtHandle,
+    out_values: *mut *const DdbValueView,
+    out_columns: *mut usize,
+    out_has_row: *mut u8,
+) -> Result<()> {
+    let row_count = stmt
+        .result
+        .as_ref()
+        .ok_or_else(|| DbError::internal("statement execution did not produce a result"))?
+        .rows()
+        .len();
+    if stmt.next_row_index >= row_count {
+        stmt.current_row = None;
+        *out_ptr(out_has_row, "out_has_row")? = 0;
+        *out_ptr(out_columns, "out_columns")? = 0;
+        *out_ptr(out_values, "out_values")? = ptr::null();
+        return Ok(());
+    }
+
+    stmt.current_row = Some(stmt.next_row_index);
+    stmt.next_row_index += 1;
+    populate_stmt_row_views(stmt)?;
+
+    *out_ptr(out_has_row, "out_has_row")? = 1;
+    *out_ptr(out_columns, "out_columns")? = stmt.row_views.len();
+    *out_ptr(out_values, "out_values")? = if stmt.row_views.is_empty() {
+        ptr::null()
+    } else {
+        stmt.row_views.as_ptr()
+    };
+    Ok(())
+}
+
 fn ensure_stmt_binding_slot(stmt: &mut StmtHandle, index_1_based: usize) -> Result<usize> {
     if index_1_based == 0 {
         return Err(DbError::sql("statement parameter indexes are 1-based"));
@@ -1517,6 +1592,9 @@ fn db_config_from_options(options: Option<&str>) -> Result<DbConfig> {
             "cache_size" | "cache_size_mb" => {
                 config.cache_size_mb = parse_cache_size_mb_option(&value, config.page_size)?;
             }
+            "read_only" => {
+                config.read_only = parse_bool_option(&value, key.as_str())?;
+            }
             "retain_paged_row_sources_after_commit" => {
                 config.retain_paged_row_sources_after_commit =
                     parse_bool_option(&value, key.as_str())?;
@@ -1563,6 +1641,21 @@ fn db_config_from_options(options: Option<&str>) -> Result<DbConfig> {
             }
             "write_queue_max_group_delay_us" => {
                 config.write_queue_max_group_delay_us = parse_u64_option(&value, key.as_str())?;
+            }
+            "max_database_bytes" => {
+                config.max_database_bytes = Some(parse_u64_option(&value, key.as_str())?);
+            }
+            "max_result_rows" => {
+                config.max_result_rows = Some(parse_usize_option(&value, key.as_str())?);
+            }
+            "max_result_bytes" => {
+                config.max_result_bytes = Some(parse_u64_option(&value, key.as_str())?);
+            }
+            "max_query_bytes" => {
+                config.max_query_bytes = Some(parse_usize_option(&value, key.as_str())?);
+            }
+            "max_temp_rows" => {
+                config.max_temp_rows = Some(parse_usize_option(&value, key.as_str())?);
             }
             "encryption_key" | "tde_key" => {
                 config.encryption = Some(DbEncryptionConfig::from_key_bytes(value.as_bytes())?);
@@ -2794,6 +2887,167 @@ pub extern "C" fn ddb_db_save_as(db: *mut DbHandle, dest_path: *const c_char) ->
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn ddb_db_quota_json(db: *mut DbHandle, out_json: *mut *mut c_char) -> u32 {
+    ffi_boundary(|| {
+        let usage = handle_ref(db, "db")?.db.quota_usage()?;
+        *out_ptr(out_json, "out_json")? = sync_json_response(&usage)?;
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ddb_db_backup_create_json(
+    db: *mut DbHandle,
+    dir_path: *const c_char,
+    replace: u8,
+    out_json: *mut *mut c_char,
+) -> u32 {
+    ffi_boundary(|| {
+        let dir = utf8_arg(dir_path, "dir_path")?;
+        let manifest = handle_ref(db, "db")?.db.backup_create(
+            std::path::Path::new(&dir),
+            &crate::backup::BackupCreateOptions {
+                replace: replace != 0,
+                marker: None,
+            },
+        )?;
+        *out_ptr(out_json, "out_json")? = sync_json_response(&manifest)?;
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ddb_db_backup_incremental_json(
+    db: *mut DbHandle,
+    dir_path: *const c_char,
+    marker_path: *const c_char,
+    out_json: *mut *mut c_char,
+) -> u32 {
+    ffi_boundary(|| {
+        let dir = utf8_arg(dir_path, "dir_path")?;
+        let marker = if marker_path.is_null() {
+            None
+        } else {
+            Some(utf8_arg(marker_path, "marker_path")?.to_string())
+        };
+        let manifest = handle_ref(db, "db")?.db.backup_incremental(
+            std::path::Path::new(&dir),
+            &crate::backup::BackupCreateOptions {
+                replace: false,
+                marker,
+            },
+        )?;
+        *out_ptr(out_json, "out_json")? = sync_json_response(&manifest)?;
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ddb_db_backup_verify_json(
+    db: *mut DbHandle,
+    dir_path: *const c_char,
+    out_json: *mut *mut c_char,
+) -> u32 {
+    ffi_boundary(|| {
+        let dir = utf8_arg(dir_path, "dir_path")?;
+        let manifest = handle_ref(db, "db")?
+            .db
+            .backup_verify(std::path::Path::new(&dir))?;
+        *out_ptr(out_json, "out_json")? = sync_json_response(&manifest)?;
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ddb_db_backup_list_json(
+    db: *mut DbHandle,
+    dir_path: *const c_char,
+    out_json: *mut *mut c_char,
+) -> u32 {
+    ffi_boundary(|| {
+        let dir = utf8_arg(dir_path, "dir_path")?;
+        let manifest = crate::backup::read_manifest(std::path::Path::new(&dir))?;
+        let _ = handle_ref(db, "db")?;
+        *out_ptr(out_json, "out_json")? = sync_json_response(&manifest)?;
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ddb_backup_restore_json(
+    dir_path: *const c_char,
+    dest_path: *const c_char,
+    target: *const c_char,
+    key_hex: *const c_char,
+    out_json: *mut *mut c_char,
+) -> u32 {
+    ffi_boundary(|| {
+        let dir = utf8_arg(dir_path, "dir_path")?;
+        let dest = utf8_arg(dest_path, "dest_path")?;
+        let target = utf8_arg(target, "target")?;
+        let target = parse_backup_restore_target(&target)?;
+        let mut config = crate::DbConfig::default();
+        if !key_hex.is_null() {
+            let key = utf8_arg(key_hex, "key_hex")?;
+            config.encryption = Some(crate::DbEncryptionConfig::from_key_bytes(decode_hex_key(
+                &key,
+            )?)?);
+        }
+        let report = crate::backup::restore_backup(
+            std::path::Path::new(&dir),
+            std::path::Path::new(&dest),
+            &target,
+            config,
+        )?;
+        *out_ptr(out_json, "out_json")? = sync_json_response(&report)?;
+        Ok(())
+    })
+}
+
+fn parse_backup_restore_target(value: &str) -> Result<crate::backup::BackupRestoreTarget> {
+    if value == "latest" {
+        return Ok(crate::backup::BackupRestoreTarget::Latest);
+    }
+    if let Some(lsn) = value.strip_prefix("lsn:") {
+        return Ok(crate::backup::BackupRestoreTarget::Lsn(
+            lsn.parse()
+                .map_err(|error| DbError::sql(format!("invalid backup LSN: {error}")))?,
+        ));
+    }
+    if let Some(timestamp) = value.strip_prefix("timestamp:") {
+        return Ok(crate::backup::BackupRestoreTarget::TimestampMicros(
+            timestamp
+                .parse()
+                .map_err(|error| DbError::sql(format!("invalid backup timestamp: {error}")))?,
+        ));
+    }
+    if let Some(marker) = value.strip_prefix("marker:") {
+        return Ok(crate::backup::BackupRestoreTarget::Marker(
+            marker.to_string(),
+        ));
+    }
+    Err(DbError::sql(format!(
+        "invalid backup restore target `{value}`; use latest, lsn:<n>, timestamp:<micros>, or marker:<name>"
+    )))
+}
+
+fn decode_hex_key(value: &str) -> Result<Vec<u8>> {
+    let value = value.trim();
+    if !value.len().is_multiple_of(2) {
+        return Err(DbError::sql("encryption key hex must have an even length"));
+    }
+    let mut bytes = Vec::with_capacity(value.len() / 2);
+    for pair in value.as_bytes().as_chunks::<2>().0 {
+        let text = std::str::from_utf8(pair)
+            .map_err(|_| DbError::sql("encryption key hex is not valid UTF-8"))?;
+        let byte = u8::from_str_radix(text, 16)
+            .map_err(|_| DbError::sql("encryption key hex contains non-hex characters"))?;
+        bytes.push(byte);
+    }
+    Ok(bytes)
+}
+
+#[unsafe(no_mangle)]
 /// Prepares SQL and transfers ownership of the returned statement handle to
 /// the caller.
 ///
@@ -3484,6 +3738,96 @@ pub extern "C" fn ddb_stmt_rebind_int64_execute(
     })
 }
 
+/// Combined reset+bind(mixed typed row)+execute+affected_rows in a single FFI
+/// boundary crossing.
+///
+/// The parameter array is a borrowed `ddb_value_t` slice; TEXT/BLOB payloads
+/// are copied into engine-owned values before this function returns, so the
+/// caller may release its buffers immediately.
+#[unsafe(no_mangle)]
+pub extern "C" fn ddb_stmt_rebind_values_execute(
+    stmt: *mut StmtHandle,
+    values: *const DdbValue,
+    value_count: usize,
+    out_affected: *mut u64,
+) -> u32 {
+    ffi_boundary(|| {
+        let stmt = handle_mut(stmt, "stmt")?;
+        let values = ptr_slice(values, value_count, "values")?;
+        invalidate_stmt_result(stmt);
+        if stmt.bindings.len() != value_count {
+            stmt.bindings.resize(value_count, Value::Null);
+        }
+        for (slot, value) in stmt.bindings.iter_mut().zip(values.iter()) {
+            assign_core_ddb_value_slot(slot, value)?;
+        }
+        execute_stmt_if_needed(stmt)?;
+        *out_ptr(out_affected, "out_affected")? =
+            stmt.result.as_ref().map_or(0, QueryResult::affected_rows);
+        Ok(())
+    })
+}
+
+/// Executes a schema-agnostic batch of mixed nullable parameter rows supplied
+/// as a flat `row_count * col_count` array of `ddb_value_t` entries.
+#[unsafe(no_mangle)]
+pub extern "C" fn ddb_stmt_execute_batch_values(
+    stmt: *mut StmtHandle,
+    values: *const DdbValue,
+    row_count: usize,
+    col_count: usize,
+    out_affected: *mut u64,
+) -> u32 {
+    ffi_boundary(|| {
+        let stmt = handle_mut(stmt, "stmt")?;
+        let total_values = row_count
+            .checked_mul(col_count)
+            .ok_or_else(|| DbError::internal("batch parameter dimensions overflowed usize"))?;
+        let values = ptr_slice(values, total_values, "values")?;
+        let total_affected = stmt.db.execute_prepared_batch_with_builder(
+            &stmt.prepared,
+            row_count,
+            col_count,
+            |row_idx, params| {
+                let row_slice = &values[row_idx * col_count..(row_idx + 1) * col_count];
+                for (slot, value) in params.iter_mut().zip(row_slice.iter()) {
+                    assign_core_ddb_value_slot(slot, value)?;
+                }
+                Ok(())
+            },
+        )?;
+        invalidate_stmt_result(stmt);
+        *out_ptr(out_affected, "out_affected")? = total_affected;
+        Ok(())
+    })
+}
+
+/// Combined reset + bind(mixed typed row) + execute + first-row view step in a
+/// single FFI boundary crossing.
+#[unsafe(no_mangle)]
+pub extern "C" fn ddb_stmt_rebind_values_step_row_view(
+    stmt: *mut StmtHandle,
+    values: *const DdbValue,
+    value_count: usize,
+    out_values: *mut *const DdbValueView,
+    out_columns: *mut usize,
+    out_has_row: *mut u8,
+) -> u32 {
+    ffi_boundary(|| {
+        let stmt = handle_mut(stmt, "stmt")?;
+        let values = ptr_slice(values, value_count, "values")?;
+        invalidate_stmt_result(stmt);
+        if stmt.bindings.len() != value_count {
+            stmt.bindings.resize(value_count, Value::Null);
+        }
+        for (slot, value) in stmt.bindings.iter_mut().zip(values.iter()) {
+            assign_core_ddb_value_slot(slot, value)?;
+        }
+        execute_stmt_if_needed(stmt)?;
+        step_stmt_row_view_outputs(stmt, out_values, out_columns, out_has_row)
+    })
+}
+
 /// Combined reset+bind(text,int64)+execute+affected_rows in a single FFI
 /// boundary crossing.
 #[unsafe(no_mangle)]
@@ -3616,33 +3960,7 @@ pub extern "C" fn ddb_stmt_step_row_view(
     ffi_boundary(|| {
         let stmt = handle_mut(stmt, "stmt")?;
         execute_stmt_if_needed(stmt)?;
-
-        let row_count = stmt
-            .result
-            .as_ref()
-            .ok_or_else(|| DbError::internal("statement execution did not produce a result"))?
-            .rows()
-            .len();
-        if stmt.next_row_index >= row_count {
-            stmt.current_row = None;
-            *out_ptr(out_has_row, "out_has_row")? = 0;
-            *out_ptr(out_columns, "out_columns")? = 0;
-            *out_ptr(out_values, "out_values")? = ptr::null();
-            return Ok(());
-        }
-
-        stmt.current_row = Some(stmt.next_row_index);
-        stmt.next_row_index += 1;
-        populate_stmt_row_views(stmt)?;
-
-        *out_ptr(out_has_row, "out_has_row")? = 1;
-        *out_ptr(out_columns, "out_columns")? = stmt.row_views.len();
-        *out_ptr(out_values, "out_values")? = if stmt.row_views.is_empty() {
-            ptr::null()
-        } else {
-            stmt.row_views.as_ptr()
-        };
-        Ok(())
+        step_stmt_row_view_outputs(stmt, out_values, out_columns, out_has_row)
     })
 }
 
@@ -5368,6 +5686,426 @@ mod tests {
         assert_eq!(ddb_result_free(&mut result), DDB_OK);
         assert_eq!(ddb_stmt_free(&mut stmt), DDB_OK);
         assert_eq!(ddb_db_free(&mut db), DDB_OK);
+    }
+
+    #[test]
+    fn ffi_stmt_execute_batch_typed_after_empty_table_delete_checkpoint_reopen() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let path = dir.path().join("typed-empty-delete.ddb");
+        let path_c = CString::new(path.to_str().expect("utf8 path")).expect("path");
+        let mut db = ptr::null_mut();
+        assert_eq!(
+            ddb_db_open_or_create(path_c.as_ptr(), &mut db),
+            DDB_OK,
+            "create database"
+        );
+        run_sql(
+            db,
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, year INT64)",
+        );
+        run_sql(db, "DELETE FROM t");
+        assert_eq!(ddb_db_checkpoint(db), DDB_OK);
+        assert_eq!(ddb_db_free(&mut db), DDB_OK);
+
+        assert_eq!(ddb_db_open(path_c.as_ptr(), &mut db), DDB_OK);
+        let insert = CString::new("INSERT INTO t VALUES ($1, $2, $3)").expect("insert");
+        let mut stmt = ptr::null_mut();
+        assert_eq!(ddb_db_prepare(db, insert.as_ptr(), &mut stmt), DDB_OK);
+        // `values_i64` packs every INT64/BOOLEAN parameter in row order, so
+        // the id and year columns both live in this array.
+        let i64_values = [1372866_i64, 1998_i64];
+        let name = CString::new("").expect("name");
+        let name_ptrs = [name.as_ptr()];
+        let name_lens = [0_usize];
+        let signature = CString::new("iti").expect("signature");
+        let mut affected_rows = 0_u64;
+        assert_eq!(
+            ddb_stmt_execute_batch_typed(
+                stmt,
+                1,
+                signature.as_ptr(),
+                i64_values.as_ptr(),
+                ptr::null(),
+                name_ptrs.as_ptr(),
+                name_lens.as_ptr(),
+                &mut affected_rows,
+            ),
+            DDB_OK,
+            "typed batch insert after empty-table delete + checkpoint + reopen"
+        );
+        assert_eq!(affected_rows, 1);
+        assert_eq!(run_count(db, "t"), 1);
+        assert_eq!(ddb_stmt_free(&mut stmt), DDB_OK);
+        assert_eq!(ddb_db_free(&mut db), DDB_OK);
+    }
+
+    #[test]
+    fn ffi_stmt_execute_batch_typed_after_delete_all_paged_rows_checkpoint_reopen() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let path = dir.path().join("typed-delete-all.ddb");
+        let path_c = CString::new(path.to_str().expect("utf8 path")).expect("path");
+        let mut db = ptr::null_mut();
+        assert_eq!(ddb_db_open_or_create(path_c.as_ptr(), &mut db), DDB_OK);
+        run_sql(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, payload TEXT)");
+
+        // Seed several paged row chunks so the delete-all checkpoint must
+        // compact (and previously persisted) multiple chunks.
+        let insert = CString::new("INSERT INTO t VALUES ($1, $2)").expect("insert");
+        let mut stmt = ptr::null_mut();
+        assert_eq!(ddb_db_prepare(db, insert.as_ptr(), &mut stmt), DDB_OK);
+        let seed_rows = 800usize;
+        let payload = "x".repeat(192);
+        let ids: Vec<i64> = (0..seed_rows as i64).collect();
+        let payloads: Vec<CString> = (0..seed_rows)
+            .map(|_| CString::new(payload.as_str()).expect("payload"))
+            .collect();
+        let payload_ptrs: Vec<*const c_char> = payloads.iter().map(|p| p.as_ptr()).collect();
+        let payload_lens: Vec<usize> = payloads.iter().map(|_| payload.len()).collect();
+        let signature = CString::new("it").expect("signature");
+        let mut affected_rows = 0_u64;
+        assert_eq!(
+            ddb_stmt_execute_batch_typed(
+                stmt,
+                seed_rows,
+                signature.as_ptr(),
+                ids.as_ptr(),
+                ptr::null(),
+                payload_ptrs.as_ptr(),
+                payload_lens.as_ptr(),
+                &mut affected_rows,
+            ),
+            DDB_OK
+        );
+        assert_eq!(affected_rows as usize, seed_rows);
+        assert_eq!(ddb_stmt_free(&mut stmt), DDB_OK);
+        assert_eq!(ddb_db_checkpoint(db), DDB_OK);
+        run_sql(db, "DELETE FROM t");
+        assert_eq!(ddb_db_checkpoint(db), DDB_OK);
+        assert_eq!(run_count(db, "t"), 0);
+        assert_eq!(ddb_db_free(&mut db), DDB_OK);
+
+        assert_eq!(ddb_db_open(path_c.as_ptr(), &mut db), DDB_OK);
+        assert_eq!(ddb_db_prepare(db, insert.as_ptr(), &mut stmt), DDB_OK);
+        let ids = [9001_i64];
+        let payload = CString::new("after-delete").expect("payload");
+        let payload_ptrs = [payload.as_ptr()];
+        let payload_lens = [payload.as_bytes().len()];
+        assert_eq!(
+            ddb_stmt_execute_batch_typed(
+                stmt,
+                ids.len(),
+                signature.as_ptr(),
+                ids.as_ptr(),
+                ptr::null(),
+                payload_ptrs.as_ptr(),
+                payload_lens.as_ptr(),
+                &mut affected_rows,
+            ),
+            DDB_OK,
+            "typed batch insert after delete-all + checkpoint + reopen"
+        );
+        assert_eq!(affected_rows, 1);
+        assert_eq!(run_count(db, "t"), 1);
+        assert_eq!(ddb_stmt_free(&mut stmt), DDB_OK);
+        assert_eq!(ddb_db_free(&mut db), DDB_OK);
+    }
+
+    #[test]
+    fn ffi_stmt_rebind_values_execute_binds_mixed_rows() {
+        let mut db = ptr::null_mut();
+        let path = CString::new(":memory:").expect("path");
+        assert_eq!(ddb_db_open_or_create(path.as_ptr(), &mut db), DDB_OK);
+        run_sql(
+            db,
+            "CREATE TABLE t (id INT64, name TEXT, score FLOAT64, active BOOL, payload BLOB, note TEXT)",
+        );
+        let insert = CString::new("INSERT INTO t VALUES ($1, $2, $3, $4, $5, $6)").expect("insert");
+        let mut stmt = ptr::null_mut();
+        assert_eq!(ddb_db_prepare(db, insert.as_ptr(), &mut stmt), DDB_OK);
+
+        let name = b"alpha";
+        let payload = [1_u8, 2, 3, 4];
+        let mut values = [DdbValue::default(); 6];
+        values[0].tag = DdbValueTag::Int64 as u32;
+        values[0].int64_value = 7;
+        values[1].tag = DdbValueTag::Text as u32;
+        values[1].data = name.as_ptr().cast_mut();
+        values[1].len = name.len();
+        values[2].tag = DdbValueTag::Float64 as u32;
+        values[2].float64_value = 1.5;
+        values[3].tag = DdbValueTag::Bool as u32;
+        values[3].bool_value = 1;
+        values[4].tag = DdbValueTag::Blob as u32;
+        values[4].data = payload.as_ptr().cast_mut();
+        values[4].len = payload.len();
+        values[5].tag = DdbValueTag::Null as u32;
+
+        let mut affected = 0_u64;
+        assert_eq!(
+            ddb_stmt_rebind_values_execute(stmt, values.as_ptr(), values.len(), &mut affected,),
+            DDB_OK
+        );
+        assert_eq!(affected, 1);
+        assert_eq!(
+            ddb_stmt_rebind_values_execute(stmt, values.as_ptr(), values.len(), &mut affected,),
+            DDB_OK
+        );
+        assert_eq!(affected, 1);
+        assert_eq!(run_count(db, "t"), 2);
+        assert_eq!(ddb_stmt_free(&mut stmt), DDB_OK);
+        assert_eq!(ddb_db_free(&mut db), DDB_OK);
+    }
+
+    #[test]
+    fn ffi_stmt_execute_batch_values_and_rebind_step_row_view() {
+        let mut db = ptr::null_mut();
+        let path = CString::new(":memory:").expect("path");
+        assert_eq!(ddb_db_open_or_create(path.as_ptr(), &mut db), DDB_OK);
+        run_sql(
+            db,
+            "CREATE TABLE t (id INT64 PRIMARY KEY, name TEXT, score FLOAT64, active BOOL, payload BLOB)",
+        );
+
+        let insert = CString::new("INSERT INTO t VALUES ($1, $2, $3, $4, $5)").expect("insert");
+        let mut stmt = ptr::null_mut();
+        assert_eq!(ddb_db_prepare(db, insert.as_ptr(), &mut stmt), DDB_OK);
+
+        // Empty batch is a valid no-op.
+        let mut affected = 99_u64;
+        assert_eq!(
+            ddb_stmt_execute_batch_values(stmt, ptr::null(), 0, 5, &mut affected),
+            DDB_OK
+        );
+        assert_eq!(affected, 0);
+
+        // Two mixed-nullable rows flattened row-major.
+        let n1 = b"alice";
+        let blob1 = [10_u8, 20];
+        let mut batch = [DdbValue::default(); 10];
+        batch[0].tag = DdbValueTag::Int64 as u32;
+        batch[0].int64_value = 1;
+        batch[1].tag = DdbValueTag::Text as u32;
+        batch[1].data = n1.as_ptr().cast_mut();
+        batch[1].len = n1.len();
+        batch[2].tag = DdbValueTag::Float64 as u32;
+        batch[2].float64_value = 4.25;
+        batch[3].tag = DdbValueTag::Bool as u32;
+        batch[3].bool_value = 1;
+        batch[4].tag = DdbValueTag::Blob as u32;
+        batch[4].data = blob1.as_ptr().cast_mut();
+        batch[4].len = blob1.len();
+
+        batch[5].tag = DdbValueTag::Int64 as u32;
+        batch[5].int64_value = 2;
+        batch[6].tag = DdbValueTag::Null as u32;
+        batch[7].tag = DdbValueTag::Null as u32;
+        batch[8].tag = DdbValueTag::Bool as u32;
+        batch[8].bool_value = 0;
+        batch[9].tag = DdbValueTag::Null as u32;
+
+        assert_eq!(
+            ddb_stmt_execute_batch_values(stmt, batch.as_ptr(), 2, 5, &mut affected),
+            DDB_OK
+        );
+        assert_eq!(affected, 2);
+        assert_eq!(ddb_stmt_free(&mut stmt), DDB_OK);
+
+        // Rebind + step row view on hit and miss.
+        let select = CString::new("SELECT id, name, score FROM t WHERE id = $1").expect("select");
+        let mut sel = ptr::null_mut();
+        assert_eq!(ddb_db_prepare(db, select.as_ptr(), &mut sel), DDB_OK);
+
+        let mut key = [DdbValue::default(); 1];
+        key[0].tag = DdbValueTag::Int64 as u32;
+        key[0].int64_value = 1;
+        let mut out_vals: *const DdbValueView = ptr::null();
+        let mut out_cols = 0_usize;
+        let mut has_row = 0_u8;
+        assert_eq!(
+            ddb_stmt_rebind_values_step_row_view(
+                sel,
+                key.as_ptr(),
+                1,
+                &mut out_vals,
+                &mut out_cols,
+                &mut has_row,
+            ),
+            DDB_OK
+        );
+        assert_eq!(has_row, 1);
+        assert_eq!(out_cols, 3);
+        let views = unsafe { std::slice::from_raw_parts(out_vals, out_cols) };
+        assert_eq!(views[0].int64_value, 1);
+        assert_eq!(views[1].tag, DdbValueTag::Text as u32);
+        assert_eq!(views[2].float64_value, 4.25);
+
+        key[0].int64_value = 999;
+        assert_eq!(
+            ddb_stmt_rebind_values_step_row_view(
+                sel,
+                key.as_ptr(),
+                1,
+                &mut out_vals,
+                &mut out_cols,
+                &mut has_row,
+            ),
+            DDB_OK
+        );
+        assert_eq!(has_row, 0);
+        assert_eq!(out_cols, 0);
+        assert!(out_vals.is_null());
+
+        assert_eq!(ddb_stmt_free(&mut sel), DDB_OK);
+        assert_eq!(ddb_db_free(&mut db), DDB_OK);
+    }
+
+    #[test]
+    fn ffi_stmt_execute_batch_typed_foreign_key_after_paged_parent_commit_and_reopen() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let path = dir.path().join("typed-fk-paged.ddb");
+        let path_c = CString::new(path.to_str().expect("utf8 path")).expect("path");
+        let options = CString::new(
+            "cache_size=64MB;paged_row_storage=true;wal_sync_mode=full;retain_paged_row_sources_after_commit=false",
+        )
+        .expect("options");
+        let mut db = ptr::null_mut();
+        assert_eq!(
+            ddb_db_open_or_create_with_options(path_c.as_ptr(), options.as_ptr(), &mut db),
+            DDB_OK
+        );
+        run_sql(db, "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)");
+        run_sql(
+            db,
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), amount REAL)",
+        );
+
+        let user_insert =
+            CString::new("INSERT INTO users (id, name) VALUES ($1, $2)").expect("insert");
+        let mut user_stmt = ptr::null_mut();
+        assert_eq!(
+            ddb_db_prepare(db, user_insert.as_ptr(), &mut user_stmt),
+            DDB_OK
+        );
+        assert_eq!(ddb_db_begin_transaction(db), DDB_OK);
+        let mut has_row = 0_u8;
+        for id in 0_i64..1200 {
+            let name = CString::new(format!("user-{id}")).expect("name");
+            assert_eq!(ddb_stmt_bind_int64(user_stmt, 1, id), DDB_OK);
+            assert_eq!(
+                ddb_stmt_bind_text(user_stmt, 2, name.as_ptr(), name.as_bytes().len()),
+                DDB_OK
+            );
+            assert_eq!(ddb_stmt_step(user_stmt, &mut has_row), DDB_OK);
+            assert_eq!(has_row, 0);
+            assert_eq!(ddb_stmt_reset(user_stmt), DDB_OK);
+        }
+        let mut lsn = 0_u64;
+        assert_eq!(ddb_db_commit_transaction(db, &mut lsn), DDB_OK);
+        assert_eq!(ddb_stmt_free(&mut user_stmt), DDB_OK);
+
+        let child_insert =
+            CString::new("INSERT INTO orders (id, user_id, amount) VALUES ($1, $2, $3)")
+                .expect("insert");
+        let signature = CString::new("iif").expect("signature");
+        let mut child_stmt = ptr::null_mut();
+        assert_eq!(
+            ddb_db_prepare(db, child_insert.as_ptr(), &mut child_stmt),
+            DDB_OK
+        );
+        let mut affected = 0_u64;
+        let child_i64 = [1_i64, 5, 2, 6];
+        let child_f64 = [1.5_f64, 2.5];
+        assert_eq!(
+            ddb_stmt_execute_batch_typed(
+                child_stmt,
+                2,
+                signature.as_ptr(),
+                child_i64.as_ptr(),
+                child_f64.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                &mut affected,
+            ),
+            DDB_OK,
+            "typed child batch insert after paged parent commit"
+        );
+        assert_eq!(affected, 2);
+        assert_eq!(run_count(db, "orders"), 2);
+        assert_eq!(ddb_stmt_free(&mut child_stmt), DDB_OK);
+        assert_eq!(ddb_db_free(&mut db), DDB_OK);
+
+        assert_eq!(
+            ddb_db_open_or_create_with_options(path_c.as_ptr(), options.as_ptr(), &mut db),
+            DDB_OK
+        );
+        assert_eq!(
+            ddb_db_prepare(db, child_insert.as_ptr(), &mut child_stmt),
+            DDB_OK
+        );
+        let reopened_i64 = [3_i64, 7, 4, 8];
+        let reopened_f64 = [3.5_f64, 4.5];
+        assert_eq!(
+            ddb_stmt_execute_batch_typed(
+                child_stmt,
+                2,
+                signature.as_ptr(),
+                reopened_i64.as_ptr(),
+                reopened_f64.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                &mut affected,
+            ),
+            DDB_OK,
+            "typed child batch insert after reopen"
+        );
+        assert_eq!(affected, 2);
+        assert_eq!(run_count(db, "orders"), 4);
+
+        let missing_i64 = [5_i64, 99_999];
+        let missing_f64 = [1.0_f64];
+        assert_eq!(
+            ddb_stmt_execute_batch_typed(
+                child_stmt,
+                1,
+                signature.as_ptr(),
+                missing_i64.as_ptr(),
+                missing_f64.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                &mut affected,
+            ),
+            DDB_ERR_CONSTRAINT,
+            "missing parent key must be rejected"
+        );
+        assert_eq!(run_count(db, "orders"), 4);
+        assert_eq!(ddb_stmt_free(&mut child_stmt), DDB_OK);
+        assert_eq!(ddb_db_free(&mut db), DDB_OK);
+    }
+
+    fn run_sql(db: *mut DbHandle, sql: &str) {
+        let sql = CString::new(sql).expect("sql");
+        let mut result = ptr::null_mut();
+        assert_eq!(
+            ddb_db_execute(db, sql.as_ptr(), ptr::null(), 0, &mut result),
+            DDB_OK,
+            "execute {sql:?}"
+        );
+        assert_eq!(ddb_result_free(&mut result), DDB_OK);
+    }
+
+    fn run_count(db: *mut DbHandle, table: &str) -> i64 {
+        let sql = CString::new(format!("SELECT COUNT(*) FROM {table}")).expect("count sql");
+        let mut result = ptr::null_mut();
+        assert_eq!(
+            ddb_db_execute(db, sql.as_ptr(), ptr::null(), 0, &mut result),
+            DDB_OK
+        );
+        let mut value = DdbValue::default();
+        assert_eq!(ddb_result_value_copy(result, 0, 0, &mut value), DDB_OK);
+        let count = value.int64_value;
+        assert_eq!(ddb_value_dispose(&mut value), DDB_OK);
+        assert_eq!(ddb_result_free(&mut result), DDB_OK);
+        count
     }
 
     #[test]

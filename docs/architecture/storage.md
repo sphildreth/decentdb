@@ -135,7 +135,7 @@ If the *entire encoded value* does not fit inline in a leaf cell, the leaf cell 
 [cells...]
 ```
 
-Each cell (FormatVersion 4):
+Each cell (ADR 0035 compact layout):
 ```
 [key: varint]
 [control: varint]
@@ -156,7 +156,7 @@ Each cell (FormatVersion 4):
 [cells...]
 ```
 
-Each cell (FormatVersion 4):
+Each cell (ADR 0035 compact layout):
 ```
 [key: varint]
 [child_page: varint]
@@ -215,8 +215,7 @@ The pager maintains an in-memory cache of recently used pages.
 
 **Eviction:**
 - Unpinned, clean pages can be evicted
-- Simple policy: First unpinned found
-- Future: LRU or clock algorithm
+- Eviction uses an LRU index over unpinned pages (recency tracking)
 
 ### Cache Configuration
 
@@ -282,10 +281,12 @@ This:
 
 ### Checksums
 
-Each page has a CRC-32C checksum:
-- Verified on every read
-- Detects corruption immediately
-- Fail fast for data integrity
+The database header carries a CRC-32C checksum that is verified on open. B+Tree
+and data pages have a structural page header but no per-page checksum; WAL
+frames are validated structurally rather than by an embedded checksum (frame
+checksums were removed in ADR 0064). Corruption is detected through header
+validation, page-type and layout checks, WAL recovery rules, and explicit
+`PRAGMA integrity_check` / `decentdb verify-index` runs.
 
 ### Recovery
 

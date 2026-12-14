@@ -40,10 +40,12 @@ small per-file plaintext prefix stores DecentDB TDE metadata and a key verifier;
 key bytes are never written to database pages, WAL frames, sync journals, audit
 rows, or telemetry.
 
-TDE v1 is an encryption-at-rest confidentiality feature. It does not provide
-platform key storage, online key rotation, or a new authenticated page/chunk
-format. Applications should keep keys in an operating-system key store, browser
-key store, secure enclave, KMS, or equivalent secret-management system.
+TDE v2 encrypts each file with XChaCha20-Poly1305 blocks, file-bound AAD, and
+random per-file nonces, so tampering is detected. v1 files remain readable but
+are confidentiality-only until re-encrypted. TDE does not provide platform key
+storage, online key rotation, or rollback protection; applications should keep
+keys in an operating-system key store, browser key store, secure enclave, KMS,
+or equivalent secret-management system.
 
 ### Mobile Key Storage
 
@@ -172,3 +174,25 @@ These tables are hidden from normal compatibility catalog listings, but trusted
 local connections can query them directly. DecentDB does not implement users,
 roles, `GRANT`, or server-side authentication; host applications remain
 responsible for deciding which code can open a database handle and execute SQL.
+
+## Authenticated TDE v2
+
+ADR 0228 defines the authenticated TDE format: XChaCha20-Poly1305 per 4 KiB
+block, file-bound AAD, random per-file nonces, HKDF for raw keys, and Argon2id
+for passphrases. New databases use v2 by default; v1 files remain readable and
+can be re-encrypted through `save-as`.
+
+```rust
+// High-entropy key
+let config = DbConfig {
+    encryption: Some(DbEncryptionConfig::from_key_bytes(key_bytes)?),
+    ..DbConfig::default()
+};
+// Passphrase (Argon2id: 64 MiB, 3 iterations, 1 lane)
+let config = DbConfig {
+    encryption: Some(DbEncryptionConfig::from_passphrase("correct horse battery staple")?),
+    ..DbConfig::default()
+};
+```
+
+Rollback to an older valid file is outside the encryption layer's scope.

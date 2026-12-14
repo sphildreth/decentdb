@@ -63,6 +63,23 @@ impl UniqueInt64Keys {
         }
     }
 
+    pub(crate) fn iter_desc(&self) -> UniqueInt64KeysIterDesc {
+        match self {
+            Self::DenseIdentity { start, len } => UniqueInt64KeysIterDesc::Dense {
+                start: *start,
+                remaining: *len,
+            },
+            Self::Sparse(keys) => {
+                let mut entries = keys
+                    .iter()
+                    .map(|(key, row_id)| (*key, *row_id))
+                    .collect::<Vec<_>>();
+                entries.sort_unstable_by_key(|(key, _)| std::cmp::Reverse(*key));
+                UniqueInt64KeysIterDesc::Sparse(entries.into_iter())
+            }
+        }
+    }
+
     fn materialize_sparse(&mut self) {
         let Self::DenseIdentity { start, len } = self else {
             return;
@@ -192,6 +209,30 @@ impl Iterator for UniqueInt64KeysIter<'_> {
 }
 
 impl ExactSizeIterator for UniqueInt64KeysIter<'_> {}
+
+pub(crate) enum UniqueInt64KeysIterDesc {
+    Dense { start: i64, remaining: usize },
+    Sparse(std::vec::IntoIter<(i64, i64)>),
+}
+
+impl Iterator for UniqueInt64KeysIterDesc {
+    type Item = (i64, i64);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Dense { start, remaining } => {
+                if *remaining == 0 {
+                    return None;
+                }
+                *remaining -= 1;
+                let offset = i128::try_from(*remaining).ok()?;
+                let value = i64::try_from(i128::from(*start) + offset).ok()?;
+                Some((value, value))
+            }
+            Self::Sparse(iter) => iter.next(),
+        }
+    }
+}
 
 pub(crate) enum RuntimeInt64RowIdsIter<'a> {
     One(Option<i64>),
@@ -593,6 +634,21 @@ impl RuntimeEncodedPostings {
         self.adjust_shrinkable_count(was_shrinkable, is_shrinkable);
     }
 
+    pub(crate) fn remove_row_ids(&mut self, deleted: &BTreeSet<i64>) {
+        if deleted.is_empty() {
+            return;
+        }
+        for row_ids in self.entries.values_mut() {
+            row_ids.retain(|row_id| !deleted.contains(row_id));
+        }
+        self.entries.retain(|_, row_ids| !row_ids.is_empty());
+        self.shrinkable_postings = self
+            .entries
+            .values()
+            .filter(|row_ids| row_ids.is_shrinkable())
+            .count();
+    }
+
     pub(crate) fn remove_row_id_everywhere(&mut self, row_id: i64) {
         for row_ids in self.entries.values_mut() {
             row_ids.retain(|existing| *existing != row_id);
@@ -814,6 +870,79 @@ impl std::ops::Deref for RuntimeEncodedRowIds {
 }
 
 impl RuntimeBtreeKeys {
+    pub(crate) fn content_signature(&self) -> u64 {
+        let mut hash = 0xcbf29ce484222325_u64;
+        let mut mix = |bytes: &[u8]| {
+            for byte in bytes {
+                hash = (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
+            }
+            hash = (hash ^ 0xff).wrapping_mul(0x100000001b3);
+        };
+        match self {
+            Self::UniqueInt64(entries, deleted) => {
+                for (key, row_id) in entries.iter() {
+                    mix(&key.to_le_bytes());
+                    mix(&row_id.to_le_bytes());
+                }
+                for deleted in deleted {
+                    mix(&deleted.to_le_bytes());
+                }
+            }
+            Self::NonUniqueInt64(entries, deleted) => {
+                for (key, row_ids) in entries.iter() {
+                    mix(&key.to_le_bytes());
+                    for row_id in row_ids {
+                        mix(&row_id.to_le_bytes());
+                    }
+                }
+                for deleted in deleted {
+                    mix(&deleted.to_le_bytes());
+                }
+            }
+            Self::UniqueUuid(entries, deleted) => {
+                for (key, row_id) in entries.iter() {
+                    mix(key);
+                    mix(&row_id.to_le_bytes());
+                }
+                for deleted in deleted {
+                    mix(&deleted.to_le_bytes());
+                }
+            }
+            Self::NonUniqueUuid(entries, deleted) => {
+                for (key, row_ids) in entries.iter() {
+                    mix(key);
+                    for row_id in row_ids {
+                        mix(&row_id.to_le_bytes());
+                    }
+                }
+                for deleted in deleted {
+                    mix(&deleted.to_le_bytes());
+                }
+            }
+            Self::UniqueEncoded(entries, deleted) => {
+                for (key, row_id) in entries.iter() {
+                    mix(key);
+                    mix(&row_id.to_le_bytes());
+                }
+                for deleted in deleted {
+                    mix(&deleted.to_le_bytes());
+                }
+            }
+            Self::NonUniqueEncoded(entries, deleted) => {
+                for (key, row_ids) in entries.iter() {
+                    mix(key);
+                    for row_id in row_ids {
+                        mix(&row_id.to_le_bytes());
+                    }
+                }
+                for deleted in deleted {
+                    mix(&deleted.to_le_bytes());
+                }
+            }
+        }
+        hash
+    }
+
     fn shrink_row_id_vecs<'a>(row_ids: impl Iterator<Item = &'a mut Vec<i64>>) -> usize {
         let mut freed = 0usize;
         for row_ids in row_ids {
@@ -1461,6 +1590,72 @@ impl RuntimeBtreeKeys {
         }
     }
 
+    /// Applies tombstoned row ids to the key maps and clears the tombstone
+    /// set. Called at commit so an explicit writer transaction does not keep
+    /// copy-on-write cloning an ever-growing tombstone set (DDB-124).
+    pub(crate) fn purge_deleted_row_ids(&mut self) {
+        match self {
+            Self::UniqueEncoded(keys, deleted) => {
+                if deleted.is_empty() {
+                    return;
+                }
+                let deleted = std::mem::take(deleted);
+                Arc::make_mut(keys).retain(|_, row_id| !deleted.contains(row_id));
+            }
+            Self::NonUniqueEncoded(keys, deleted) => {
+                if deleted.is_empty() {
+                    return;
+                }
+                let deleted = std::mem::take(deleted);
+                Arc::make_mut(keys).remove_row_ids(&deleted);
+            }
+            Self::UniqueInt64(keys, deleted) => {
+                if deleted.is_empty() {
+                    return;
+                }
+                let deleted = std::mem::take(deleted);
+                Arc::make_mut(keys).remove_row_ids(&deleted);
+            }
+            Self::NonUniqueInt64(keys, deleted) => {
+                if deleted.is_empty() {
+                    return;
+                }
+                let deleted = std::mem::take(deleted);
+                Arc::make_mut(keys).remove_row_ids(&deleted);
+            }
+            Self::UniqueUuid(keys, deleted) => {
+                if deleted.is_empty() {
+                    return;
+                }
+                let deleted = std::mem::take(deleted);
+                Arc::make_mut(keys).retain(|_, row_id| !deleted.contains(row_id));
+            }
+            Self::NonUniqueUuid(keys, deleted) => {
+                if deleted.is_empty() {
+                    return;
+                }
+                let deleted = std::mem::take(deleted);
+                let keys = Arc::make_mut(keys);
+                for row_ids in keys.values_mut() {
+                    row_ids.retain(|row_id| !deleted.contains(row_id));
+                }
+                keys.retain(|_, row_ids| !row_ids.is_empty());
+            }
+        }
+    }
+
+    /// Number of row ids tombstoned in this runtime index but not yet purged.
+    pub(crate) fn deleted_row_id_count(&self) -> usize {
+        match self {
+            Self::UniqueEncoded(_, deleted)
+            | Self::NonUniqueEncoded(_, deleted)
+            | Self::UniqueInt64(_, deleted)
+            | Self::NonUniqueInt64(_, deleted)
+            | Self::UniqueUuid(_, deleted)
+            | Self::NonUniqueUuid(_, deleted) => deleted.len(),
+        }
+    }
+
     pub(crate) fn total_row_id_count(&self) -> usize {
         match self {
             Self::UniqueEncoded(keys, deleted) => keys.len().saturating_sub(deleted.len()),
@@ -1535,5 +1730,169 @@ impl RuntimeBtreeKeys {
                 .values()
                 .all(|row_ids| row_ids.iter().all(|row_id| deleted.contains(row_id))),
         }
+    }
+}
+
+impl UniqueInt64Keys {
+    pub(crate) fn remove_row_ids(&mut self, deleted: &BTreeSet<i64>) {
+        for row_id in deleted {
+            self.remove_row_id_mapping(*row_id);
+        }
+    }
+
+    /// Keys in ascending order, allocating only the key list for the sparse
+    /// hash-backed representation. The dense identity range already iterates
+    /// in order.
+    fn ascending_keys(&self) -> Option<Vec<i64>> {
+        match self {
+            Self::DenseIdentity { .. } => None,
+            Self::Sparse(keys) => {
+                let mut keys = keys.keys().copied().collect::<Vec<_>>();
+                keys.sort_unstable();
+                Some(keys)
+            }
+        }
+    }
+}
+
+impl NonUniqueInt64Keys {
+    pub(crate) fn remove_row_ids(&mut self, deleted: &BTreeSet<i64>) {
+        match self {
+            Self::Dense { start, postings } => {
+                for posting in postings.iter_mut() {
+                    posting.retain(|row_id| !deleted.contains(row_id));
+                }
+                while postings.last().is_some_and(RuntimeInt64RowIds::is_empty) {
+                    postings.pop();
+                }
+                while postings.first().is_some_and(RuntimeInt64RowIds::is_empty) {
+                    postings.remove(0);
+                    *start = start.saturating_add(1);
+                }
+                if postings.iter().any(RuntimeInt64RowIds::is_empty) {
+                    self.materialize_sparse();
+                    if let Self::Sparse(keys) = self {
+                        keys.retain(|_, posting| !posting.is_empty());
+                    }
+                }
+            }
+            Self::Sparse(keys) => {
+                for posting in keys.values_mut() {
+                    posting.retain(|row_id| !deleted.contains(row_id));
+                }
+                keys.retain(|_, posting| !posting.is_empty());
+            }
+        }
+    }
+
+    /// Keys in ascending order, allocating only the key list for the sparse
+    /// hash-backed representation. The dense representation already iterates
+    /// its contiguous key range in order.
+    fn ascending_keys(&self) -> Option<Vec<i64>> {
+        match self {
+            Self::Dense { .. } => None,
+            Self::Sparse(keys) => {
+                let mut keys = keys.keys().copied().collect::<Vec<_>>();
+                keys.sort_unstable();
+                Some(keys)
+            }
+        }
+    }
+
+    fn row_ids_for_persistent_key(&self, key: i64) -> Vec<i64> {
+        let Some(row_ids) = self.get(&key) else {
+            return Vec::new();
+        };
+        match row_ids {
+            RuntimeInt64RowIds::One(id) => vec![*id],
+            RuntimeInt64RowIds::Contiguous { start, len } => (0..*len)
+                .filter_map(|offset| RuntimeInt64RowIds::value_at(*start, offset))
+                .collect(),
+            RuntimeInt64RowIds::Many(ids) => ids.clone(),
+        }
+    }
+}
+
+impl RuntimeBtreeKeys {
+    /// Stream every `(encoded_key, row_ids)` pair in ascending encoded-key
+    /// order. Used to build the on-disk secondary-index snapshot, whose
+    /// directory binary-searches the first key of each chunk (DDB-101): the
+    /// callback order must therefore be globally sorted, not merely sorted
+    /// within the backing container.
+    pub(crate) fn for_each_persistent_entry<F>(&self, f: &mut F) -> crate::error::Result<()>
+    where
+        F: FnMut(Vec<u8>, Vec<i64>) -> crate::error::Result<()>,
+    {
+        use crate::record::key::encode_runtime_index_key;
+        use crate::record::value::Value;
+        match self {
+            Self::UniqueEncoded(entries, _) => {
+                for (key, row_id) in entries.iter() {
+                    f(key.to_vec(), vec![*row_id])?;
+                }
+            }
+            Self::NonUniqueEncoded(postings, _) => {
+                for (key, row_ids) in postings.entries.iter() {
+                    f(key.to_vec(), row_ids.as_slice().to_vec())?;
+                }
+            }
+            Self::UniqueInt64(keys, _) => match keys.ascending_keys() {
+                Some(ascending) => {
+                    for key in ascending {
+                        if let Some(row_id) = keys.get(&key) {
+                            f(
+                                encode_runtime_index_key(&Value::Int64(key))?.to_vec(),
+                                vec![row_id],
+                            )?;
+                        }
+                    }
+                }
+                None => {
+                    for (key, row_id) in keys.iter() {
+                        f(
+                            encode_runtime_index_key(&Value::Int64(key))?.to_vec(),
+                            vec![row_id],
+                        )?;
+                    }
+                }
+            },
+            Self::NonUniqueInt64(keys, _) => match keys.ascending_keys() {
+                Some(ascending) => {
+                    for key in ascending {
+                        let ids = keys.row_ids_for_persistent_key(key);
+                        f(encode_runtime_index_key(&Value::Int64(key))?.to_vec(), ids)?;
+                    }
+                }
+                None => {
+                    for (key, row_ids) in keys.iter() {
+                        let ids = match &row_ids {
+                            RuntimeInt64RowIds::One(id) => vec![*id],
+                            RuntimeInt64RowIds::Contiguous { start, len } => (0..*len)
+                                .filter_map(|offset| RuntimeInt64RowIds::value_at(*start, offset))
+                                .collect(),
+                            RuntimeInt64RowIds::Many(ids) => ids.clone(),
+                        };
+                        f(encode_runtime_index_key(&Value::Int64(key))?.to_vec(), ids)?;
+                    }
+                }
+            },
+            Self::UniqueUuid(entries, _) => {
+                for (key, row_id) in entries.iter() {
+                    f(
+                        encode_runtime_index_key(&Value::Uuid(*key))?.to_vec(),
+                        vec![*row_id],
+                    )?;
+                }
+            }
+            Self::NonUniqueUuid(entries, _) => {
+                for (key, row_ids) in entries.iter() {
+                    f(
+                        encode_runtime_index_key(&Value::Uuid(*key))?.to_vec(),
+                        row_ids.clone(),
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 }

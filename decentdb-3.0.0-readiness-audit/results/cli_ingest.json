@@ -1,0 +1,66 @@
+{
+  "v3.0.0": [
+    {
+      "engine": "v3.0.0",
+      "rows": 100000,
+      "label": "rows100k",
+      "wall_s": 0.47,
+      "maxrss_kb": 59436,
+      "db_bytes": 6377472,
+      "wal_bytes": 32
+    },
+    {
+      "engine": "v3.0.0",
+      "rows": 1000000,
+      "label": "rows1m",
+      "wall_s": 4.38,
+      "maxrss_kb": 415060,
+      "db_bytes": 64577536,
+      "wal_bytes": 32
+    },
+    {
+      "engine": "v3.0.0",
+      "rows": 5000000,
+      "label": "rows5m",
+      "wall_s": 16.78,
+      "maxrss_kb": 2011112,
+      "db_bytes": 330895360,
+      "wal_bytes": 32
+    }
+  ],
+  "head": [
+    {
+      "engine": "head",
+      "rows": 100000,
+      "label": "rows100k",
+      "wall_s": 0.47,
+      "maxrss_kb": 33700,
+      "db_bytes": 6377472,
+      "wal_bytes": 32
+    },
+    {
+      "engine": "head",
+      "rows": 1000000,
+      "label": "rows1m",
+      "wall_s": 9.04,
+      "maxrss_kb": 129348,
+      "db_bytes": 64577536,
+      "wal_bytes": 32
+    },
+    {
+      "engine": "head",
+      "rows": 5000000,
+      "label": "rows5m",
+      "wall_s": 163.0,
+      "maxrss_kb": 795584,
+      "db_bytes": 330895360,
+      "wal_bytes": 32
+    }
+  ],
+  "notes": {
+    "source": "official decentdb bulk-load CLI, 5-column CSV (id,name,flag,score,note)",
+    "v3.0.0": "bulk-load --batchSize 10000; parse_csv_file materializes the whole file and calls bulk_load_rows once",
+    "head": "bulk-load --progress-every N; stream_csv_into_table reads incrementally and calls bulk_load_rows per 10k rows",
+    "durability": "WalSyncMode::Full for both"
+  }
+}

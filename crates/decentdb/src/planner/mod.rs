@@ -3,6 +3,8 @@
 pub(crate) mod logical;
 pub(crate) mod physical;
 
+use std::collections::BTreeMap;
+
 use crate::catalog::{CatalogState, IndexKind, TableSchema, identifiers_equal};
 use crate::error::Result;
 use crate::record::value::Value;
@@ -15,6 +17,17 @@ use crate::sql::parser::parse_sql_statement;
 use self::physical::{PhysicalPlan, PlanEstimate};
 
 const PLANNER_TABLE_ROWS_HEURISTIC: u64 = 1_000;
+/// Upper bound for planner row estimates. Prevents multiplicative join
+/// cardinality estimates from saturating at `u64::MAX` and poisoning cost
+/// comparisons / EXPLAIN output.
+const PLANNER_MAX_ESTIMATED_ROWS: u64 = 1_000_000_000_000;
+
+fn planner_estimated_rows(value: f64) -> u64 {
+    if !value.is_finite() || value <= 1.0 {
+        return 1;
+    }
+    value.min(PLANNER_MAX_ESTIMATED_ROWS as f64) as u64
+}
 const PLANNER_ROWS_PER_PAGE: f64 = 100.0;
 const PLANNER_EQ_SELECTIVITY_WITH_STATS: f64 = 0.10;
 const PLANNER_EQ_SELECTIVITY_WITHOUT_STATS: f64 = 0.10;
@@ -38,8 +51,10 @@ pub(crate) fn plan_query(query: &Query, catalog: &CatalogState) -> Result<Physic
     let view_pushdown = simple_view_pushdown_flags(query, catalog);
     let mut plan = plan_query_body(&query.body, catalog)?;
     if !query.order_by.is_empty() {
-        plan = maybe_spatial_knn_plan(&plan, query, catalog)
+        plan = maybe_vector_search_plan(&plan, query, catalog)
+            .or_else(|| maybe_spatial_knn_plan(&plan, query, catalog))
             .or_else(|| maybe_ordered_row_id_scan_plan(query, catalog))
+            .or_else(|| maybe_index_order_scan_plan(query, &plan, catalog))
             .unwrap_or_else(|| PhysicalPlan::Sort {
                 input: Box::new(plan),
                 order_by: query.order_by.clone(),
@@ -195,7 +210,18 @@ fn plan_select(select: &Select, catalog: &CatalogState) -> Result<PhysicalPlan> 
     }
 
     if let Some(filter) = &select.filter {
-        if let Some(index_plan) = maybe_index_plan(select, filter, catalog) {
+        if let Some(subquery) = first_in_subquery(filter) {
+            plan = PhysicalPlan::MaterializedSubqueryFilter {
+                input: Box::new(plan),
+                predicate: filter.clone(),
+                subquery: Box::new(subquery.clone()),
+                estimate: PlanEstimate::ZERO,
+            };
+        } else if let Some(index_plan) = maybe_residual_index_seek_plan(select, filter, catalog)
+            .or_else(|| maybe_index_plan(select, filter, catalog))
+            .or_else(|| maybe_expression_index_plan(select, filter, catalog))
+            .or_else(|| maybe_range_index_plan(select, filter, catalog))
+        {
             plan = index_plan;
         } else {
             plan = PhysicalPlan::Filter {
@@ -213,13 +239,688 @@ fn plan_select(select: &Select, catalog: &CatalogState) -> Result<PhysicalPlan> 
             estimate: PlanEstimate::ZERO,
         };
     }
+    let window_functions = collect_window_functions(select);
+    if !window_functions.is_empty() {
+        plan = PhysicalPlan::Window {
+            input: Box::new(plan),
+            functions: window_functions,
+            estimate: PlanEstimate::ZERO,
+        };
+    }
     plan = PhysicalPlan::Project {
         input: Box::new(plan),
         items: select.projection.clone(),
         estimate: PlanEstimate::ZERO,
     };
     let plan = rewrite_join_order(plan, select, catalog)?;
-    Ok(plan)
+    push_down_single_table_filters(plan, select, catalog)
+}
+
+fn push_down_single_table_filters(
+    plan: PhysicalPlan,
+    select: &Select,
+    catalog: &CatalogState,
+) -> Result<PhysicalPlan> {
+    let aliases = collect_from_qualifiers(&select.from);
+    push_filters_recursive(plan, &aliases, catalog)
+}
+
+fn push_filters_recursive(
+    plan: PhysicalPlan,
+    aliases: &BTreeMap<String, (String, usize)>,
+    catalog: &CatalogState,
+) -> Result<PhysicalPlan> {
+    match plan {
+        PhysicalPlan::Filter {
+            input,
+            predicate,
+            estimate,
+        } => {
+            let mut tree = *input;
+            let mut residual = Vec::new();
+            for conjunct in flattened_and_predicates(&predicate) {
+                let mut consumed = false;
+                // Push view-output predicates through `ExpandedView` aliases
+                // into the expanded join tree (DDB-102).
+                if let PhysicalPlan::ExpandedView {
+                    name,
+                    input,
+                    pushed_filter,
+                    ..
+                } = &mut tree
+                {
+                    let view_name = name.clone();
+                    let view_alias = aliases
+                        .iter()
+                        .find(|(_, (table, _))| identifiers_equal(table, &view_name))
+                        .map(|(qualifier, _)| qualifier.clone());
+                    let mut bindings = vec![view_name.as_str()];
+                    if let Some(alias) = view_alias.as_deref() {
+                        bindings.push(alias);
+                    }
+                    if let Some((mapping, inner_aliases)) =
+                        expanded_view_predicate_source(catalog, &view_name)
+                        && let Some(rewritten) =
+                            rewrite_expanded_view_predicate(conjunct, &bindings, &mapping)
+                        && let Some(target) = single_table_filter_target(&rewritten, &inner_aliases)
+                        && let Some(pushed) =
+                            push_conjunct_into_tree(input, &target, &rewritten, catalog, false)?
+                    {
+                        *pushed_filter = true;
+                        consumed = pushed;
+                    }
+                }
+                if !consumed
+                    && let Some(table) = single_table_filter_target(conjunct, aliases)
+                    && let Some(safe) =
+                        push_conjunct_into_tree(&mut tree, &table, conjunct, catalog, false)?
+                {
+                    consumed = safe;
+                }
+                if !consumed {
+                    residual.push(conjunct.clone());
+                }
+            }
+            let mut rebuilt = tree;
+            if let Some(residual) = combine_owned_conjuncts(residual) {
+                rebuilt = PhysicalPlan::Filter {
+                    input: Box::new(rebuilt),
+                    predicate: residual,
+                    estimate,
+                };
+            }
+            Ok(rebuilt)
+        }
+        PhysicalPlan::Project {
+            input,
+            items,
+            estimate,
+        } => Ok(PhysicalPlan::Project {
+            input: Box::new(push_filters_recursive(*input, aliases, catalog)?),
+            items,
+            estimate,
+        }),
+        PhysicalPlan::StreamingAggregate {
+            input,
+            group_by,
+            having,
+            estimate,
+        } => Ok(PhysicalPlan::StreamingAggregate {
+            input: Box::new(push_filters_recursive(*input, aliases, catalog)?),
+            group_by,
+            having,
+            estimate,
+        }),
+        PhysicalPlan::Window {
+            input,
+            functions,
+            estimate,
+        } => Ok(PhysicalPlan::Window {
+            input: Box::new(push_filters_recursive(*input, aliases, catalog)?),
+            functions,
+            estimate,
+        }),
+        PhysicalPlan::Sort {
+            input,
+            order_by,
+            estimate,
+        } => Ok(PhysicalPlan::Sort {
+            input: Box::new(push_filters_recursive(*input, aliases, catalog)?),
+            order_by,
+            estimate,
+        }),
+        PhysicalPlan::Limit {
+            input,
+            limit,
+            offset,
+            estimate,
+        } => Ok(PhysicalPlan::Limit {
+            input: Box::new(push_filters_recursive(*input, aliases, catalog)?),
+            limit,
+            offset,
+            estimate,
+        }),
+        PhysicalPlan::ExpandedView {
+            input,
+            estimate,
+            name,
+            pushed_filter,
+            pushed_projection,
+            pushed_limit,
+        } => Ok(PhysicalPlan::ExpandedView {
+            input: Box::new(push_filters_recursive(*input, aliases, catalog)?),
+            estimate,
+            name,
+            pushed_filter,
+            pushed_projection,
+            pushed_limit,
+        }),
+        other => Ok(other),
+    }
+}
+
+fn collect_from_qualifiers(from: &[FromItem]) -> BTreeMap<String, (String, usize)> {
+    fn walk(item: &FromItem, out: &mut BTreeMap<String, (String, usize)>) {
+        match item {
+            FromItem::Table { name, alias } => {
+                let qualifier = alias.clone().unwrap_or_else(|| name.clone());
+                out.insert(qualifier, (name.clone(), 1));
+            }
+            FromItem::Join { left, right, .. } => {
+                walk(left, out);
+                walk(right, out);
+            }
+            FromItem::Subquery { alias, .. } => {
+                out.insert(alias.clone(), (String::new(), 1));
+            }
+            _ => {}
+        }
+    }
+    let mut map = BTreeMap::new();
+    for item in from {
+        walk(item, &mut map);
+    }
+    map
+}
+
+/// Returns the view's output-column → underlying-expression mapping and the
+/// qualifier map of its FROM tree, when the view is simple enough to push an
+/// outer predicate through its projection aliases.
+type ViewPredicateSource = (BTreeMap<String, Expr>, BTreeMap<String, (String, usize)>);
+
+fn expanded_view_predicate_source(
+    catalog: &CatalogState,
+    view_name: &str,
+) -> Option<ViewPredicateSource> {
+    let view = catalog.view(view_name)?;
+    let statement = parse_sql_statement(&view.sql_text).ok()?;
+    let Statement::Query(query) = statement else {
+        return None;
+    };
+    if query.recursive
+        || !query.ctes.is_empty()
+        || !query.order_by.is_empty()
+        || query.limit.is_some()
+        || query.offset.is_some()
+    {
+        return None;
+    }
+    let QueryBody::Select(select) = &query.body else {
+        return None;
+    };
+    if select.distinct
+        || !select.distinct_on.is_empty()
+        || !select.group_by.is_empty()
+        || select.having.is_some()
+        || projection_has_aggregate(select)
+    {
+        return None;
+    }
+    let mut mapping = BTreeMap::new();
+    for item in &select.projection {
+        let (expr, output) = match item {
+            SelectItem::Expr {
+                expr,
+                alias: Some(alias),
+            } => (expr, alias.clone()),
+            SelectItem::Expr {
+                expr: expr @ Expr::Column { column, .. },
+                alias: None,
+            } => (expr, column.clone()),
+            _ => return None,
+        };
+        mapping.insert(output.to_ascii_lowercase(), expr.clone());
+    }
+    Some((mapping, collect_from_qualifiers(&select.from)))
+}
+
+fn rewrite_expanded_view_predicate(
+    expr: &Expr,
+    view_bindings: &[&str],
+    mapping: &BTreeMap<String, Expr>,
+) -> Option<Expr> {
+    Some(match expr {
+        Expr::Column { table, column } => {
+            if table.as_deref().is_some_and(|qualifier| {
+                !view_bindings
+                    .iter()
+                    .any(|binding| identifiers_equal(binding, qualifier))
+            }) {
+                return None;
+            }
+            mapping.get(&column.to_ascii_lowercase())?.clone()
+        }
+        Expr::Literal(value) => Expr::Literal(value.clone()),
+        Expr::Parameter(index) => Expr::Parameter(*index),
+        Expr::Unary { op, expr } => Expr::Unary {
+            op: *op,
+            expr: Box::new(rewrite_expanded_view_predicate(
+                expr,
+                view_bindings,
+                mapping,
+            )?),
+        },
+        Expr::Binary { left, op, right } => Expr::Binary {
+            left: Box::new(rewrite_expanded_view_predicate(
+                left,
+                view_bindings,
+                mapping,
+            )?),
+            op: *op,
+            right: Box::new(rewrite_expanded_view_predicate(
+                right,
+                view_bindings,
+                mapping,
+            )?),
+        },
+        Expr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => Expr::Between {
+            expr: Box::new(rewrite_expanded_view_predicate(
+                expr,
+                view_bindings,
+                mapping,
+            )?),
+            low: Box::new(rewrite_expanded_view_predicate(
+                low,
+                view_bindings,
+                mapping,
+            )?),
+            high: Box::new(rewrite_expanded_view_predicate(
+                high,
+                view_bindings,
+                mapping,
+            )?),
+            negated: *negated,
+        },
+        Expr::InList {
+            expr,
+            items,
+            negated,
+        } => Expr::InList {
+            expr: Box::new(rewrite_expanded_view_predicate(
+                expr,
+                view_bindings,
+                mapping,
+            )?),
+            items: items
+                .iter()
+                .map(|item| rewrite_expanded_view_predicate(item, view_bindings, mapping))
+                .collect::<Option<Vec<_>>>()?,
+            negated: *negated,
+        },
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            case_insensitive,
+            negated,
+        } => Expr::Like {
+            expr: Box::new(rewrite_expanded_view_predicate(
+                expr,
+                view_bindings,
+                mapping,
+            )?),
+            pattern: Box::new(rewrite_expanded_view_predicate(
+                pattern,
+                view_bindings,
+                mapping,
+            )?),
+            escape: match escape.as_ref() {
+                Some(escape) => Some(Box::new(rewrite_expanded_view_predicate(
+                    escape,
+                    view_bindings,
+                    mapping,
+                )?)),
+                None => None,
+            },
+            case_insensitive: *case_insensitive,
+            negated: *negated,
+        },
+        Expr::IsNull { expr, negated } => Expr::IsNull {
+            expr: Box::new(rewrite_expanded_view_predicate(
+                expr,
+                view_bindings,
+                mapping,
+            )?),
+            negated: *negated,
+        },
+        Expr::Function { name, args } => Expr::Function {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|arg| rewrite_expanded_view_predicate(arg, view_bindings, mapping))
+                .collect::<Option<Vec<_>>>()?,
+        },
+        Expr::Collate { expr, collation } => Expr::Collate {
+            expr: Box::new(rewrite_expanded_view_predicate(
+                expr,
+                view_bindings,
+                mapping,
+            )?),
+            collation: collation.clone(),
+        },
+        Expr::Cast { expr, target_type } => Expr::Cast {
+            expr: Box::new(rewrite_expanded_view_predicate(
+                expr,
+                view_bindings,
+                mapping,
+            )?),
+            target_type: *target_type,
+        },
+        _ => return None,
+    })
+}
+
+fn single_table_filter_target(
+    expr: &Expr,
+    aliases: &BTreeMap<String, (String, usize)>,
+) -> Option<String> {
+    let mut target: Option<String> = None;
+    let mut columns = Vec::new();
+    collect_column_qualifiers(expr, &mut columns);
+    if columns.is_empty() {
+        return None;
+    }
+    for qualifier in columns {
+        let qualifier = qualifier?;
+        let (table, _) = aliases.get(qualifier)?;
+        if table.is_empty() {
+            return None;
+        }
+        match &target {
+            Some(existing) if !identifiers_equal(existing, table) => return None,
+            None => target = Some(table.clone()),
+            _ => {}
+        }
+    }
+    target
+}
+
+fn collect_column_qualifiers<'a>(expr: &'a Expr, out: &mut Vec<Option<&'a str>>) {
+    match expr {
+        Expr::Column { table, .. } => out.push(table.as_deref()),
+        Expr::Binary { left, right, .. } => {
+            collect_column_qualifiers(left, out);
+            collect_column_qualifiers(right, out);
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Collate { expr, .. }
+        | Expr::IsNull { expr, .. } => collect_column_qualifiers(expr, out),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            collect_column_qualifiers(expr, out);
+            collect_column_qualifiers(low, out);
+            collect_column_qualifiers(high, out);
+        }
+        Expr::Like { expr, pattern, .. } => {
+            collect_column_qualifiers(expr, out);
+            collect_column_qualifiers(pattern, out);
+        }
+        Expr::InList { expr, items, .. } => {
+            collect_column_qualifiers(expr, out);
+            for item in items {
+                collect_column_qualifiers(item, out);
+            }
+        }
+        Expr::Function { args, .. } | Expr::Aggregate { args, .. } => {
+            for arg in args {
+                collect_column_qualifiers(arg, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn plan_contains_table(plan: &PhysicalPlan, table: &str) -> bool {
+    match plan {
+        PhysicalPlan::TableScan { table: scanned, .. }
+        | PhysicalPlan::IndexSeek { table: scanned, .. }
+        | PhysicalPlan::IndexRangeScan { table: scanned, .. }
+        | PhysicalPlan::CoveringIndexSeek { table: scanned, .. }
+        | PhysicalPlan::RowIdLookup { table: scanned, .. }
+        | PhysicalPlan::OrderedRowIdScan { table: scanned, .. } => {
+            identifiers_equal(scanned, table)
+        }
+        PhysicalPlan::Filter { input, .. }
+        | PhysicalPlan::Project { input, .. }
+        | PhysicalPlan::StreamingAggregate { input, .. }
+        | PhysicalPlan::Window { input, .. }
+        | PhysicalPlan::Sort { input, .. }
+        | PhysicalPlan::Limit { input, .. }
+        | PhysicalPlan::ExpandedView { input, .. }
+        | PhysicalPlan::MaterializedSubqueryFilter { input, .. } => {
+            plan_contains_table(input, table)
+        }
+        PhysicalPlan::NestedLoopJoin { left, right, .. }
+        | PhysicalPlan::HashJoin { left, right, .. }
+        | PhysicalPlan::IndexedJoin { left, right, .. }
+        | PhysicalPlan::SetOp { left, right, .. } => {
+            plan_contains_table(left, table) || plan_contains_table(right, table)
+        }
+        _ => false,
+    }
+}
+
+fn null_rejecting_conjunct(expr: &Expr) -> bool {
+    match expr {
+        Expr::Binary { op, .. } => matches!(
+            op,
+            BinaryOp::Eq
+                | BinaryOp::NotEq
+                | BinaryOp::Gt
+                | BinaryOp::GtEq
+                | BinaryOp::Lt
+                | BinaryOp::LtEq
+        ),
+        Expr::Like { negated: false, .. }
+        | Expr::Between { negated: false, .. }
+        | Expr::InList { negated: false, .. } => true,
+        Expr::IsNull { negated: true, .. } => true,
+        _ => false,
+    }
+}
+
+/// Push one conjunct into the join tree. Returns `Some(true)` when the filter
+/// was fully applied below the join and can be removed from the root,
+/// `Some(false)` when it was duplicated at the leaf (unsafe side of an outer
+/// join, so the root copy must remain), and `None` when the target was not
+/// present or could not be pushed.
+fn push_conjunct_into_tree(
+    plan: &mut PhysicalPlan,
+    target: &str,
+    conjunct: &Expr,
+    catalog: &CatalogState,
+    duplicate: bool,
+) -> Result<Option<bool>> {
+    match plan {
+        PhysicalPlan::TableScan { table, .. } if identifiers_equal(table, target) => {
+            if !table_columns_cover_predicate(catalog, table, conjunct) {
+                return Ok(None);
+            }
+            let leaf = leaf_filter_plan(table, conjunct, catalog);
+            *plan = leaf;
+            Ok(Some(!duplicate))
+        }
+        PhysicalPlan::Filter { input, .. }
+        | PhysicalPlan::Project { input, .. }
+        | PhysicalPlan::StreamingAggregate { input, .. }
+        | PhysicalPlan::Window { input, .. }
+        | PhysicalPlan::Sort { input, .. }
+        | PhysicalPlan::Limit { input, .. }
+        | PhysicalPlan::ExpandedView { input, .. } => {
+            push_conjunct_into_tree(input, target, conjunct, catalog, duplicate)
+        }
+        PhysicalPlan::NestedLoopJoin {
+            left, right, kind, ..
+        }
+        | PhysicalPlan::HashJoin {
+            left, right, kind, ..
+        }
+        | PhysicalPlan::IndexedJoin {
+            left, right, kind, ..
+        } => {
+            let left_has = plan_contains_table(left, target);
+            let right_has = plan_contains_table(right, target);
+            if left_has && right_has {
+                return Ok(None);
+            }
+            if left_has {
+                let unsafe_side = duplicate || matches!(kind, JoinKind::Right | JoinKind::Full);
+                let pushed = push_conjunct_into_tree(left, target, conjunct, catalog, unsafe_side)?;
+                return Ok(pushed.map(|safe| safe && !unsafe_side));
+            }
+            if right_has {
+                match kind {
+                    JoinKind::Inner => {
+                        let pushed =
+                            push_conjunct_into_tree(right, target, conjunct, catalog, duplicate)?;
+                        return Ok(pushed.map(|safe| safe && !duplicate));
+                    }
+                    _ if null_rejecting_conjunct(conjunct) && !duplicate => {
+                        // A null-rejecting predicate on the nullable side can
+                        // still prune the inner scan, but the root filter must
+                        // remain to preserve LEFT/RIGHT JOIN semantics.
+                        push_conjunct_into_tree(right, target, conjunct, catalog, true)?;
+                        return Ok(None);
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
+}
+
+fn table_columns_cover_predicate(catalog: &CatalogState, table: &str, predicate: &Expr) -> bool {
+    let Some(schema) = catalog.table(table) else {
+        return false;
+    };
+    let mut names = Vec::new();
+    collect_column_names(predicate, &mut names);
+    names.iter().all(|column| {
+        schema
+            .columns
+            .iter()
+            .any(|candidate| identifiers_equal(&candidate.name, column))
+    })
+}
+
+fn collect_column_names<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
+    match expr {
+        Expr::Column { column, .. } => out.push(column.as_str()),
+        Expr::Binary { left, right, .. } => {
+            collect_column_names(left, out);
+            collect_column_names(right, out);
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Collate { expr, .. }
+        | Expr::IsNull { expr, .. } => collect_column_names(expr, out),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            collect_column_names(expr, out);
+            collect_column_names(low, out);
+            collect_column_names(high, out);
+        }
+        Expr::Like { expr, pattern, .. } => {
+            collect_column_names(expr, out);
+            collect_column_names(pattern, out);
+        }
+        Expr::InList { expr, items, .. } => {
+            collect_column_names(expr, out);
+            for item in items {
+                collect_column_names(item, out);
+            }
+        }
+        Expr::Function { args, .. } | Expr::Aggregate { args, .. } => {
+            for arg in args {
+                collect_column_names(arg, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn leaf_filter_plan(table: &str, predicate: &Expr, catalog: &CatalogState) -> PhysicalPlan {
+    if let Some(column) = simple_indexable_equality_filter(predicate)
+        && let Some(index) = catalog
+            .indexes
+            .values()
+            .find(|index| index_matches_filter_column(index, table, column, predicate, catalog))
+    {
+        return PhysicalPlan::IndexSeek {
+            table: table.to_string(),
+            index: index.name.clone(),
+            predicate: predicate.clone(),
+            estimate: PlanEstimate::ZERO,
+        };
+    }
+    if let Some(column) = range_filter_column(predicate)
+        && let Some(index) = catalog
+            .indexes
+            .values()
+            .find(|index| index_matches_filter_column(index, table, column, predicate, catalog))
+    {
+        return PhysicalPlan::IndexRangeScan {
+            table: table.to_string(),
+            index: index.name.clone(),
+            predicate: predicate.clone(),
+            estimate: PlanEstimate::ZERO,
+        };
+    }
+    PhysicalPlan::Filter {
+        input: Box::new(PhysicalPlan::TableScan {
+            table: table.to_string(),
+            estimate: PlanEstimate::ZERO,
+        }),
+        predicate: predicate.clone(),
+        estimate: PlanEstimate::ZERO,
+    }
+}
+
+fn index_matches_filter_column(
+    index: &crate::catalog::IndexSchema,
+    table: &str,
+    column: &str,
+    filter: &Expr,
+    catalog: &CatalogState,
+) -> bool {
+    identifiers_equal(&index.table_name, table)
+        && index.fresh
+        && index.kind == IndexKind::Btree
+        && index.columns.len() == 1
+        && index.columns[0].expression_sql.is_none()
+        && index.columns[0]
+            .column_name
+            .as_deref()
+            .is_some_and(|indexed| identifiers_equal(indexed, column))
+        && planner_partial_index_usable(index, filter)
+        && (index.unique
+            || catalog.table(table).is_some_and(|schema| {
+                schema
+                    .primary_key_columns
+                    .iter()
+                    .any(|pk| identifiers_equal(pk, column))
+            })
+            || should_use_btree_index(table, &index.name, catalog))
+}
+
+fn combine_owned_conjuncts(terms: Vec<Expr>) -> Option<Expr> {
+    let mut iter = terms.into_iter();
+    let first = iter.next()?;
+    Some(iter.fold(first, |left, right| Expr::Binary {
+        left: Box::new(left),
+        op: BinaryOp::And,
+        right: Box::new(right),
+    }))
 }
 
 fn plan_from_item(item: &FromItem, catalog: &CatalogState) -> Result<PhysicalPlan> {
@@ -255,6 +956,10 @@ fn plan_from_item(item: &FromItem, catalog: &CatalogState) -> Result<PhysicalPla
                 plan
             } else if let Some(plan) = maybe_join_plan(left, right, *kind, constraint, catalog) {
                 plan
+            } else if let Some(plan) =
+                maybe_left_deep_indexed_join_plan(left, right, *kind, constraint, catalog)?
+            {
+                plan
             } else {
                 PhysicalPlan::NestedLoopJoin {
                     left: Box::new(plan_from_item(left, catalog)?),
@@ -273,20 +978,83 @@ fn rewrite_join_order(
     select: &Select,
     catalog: &CatalogState,
 ) -> Result<PhysicalPlan> {
-    if select.from.len() < 2
-        || !select
-            .from
-            .iter()
-            .all(|item| matches!(item, FromItem::Table { .. }))
+    if plan_contains_special_join(&original_plan)
+        || select
+            .filter
+            .as_ref()
+            .is_some_and(|filter| first_in_subquery(filter).is_some())
     {
         return Ok(original_plan);
     }
-    rewrite_join_order_by_stats(select.from.as_slice(), select.filter.as_ref(), catalog)
+    let mut from_items = Vec::new();
+    let mut on_expressions = Vec::new();
+    for item in &select.from {
+        if !flatten_inner_join_tables(item, &mut from_items, &mut on_expressions) {
+            return Ok(original_plan);
+        }
+    }
+    if from_items.len() < 2 {
+        return Ok(original_plan);
+    }
+    rewrite_join_order_by_stats(
+        &from_items,
+        select.filter.as_ref(),
+        &on_expressions,
+        catalog,
+    )
+}
+
+fn plan_contains_special_join(plan: &PhysicalPlan) -> bool {
+    match plan {
+        PhysicalPlan::SpatialJoin { .. } | PhysicalPlan::SpatialKnn { .. } => true,
+        PhysicalPlan::Filter { input, .. }
+        | PhysicalPlan::Project { input, .. }
+        | PhysicalPlan::StreamingAggregate { input, .. }
+        | PhysicalPlan::Window { input, .. }
+        | PhysicalPlan::Sort { input, .. }
+        | PhysicalPlan::Limit { input, .. }
+        | PhysicalPlan::ExpandedView { input, .. } => plan_contains_special_join(input),
+        PhysicalPlan::NestedLoopJoin { left, right, .. }
+        | PhysicalPlan::HashJoin { left, right, .. }
+        | PhysicalPlan::IndexedJoin { left, right, .. }
+        | PhysicalPlan::SetOp { left, right, .. } => {
+            plan_contains_special_join(left) || plan_contains_special_join(right)
+        }
+        _ => false,
+    }
+}
+
+fn flatten_inner_join_tables(
+    item: &FromItem,
+    tables: &mut Vec<FromItem>,
+    on_expressions: &mut Vec<Expr>,
+) -> bool {
+    match item {
+        FromItem::Table { .. } => {
+            tables.push(item.clone());
+            true
+        }
+        FromItem::Join {
+            left,
+            right,
+            kind: JoinKind::Inner,
+            constraint: JoinConstraint::On(on),
+        } => {
+            flatten_inner_join_tables(left, tables, on_expressions)
+                && flatten_inner_join_tables(right, tables, on_expressions)
+                && {
+                    on_expressions.push(on.clone());
+                    true
+                }
+        }
+        _ => false,
+    }
 }
 
 fn rewrite_join_order_by_stats(
     from_items: &[FromItem],
     filter: Option<&Expr>,
+    on_expressions: &[Expr],
     catalog: &CatalogState,
 ) -> Result<PhysicalPlan> {
     let mut table_plans = Vec::with_capacity(from_items.len());
@@ -328,16 +1096,42 @@ fn rewrite_join_order_by_stats(
         ));
     }
 
-    let join_predicates = filter
+    let mut join_predicates = filter
         .filter(|filter| !filter_is_always_true(filter))
         .map(|filter| collect_join_predicates(tables.as_slice(), filter))
         .unwrap_or_default();
-
-    if tables.len() <= 6 {
-        build_left_deep_join_plan_dp(&tables, &join_predicates, catalog)
-    } else {
-        build_greedy_left_deep_join_plan(&tables, &join_predicates, catalog)
+    for on in on_expressions {
+        join_predicates.extend(collect_join_predicates(tables.as_slice(), on));
     }
+
+    let plan = if tables.len() <= 6 {
+        build_left_deep_join_plan_dp(&tables, &join_predicates, catalog)?
+    } else {
+        build_greedy_left_deep_join_plan(&tables, &join_predicates, catalog)?
+    };
+    // Reordering rebuilds the join tree from equi-join predicates. Preserve
+    // every other filter/ON term (single-table predicates, non-equi joins,
+    // ORs) as an explicit filter so optimization cannot change semantics.
+    let mut residual = on_expressions.to_vec();
+    if let Some(filter) = filter {
+        residual.push(filter.clone());
+    }
+    if residual.is_empty() {
+        return Ok(plan);
+    }
+    let predicate = residual
+        .into_iter()
+        .reduce(|left, right| Expr::Binary {
+            left: Box::new(left),
+            op: BinaryOp::And,
+            right: Box::new(right),
+        })
+        .expect("residual predicates are non-empty");
+    Ok(PhysicalPlan::Filter {
+        input: Box::new(plan),
+        predicate,
+        estimate: PlanEstimate::ZERO,
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -708,9 +1502,12 @@ fn estimate_join_plan_cost(plan: &PhysicalPlan, catalog: &CatalogState) -> f64 {
         PhysicalPlan::HashJoin { left, right, .. } => {
             let left_plan = annotate_plan((**left).clone(), catalog);
             let right_plan = annotate_plan((**right).clone(), catalog);
+            // Build the hash table from the right input, then probe once per
+            // left row.
             left_plan.estimate().cost
                 + right_plan.estimate().cost
                 + left_plan.estimate().rows as f64
+                + right_plan.estimate().rows as f64
         }
         _ => {
             let annotated = annotate_plan(plan.clone(), catalog);
@@ -766,6 +1563,54 @@ fn maybe_join_plan(
         left_index,
         right_index,
     ))
+}
+
+/// Plans a left-deep join level whose left input is an already-planned join
+/// tree and whose right input is a single table with a B-tree index on the
+/// probe column. `maybe_join_plan` only handles table-on-table joins, so
+/// without this a query with any outer join in its FROM tree keeps every hop
+/// above the first as a `NestedLoopJoin` (DDB-102).
+fn maybe_left_deep_indexed_join_plan(
+    left: &FromItem,
+    right: &FromItem,
+    kind: JoinKind,
+    constraint: &JoinConstraint,
+    catalog: &CatalogState,
+) -> Result<Option<PhysicalPlan>> {
+    if !matches!(kind, JoinKind::Inner | JoinKind::Left) {
+        return Ok(None);
+    }
+    let FromItem::Table {
+        name: right_name,
+        alias: right_alias,
+    } = right
+    else {
+        return Ok(None);
+    };
+    if catalog.view(right_name).is_some() {
+        return Ok(None);
+    }
+    let JoinConstraint::On(on) = constraint else {
+        return Ok(None);
+    };
+    if !is_simple_equi_join(on) {
+        return Ok(None);
+    }
+    let right_binding = TableBindingRef {
+        name: right_name,
+        alias: right_alias,
+    };
+    let Some(index) = join_side_index_name(catalog, right_binding, on) else {
+        return Ok(None);
+    };
+    Ok(Some(PhysicalPlan::IndexedJoin {
+        left: Box::new(plan_from_item(left, catalog)?),
+        right: Box::new(plan_from_item(right, catalog)?),
+        kind,
+        on: on.clone(),
+        index,
+        estimate: PlanEstimate::ZERO,
+    }))
 }
 
 fn join_side_index_name(
@@ -825,6 +1670,20 @@ fn index_name_for_table_column(
 ) -> Option<String> {
     if column_name.is_empty() {
         return None;
+    }
+    // `INTEGER PRIMARY KEY` tables store rows keyed by the primary-key column
+    // itself, so an indexed nested-loop probe can use the row id directly even
+    // when no secondary B-tree index exists.
+    if let Some(table) = catalog.table(table_name)
+        && table.primary_key_columns.len() == 1
+        && identifiers_equal(&table.primary_key_columns[0], column_name)
+        && table
+            .columns
+            .iter()
+            .find(|column| identifiers_equal(&column.name, column_name))
+            .is_some_and(|column| column.column_type == crate::catalog::ColumnType::Int64)
+    {
+        return Some("__rowid__".to_string());
     }
     catalog.indexes.values().find_map(|index| {
         if !identifiers_equal(&index.table_name, table_name)
@@ -1026,6 +1885,337 @@ fn maybe_spatial_join_plan(
     Ok(None)
 }
 
+fn leftmost_table_name(item: &FromItem) -> Option<(&str, Option<&str>)> {
+    match item {
+        FromItem::Table { name, alias } => Some((name.as_str(), alias.as_deref())),
+        FromItem::Join { left, .. } => leftmost_table_name(left),
+        _ => None,
+    }
+}
+
+fn maybe_index_order_scan_plan(
+    query: &Query,
+    input: &PhysicalPlan,
+    catalog: &CatalogState,
+) -> Option<PhysicalPlan> {
+    if query.recursive
+        || !query.ctes.is_empty()
+        || query.limit.is_none()
+        || query.order_by.len() != 1
+        || query.order_by[0].collation.is_some()
+    {
+        return None;
+    }
+    let QueryBody::Select(select) = &query.body else {
+        return None;
+    };
+    let (root_name, root_alias) = leftmost_table_name(select.from.first()?)?;
+    let Expr::Column { table, column } = &query.order_by[0].expr else {
+        return None;
+    };
+    if table.as_deref().is_some_and(|qualifier| {
+        !identifiers_equal(qualifier, root_name)
+            && !root_alias.is_some_and(|alias| identifiers_equal(qualifier, alias))
+    }) {
+        return None;
+    }
+    let index = catalog.indexes.values().find(|index| {
+        identifiers_equal(&index.table_name, root_name)
+            && index.kind == IndexKind::Btree
+            && index.fresh
+            && index.predicate_sql.is_none()
+            && index.columns.len() == 1
+            && index.columns[0].expression_sql.is_none()
+            && index.columns[0]
+                .column_name
+                .as_deref()
+                .is_some_and(|indexed| identifiers_equal(indexed, column))
+    })?;
+    Some(PhysicalPlan::IndexOrderScan {
+        table: root_name.to_string(),
+        index: index.name.clone(),
+        order_by: query.order_by.clone(),
+        input: Box::new(input.clone()),
+        estimate: PlanEstimate::ZERO,
+    })
+}
+
+fn first_in_subquery(filter: &Expr) -> Option<&Query> {
+    match filter {
+        Expr::InSubquery { query, .. } => Some(query),
+        Expr::Binary {
+            left,
+            op: BinaryOp::And | BinaryOp::Or,
+            right,
+        } => first_in_subquery(left).or_else(|| first_in_subquery(right)),
+        Expr::Binary { left, right, .. } => {
+            first_in_subquery(left).or_else(|| first_in_subquery(right))
+        }
+        Expr::Unary { expr, .. } => first_in_subquery(expr),
+        _ => None,
+    }
+}
+
+fn planner_partial_index_usable(index: &crate::catalog::IndexSchema, filter: &Expr) -> bool {
+    index.predicate_sql.as_deref().is_none_or(|predicate| {
+        crate::exec::simple_queries::partial_index_predicate_implied(predicate, filter)
+    })
+}
+
+fn flatten_and_conjuncts_exprs<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    match expr {
+        Expr::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => {
+            flatten_and_conjuncts_exprs(left, out);
+            flatten_and_conjuncts_exprs(right, out);
+        }
+        _ => out.push(expr),
+    }
+}
+
+fn combine_and_conjuncts(terms: &[&Expr]) -> Option<Expr> {
+    let mut iter = terms.iter();
+    let first = (*iter.next()?).clone();
+    Some(iter.fold(first, |left, right| Expr::Binary {
+        left: Box::new(left),
+        op: BinaryOp::And,
+        right: Box::new((**right).clone()),
+    }))
+}
+
+/// Plan an index seek for one indexable conjunct plus a residual `Filter` for
+/// the remaining AND terms, e.g. `WHERE artist_credit = $1 AND status = 1`.
+fn maybe_residual_index_seek_plan(
+    select: &Select,
+    filter: &Expr,
+    catalog: &CatalogState,
+) -> Option<PhysicalPlan> {
+    let FromItem::Table { name, .. } = select.from.first()? else {
+        return None;
+    };
+    let table = catalog.table(name)?;
+    let mut terms = Vec::new();
+    flatten_and_conjuncts_exprs(filter, &mut terms);
+    if terms.len() < 2 {
+        return None;
+    }
+    for key_index in 0..terms.len() {
+        let key_term = terms[key_index];
+        let Some((column, uses_like)) = simple_indexable_filter(key_term) else {
+            continue;
+        };
+        if uses_like {
+            continue;
+        }
+        let index =
+            best_matching_compound_prefix_index(key_term, table, catalog).or_else(|| {
+                catalog.indexes.values().find(|index| {
+                    identifiers_equal(&index.table_name, &table.name)
+                        && index.fresh
+                        && index.kind == IndexKind::Btree
+                        && planner_partial_index_usable(index, filter)
+                        && index.columns.len() == 1
+                        && index.columns[0].expression_sql.is_none()
+                        && index.columns[0]
+                            .column_name
+                            .as_deref()
+                            .is_some_and(|indexed| identifiers_equal(indexed, column))
+                })
+            })?;
+        if !index.unique && !should_use_btree_index(&table.name, &index.name, catalog) {
+            continue;
+        }
+        let residual_terms = terms
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != key_index)
+            .map(|(_, term)| *term)
+            .collect::<Vec<_>>();
+        let Some(residual) = combine_and_conjuncts(&residual_terms) else {
+            continue;
+        };
+        return Some(PhysicalPlan::Filter {
+            input: Box::new(PhysicalPlan::IndexSeek {
+                table: table.name.clone(),
+                index: index.name.clone(),
+                predicate: key_term.clone(),
+                estimate: PlanEstimate::ZERO,
+            }),
+            predicate: residual,
+            estimate: PlanEstimate::ZERO,
+        });
+    }
+    None
+}
+
+fn maybe_expression_index_plan(
+    select: &Select,
+    filter: &Expr,
+    catalog: &CatalogState,
+) -> Option<PhysicalPlan> {
+    let FromItem::Table { name, .. } = select.from.first()? else {
+        return None;
+    };
+    let expr = match filter {
+        Expr::Binary {
+            left,
+            op: BinaryOp::Eq,
+            right,
+        } => expression_index_candidate(left).or_else(|| expression_index_candidate(right))?,
+        Expr::InList {
+            expr,
+            negated: false,
+            ..
+        } => expression_index_candidate(expr)?,
+        Expr::Like {
+            expr,
+            pattern,
+            escape: None,
+            case_insensitive: false,
+            negated: false,
+        } => {
+            let Expr::Literal(crate::record::value::Value::Text(pattern)) = &**pattern else {
+                return None;
+            };
+            let prefix = pattern.strip_suffix('%')?;
+            if prefix.is_empty() || prefix.contains('%') || prefix.contains('_') {
+                return None;
+            }
+            expression_index_candidate(expr)?
+        }
+        _ => return None,
+    };
+    let expression_sql = expr.to_sql();
+    let table = catalog.table(name)?;
+    let index = catalog.indexes.values().find(|index| {
+        identifiers_equal(&index.table_name, &table.name)
+            && index.kind == IndexKind::Btree
+            && index.fresh
+            && planner_partial_index_usable(index, filter)
+            && index.columns.len() == 1
+            && index.columns[0]
+                .expression_sql
+                .as_deref()
+                .is_some_and(|sql| sql.eq_ignore_ascii_case(&expression_sql))
+    })?;
+    Some(PhysicalPlan::IndexSeek {
+        table: table.name.clone(),
+        index: index.name.clone(),
+        predicate: filter.clone(),
+        estimate: PlanEstimate::ZERO,
+    })
+}
+
+fn expression_index_candidate(expr: &Expr) -> Option<&Expr> {
+    fn contains_column(expr: &Expr) -> bool {
+        match expr {
+            Expr::Column { .. } => true,
+            Expr::Function { args, .. } | Expr::Aggregate { args, .. } => {
+                args.iter().any(contains_column)
+            }
+            Expr::Cast { expr, .. } | Expr::Unary { expr, .. } | Expr::Collate { expr, .. } => {
+                contains_column(expr)
+            }
+            Expr::Binary { left, right, .. } => contains_column(left) || contains_column(right),
+            _ => false,
+        }
+    }
+    match expr {
+        Expr::Function { args, .. } if args.iter().any(contains_column) => Some(expr),
+        _ => None,
+    }
+}
+
+fn maybe_range_index_plan(
+    select: &Select,
+    filter: &Expr,
+    catalog: &CatalogState,
+) -> Option<PhysicalPlan> {
+    let FromItem::Table { name, alias } = select.from.first()? else {
+        return None;
+    };
+    let table = catalog.table(name)?;
+    let column = range_filter_column(filter)?;
+    let binding_name = alias.as_deref().unwrap_or(name);
+    let index = catalog.indexes.values().find(|index| {
+        identifiers_equal(&index.table_name, &table.name)
+            && index.kind == IndexKind::Btree
+            && index.fresh
+            && index.predicate_sql.is_none()
+            && index.columns.len() == 1
+            && index.columns[0].expression_sql.is_none()
+            && index.columns[0]
+                .column_name
+                .as_deref()
+                .is_some_and(|indexed| identifiers_equal(indexed, column))
+    })?;
+    if !index.unique
+        && !table
+            .primary_key_columns
+            .iter()
+            .any(|pk| identifiers_equal(pk, column))
+        && !should_use_btree_index(table.name.as_str(), index.name.as_str(), catalog)
+    {
+        return None;
+    }
+    // Make sure the range column really belongs to the scanned binding.
+    if table
+        .columns
+        .iter()
+        .all(|candidate| !identifiers_equal(&candidate.name, column))
+    {
+        return None;
+    }
+    let _ = binding_name;
+    Some(PhysicalPlan::IndexRangeScan {
+        table: table.name.clone(),
+        index: index.name.clone(),
+        predicate: filter.clone(),
+        estimate: PlanEstimate::ZERO,
+    })
+}
+
+fn range_filter_column(filter: &Expr) -> Option<&str> {
+    match filter {
+        Expr::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => range_filter_column(left).or_else(|| range_filter_column(right)),
+        Expr::Binary {
+            left,
+            op: BinaryOp::Eq | BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq,
+            right,
+        } => match (&**left, &**right) {
+            (Expr::Column { column, .. }, Expr::Literal(_) | Expr::Parameter(_))
+            | (Expr::Literal(_) | Expr::Parameter(_), Expr::Column { column, .. }) => {
+                Some(column.as_str())
+            }
+            _ => None,
+        },
+        Expr::Between {
+            expr,
+            low,
+            high,
+            negated: false,
+        } => {
+            if !matches!(&**low, Expr::Literal(_) | Expr::Parameter(_))
+                || !matches!(&**high, Expr::Literal(_) | Expr::Parameter(_))
+            {
+                return None;
+            }
+            match &**expr {
+                Expr::Column { column, .. } => Some(column.as_str()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 fn maybe_index_plan(
     select: &Select,
     filter: &Expr,
@@ -1093,7 +2283,7 @@ fn maybe_index_plan(
     let index = catalog.indexes.values().find(|index| {
         identifiers_equal(&index.table_name, &table.name)
             && index.columns.len() == 1
-            && index.predicate_sql.is_none()
+            && planner_partial_index_usable(index, filter)
             && index.columns[0]
                 .column_name
                 .as_ref()
@@ -1146,7 +2336,7 @@ fn best_matching_compound_prefix_index<'a>(
     for index in catalog.indexes.values() {
         if !identifiers_equal(&index.table_name, &table.name)
             || index.kind != IndexKind::Btree
-            || index.predicate_sql.is_some()
+            || !planner_partial_index_usable(index, filter)
             || !index.fresh
             || index.columns.len() < MIN_PREFIX_COLUMNS
         {
@@ -1195,6 +2385,27 @@ fn compound_index_prefix_len(
         matched_prefix_len += 1;
     }
     (matched_prefix_len >= min_prefix_len).then_some(matched_prefix_len)
+}
+
+pub(crate) fn flatten_conjuncts_for_driving_filter<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    match expr {
+        Expr::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => {
+            flatten_conjuncts_for_driving_filter(left, out);
+            flatten_conjuncts_for_driving_filter(right, out);
+        }
+        _ => out.push(expr),
+    }
+}
+
+pub(crate) fn is_constant_lookup_expr(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Literal(_) | Expr::Parameter(_) | Expr::Cast { .. }
+    )
 }
 
 fn flattened_and_predicates(expr: &Expr) -> Vec<&Expr> {
@@ -1325,6 +2536,64 @@ fn should_use_btree_index(table_name: &str, index_name: &str, catalog: &CatalogS
         (i128::from(index_stats.entry_count) + i128::from(index_stats.distinct_key_count) - 1)
             / i128::from(index_stats.distinct_key_count);
     estimated_matches * 4 < i128::from(table_stats.row_count)
+}
+
+fn maybe_vector_search_plan(
+    input: &PhysicalPlan,
+    query: &Query,
+    catalog: &CatalogState,
+) -> Option<PhysicalPlan> {
+    if !query.ctes.is_empty() || query.limit.is_none() || query.order_by.len() != 1 {
+        return None;
+    }
+    let QueryBody::Select(select) = &query.body else {
+        return None;
+    };
+    if select.from.len() != 1 {
+        return None;
+    }
+    let FromItem::Table { name, .. } = &select.from[0] else {
+        return None;
+    };
+    let table = catalog.table(name)?;
+    let order = &query.order_by[0];
+    if order.descending {
+        return None;
+    }
+    let Expr::Function {
+        name: function,
+        args,
+    } = &order.expr
+    else {
+        return None;
+    };
+    let metric = if function.eq_ignore_ascii_case("vector_l2")
+        || function.eq_ignore_ascii_case("l2_distance")
+    {
+        "l2"
+    } else if function.eq_ignore_ascii_case("vector_cosine")
+        || function.eq_ignore_ascii_case("cosine_distance")
+    {
+        "cosine"
+    } else if function.eq_ignore_ascii_case("vector_dot")
+        || function.eq_ignore_ascii_case("dot_product")
+    {
+        "dot"
+    } else {
+        return None;
+    };
+    let Expr::Column { column, .. } = args.first()? else {
+        return None;
+    };
+    Some(PhysicalPlan::VectorSearch {
+        table: table.name.clone(),
+        column: column.clone(),
+        metric: metric.to_string(),
+        order: order.expr.clone(),
+        limit: query.limit.clone(),
+        input: Box::new(input.clone()),
+        estimate: PlanEstimate::ZERO,
+    })
 }
 
 fn maybe_spatial_knn_plan(
@@ -1665,6 +2934,73 @@ fn simple_indexable_equality_filter(filter: &Expr) -> Option<&str> {
     }
 }
 
+fn collect_window_functions(select: &Select) -> Vec<Expr> {
+    fn visit(expr: &Expr, output: &mut Vec<Expr>) {
+        match expr {
+            Expr::RowNumber { .. } | Expr::WindowFunction { .. } => output.push(expr.clone()),
+            Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::IsNull { expr, .. } => {
+                visit(expr, output);
+            }
+            Expr::Collate { expr, .. } => visit(expr, output),
+            Expr::Binary { left, right, .. } => {
+                visit(left, output);
+                visit(right, output);
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                visit(expr, output);
+                visit(low, output);
+                visit(high, output);
+            }
+            Expr::Like {
+                expr,
+                pattern,
+                escape,
+                ..
+            } => {
+                visit(expr, output);
+                visit(pattern, output);
+                if let Some(escape) = escape {
+                    visit(escape, output);
+                }
+            }
+            Expr::Case {
+                operand,
+                branches,
+                else_expr,
+            } => {
+                if let Some(operand) = operand {
+                    visit(operand, output);
+                }
+                for (when, then) in branches {
+                    visit(when, output);
+                    visit(then, output);
+                }
+                if let Some(else_expr) = else_expr {
+                    visit(else_expr, output);
+                }
+            }
+            Expr::Function { args, .. } | Expr::Aggregate { args, .. } => {
+                for arg in args {
+                    visit(arg, output);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut functions = Vec::new();
+    for item in &select.projection {
+        if let SelectItem::Expr { expr, .. } = item {
+            visit(expr, &mut functions);
+        }
+    }
+    if let Some(having) = &select.having {
+        visit(having, &mut functions);
+    }
+    functions
+}
+
 fn projection_has_aggregate(select: &Select) -> bool {
     select.projection.iter().any(select_item_has_aggregate)
 }
@@ -1734,6 +3070,30 @@ fn annotate_plan(plan: PhysicalPlan, catalog: &CatalogState) -> PhysicalPlan {
                 },
             }
         }
+        PhysicalPlan::VectorSearch {
+            table,
+            column,
+            metric,
+            order,
+            limit,
+            input,
+            ..
+        } => {
+            let input = Box::new(annotate_plan(*input, catalog));
+            let rows = estimate_table_rows(catalog, &table);
+            PhysicalPlan::VectorSearch {
+                table,
+                column,
+                metric,
+                order,
+                limit,
+                input,
+                estimate: PlanEstimate {
+                    rows,
+                    cost: scan_cost_u64(rows),
+                },
+            }
+        }
         PhysicalPlan::IndexSeek {
             table,
             index,
@@ -1741,7 +3101,7 @@ fn annotate_plan(plan: PhysicalPlan, catalog: &CatalogState) -> PhysicalPlan {
             ..
         } => {
             let table_rows = estimate_table_rows(catalog, &table);
-            let rows = estimate_filter_rows(table_rows, &predicate, catalog);
+            let rows = estimate_index_seek_rows(table_rows, &index, &predicate, catalog);
             PhysicalPlan::IndexSeek {
                 table,
                 index,
@@ -1749,6 +3109,44 @@ fn annotate_plan(plan: PhysicalPlan, catalog: &CatalogState) -> PhysicalPlan {
                 estimate: PlanEstimate {
                     rows,
                     cost: 1.0 + scan_cost_u64(rows),
+                },
+            }
+        }
+        PhysicalPlan::IndexRangeScan {
+            table,
+            index,
+            predicate,
+            ..
+        } => {
+            let table_rows = estimate_table_rows(catalog, &table);
+            let rows = estimate_filter_rows(table_rows, &predicate, catalog);
+            PhysicalPlan::IndexRangeScan {
+                table,
+                index,
+                predicate,
+                estimate: PlanEstimate {
+                    rows,
+                    cost: 1.0 + scan_cost_u64(rows),
+                },
+            }
+        }
+        PhysicalPlan::IndexOrderScan {
+            table,
+            index,
+            order_by,
+            input,
+            ..
+        } => {
+            let input = Box::new(annotate_plan(*input, catalog));
+            let input_estimate = input.estimate();
+            PhysicalPlan::IndexOrderScan {
+                table,
+                index,
+                order_by,
+                input,
+                estimate: PlanEstimate {
+                    rows: input_estimate.rows,
+                    cost: input_estimate.cost,
                 },
             }
         }
@@ -1870,8 +3268,9 @@ fn annotate_plan(plan: PhysicalPlan, catalog: &CatalogState) -> PhysicalPlan {
         } => {
             let input = Box::new(annotate_plan(*input, catalog));
             let input_estimate = input.estimate();
-            let rows = ((input_estimate.rows as f64) * estimate_selectivity(&predicate, catalog))
-                .max(1.0) as u64;
+            let rows = planner_estimated_rows(
+                (input_estimate.rows as f64) * estimate_selectivity(&predicate, catalog),
+            );
             PhysicalPlan::Filter {
                 input,
                 predicate,
@@ -1906,8 +3305,9 @@ fn annotate_plan(plan: PhysicalPlan, catalog: &CatalogState) -> PhysicalPlan {
             } else {
                 1.0
             };
-            let rows = (left_estimate.rows as f64 * right_estimate.rows as f64 * selectivity)
-                .max(1.0) as u64;
+            let rows = planner_estimated_rows(
+                left_estimate.rows as f64 * right_estimate.rows as f64 * selectivity,
+            );
             let cost = left_estimate.cost + left_estimate.rows as f64 * right_estimate.cost;
             PhysicalPlan::NestedLoopJoin {
                 left,
@@ -1928,11 +3328,15 @@ fn annotate_plan(plan: PhysicalPlan, catalog: &CatalogState) -> PhysicalPlan {
             let right = Box::new(annotate_plan(*right, catalog));
             let left_estimate = left.estimate();
             let right_estimate = right.estimate();
-            let rows = (left_estimate.rows as f64
-                * right_estimate.rows as f64
-                * estimate_join_selectivity_constraint(&on, catalog))
-            .max(1.0) as u64;
-            let cost = left_estimate.cost + right_estimate.cost + left_estimate.rows as f64;
+            let rows = planner_estimated_rows(
+                left_estimate.rows as f64
+                    * right_estimate.rows as f64
+                    * estimate_join_selectivity_constraint(&on, catalog),
+            );
+            let cost = left_estimate.cost
+                + right_estimate.cost
+                + left_estimate.rows as f64
+                + right_estimate.rows as f64;
             PhysicalPlan::HashJoin {
                 left,
                 right,
@@ -1949,14 +3353,34 @@ fn annotate_plan(plan: PhysicalPlan, catalog: &CatalogState) -> PhysicalPlan {
             index,
             ..
         } => {
-            let left = Box::new(annotate_plan(*left, catalog));
-            let right = Box::new(annotate_plan(*right, catalog));
+            let mut left = Box::new(annotate_plan(*left, catalog));
+            let mut right = Box::new(annotate_plan(*right, catalog));
+            let mut on = on;
+            let mut index = index;
+            // DDB-107: pushdown turns a filtered table below an `IndexedJoin`
+            // into a point `IndexSeek` only after the join order was chosen.
+            // When that selective probe ended up on the inner (right) side of
+            // an inner join, swap it to the outer side and probe the matching
+            // index on the other table instead of driving millions of outer
+            // rows.
+            if kind == JoinKind::Inner
+                && right.estimate().rows == 1
+                && plan_is_point_probe(&right)
+                && left.estimate().rows > 1
+                && let Some(left_table) = physical_plan_table_name(&left)
+                && let Some(probe_index) = join_probe_index_for_table(&on, left_table, catalog)
+            {
+                std::mem::swap(&mut left, &mut right);
+                on = swap_join_on_expr(&on);
+                index = probe_index;
+            }
             let left_estimate = left.estimate();
             let right_estimate = right.estimate();
-            let rows = (left_estimate.rows as f64
-                * right_estimate.rows as f64
-                * estimate_join_selectivity_constraint(&on, catalog))
-            .max(1.0) as u64;
+            let rows = planner_estimated_rows(
+                left_estimate.rows as f64
+                    * right_estimate.rows as f64
+                    * estimate_join_selectivity_constraint(&on, catalog),
+            );
             let probe_cost =
                 estimate_join_probe_cost(right_estimate.rows.max(1), &index, catalog, &on);
             let cost = left_estimate.cost + (left_estimate.rows as f64) * probe_cost;
@@ -1990,6 +3414,20 @@ fn annotate_plan(plan: PhysicalPlan, catalog: &CatalogState) -> PhysicalPlan {
                 estimate: PlanEstimate {
                     rows,
                     cost: input_estimate.cost,
+                },
+            }
+        }
+        PhysicalPlan::Window {
+            input, functions, ..
+        } => {
+            let input = Box::new(annotate_plan(*input, catalog));
+            let estimate = input.estimate();
+            PhysicalPlan::Window {
+                input,
+                functions,
+                estimate: PlanEstimate {
+                    rows: estimate.rows,
+                    cost: estimate.cost,
                 },
             }
         }
@@ -2091,6 +3529,24 @@ fn annotate_plan(plan: PhysicalPlan, catalog: &CatalogState) -> PhysicalPlan {
                 estimate,
             }
         }
+        PhysicalPlan::MaterializedSubqueryFilter {
+            input,
+            predicate,
+            subquery,
+            ..
+        } => {
+            let input = Box::new(annotate_plan(*input, catalog));
+            let input_estimate = input.estimate();
+            PhysicalPlan::MaterializedSubqueryFilter {
+                input,
+                predicate,
+                subquery,
+                estimate: PlanEstimate {
+                    rows: input_estimate.rows,
+                    cost: input_estimate.cost + 1.0,
+                },
+            }
+        }
         PhysicalPlan::Empty { .. } => PhysicalPlan::Empty {
             estimate: PlanEstimate::ZERO,
         },
@@ -2098,12 +3554,15 @@ fn annotate_plan(plan: PhysicalPlan, catalog: &CatalogState) -> PhysicalPlan {
 }
 
 fn estimate_table_rows(catalog: &CatalogState, table: &str) -> u64 {
+    if let Some(stats) = catalog.table_stats.get(table) {
+        return stats.row_count.max(0) as u64;
+    }
     catalog
-        .table_stats
+        .estimated_row_counts
         .get(table)
-        .map_or(PLANNER_TABLE_ROWS_HEURISTIC, |stats| {
-            stats.row_count.max(0) as u64
-        })
+        .copied()
+        .filter(|rows| *rows > 0)
+        .map_or(PLANNER_TABLE_ROWS_HEURISTIC, |rows| rows as u64)
 }
 
 fn scan_cost_u64(rows: u64) -> f64 {
@@ -2112,6 +3571,149 @@ fn scan_cost_u64(rows: u64) -> f64 {
 
 fn estimate_filter_rows(row_count: u64, filter: &Expr, catalog: &CatalogState) -> u64 {
     ((row_count as f64) * estimate_selectivity(filter, catalog)).max(1.0) as u64
+}
+
+/// Estimates the row count produced by an `IndexSeek`.
+///
+/// A full-key equality on a `UNIQUE` index (or a primary key) matches at most
+/// one row, so the generic 10% equality heuristic badly over-estimates it and
+/// can flip join orders toward scanning a multi-million-row table on the outer
+/// side (DDB-107). Partial unique indexes are still at most one row: the
+/// equality either satisfies the index predicate or the index is not used.
+fn estimate_index_seek_rows(
+    table_rows: u64,
+    index_name: &str,
+    predicate: &Expr,
+    catalog: &CatalogState,
+) -> u64 {
+    if catalog
+        .index(index_name)
+        .is_some_and(|index| index_unique_full_key_equality(index, predicate))
+    {
+        return 1;
+    }
+    estimate_filter_rows(table_rows, predicate, catalog)
+}
+
+fn index_unique_full_key_equality(index: &crate::catalog::IndexSchema, predicate: &Expr) -> bool {
+    if !index.unique || index.columns.len() != 1 {
+        return false;
+    }
+    let Expr::Binary {
+        left,
+        op: BinaryOp::Eq,
+        right,
+    } = predicate
+    else {
+        return false;
+    };
+    let is_constant = |expr: &Expr| matches!(expr, Expr::Literal(_) | Expr::Parameter(_));
+    let operand = match (left.as_ref(), right.as_ref()) {
+        (operand, constant) if is_constant(constant) => operand,
+        (constant, operand) if is_constant(constant) => operand,
+        _ => return false,
+    };
+    let column = &index.columns[0];
+    if let Some(column_name) = column.column_name.as_deref() {
+        return matches!(operand, Expr::Column { column, .. } if identifiers_equal(column, column_name));
+    }
+    column
+        .expression_sql
+        .as_deref()
+        .is_some_and(|expression| operand.to_sql().eq_ignore_ascii_case(expression))
+}
+
+/// Whether the plan's driving leaf is an equality/index point lookup that
+/// produces at most one row. Wrapper operators such as `Filter`/`Project` are
+/// transparent for this check.
+fn plan_is_point_probe(plan: &PhysicalPlan) -> bool {
+    match plan {
+        PhysicalPlan::IndexSeek { estimate, .. }
+        | PhysicalPlan::CoveringIndexSeek { estimate, .. }
+        | PhysicalPlan::RowIdLookup { estimate, .. } => estimate.rows == 1,
+        PhysicalPlan::Filter { input, .. } | PhysicalPlan::Project { input, .. } => {
+            plan_is_point_probe(input)
+        }
+        _ => false,
+    }
+}
+
+/// Returns the table name when the plan is a single-table scan (optionally
+/// wrapped in `Filter`/`Project`).
+fn physical_plan_table_name(plan: &PhysicalPlan) -> Option<&str> {
+    match plan {
+        PhysicalPlan::TableScan { table, .. } => Some(table.as_str()),
+        PhysicalPlan::Filter { input, .. } | PhysicalPlan::Project { input, .. } => {
+            physical_plan_table_name(input)
+        }
+        _ => None,
+    }
+}
+
+/// Finds a usable probe index on `table_name` for a column referenced by the
+/// join predicate. Returns `None` when no such index exists or when the
+/// predicate references several indexed columns (ambiguous direction).
+fn join_probe_index_for_table(
+    on: &Expr,
+    table_name: &str,
+    catalog: &CatalogState,
+) -> Option<String> {
+    let table = catalog.table(table_name)?;
+    let mut columns = Vec::new();
+    collect_join_columns_for_table(on, table, &mut columns);
+    let mut best: Option<(String, bool)> = None;
+    for column in columns {
+        let Some(index_name) = index_name_for_table_column(catalog, table_name, column) else {
+            continue;
+        };
+        let unique = index_name == "__rowid__"
+            || catalog.index(&index_name).is_some_and(|index| index.unique);
+        match &best {
+            None => best = Some((index_name, unique)),
+            Some((existing, _)) if existing == &index_name => {}
+            Some((_, existing_unique)) if unique && !*existing_unique => {
+                best = Some((index_name, unique));
+            }
+            Some((_, existing_unique)) if unique == *existing_unique => return None,
+            Some(_) => {}
+        }
+    }
+    best.map(|(index, _)| index)
+}
+
+fn collect_join_columns_for_table<'a>(expr: &'a Expr, table: &TableSchema, out: &mut Vec<&'a str>) {
+    match expr {
+        Expr::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => {
+            collect_join_columns_for_table(left, table, out);
+            collect_join_columns_for_table(right, table, out);
+        }
+        Expr::Binary {
+            left,
+            op: BinaryOp::Eq,
+            right,
+        } => {
+            for operand in [left.as_ref(), right.as_ref()] {
+                let Expr::Column { column, .. } = operand else {
+                    continue;
+                };
+                if table
+                    .columns
+                    .iter()
+                    .any(|candidate| identifiers_equal(&candidate.name, column))
+                    && !out
+                        .iter()
+                        .any(|existing| identifiers_equal(existing, column))
+                {
+                    out.push(column.as_str());
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn estimate_selectivity(expr: &Expr, catalog: &CatalogState) -> f64 {
@@ -2222,10 +3824,22 @@ fn estimate_join_selectivity_constraint(expr: &Expr, _catalog: &CatalogState) ->
 
 fn estimate_join_probe_cost(
     right_rows: u64,
-    _index: &str,
-    _catalog: &CatalogState,
+    index: &str,
+    catalog: &CatalogState,
     _predicate: &Expr,
 ) -> f64 {
+    // `INTEGER PRIMARY KEY` row-id probes are a single row lookup.
+    if index == "__rowid__" {
+        return 1.0;
+    }
+    // A B-tree probe costs one lookup plus the rows expected for the key.
+    // Use index statistics when available; otherwise fall back to a
+    // logarithmic lookup estimate.
+    if let Some(stats) = catalog.index_stats.get(index) {
+        let distinct = stats.distinct_key_count.max(1) as f64;
+        let matches = (stats.entry_count.max(0) as f64 / distinct).max(1.0);
+        return 1.0 + matches;
+    }
     (right_rows as f64).log2().max(1.0)
 }
 
@@ -2237,6 +3851,115 @@ fn literal_usize_to_rows(expr: Option<&Expr>) -> Option<u64> {
         _ => None,
     }
 }
+/// Expands a simple view-backed `SELECT` into the view's underlying query for
+/// streaming execution. The outer filter and projection are rewritten through
+/// the view's output aliases so the executor can probe the view's base tables
+/// directly (DDB-102).
+pub(crate) fn expand_view_for_execution(
+    query: &Query,
+    catalog: &CatalogState,
+) -> Result<Option<Query>> {
+    let QueryBody::Select(select) = &query.body else {
+        return Ok(None);
+    };
+    let [FromItem::Table { name, alias }] = select.from.as_slice() else {
+        return Ok(None);
+    };
+    let Some(view) = catalog.view(name) else {
+        return Ok(None);
+    };
+    let statement = parse_sql_statement(&view.sql_text)?;
+    let Statement::Query(view_query) = statement else {
+        return Ok(None);
+    };
+    if view_query.recursive
+        || !view_query.ctes.is_empty()
+        || !view_query.order_by.is_empty()
+        || view_query.limit.is_some()
+        || view_query.offset.is_some()
+    {
+        return Ok(None);
+    }
+    let QueryBody::Select(view_select) = &view_query.body else {
+        return Ok(None);
+    };
+    if view_select.distinct
+        || !view_select.distinct_on.is_empty()
+        || !view_select.group_by.is_empty()
+        || view_select.having.is_some()
+        || projection_has_aggregate(view_select)
+    {
+        return Ok(None);
+    }
+    let mut mapping = BTreeMap::new();
+    for item in &view_select.projection {
+        let (expr, output) = match item {
+            SelectItem::Expr {
+                expr,
+                alias: Some(alias),
+            } => (expr, alias.clone()),
+            SelectItem::Expr {
+                expr: expr @ Expr::Column { column, .. },
+                alias: None,
+            } => (expr, column.clone()),
+            _ => return Ok(None),
+        };
+        mapping.insert(output.to_ascii_lowercase(), expr.clone());
+    }
+    let mut bindings = vec![name.as_str()];
+    if let Some(alias) = alias.as_deref() {
+        bindings.push(alias);
+    }
+    let rewritten_filter = match select.filter.as_ref() {
+        Some(filter) => match rewrite_expanded_view_predicate(filter, &bindings, &mapping) {
+            Some(filter) => Some(filter),
+            None => return Ok(None),
+        },
+        None => None,
+    };
+    let mut projection = Vec::with_capacity(select.projection.len());
+    for item in &select.projection {
+        let SelectItem::Expr { expr, alias } = item else {
+            return Ok(None);
+        };
+        let Some(rewritten) = rewrite_expanded_view_predicate(expr, &bindings, &mapping) else {
+            return Ok(None);
+        };
+        projection.push(SelectItem::Expr {
+            expr: rewritten,
+            alias: alias.clone().or_else(|| match expr {
+                Expr::Column { column, .. } => Some(column.clone()),
+                _ => None,
+            }),
+        });
+    }
+    let filter = match (view_select.filter.clone(), rewritten_filter) {
+        (None, None) => None,
+        (Some(filter), None) | (None, Some(filter)) => Some(filter),
+        (Some(left), Some(right)) => Some(Expr::Binary {
+            left: Box::new(left),
+            op: BinaryOp::And,
+            right: Box::new(right),
+        }),
+    };
+    Ok(Some(Query {
+        recursive: false,
+        ctes: Vec::new(),
+        body: QueryBody::Select(Select {
+            projection,
+            from: view_select.from.clone(),
+            filter,
+            group_by: Vec::new(),
+            having: None,
+            distinct: false,
+            distinct_on: Vec::new(),
+        }),
+        order_by: query.order_by.clone(),
+        limit: query.limit.clone(),
+        offset: query.offset.clone(),
+    }))
+}
+
 fn maybe_expand_view(name: &str, catalog: &CatalogState) -> Result<Option<PhysicalPlan>> {
     let Some(view) = catalog.view(name) else {
         return Ok(None);
@@ -2628,7 +4351,7 @@ mod tests {
     fn explain_plan_chooses_indexed_join_when_useful_index_exists() {
         let catalog = catalog_with_two_table_join(true, true);
         let statement = parse_sql_statement(
-            "SELECT artists.name FROM artists JOIN albums ON albums.artist_id = artists.id",
+            "SELECT artists.name FROM artists JOIN albums ON albums.artist_id = artists.name",
         )
         .expect("parse");
 
@@ -2648,7 +4371,7 @@ mod tests {
     fn explain_plan_chooses_hash_join_without_useful_index() {
         let catalog = catalog_with_two_table_join(false, true);
         let statement = parse_sql_statement(
-            "SELECT artists.name FROM artists JOIN albums ON albums.artist_id = artists.id",
+            "SELECT artists.name FROM artists JOIN albums ON albums.artist_id = artists.name",
         )
         .expect("parse");
 

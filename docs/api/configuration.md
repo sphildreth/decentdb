@@ -202,7 +202,9 @@ encryption_key=development-only-text-key
 `tde_key` use the UTF-8 bytes of the option value. Avoid logging option strings
 that contain key material.
 
-TDE v1 provides local encryption-at-rest confidentiality. Key storage, key
+New encrypted files use authenticated v2 (XChaCha20-Poly1305 per 4 KiB block,
+HKDF for raw keys, Argon2id for `from_passphrase`). v1 files remain readable.
+Key storage, key
 rotation, and authenticated page/chunk encryption are separate follow-up
 concerns; keep production keys in a platform key store, secure enclave, KMS, or
 equivalent secret manager.
@@ -266,20 +268,31 @@ use decentdb::{BulkLoadOptions, Db, DbConfig, Value};
 let db = Db::open_or_create("bulk.ddb", DbConfig::default())?;
 let rows = vec![vec![Value::Int64(1), Value::Text("Ada".to_string())]];
 let options = BulkLoadOptions {
-    batch_size: 10_000,
-    sync_interval: 10,
-    disable_indexes: false,
     checkpoint_on_complete: true,
 };
 db.bulk_load_rows("users", &["id", "name"], &rows, options)?;
 # Ok::<(), decentdb::DbError>(())
 ```
 
-The CLI exposes the same option names as camel-case flags:
+`BulkLoadOptions` currently exposes only `checkpoint_on_complete`. The loader
+updates indexes incrementally and commits once per call; the CLI exposes only
+`--noCheckpoint`.
 
 ```bash
-decentdb bulk-load --db=bulk.ddb --table=users --input=users.csv \
-  --batchSize=10000 --syncInterval=10 --noCheckpoint
+decentdb bulk-load --db=bulk.ddb --table=users --input=users.csv --noCheckpoint
+```
+
+## Read-Only Handles
+
+`DbConfig::read_only = true` (or C open option `read_only=true`, Python
+`read_only=True`) allows queries, metadata reads, and snapshot reads while
+rejecting INSERT/UPDATE/DELETE/DDL, bulk loads, and checkpoints with
+`database is read-only`. A read-only handle can coexist with a writer; writes
+made by the writer remain visible to snapshots opened after commit.
+
+```rust
+let config = DbConfig { read_only: true, ..DbConfig::default() };
+let db = Db::open("app.ddb", config)?;
 ```
 
 ## Page Size
@@ -413,9 +426,6 @@ decentdb exec --db=my.ddb --sql="SELECT * FROM large_table" --cacheMb=256
 
 ```rust
 let options = BulkLoadOptions {
-    batch_size: 50_000,
-    sync_interval: 10,
-    disable_indexes: false,
     checkpoint_on_complete: true,
 };
 ```
@@ -489,21 +499,20 @@ let mut config = DbConfig::default();
 config.cache_size_mb = 32;
 
 let options = BulkLoadOptions {
-    batch_size: 50_000,
-    sync_interval: 5,
-    disable_indexes: false,
     checkpoint_on_complete: true,
 };
 ```
 
 ## File Permissions
 
-On POSIX systems (Linux, macOS), DecentDB creates database and WAL files with
-mode `0600` (owner read/write only). This prevents other users on the same
-machine from reading the database contents.
+On POSIX systems (Linux, macOS), DecentDB creates database and sidecar (`.wal`
+and `.coord`) files using the process umask, so the common `022` umask produces
+mode `0644` (readable by other local users).
 
-To use different permissions, set the desired umask before opening the database,
-or change permissions on the files after creation.
+If other local users must not read the database, start the process with a
+restrictive umask such as `umask 077` before opening the database, or `chmod
+600` the database and sidecar files after creation. On Windows, access is
+governed by the destination directory's ACLs.
 
 ## Resource Limits
 
@@ -511,11 +520,11 @@ DecentDB enforces the following internal limits:
 
 | Resource | Limit | Notes |
 |----------|-------|-------|
-| SQL text length | 1 MB | Rejected at `prepare()` with `ERR_SQL` |
+| SQL text length | No default cap | Optional `DbConfig::max_query_bytes` (`max_query_bytes`) rejects oversized SQL before parse/planning |
 | AST node count | 10,000 | Prevents excessively complex queries |
 | CTE/view expansion depth | 16 | Prevents infinite recursion |
 | Trigger recursion depth | 16 | Prevents infinite trigger chains |
-| Bind text/blob size | ~2 GB | Limited by `int32` byte length parameter |
+| Bind text/blob size | No documented ABI cap | `ddb_stmt_bind_text` / `ddb_stmt_bind_blob` take a `size_t` length; bounded by memory and engine limits |
 
 The following resources are **not** limited by default:
 

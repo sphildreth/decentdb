@@ -651,7 +651,6 @@ fn import_export_bulk_load_and_maintenance_commands_work() {
         "bulk_users",
         "--input",
         &csv_str,
-        "--disableIndexes",
     ]);
     assert_eq!(bulked.trim(), "2");
 

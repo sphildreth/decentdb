@@ -2,7 +2,7 @@
 
 This document helps developers decide between **DecentDB** and **SQLite** for embedded database workloads. Both are single-file, embedded relational databases with ACID transactions, but they make different design trade-offs.
 
-> **Versions compared:** DecentDB 2.15.0 workspace behavior vs the SQLite 3.51.x baseline used by the DecentDB comparison harness.
+> **Versions compared:** DecentDB 3.0.0 workspace behavior vs the SQLite 3.51.x baseline used by the DecentDB comparison harness.
 >
 > **See also:** [SQL Feature Matrix](sql-feature-matrix.md) for a per-feature support grid, and [SQL Reference](sql-reference.md) for DecentDB's full SQL surface.
 
@@ -17,7 +17,7 @@ This document helps developers decide between **DecentDB** and **SQLite** for em
 | **Extension ecosystem** | Sandboxed Lua packages; no arbitrary native `.load` | Rich (loadable extensions, virtual tables, FTS5, JSON1, etc.) |
 | **SQL breadth** | Deliberate Postgres-like subset | Very broad, plus extensions |
 | **Bindings** | C ABI, Rust, Python, .NET, Go, Java, Node.js, Dart | Ubiquitous (every language has mature SQLite bindings) |
-| **File format stability** | Stable from 2.0.0 | Decades-stable, specification published |
+| **File format stability** | Versioned with migrations; current format 16 | Decades-stable, specification published |
 | **License** | MIT or Apache-2.0 | Public domain |
 | **Binary size** | ~2-3 MB (Rust release build) | ~600 KB amalgamation |
 | **Platform support** | Tier 1 Rust platforms | Virtually everywhere |
@@ -196,8 +196,10 @@ SELECT department, STRING_AGG(name, ', ' ORDER BY name) FROM employees GROUP BY 
 SQLite is one of the most tested pieces of software ever written. Its file
 format has been stable for over 20 years. If you need to write a `.sqlite` file
 today and read it in 2040 with the widest possible tooling compatibility,
-SQLite is the safe bet. DecentDB has a stable file format baseline from 2.0.0,
-but it does not yet have SQLite's decades-long compatibility record.
+SQLite is the safe bet. DecentDB has versioned file formats with a migration
+path since 2.0.0, but the current format is 16 and older files require
+`decentdb-migrate`; it does not yet have SQLite's decades-long compatibility
+record.
 
 ### 2. You need broad SQL coverage or arbitrary native extensions
 
@@ -262,18 +264,22 @@ CREATE TABLE lookup (key TEXT PRIMARY KEY, val TEXT) WITHOUT ROWID;
 
 DecentDB alternative: use an explicit `INT PRIMARY KEY` (which auto-assigns on INSERT).
 
-### 7. You need window frame clauses (`ROWS BETWEEN ...`)
+### 7. You need `RANGE` frames with numeric offset bounds
 
-SQLite supports `ROWS BETWEEN` and `RANGE BETWEEN` frame specifications in window functions. DecentDB does not currently support frame clauses.
+SQLite supports full `ROWS` and `RANGE` window frames. DecentDB supports `ROWS`
+frames and `RANGE` frames whose bounds are `CURRENT ROW` or `UNBOUNDED`;
+numeric `RANGE` offset bounds are rejected with an explicit error.
 
 ```sql
--- SQLite: rolling 3-row average
-SELECT date, amount,
-       AVG(amount) OVER (ORDER BY date ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS rolling_avg
-FROM sales;
+-- SQLite: time-based rolling window using a numeric RANGE offset
+SELECT day, amount,
+       SUM(amount) OVER (ORDER BY day RANGE BETWEEN 6 PRECEDING AND CURRENT ROW) AS rolling_7d
+FROM daily_sales;
 
--- DecentDB: frame clauses are not supported
--- You would need to compute this in application code
+-- DecentDB: use a ROWS frame (row-count based) or compute time windows in SQL
+SELECT day, amount,
+       SUM(amount) OVER (ORDER BY day ROWS BETWEEN 6 PRECEDING AND CURRENT ROW) AS rolling_7d
+FROM daily_sales;
 ```
 
 ### 8. You need a small, portable, zero-dependency library
@@ -379,7 +385,7 @@ FROM employees;
 | Broadest mature cross-process file sharing and tool ecosystem | **SQLite** |
 | Embedded on exotic platforms (microcontrollers, etc.) | **SQLite** |
 | Need extensive `PRAGMA` runtime tuning | **SQLite** |
-| Need window frame clauses (`ROWS BETWEEN`) | **SQLite** |
+| Need `RANGE` frames with numeric offset bounds | **SQLite** |
 | Need `ATTACH DATABASE` across files | **SQLite** |
 | Largest possible language binding ecosystem | **SQLite** |
 | Absolute smallest binary with zero dependencies | **SQLite** |

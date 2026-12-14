@@ -5,6 +5,434 @@ All notable changes to DecentDB will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [3.1.0] - 2026-12-13
+
+This minor release publishes the Python driver to PyPI, promotes the
+native-indexed search and format-16 capabilities accumulated on `main`, and
+ships the Python columnar/Arrow and bulk-load performance work.
+
+**ABI:** C ABI version remains 7; this release adds functions only
+(`ddb_stmt_rebind_values_execute`, `ddb_stmt_execute_batch_values`,
+`ddb_stmt_rebind_values_step_row_view`, and backup/quota JSON accessors).
+
+**File format:** database format is 16 (up from 14). `decentdb-migrate`
+upgrades format 3 and formats 8–15, including 14→15 (JSONB) and 15→16
+(VECTOR). Backups remain format 1.
+
+**Bindings:** Python 3.1.0 is the first real PyPI release (wheels + sdist,
+optional extras); .NET, Java/JDBC, Dart/Flutter, Node, Go, web, and the C ABI
+are released at 3.1.0 in lockstep.
+
+**Platforms:** Python wheels target Linux x86_64/aarch64 (`manylinux_2_28`),
+macOS x86_64/arm64, and Windows x86_64 for CPython 3.12–3.15; the sdist keeps
+the pure-ctypes fallback.
+
+### Added
+
+- **Python driver published to PyPI** (DDB-122): `pip install decentdb`
+  installs a self-contained wheel that bundles the platform native engine in
+  `decentdb/_native/` and the compiled `_fastdecode` accelerator. Wheels cover
+  Linux x86_64/aarch64 (`manylinux_2_28`), macOS x86_64/arm64, and Windows
+  x86_64 for CPython 3.12–3.15; the sdist keeps the pure-ctypes fallback. Core
+  installs have zero mandatory third-party dependencies — `SQLAlchemy`, `rich`,
+  and `numpy` moved to `decentdb[sqlalchemy]`, `decentdb[tools]`,
+  `decentdb[numpy]`, and `decentdb[all]`. The package resolves the bundled
+  library, validates `ddb_abi_version()` at load time with an actionable error,
+  and publishes through PyPI Trusted Publishing (GitHub OIDC, PEP 740
+  attestations) with no stored API token.
+- **Python columnar fetch and Arrow interoperability** (DDB-126):
+  `Cursor.fetch_columns()` returns contiguous PEP 3118 buffers with optional
+  null masks, `Cursor.fetchnumpy()` returns NumPy masked arrays, and
+  `__arrow_c_schema__` / `__arrow_c_stream__` expose Arrow C stream capsules
+  for zero-copy consumers. No NumPy or PyArrow dependency is required for the
+  base fetch path.
+- **Python columnar ingestion and statistics** (DDB-127): `Cursor.insert_columns()`
+  accepts NumPy arrays and masked arrays, memoryviews, `array.array`, and
+  `(values, null_mask)` pairs, and the SQL surface adds `CORR`, `COVAR_POP`,
+  `COVAR_SAMP`, `REGR_*`, and `MODE` aggregates.
+- **Batch and step-row C ABI** (`ddb_stmt_rebind_values_execute`,
+  `ddb_stmt_execute_batch_values`, `ddb_stmt_rebind_values_step_row_view`):
+  combined bind/execute/step-entry FFI calls reduce crossings for language
+  drivers; Python `executemany`, typed batches, and fused step paths use them.
+- **Native page-level secondary B+Trees** (ADR 0236, DDB-116): secondary
+  indexes can now be stored as incrementally updatable on-disk B+Trees instead
+  of immutable 4,096-entry chunks. Pages are 4 KiB slotted nodes with key
+  prefix compression, 16-bit slot offsets, right/left sibling links, and a
+  compact 40-bit row-id suffix; bulk build packs leaves to ~95% and interior
+  pages bottom-up, while incremental inserts split only the descent path.
+  Deletes remove one cell and leave holes until a rebuild compacts the tree, so
+  readers at older snapshots never lose pages they can still reference. Roots
+  ride the existing `PK_INDEX_ROOTS` catalog section under a reserved
+  `__decentdb_native__:` prefix, so no database format bump or migration parser
+  is required.
+  `CREATE INDEX` bulk-loads the tree from the bounded external-sort stream, and
+  `INSERT`/`UPDATE`/`DELETE` queue index-key deltas that `persist_to_db` applies
+  to the native tree inside the same WAL transaction, publishing the new root
+  with the catalog manifest. Unique indexes reject duplicate keys at commit;
+  paths that cannot be maintained incrementally invalidate the native root and
+  fall back to the rebuildable snapshot/runtime path. Point equality, `IN`,
+  prefix `LIKE`, range scans, and `ORDER BY <indexed column> [DESC] LIMIT n`
+  read the native tree through forward/backward leaf cursors instead of
+  materializing `RuntimeBtreeKeys`, and index selection prefers an index that
+  has a persisted root. `verify-index` walks the tree (page magic, key order,
+  sibling links, parent separators, level consistency, entry count) and
+  `doctor --verify-indexes` reports failures. On the 92.25M-row MusicBrainz
+  database, building 35 native B-tree indexes (unique, composite, partial, and
+  expression) with a checkpoint after each index takes **196 s with a 424 MB
+  peak build RSS** and grows the database by **1.94 GB** (down from the 3.62 GB
+  chunk-snapshot footprint, below the 2.9 GB target). After an `UPDATE` on
+  `artist`, `release`, and `release_meta`, a checkpoint, and a cold reopen, the
+  native indexes stay published and point lookups complete in 0.20-1.43 ms for
+  the first query (engine warm execution 0.020-0.032 ms); range and `ORDER BY
+  ... LIMIT` scans complete in 2.6-2.9 ms cold and 0.06-0.13 ms warm.
+  `verify-index` reports matching entry counts for the native trees and
+  `doctor` exits clean. Crash/recovery failpoint tests cover a failed
+  `CREATE INDEX` and a failed DML commit. Note that native trees are only
+  produced by rebuilds (`CREATE INDEX`/`ANALYZE`) on deferred paged tables;
+  resident-table rebuilds keep the existing chunk snapshot.
+- **Persisted secondary-index snapshots phase 2** (ADR 0233, DDB-106):
+  cold-opened databases now serve expression B-tree equality, `IN (...)`, and
+  prefix `LIKE` lookups (`WHERE lower(name) = $1`), partial-index equality
+  implied by the filter (`WHERE barcode = $1` matching
+  `WHERE barcode IS NOT NULL AND barcode <> ''`), and composite full-key /
+  leading-key equality directly from the persisted index snapshot without
+  rebuilding the runtime index in RAM. Plain-column range lookups use the same
+  snapshot range scan.
+- **Authenticated TDE v2** (ADR 0228): XChaCha20-Poly1305 per 4 KiB block,
+  file-bound AAD, authenticated prefix, random file nonces, HKDF for raw keys,
+  and Argon2id passphrases. TDE v1 files remain readable; `save-as --key-hex`
+  and `decentdb-migrate --tde-key-hex` migrate to v2.
+- **Backup and point-in-time restore** (ADR 0226): base/incremental WAL
+  snapshots, SHA-256 manifests, marker/LSN/timestamp restore targets,
+  verification, retention composition, and encrypted-backup metadata.
+- **Resource governance** (ADR 0227): logical database byte quotas, query/
+  result/temp budgets, `sys.quota`, `quota` CLI, and Doctor quota findings.
+- **JSONB binary storage** (ADR 0229): canonical binary encoding, JSONB
+  columns/casts/functions, expression path indexes, dump/reopen, and
+  `jsonb_*` aliases.
+- **TDE key management** (ADR 0232): staged/resumable `decentdb rekey` for
+  plaintext↔encrypted migration and key rotation, key-file inputs, platform
+  key-store recipes, crash recovery, and redaction guidance.
+- **Vector and hybrid search** (ADR 0230): `VECTOR(dim)`, L2/cosine/dot,
+  `RRF`, hybrid FTS/vector/scalar CTE queries, `VectorSearch` planning,
+  `USING vector` payload indexes, and `sys.vector_indexes`. ANN remains future
+  work; the current index is exact.
+- **Online-safe schema tiers** (ADR 0231): `schema classify`,
+  `migrate apply --online`, and resumable staged drop-column rewrites with
+  `sys.staged_rewrites` progress.
+- Application migration workflow (ADR 0222) with `sys.migrations`, planning,
+  branch rehearsal/promotion, checksums, and rollback.
+- **PostgreSQL COPY and headerless streaming imports**: `decentdb import` and
+  `decentdb bulk-load` accept `--format csv|tsv|pg-copy`, `--no-header`,
+  `--columns`, `--input -` (stdin), `--cacheMb`, and `--batch-size`;
+  `bulk-load` also accepts `--defer-indexes` to drop and recreate supported
+  secondary indexes around the load. PostgreSQL `COPY` text input decodes `\N`
+  NULLs, backslash escapes, and `t`/`f` booleans. The CSV parser now scans
+  buffered slices, and `--progress-every` reports exact milestones with elapsed
+  time and rows/sec.
+
+### Changed
+
+- **Engine and Python hot-path performance** (DDB-128–DDB-130): optimized
+  `INSERT`/`UPDATE ... RETURNING`, `UPSERT`/`ON CONFLICT`, trigram substring
+  `LIKE`, recursive and multi-CTE queries, user-history joins, selective
+  aggregates, multi-table bulk load, and WAL checkpoint latency. The Python
+  driver uses explicit transactions and typed batches for bounded bulk inserts
+  instead of per-row implicit commits.
+- Documentation audit: Rust install guidance now centers on the published
+  `decentdb` 3.0.0 crate and docs.rs, including the native toolchain needed to
+  build the crate. Release docs record the published artifact and package
+  registry status, historical design documents are labeled as historical, and
+  stale version examples, host-specific paths, duplicate navigation entries, and
+  package-install claims were corrected.
+- Corrected user-guide and API-reference drift against current behavior:
+  window frame/function support, multi-statement `exec`, migration command
+  syntax, tracing view names, database file permissions, SQL examples, binding
+  capability matrices, and benchmark figures.
+- Database format is now **16**. `decentdb-migrate` supports format 3 and
+  formats 8–15, including 14→15 (JSONB) and 15→16 (VECTOR) header migrations.
+- Benchmark-only crates and the SQLite differential harness moved out of
+  `decentdb`; deterministic test helpers and the benchmark schema moved into
+  testing support.
+- Go/Bun JSONB payloads decode to canonical JSON text so ORM JSON fields keep
+  round-tripping.
+- Documentation now covers JSONB, vectors/hybrid search, online schema tiers,
+  backup/restore, security/TDE v2, resource governance, and the CLI additions.
+
+### Security
+
+- TDE v2 replaces the unauthenticated v1 block format with authenticated
+  encryption and adds tamper tests for bit flips, truncation, block swaps, and
+  cross-file splicing.
+
+### Fixed
+
+- Fixed the Arrow C stream exporter writing a third buffer pointer into a
+  two-slot allocation for non-null UTF-8/BINARY columns, which corrupted the
+  heap and could crash columnar ingestion on arm64 builds.
+- Fixed cold-start Full-Text (BM25) and Trigram search. `CREATE INDEX ... USING
+  fulltext` and `... USING trigram` now persist their postings in pager pages as
+  immutable search snapshots (ADR 0235) linked from the catalog like the
+  secondary B-tree snapshots. Cold `fulltext_match(...)` + `bm25(...)` queries
+  whose parsed query is a Boolean of positive word terms read the term
+  dictionary and only the query terms' posting lists (each posting carries the
+  term frequency and document length), score BM25 with the same ranking code as
+  the runtime index, and fetch just the top-k rows; cold `LIKE`/`ILIKE`
+  patterns read the required trigrams' posting lists, intersect them, and verify
+  the pattern against the projected rows. Unsupported query shapes (phrases,
+  prefixes, excluded terms) keep the existing in-memory path, so correctness
+  never depends on a snapshot. On the 92.25M-row MusicBrainz database a cold CLI
+  `fulltext_match('idx_rg_name_fts', 'ok computer')` dropped from
+  **80.3 s / 7.7 GiB RSS** to **10 ms / 17.5 MB RSS** (warm 0.077 ms), and a cold
+  `artist WHERE name ILIKE '%radiohead%'` dropped from **7.36 s / 881 MB RSS** to
+  **10 ms / 17.3 MB RSS** (warm 0.943 ms); `verify-index` and `doctor` pass.
+  Snapshot invalidation was also hardened: fast catalog paged appends now
+  invalidate published snapshots, removing a snapshot rewrites the cached
+  manifest template, and `ANALYZE` loads the named table, sees its real row
+  count, commits its dirty indexes, and refreshes both B-tree and search
+  snapshots.
+- Fixed RAM-bound and slow secondary-index builds. `CREATE INDEX` on a deferred
+  paged table now streams persisted rows instead of materializing the table,
+  evaluates index expressions and partial predicates through a pre-parsed
+  key/predicate evaluator (no per-row SQL parsing or one-row dataset
+  construction), accumulates a bounded sorted run buffer, spills sorted runs to
+  temporary files when the budget fills, and k-way merges the runs directly
+  into the persisted snapshot with `UNIQUE` duplicate detection. Runtime key
+  containers are no longer built or retained for the deferred path. On the
+  92.25M-row MusicBrainz database, rebuilding all 35 B-tree indexes (unique,
+  composite, partial, and `LOWER(...)` expression) with a checkpoint after
+  each index completes in **178 s with a 423 MB peak RSS**, down from
+  **1,104 s and 21.6 GiB**; the expression/partial evaluator also speeds up
+  in-memory rebuilds such as `verify-index` (an expression-index verification
+  dropped from 135 s to 37 s). `decentdb verify-index` and `decentdb doctor`
+  pass. Spill files live in the configured temp directory and are removed on
+  completion. Tests cover multi-run spills, `UNIQUE` duplicate rejection during
+  merge, partial/expression snapshots, and recovery from a failed
+  `CREATE INDEX` commit.
+- Fixed full-table grouped analytical scans on paged tables. Paged-table
+  scans now push a column projection into chunk row decoding: only the columns
+  referenced by `WHERE`, `GROUP BY`, and the aggregate inputs are decoded
+  (unreferenced columns are skipped without allocating their `Value`s), and one
+  reused row buffer serves the whole scan. Streaming group aggregation builds
+  the group key directly from the stored row bytes for plain-column `GROUP BY`
+  keys and probes a hash map with that borrowed key, allocating an owned key
+  and group values only when a new group appears; grouped numeric aggregates
+  reuse the same projected scan. Row-field encoding was factored into a shared
+  per-value encoder so transient equality keys stay byte-identical to full row
+  identity. On the 92.25M-row MusicBrainz `release_meta` table,
+  `SELECT cover_art_presence, COUNT(*) FROM release_meta GROUP BY
+  cover_art_presence ORDER BY release_count DESC` dropped from **3,809 ms to
+  ~1,440 ms warm** (SQLite 3.54.1: 1,714 ms) and from 7,657 ms to ~2,800 ms
+  cold, with bounded RSS; grouped `SUM`/`AVG`/`MIN`/`MAX` scans and narrow
+  1M-row readiness-audit `query_group`/`query_group_high` workloads improved as
+  well.
+- Fixed warm point-lookup, join, and prepared-statement latency on large
+  persisted-index databases. Paged-table manifests, decoded secondary-index
+  chunks, persisted row counts, decoded table rows, and index point-lookup
+  results are now served from bounded process-wide caches keyed by immutable
+  snapshot identity (overflow pointer plus CRC32C checksum, or index root plus
+  content signature), so writes, index rebuilds, and checkpoint rewrites
+  invalidate them instead of returning stale data. Cached index chunks keep the
+  verified payload plus a compact entry-offset table and are admitted only on
+  their second probe, which keeps one-shot cold scans from retaining every
+  chunk they touch. Prepared simple literal
+  `SELECT ... WHERE col = <literal>` statements are recognized by a fast
+  scanner that produces the same AST as the general parser, and prepared
+  single-column equality projections execute directly against persisted index
+  snapshots instead of re-analyzing the query and re-walking the generic
+  deferred dispatch; persisted multi-hop joins reuse validated snapshot
+  metadata across every probe. On the 92.25M-row MusicBrainz database, warm
+  medians dropped from 0.52-1.75 ms to 0.03-0.07 ms for single-row lookups
+  (`artist WHERE gid`, `release WHERE gid`, `release_meta WHERE id`, ...), the
+  5-table Artist Discography `LIMIT 25` join from 3.60 ms to 0.23 ms, the
+  9-table `v_release_overview` view from 3.15 ms to 0.27 ms, and the
+  ~690-query Radiohead missing-cover-art workflow from 373.5 ms to about
+  36 ms, while cold CLI RSS held at 14-24 MB and narrow 1M-row readiness-audit
+  point/keyset p50 stayed at ~0.07 ms / ~0.59 ms.
+- Fixed streaming bulk-load storage and checkpoint behaviour. `begin_bulk_load`
+  with `checkpoint_every_batches = 0` no longer defers every checkpoint until
+  `finish`: it now checkpoints whenever the WAL reaches
+  `wal_checkpoint_threshold_bytes`, so superseded page-manifest rewrites are
+  recycled instead of being copied back in one large post-load checkpoint.
+  Checkpoint compaction now re-encodes merged paged chunks with the paged-chunk
+  encoder rather than the legacy whole-table payload encoder, avoiding the
+  per-row locator overhead that inflated merged tables. Streaming bulk loading
+  and prepared batches produce the same storage size (verified byte-for-byte
+  at 8M rows).
+- Fixed multi-table join planning and execution on large persisted databases.
+  A `FROM` tree that mixes `INNER` and `LEFT` joins no longer forces every hop
+  above the first onto `NestedLoopJoin`: `IndexedJoin` is now planned for
+  left-deep levels whose probe table has a matching B-tree index, regardless of
+  `ON` operand order or join kind. Outer `WHERE` predicates on a view's
+  aliased output are rewritten through the view projection and pushed into the
+  expanded join tree (`ExpandedView` `pushedFilter=true`). `EXPLAIN` table and
+  join estimates use exact row counts from persisted table manifests without a
+  separate `ANALYZE`. A new persisted streaming indexed-join executor probes
+  index snapshots and reads rows by id instead of loading every joined table
+  (5-table MusicBrainz-style query on a 200k-row-per-table database: ~2 ms and
+  bounded memory instead of exhausting RAM).
+- Fixed cold keyset paging (`WHERE id > $last [ORDER BY id] LIMIT k`) and
+  prepared point lookups on large paged tables. A first keyset page used to
+  hydrate the whole runtime primary-key index (about 280 ms / 95 MB RSS for
+  1M rows); keyset ranges are now served directly from the paged chunk
+  manifest by jumping to the chunk that contains the lower bound and verifying
+  dense ascending row ids, while prepared `SELECT * WHERE id = $1` lookups no
+  longer fall through to the generic dispatcher. Measured on the readiness
+  audit narrow 1M-row table: implicit and explicit keyset pages ~0.7 ms
+  p50 / ~12 MB RSS (was ~280 ms / ~95 MB), 100k prepared point p50 0.052 ms
+  and 1M p50 0.112 ms.
+- `EXPLAIN ANALYZE` now executes the inner `SELECT` through the same read
+  dispatcher as a normal query instead of the engine-only runtime path that
+  materialized every deferred table and rebuilt every runtime index (a cold
+  point lookup on a 92M-row persisted-index database could consume 14 GiB of
+  RSS). Snapshot-served lookups report
+  `fast-path persisted_secondary_index_snapshot`; lazy runtime-index
+  materialization is limited to the referenced tables, and single-index
+  hydration (`hydrate_deferred_runtime_index_at_snapshot`) builds only the
+  index the query needs. `EXPLAIN ANALYZE` of a cold `WHERE gid = $1` lookup now
+  reports the snapshot path with actual timing instead of rebuilding indexes.
+  Persisted-index point lookups also stop after `LIMIT` rows are projected when
+  there is no `ORDER BY`.
+- Fixed the cold-open trigram `LIKE`/`ILIKE` regression where `TrigramSearch`
+  fell back to a full table scan on every execution because the requested
+  runtime trigram index was never cached. The read dispatcher now detects a
+  simple single-table trigram filter, hydrates only that index
+  (`hydrate_deferred_runtime_index_at_snapshot`), and reuses it for subsequent
+  queries while the table stays deferred and unrelated B-tree, expression, and
+  full-text indexes remain unmaterialized. On the 3.06M-row MusicBrainz
+  `artist` table, `SELECT id, gid, name, comment FROM artist WHERE name ILIKE
+  '%radiohead%' LIMIT 20` went from a 5.14 s warm median back to a 1.1 ms warm
+  median (7.1 s first call for the one-time index build; ~861 MB RSS with a
+  1 GiB page cache and a single cached trigram index). Trigram index reads are
+  now reported by `sys.index_usage`.
+- Fixed silent empty results for secondary-index equality lookups
+  (`SELECT ... WHERE col = $1`, including `ORDER BY ... LIMIT`) on cold-opened
+  databases with persisted index snapshots. Sparse non-unique and unique
+  `INT64` runtime indexes iterated in hash-map order, so snapshot chunks were
+  not globally sorted and the directory binary search skipped whole key ranges
+  (for example `artist_tag WHERE artist = 66` returned 0 of 42 rows on the
+  MusicBrainz import). Snapshot writes now emit ascending encoded keys and
+  reject non-monotonic streams (ADR 0233 snapshot version 2); legacy version-1
+  snapshots remain readable through a correct linear chunk scan and are
+  rewritten in sorted form by the next `ANALYZE` or `CREATE INDEX`.
+- Fixed `DELETE FROM <table>` leaving a truncated persisted table state for
+  tables that became empty (for example after deleting every row from a paged
+  table and running `checkpoint`). Checkpoint compaction no longer persists
+  zero-row paged chunks, empty chunk payloads are treated as zero rows, and
+  legacy manifests containing empty chunk placeholders are healed on the next
+  write. `decentdb doctor` now validates every catalog table's persisted row
+  state and reports `storage.table_state_corrupt` as an error instead of
+  `Overall status: OK`. Regression coverage exercises both single-row SQL and
+  `ddb_stmt_execute_batch_typed` across checkpoint and reopen.
+- Stopped `CREATE VIEW`, `CREATE TRIGGER`, `DROP VIEW`, `DROP TRIGGER`,
+  `ALTER VIEW ... RENAME`, `DROP INDEX`, and `DROP TABLE` from rebuilding every
+  runtime index in the database. Drop DDL now removes only the dropped object's
+  runtime indexes, and catalog-only DDL no longer materializes every deferred
+  table before running. This turns minutes-long DDL on large indexed databases
+  into sub-millisecond catalog updates.
+- Fixed Python `Cursor.executemany` typed-batch inference: integer-only rows are
+  never matched to a `FLOAT64` signature (preventing silent int-to-float
+  coercion), and mixed-`NULL` batches fall back to generic bound execution
+  instead of raising `TypeError` and aborting the batch. The bindings README and
+  API docs now document autocommit behavior and the explicit-transaction pattern
+  for bulk inserts.
+- Fixed `decentdb import` and `decentdb bulk-load` CSV loading to parse values
+  from the target table's schema instead of blind inference. TEXT values are
+  preserved verbatim (no trimming or numeric/boolean coercion), empty strings
+  work in `NOT NULL` text columns, and INT64/BOOLEAN/FLOAT64/DECIMAL parsing is
+  strict with row/column errors. Added `--null-string` for explicit NULL markers.
+- Fixed O(N^2) paged-table inserts for out-of-order `INTEGER PRIMARY KEY`
+  values. The sparse row directory now buffers out-of-order append entries and
+  merges them into sorted order in batches (and at persist/commit) instead of
+  shifting the sorted row vector on every insert, so descending-key bulk loads
+  keep flat per-chunk throughput.
+- Fixed `ORDER BY ... LIMIT` execution complexity: bounded ordered queries now
+  keep a max-heap of the top-K rows (O(n log k)) instead of rescanning all K
+  buffered rows for every input row, and the generic projection/source-sort
+  paths bound their heap before the final K-row sort. Order comparisons borrow
+  their values instead of cloning both sides per comparison, and expression
+  projections read plain-column ORDER BY keys directly from the source row.
+  `ORDER BY <primary key> LIMIT 100` on a 1M-row table is ~40 µs; unindexed
+  ordered pages stay near full-scan cost instead of several times slower.
+- Added bounded-memory streaming bulk ingestion (`Db::begin_bulk_load` and
+  `BulkLoadSession`). Batches are validated and appended as paged table chunks
+  without materializing the table, so peak RSS follows `batch_size` rather than
+  dataset size. Each batch is a normal WAL transaction; the API documents its
+  phase-1 schema restrictions (empty table, no secondary indexes/FKs/checks/
+  triggers/generated columns). ADR 0234 covers the design.
+- Secondary plain-column B-tree indexes now persist immutable sorted-index
+  snapshots (pager-backed directory plus overflow chunks) so a cold point
+  lookup reads only the matching chunk instead of rebuilding the whole index
+  in memory. Snapshots are validated against the table payload checksum and
+  invalidated by DML; `verify-index`/`doctor` validate the stored pages.
+  See ADR 0233.
+- Query planning now pushes single-table `WHERE` predicates below inner and
+  outer joins so selective filters execute as leaf `IndexSeek`s before the
+  join, uses indexed nested-loop probes at every hop of multi-table join
+  chains (including `INTEGER PRIMARY KEY` row-id probes), and clamps
+  multiplicative cardinality estimates to a finite bound instead of
+  saturating at `u64::MAX`. `EXPLAIN` also uses live per-table row counts
+  instead of the fixed 1,000-row heuristic, and `ANALYZE` continues to
+  populate distinct-key index statistics.
+- Fixed missing B-tree index usage for expression predicates, partial indexes,
+  and compound residual filters. `LOWER(col)` equality/`IN`/prefix `LIKE`
+  predicates match expression indexes, basic predicate implication enables
+  partial indexes (`col = <non-null>` implies `IS NOT NULL`, equality implies
+  `<>`/range predicates), and single-index equality/range predicates keep the
+  remaining AND conjuncts as a residual `Filter`. Deferred paged tables read
+  only the index's candidate rows from persisted state, so point lookups no
+  longer scan the full table.
+- Fixed cold persisted-snapshot lookup latency for expression and partial
+  B-tree indexes. Legacy version-1 snapshots written from sorted runtime
+  containers carry a non-decreasing chunk-directory despite not advertising
+  sorted keys; readers now detect that layout, binary-search it in O(log
+  chunks), and fall back to the exhaustive scan only when a key is absent. On
+  the 92.25M-row MusicBrainz database, first-query `artist WHERE
+  LOWER(name) = 'radiohead'` dropped from **1,725 ms to ~4 ms** (warm ~0.6 ms)
+  and `release WHERE barcode = '724385522925'` from **215 ms to ~18 ms**
+  (warm ~1.9 ms), both under ~32 MB RSS. Multi-chunk directory tests cover the
+  sorted heuristic and the unordered fallback.
+- Fixed multi-hop `IndexedJoin` latency on large persisted databases.
+  The persisted join chain now streams probe candidates directly into the next
+  hop instead of materialising every candidate first, so `LIMIT`/`OFFSET`
+  short-circuit as soon as enough rows are produced (no blocking operator is
+  present). It also reuses bounded per-process caches for decompressed
+  paged-table chunk payloads, decoded rows, index point-lookup results, chunk
+  directories, and legacy version-1 non-unique key maps. On the 92.25M-row
+  MusicBrainz database the 5-table Artist Discography `LIMIT 25` join dropped
+  from **86.90 s** to **~0.27 s cold / ~3.7 ms warm at ~36 MB RSS**
+  (100-row fan-out: ~0.66 s cold / ~4.7 ms warm).
+- Fixed `.ddb` size inflation and quadratic batch cost in CLI `bulk-load`.
+  Headerless `--no-header` imports now use the bounded-memory streaming
+  `BulkLoadSession` instead of reloading and rewriting the whole table on every
+  batch; paged-table chunks are compressed at write time in every append and
+  rewrite path; checkpoint compaction reuses the original chunk pointer; and
+  the append-only path no longer re-hashes every row of an unchanged table per
+  batch. On the MusicBrainz tables, `artist` + `release` + `caa_cover_art`
+  loaded with `--batch-size 50000` now occupy **1,096 MB** (down from 2,208 MB
+  and below Run 1's 1,660 MB / the 1,825 MB budget) at **~590k / ~329k /
+  ~383k rows/s** and bounded RSS. Narrow `release_country` and
+  `artist_credit_name` tables are within 8% of `executemany` storage. The first
+  post-load `CREATE UNIQUE INDEX` on `artist` completes in ~10.8 s warm
+  (~13.2 s cold) with no 240 s checkpoint stall. `sql_bulk_load_storage_tests`
+  now also covers tables without `INTEGER PRIMARY KEY` and wide multi-column
+  nullable text/int rows.
+- Fixed unique-index equality estimates and selective-indexed-join ordering.
+  A full-key equality on a `UNIQUE` index now estimates exactly one row
+  instead of the generic 10% heuristic, and an `IndexedJoin` swaps sides after
+  predicate pushdown when the selective point `IndexSeek` ended up on the inner
+  side, so the multi-hop 9-table `v_release_overview` lookup on the 92.25M-row
+  MusicBrainz database drives from `IndexSeek(release, idx_release_gid,
+  estRows=1)` and probes `idx_release_group_id` instead of scanning all 4.69M
+  `release_group` rows. Persisted index point lookups now binary-search the
+  chunk directory in O(log chunks), scan tiny unindexed lookup tables in
+  memory instead of abandoning the persisted join fast path, and reuse
+  verified index-lookup results and decompressed paged-table chunk payloads
+  within a bounded per-process cache. The cold 9-table view lookup returns
+  `'A Sorta Fairytale'` in ~27 ms first-query and ~7.5 ms warm at ~33 MB RSS.
+
 ## [3.0.0] - 2026-12-08
 
 This major release raises supported runtime and package minimums, refreshes

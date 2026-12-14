@@ -60,7 +60,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Build native library (Rust cdylib)
-        run: cargo build -p decentdb --release
+        run: cargo build --locked -p decentdb --release
 
       - name: Stage native artifact
         shell: bash

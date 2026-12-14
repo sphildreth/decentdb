@@ -193,6 +193,8 @@ fn value_kind(column_type: ColumnType) -> &'static str {
         ColumnType::Interval => "interval",
         ColumnType::Geometry => "geometry_ewkb",
         ColumnType::Geography => "geography_ewkb",
+        ColumnType::Jsonb => "jsonb_binary",
+        ColumnType::Vector(_) => "vector_f32",
     }
 }
 
@@ -203,6 +205,8 @@ fn c_value_tag(column_type: ColumnType) -> u32 {
         ColumnType::Bool => 3,
         ColumnType::Text => 4,
         ColumnType::Blob => 5,
+        ColumnType::Jsonb => 5,
+        ColumnType::Vector(_) => 5,
         ColumnType::Decimal => 6,
         ColumnType::Uuid => 7,
         ColumnType::Timestamp => 8,

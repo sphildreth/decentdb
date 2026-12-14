@@ -51,7 +51,10 @@ the Knex pool and releases associated database/WAL file handles.
 
 ## Benchmark
 
+Install dependencies, then run the benchmark:
+
 ```bash
+npm ci
 npm run benchmark:fetch -- --count 100000 --point-reads 5000 --fetchmany-batch 1024 --insert-batch 1024 --db-prefix node_knex_bench_fetch
 ```
 

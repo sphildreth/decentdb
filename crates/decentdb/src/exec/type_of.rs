@@ -31,6 +31,8 @@ pub(super) fn type_name(
         Some(ColumnType::MacAddr) => "macaddr",
         Some(ColumnType::Geometry) => "geometry",
         Some(ColumnType::Geography) => "geography",
+        Some(ColumnType::Jsonb) => "jsonb",
+        Some(ColumnType::Vector(_)) => "vector",
     }
 }
 

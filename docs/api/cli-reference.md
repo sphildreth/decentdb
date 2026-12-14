@@ -1,5 +1,10 @@
 # CLI Reference
 
+!!! note "Version scope"
+    This reference tracks the repository's `main` branch. The latest published
+    release is **3.1.0**; commands added after that tag require the next
+    release. Downloadable CLI archives are listed on the release page.
+
 The Rust CLI is implemented in `crates/decentdb-cli` and shipped as the `decentdb` binary.
 
 Most commands take `--db=<path>`. Use `:memory:` for an ephemeral in-memory database.
@@ -21,8 +26,9 @@ decentdb exec --db=<path> --sql="<sql>" [options]
 ```
 
 Supported options:
-- `--params=<type:value>` repeatable positional parameters (`int:1`, `float:1.5`, `bool:true`, `text:hello`, `blob:deadbeef`, `timestamp:1700000000`, `null`)
-- `--format=<json|csv|table>` output format, default `json`
+- `--params=<type:value>` repeatable positional parameters (`int:1`, `float:1.5`, `bool:true`, `text:hello`, `blob:deadbeef`, `timestamp:1700000000000000` for microseconds since the Unix epoch, `null`)
+- `--format=<json|csv|table|markdown>` output format, default `json`
+- `--timing` print per-statement timing information
 - `--checkpoint` checkpoint after execution, or checkpoint-and-exit if `--sql` is omitted
 - `--openClose` open and close the database without executing SQL
 - `--dbInfo` print storage info and exit
@@ -128,13 +134,69 @@ guide and HTTP API routes.
 
 ### import
 
-Import CSV data into a table using the bulk-load path.
+Import delimited data into a table using the bulk-load path. CSV, tab-separated
+(TSV), and PostgreSQL `COPY ... (FORMAT text)` input are supported.
 
 ```bash
-decentdb import --db=<path> --table=<name> --input=<file.csv> [--batchSize=<n>]
+decentdb import --db=<path> --table=<name> --input=<file|-> [options]
 ```
 
-Current Rust CLI scope: CSV import only.
+Supported options:
+
+- `--format=<csv|tsv|pg-copy>` (default `csv`). `tsv` is tab-delimited with CSV
+  quoting; `pg-copy` uses PostgreSQL `COPY` text semantics.
+- `--input=-` reads the input stream from stdin.
+- `--delimiter=<char>` sets the CSV delimiter (default `,`). It is ignored for
+  `tsv` and `pg-copy`, which always use a tab delimiter.
+- `--no-header` treats the first record as data instead of a header row.
+- `--columns=<col1,col2,...>` sets the explicit field-to-column order. When
+  omitted, a header row supplies the names; with `--no-header` the table's
+  columns in schema order are used.
+- `--null-string=<value>` treats that exact field as `NULL` for every column
+  type, including `TEXT`.
+- `--cacheMb=<MB>` sets the page-cache budget (0 uses the engine default).
+- `--batch-size=<N>` sets rows per bulk-load batch (default 10000; must be
+  greater than 0).
+- `--progress-every=<N>` emits a JSON progress record every N rows. Records
+  contain `table`, `rows`, `elapsed_ms`, and `rows_per_sec`.
+
+Values are parsed using the target table's schema:
+
+- `TEXT`/`VARCHAR` fields are preserved verbatim, including empty strings,
+  leading zeros, numeric-looking text (`030`, `2.0`, `0.`), and leading or
+  trailing whitespace.
+- `INT64`, `FLOAT64`, `BOOLEAN` (`true`/`false`/`t`/`f`/`1`/`0`), and `DECIMAL`
+  fields are parsed strictly; invalid values fail with a row/column error instead
+  of being silently coerced.
+- Empty fields become `NULL` for nullable non-text columns and are rejected for
+  `NOT NULL` non-text columns. Empty `TEXT` fields remain empty strings.
+
+With `--format=pg-copy`:
+
+- Fields are tab-delimited and are not CSV-quoted.
+- `\N` is `NULL`.
+- PostgreSQL backslash escapes `\t`, `\n`, `\r`, `\b`, `\f`, `\v`, and `\\` are
+  decoded. Any other escape is rejected with a row/column error.
+- `t`/`f` (and `true`/`false`) are parsed as booleans for `BOOLEAN` columns;
+  other columns keep the schema-driven parsing described above. An empty
+  pg-copy field follows the same empty-field rules (empty `TEXT` stays an empty
+  string; an empty nullable non-text field becomes `NULL`). `--null-string` is
+  matched against the unescaped field value.
+
+Examples:
+
+```bash
+# Headerless PostgreSQL COPY TSV streamed from stdin.
+tar -xOjf musicbrainz-artist.tar.bz2 \
+  | decentdb import --db=music.ddb --table=artist --input=- \
+      --format=pg-copy --no-header \
+      --columns=id,name,sort_name,type,area,begin_date,end_date \
+      --cacheMb=256 --batch-size=50000
+
+# CSV with an explicit column order and a headerless input file.
+decentdb import --db=app.ddb --table=events --input=events.csv \
+  --no-header --columns=id,name,occurred_at
+```
 
 ### export
 
@@ -146,17 +208,31 @@ decentdb export --db=<path> --table=<name> --output=<path> [--format=<csv|json>]
 
 ### bulk-load
 
-Bulk load CSV data with explicit bulk-load options.
+Bulk load delimited data with explicit bulk-load options.
 
 ```bash
-decentdb bulk-load --db=<path> --table=<name> --input=<file.csv> [options]
+decentdb bulk-load --db=<path> --table=<name> --input=<file|-> [options]
 ```
 
-Supported options:
-- `--batchSize=<n>`
-- `--syncInterval=<n>`
-- `--disableIndexes`
-- `--noCheckpoint`
+`bulk-load` accepts the same input flags as `import` (`--format`, `--input`,
+`--delimiter`, `--no-header`, `--columns`, `--null-string`, `--cacheMb`,
+`--batch-size`, `--progress-every`) plus:
+
+- `--noCheckpoint` skips the final WAL checkpoint.
+- `--defer-indexes` drops supported secondary indexes before loading and
+  recreates them once after the load. This is useful for large imports where
+  maintaining indexes during the load dominates runtime. Unique, partial,
+  expression, full-text, and covering indexes are left in place (the engine does
+  not support `DROP INDEX` for unique indexes); a warning is printed for each
+  index that is not deferred. The final checkpoint runs after the indexes are
+  recreated.
+
+Example:
+
+```bash
+decentdb bulk-load --db=music.ddb --table=artist --input=artist.csv \
+  --cacheMb=256 --batch-size=50000 --defer-indexes
+```
 
 ### checkpoint
 
@@ -217,12 +293,74 @@ non-`main` branch head to a branch, snapshot, or head target.
 
 ### migrate
 
-Check a database file and assist in migrating unsupported legacy formats.
-Currently, this command detects the source version and provides a helpful message explaining the manual logical dump/restore path if the engine cannot natively upgrade it.
+Application schema migrations and legacy format upgrades.
 
 ```bash
-decentdb migrate --db=<path>
+decentdb migrate create --dir migrations --name create_users --sql "CREATE TABLE ...;"
+decentdb migrate apply --db app.ddb --dir migrations [--dry-run|--plan]
+decentdb migrate apply --db app.ddb --dir migrations --branch rehearsal [--promote]
+decentdb migrate apply --db app.ddb --dir migrations --online
+decentdb migrate revert --db app.ddb --dir migrations --version 2 [--plan|--force]
+decentdb migrate status --db app.ddb --dir migrations
+decentdb migrate verify --db app.ddb --dir migrations
+
+# Legacy on-disk format helper
+decentdb migrate format old.ddb new.ddb
 ```
+
+`apply --branch` rehearses on an isolated branch and prints the diff; `--promote`
+is the explicit confirmation that re-applies the validated files to `main`.
+`revert` is destructive and requires `--plan` review plus `--force` to execute.
+See [Application Migrations](../user-guide/app-migrations.md).
+
+### maintenance
+
+Run selected maintenance steps with progress and throttling:
+
+```bash
+decentdb maintenance run --db app.ddb \
+  --steps analyze,integrity,checkpoint,rebuild-indexes,warm-indexes \
+  [--delay-ms N] [--max-duration-ms N] [--format json|table]
+```
+
+### quota
+
+Show logical database quota usage:
+
+```bash
+decentdb quota --db app.ddb [--format json|table]
+```
+
+See [Resource Governance](../user-guide/resource-governance.md).
+
+### backup
+
+Create and restore consistent base/incremental backups:
+
+```bash
+decentdb backup create --db app.ddb --dir backups [--replace] [--key-hex HEX]
+decentdb backup incremental --db app.ddb --dir backups [--marker NAME] [--key-hex HEX]
+decentdb backup list --dir backups [--format json]
+decentdb backup verify --dir backups [--format json]
+decentdb backup retention --dir backups --keep N [--db app.ddb --keep-snapshots N --keep-branches N --prune-sync-through SEQ]
+decentdb backup restore --dir backups --dest restored.ddb \
+  --to latest|lsn:N|timestamp:MICROS|marker:NAME [--key-hex HEX]
+```
+
+See [Backup and Point-in-Time Restore](../user-guide/backup-restore.md).
+
+### compat
+
+Assess SQLite schema and SQL compatibility without touching a database:
+
+```bash
+decentdb compat assess <schema.sql> [--sql <queries.sql>]... \
+  [--format json|table] [--fail-on error|warning|none] [--max-errors N]
+```
+
+Reports DDL, queries, PRAGMAs, indexes, SQLite-only functions, and collations
+with severity, hint, and documentation link. JSON output is deterministic and
+suitable for CI. See [SQLite Compatibility](../user-guide/sqlite-compat.md).
 
 ### info
 
@@ -296,10 +434,11 @@ decentdb completion [--shell=<bash|zsh>]
 
 ### stats
 
-Show page and cache sizing information.
+Show logical/storage statistics, table/index counts, cache/page sizing, and
+storage fragmentation.
 
 ```bash
-decentdb stats --db=<path> [--format=<json|csv|table>]
+decentdb stats --db=<path> [--format=<json|csv|table|markdown>]
 ```
 
 ### vacuum
@@ -337,13 +476,16 @@ decentdb doctor --db=<path> [options]
 
 Supported options:
 
-- `--format=<json|markdown>` output format, default `markdown`
-- `--checks=<all|header,storage,wal,fragmentation,schema,statistics,indexes,compatibility>` limit checks to selected categories, default `all`
+- `--format=<json|csv|table|markdown>` output format, default `markdown`
 - `--verify-index=<name>` repeatable, run expensive logical verification for named indexes
 - `--verify-indexes` run expensive logical verification for all indexes up to `--max-index-verify`
 
 - `--max-index-verify=<n>` safety cap for `--verify-indexes`, default `32`
+- `--max-db-bytes=<n>` optional logical database quota for quota-pressure findings
 - `--fail-on=<info|warning|error>` minimum severity that makes the process exit non-zero, default `error`
+- `--checks=<list>` comma-separated categories
+  (`header,storage,wal,fragmentation,schema,statistics,indexes,compatibility,quota`)
+  or `all`, default `all`
 - `--include-recommendations[=true|false]` include safe recommendation text and commands, default `true`
 - `--path-mode=<absolute|basename|redacted>` controls path rendering in output, default `absolute`
 - `--fix` apply v1 auto-fixable actions after diagnosis, then re-run diagnosis
@@ -376,7 +518,7 @@ Overall status: WARNING
 | Field | Value |
 |---|---|
 | Path | my.ddb |
-| Format version | 10 |
+| Format version | 16 |
 | Page size | 4096 |
 ...
 
@@ -434,64 +576,40 @@ Doctor findings, and safe fix plans. Tracing is **disabled by default** and must
 be enabled through `DbConfig::tracing` at open time.
 
 ```bash
-decentdb tracing --db=<path> --view=<view> [--format=<json|table|markdown>] [--reset]
+decentdb tracing --db=<path> --view=<view> [--format=<json|csv|table|markdown>] [--reset]
 ```
 
 Supported views:
 
 - `sessions` — active session state
-- `slow_queries` — captured slow query events
-- `lock_waits` — captured lock-wait events
-- `index_usage` — per-index read/write counters
-- `doctor_findings` — merged static and runtime advisor findings
-- `fix_plan` — safe-to-apply fix plans
+- `slow-queries` — captured slow query events
+- `lock-waits` — captured lock-wait events
+- `index-usage` — per-index read/write counters
+- `doctor-findings` — merged static and runtime advisor findings
+- `fix-plan` — safe-to-apply fix plans
 
 Supported options:
 
-- `--format=<json|table|markdown>` output format, default `json`
+- `--format=<json|csv|table|markdown>` output format, default `json`
 - `--reset` clear the selected trace buffer after displaying it
-
-**Examples:**
-
-### plan-cache (new in 2.13.0)
-
-Inspect or reset the connection-local plan cache. The plan cache is
-**enabled by default** and reduces redundant parse, resolve, and
-planner work for repeated prepared statements within a `Db` handle.
-See `design/HISTORY.md` and
-ADR 0190-0194.
-
-```bash
-decentdb plan-cache stats --db=<path> [--format=<json|table|markdown>]
-decentdb plan-cache list  --db=<path> [--format=<json|table|markdown>]
-decentdb plan-cache reset --db=<path>
-```
-
-Subcommands:
-
-- `stats` — display `sys.plan_cache_summary` (one row, aggregate
-  counters and the configured memory budget)
-- `list`  — display `sys.plan_cache` (one row per cached entry)
-- `reset` — execute `PRAGMA flush_plan_cache` on a writer connection
-  and exit
 
 **Examples:**
 
 ```bash
 # Query slow queries as JSON
-decentdb tracing --db=my.ddb --view=slow_queries
+decentdb tracing --db=my.ddb --view=slow-queries
 
 # Query lock waits as a table
-decentdb tracing --db=my.ddb --view=lock_waits --format=table
+decentdb tracing --db=my.ddb --view=lock-waits --format=table
 
 # Query index usage and reset the buffer
-decentdb tracing --db=my.ddb --view=index_usage --reset
+decentdb tracing --db=my.ddb --view=index-usage --reset
 
 # Query doctor findings (merged static + runtime)
-decentdb tracing --db=my.ddb --view=doctor_findings
+decentdb tracing --db=my.ddb --view=doctor-findings
 
 # Query safe fix plans
-decentdb tracing --db=my.ddb --view=fix_plan --format=table
+decentdb tracing --db=my.ddb --view=fix-plan --format=table
 ```
 
 **v1 auto-fixable findings:**
@@ -506,6 +624,10 @@ decentdb tracing --db=my.ddb --view=fix_plan --format=table
 
 - `header.unreadable`
 - `database.open_failed`
+- `storage.table_state_corrupt` — a catalog table's persisted row payload is
+  truncated, its checksum does not match, or it contains an empty paged chunk.
+  Doctor reports this as an error instead of `OK`, because `Db::open` can
+  succeed while the next `INSERT` fails with `truncated catalog state`.
 - `compatibility.format_version_unknown`
 - `wal.many_versions`
 - `wal.long_readers_present`
@@ -528,6 +650,53 @@ writes a separate output database. Use `decentdb vacuum` for that case.
 - Doctor never overwrites or replaces the source database.
 - No destructive operations (source-overwriting vacuum, unsafe compaction) are
   performed.
+
+### plan-cache (new in 2.13.0)
+
+Inspect or reset the connection-local plan cache. The plan cache is
+**enabled by default** and reduces redundant parse, resolve, and
+planner work for repeated prepared statements within a `Db` handle.
+See `design/HISTORY.md` and ADR 0190-0194.
+
+```bash
+decentdb plan-cache stats --db=<path> [--format=<json|csv|table|markdown>]
+decentdb plan-cache list  --db=<path> [--format=<json|csv|table|markdown>]
+decentdb plan-cache reset --db=<path>
+```
+
+Subcommands:
+
+- `stats` — display `sys.plan_cache_summary` (one row, aggregate
+  counters and the configured memory budget)
+- `list`  — display `sys.plan_cache` (one row per cached entry)
+- `reset` — execute `PRAGMA flush_plan_cache` on a writer connection
+  and exit
+
+**Examples:**
+
+```bash
+decentdb plan-cache stats --db=my.ddb --format=table
+decentdb plan-cache list --db=my.ddb --format=json
+decentdb plan-cache reset --db=my.ddb
+```
+
+### observability
+
+Export the current runtime traces and metrics as an OpenTelemetry (OTLP) JSON
+document for external tooling.
+
+```bash
+decentdb observability export --db=<path> [--out=<file>] [--enable-tracing] [--sql=<sql>]
+```
+
+Options:
+
+- `--out=<file>` write to a file instead of stdout
+- `--enable-tracing` enable runtime tracing for this handle while exporting
+- `--sql=<sql>` execute a query under tracing before exporting
+
+See [OpenTelemetry Export](../development/observability-export.md) for the
+document shape and collector setup.
 
 ## Sync commands
 
@@ -776,6 +945,24 @@ decentdb sync doctor --db=app.ddb --format=table
 decentdb sync prune --db=app.ddb --through=42 --dry-run --format=table
 ```
 
+### rekey
+
+`decentdb rekey --db PATH (--new-key-file FILE | --new-key-hex HEX | --new-passphrase PASS | --to-plaintext) [--old-key-file FILE | --old-key-hex HEX | --old-passphrase PASS]`
+
+Writes/verifies a staged re-encrypted copy and swaps it in. Key files avoid
+key material in process arguments. See [TDE Key Management](../user-guide/key-management.md).
+
+### schema
+
+`decentdb schema classify --sql "..." [--require-online] [--format json]`
+reports `metadata_only`, `online_readers`, or `exclusive`; `--require-online`
+exits non-zero for exclusive changes.
+
+`decentdb schema rewrite --db PATH --table T --drop-column C [--chunk-rows N]`
+runs or resumes a staged drop-column rewrite. Progress is persisted and visible
+in `sys.staged_rewrites`; conflicting writes abort the rewrite. See
+[Online-Safe Schema Changes](../development/online-schema.md).
+
 ## Output Formats
 
 `json` renders machine-readable tables or command results.
@@ -783,3 +970,4 @@ decentdb sync prune --db=app.ddb --through=42 --dry-run --format=table
 `csv` renders comma-separated rows.
 
 `table` renders an aligned plain-text table with headers.
+

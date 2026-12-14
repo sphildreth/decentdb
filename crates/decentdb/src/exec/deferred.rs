@@ -5,9 +5,10 @@ use super::*;
 pub(crate) fn compact_paged_table_state_for_checkpoint<S: PageStore>(
     store: &mut S,
     state: PersistedTableState,
-) -> Result<(PersistedTableState, bool)> {
+    collect_chunk_payloads: bool,
+) -> Result<(PersistedTableState, bool, Vec<TablePageManifestChunk>)> {
     if state.pointer.head_page_id == 0 || !state.pointer.is_table_paged_manifest() {
-        return Ok((state, false));
+        return Ok((state, false, Vec::new()));
     }
 
     let manifest_payload = read_overflow(store, state.pointer)?;
@@ -20,32 +21,43 @@ pub(crate) fn compact_paged_table_state_for_checkpoint<S: PageStore>(
     let mut changed = false;
     let chunk_compaction_min_bytes = paged_table_checkpoint_compaction_min_bytes(store.page_size());
     let mut freed_pointers: Vec<OverflowPointer> = Vec::new();
-    for chunk in &mut manifest.chunks {
+    let mut rebuilt_chunks: Vec<PersistedTableChunkState> =
+        Vec::with_capacity(manifest.chunks.len());
+    let mut rebuilt_payloads: Vec<Option<Arc<Vec<u8>>>> = Vec::with_capacity(manifest.chunks.len());
+    for mut chunk in std::mem::take(&mut manifest.chunks) {
         let needs_merge = !chunk.tombstoned_row_ids.is_empty() || chunk.overlay_pointer.is_some();
         if !needs_merge {
-            if chunk.pointer.head_page_id == 0
-                || chunk.pointer.is_compressed()
-                || usize::try_from(chunk.pointer.logical_len)
+            let mut cached_payload = None;
+            if chunk.pointer.head_page_id != 0
+                && !chunk.pointer.is_compressed()
+                && usize::try_from(chunk.pointer.logical_len)
                     .ok()
-                    .is_none_or(|len| len < chunk_compaction_min_bytes)
+                    .is_some_and(|len| len >= chunk_compaction_min_bytes)
             {
-                continue;
+                let payload = read_overflow(store, chunk.pointer)?;
+                let pointer = rewrite_overflow(
+                    store,
+                    chunk.pointer,
+                    &payload,
+                    CompressionMode::AutoMinBytes(chunk_compaction_min_bytes),
+                )?;
+                if pointer != chunk.pointer {
+                    chunk.pointer = pointer;
+                    changed = true;
+                }
+                if collect_chunk_payloads {
+                    cached_payload = Some(Arc::new(payload));
+                }
             }
-            let payload = read_overflow(store, chunk.pointer)?;
-            let pointer = rewrite_overflow(
-                store,
-                chunk.pointer,
-                &payload,
-                CompressionMode::AutoMinBytes(chunk_compaction_min_bytes),
-            )?;
-            if pointer != chunk.pointer {
-                chunk.pointer = pointer;
-                changed = true;
-            }
+            rebuilt_chunks.push(chunk);
+            rebuilt_payloads.push(cached_payload);
             continue;
         }
 
-        // Fold tombstones and overlay into a new base payload.
+        // Fold tombstones and overlay into new paged chunks. Re-encode with
+        // the paged-chunk encoder, not the legacy whole-table payload encoder:
+        // the latter carries a per-row locator directory, which inflated
+        // compacted paged tables by roughly 2x (DDB-105).
         let base_payload = read_overflow(store, chunk.pointer)?;
         let base_rows = decode_table_payload_rows(&base_payload)?;
         let mut merged_rows: BTreeMap<i64, StoredRow> = BTreeMap::new();
@@ -62,29 +74,103 @@ pub(crate) fn compact_paged_table_state_for_checkpoint<S: PageStore>(
             }
         }
         let merged: Vec<StoredRow> = merged_rows.into_values().collect();
-        let merged_len = merged.len();
-        let new_payload = encode_table_payload(&TableData::from_rows(merged))?;
-        let new_checksum = crc32c_parts(&[new_payload.as_slice()]);
-        let new_pointer = write_overflow(
-            store,
-            &new_payload,
-            CompressionMode::AutoMinBytes(chunk_compaction_min_bytes),
-        )?;
-        if chunk.pointer.head_page_id != 0 {
-            freed_pointers.push(chunk.pointer);
-        }
+        let base_pointer = chunk.pointer;
         if let Some(overlay_pointer) = chunk.overlay_pointer
             && overlay_pointer.head_page_id != 0
         {
             freed_pointers.push(overlay_pointer);
         }
-        chunk.pointer = new_pointer;
-        chunk.checksum = new_checksum;
-        chunk.row_count = merged_len;
-        chunk.tombstoned_row_ids.clear();
-        chunk.overlay_pointer = None;
-        chunk.overlay_checksum = None;
+        let encoded_chunks =
+            crate::exec::codec::encode_paged_table_chunks_from_rows(&merged, store.page_size())?;
+        let mut reused_base = false;
+        for encoded in encoded_chunks {
+            // Reuse the original chunk pointer for the first rewritten chunk so
+            // compaction does not allocate a second copy of every chunk and
+            // grow the file (DDB-110).
+            let pointer = if !reused_base && base_pointer.head_page_id != 0 {
+                reused_base = true;
+                rewrite_overflow(
+                    store,
+                    base_pointer,
+                    &encoded.payload,
+                    CompressionMode::AutoMinBytes(chunk_compaction_min_bytes),
+                )?
+            } else {
+                write_overflow(
+                    store,
+                    &encoded.payload,
+                    CompressionMode::AutoMinBytes(chunk_compaction_min_bytes),
+                )?
+            };
+            rebuilt_chunks.push(PersistedTableChunkState {
+                pointer,
+                checksum: encoded.checksum,
+                row_count: encoded.row_count,
+                tombstoned_row_ids: Vec::new(),
+                overlay_pointer: None,
+                overlay_checksum: None,
+            });
+            rebuilt_payloads.push(if collect_chunk_payloads {
+                Some(Arc::new(encoded.payload))
+            } else {
+                None
+            });
+        }
+        if !reused_base && base_pointer.head_page_id != 0 {
+            freed_pointers.push(base_pointer);
+        }
         changed = true;
+    }
+
+    // A chunk that has been fully deleted has no persisted payload and no
+    // overlay: persisting it would leave a zero-length chunk entry in the
+    // manifest. Such entries cannot be represented by the runtime reader (an
+    // empty payload is not a decodable chunk) and previously caused
+    // `truncated catalog state` errors on the next INSERT after a checkpoint.
+    let chunks_before_retain = rebuilt_chunks.len();
+    let mut retained_chunks = Vec::with_capacity(rebuilt_chunks.len());
+    let mut retained_payloads = Vec::with_capacity(rebuilt_payloads.len());
+    for (chunk, payload) in rebuilt_chunks.into_iter().zip(rebuilt_payloads) {
+        let keep = chunk.pointer.head_page_id != 0
+            || chunk
+                .overlay_pointer
+                .is_some_and(|pointer| pointer.head_page_id != 0)
+            || !chunk.tombstoned_row_ids.is_empty()
+            || chunk.row_count != 0;
+        if keep {
+            retained_chunks.push(chunk);
+            retained_payloads.push(payload);
+        }
+    }
+    manifest.chunks = retained_chunks;
+    if manifest.chunks.len() != chunks_before_retain {
+        changed = true;
+    }
+
+    if manifest.chunks.is_empty() {
+        for old_pointer in freed_pointers {
+            if old_pointer.head_page_id != 0 {
+                free_overflow(store, old_pointer.head_page_id)?;
+            }
+        }
+        if state.pointer.head_page_id != 0 {
+            free_overflow(store, state.pointer.head_page_id)?;
+        }
+        return Ok((
+            PersistedTableState {
+                pointer: OverflowPointer {
+                    head_page_id: 0,
+                    logical_len: 0,
+                    flags: 0,
+                },
+                checksum: 0,
+                row_count: 0,
+                tail: OverflowTailInfo::default(),
+                pk_index_root: state.pk_index_root,
+            },
+            true,
+            Vec::new(),
+        ));
     }
 
     let should_rewrite_manifest = changed
@@ -93,7 +179,7 @@ pub(crate) fn compact_paged_table_state_for_checkpoint<S: PageStore>(
                 .ok()
                 .is_some_and(|len| len >= AUTO_MIN_PAYLOAD_BYTES));
     if !should_rewrite_manifest {
-        return Ok((state, false));
+        return Ok((state, false, Vec::new()));
     }
 
     let manifest_payload = encode_paged_table_manifest_payload(&manifest)?;
@@ -110,10 +196,11 @@ pub(crate) fn compact_paged_table_state_for_checkpoint<S: PageStore>(
     } else {
         read_uncompressed_overflow_tail(store, pointer)?.unwrap_or_default()
     };
+    let row_count = manifest.chunks.iter().map(|chunk| chunk.row_count).sum();
     let new_state = PersistedTableState {
         pointer,
         checksum,
-        row_count: state.row_count,
+        row_count,
         tail,
         pk_index_root: state.pk_index_root,
     };
@@ -127,7 +214,51 @@ pub(crate) fn compact_paged_table_state_for_checkpoint<S: PageStore>(
         }
     }
 
-    Ok((new_state, new_state != state || changed))
+    let table_changed = new_state != state || changed;
+    let collected_chunks = if collect_chunk_payloads && table_changed {
+        let mut chunks = Vec::with_capacity(manifest.chunks.len());
+        for (chunk, cached_payload) in manifest.chunks.into_iter().zip(retained_payloads) {
+            if persisted_table_chunk_is_empty_entry(&chunk) {
+                continue;
+            }
+            let payload = if let Some(payload) = cached_payload {
+                payload
+            } else {
+                let loaded = Arc::new(read_overflow(store, chunk.pointer)?);
+                if crc32c_parts(&[loaded.as_slice()]) != chunk.checksum {
+                    return Err(DbError::corruption("paged table chunk checksum mismatch"));
+                }
+                loaded
+            };
+            let tombstoned_row_ids = Arc::new(chunk.tombstoned_row_ids.into_iter().collect());
+            let overlay_payload = if let Some(overlay_pointer) = chunk.overlay_pointer {
+                let loaded = Arc::new(read_overflow(store, overlay_pointer)?);
+                if Some(crc32c_parts(&[loaded.as_slice()])) != chunk.overlay_checksum {
+                    return Err(DbError::corruption(
+                        "paged table overlay chunk checksum mismatch",
+                    ));
+                }
+                Some(loaded)
+            } else {
+                None
+            };
+            chunks.push(TablePageManifestChunk {
+                pointer: chunk.pointer,
+                checksum: chunk.checksum,
+                row_count: chunk.row_count,
+                payload,
+                tombstoned_row_ids,
+                overlay_pointer: chunk.overlay_pointer,
+                overlay_checksum: chunk.overlay_checksum,
+                overlay_payload,
+            });
+        }
+        chunks
+    } else {
+        Vec::new()
+    };
+
+    Ok((new_state, table_changed, collected_chunks))
 }
 
 impl EngineRuntime {
@@ -240,6 +371,11 @@ impl EngineRuntime {
             .lock()
             .expect("payload cache lock should not be poisoned")
             .set_max_entries(config.cached_payloads_max_entries);
+        runtime
+            .paged_manifest_cache
+            .lock()
+            .expect("paged manifest cache lock should not be poisoned")
+            .set_max_bytes(paged_manifest_cache_budget_bytes(config));
         if runtime.root_state.is_none() {
             runtime.catalog_mut().schema_cookie = schema_cookie;
         }
@@ -422,14 +558,33 @@ impl EngineRuntime {
         index_name: &str,
         snapshot_lsn: u64,
     ) -> Result<()> {
-        let Some(canonical_table_name) = self
-            .deferred_tables
-            .iter()
-            .find(|deferred| identifiers_equal(deferred, table_name))
-            .cloned()
-        else {
+        let Some(canonical_table_name) = self.canonical_catalog_table_name(table_name) else {
             return Ok(());
         };
+        if self.index(index_name).is_some() {
+            return Ok(());
+        }
+        let index_schema = self
+            .catalog
+            .index(index_name)
+            .ok_or_else(|| DbError::sql(format!("unknown index {index_name}")))?
+            .clone();
+        if !identifiers_equal(&index_schema.table_name, &canonical_table_name) {
+            return Ok(());
+        }
+
+        let is_deferred = self
+            .deferred_tables
+            .iter()
+            .any(|deferred| identifiers_equal(deferred, &canonical_table_name));
+        if !is_deferred {
+            // The table rows are already resident. Rebuild only the requested
+            // index; unrelated indexes stay untouched (DDB-103/DDB-111).
+            if self.tables.contains_key(&canonical_table_name) {
+                self.rebuild_index(&index_schema.name, page_size)?;
+            }
+            return Ok(());
+        }
 
         let store = SnapshotPageStore {
             pager,
@@ -453,13 +608,21 @@ impl EngineRuntime {
                 ))
             })?
             .clone();
-        let index_schema = self
-            .catalog
-            .index(index_name)
-            .ok_or_else(|| DbError::sql(format!("unknown index {index_name}")))?
-            .clone();
-        let cache_key = DeferredRuntimeBtreeIndexCacheKey::new(&table_schema, &index_schema, state);
-        if let Some(entry) = cached_deferred_runtime_btree_index(&cache_key)? {
+
+        // Only B-tree runtime indexes participate in the cross-runtime
+        // deferred-index cache; search indexes are connection-local.
+        let btree_cache_key = if index_schema.kind == IndexKind::Btree {
+            Some(DeferredRuntimeBtreeIndexCacheKey::new(
+                &table_schema,
+                &index_schema,
+                state,
+            ))
+        } else {
+            None
+        };
+        if let Some(cache_key) = btree_cache_key.as_ref()
+            && let Some(entry) = cached_deferred_runtime_btree_index(cache_key)?
+        {
             self.indexes_mut()
                 .insert(index_schema.name.clone(), Arc::clone(&entry.runtime_index));
             if let Some(locator_cache) = entry.paged_locator_cache.as_ref() {
@@ -469,17 +632,29 @@ impl EngineRuntime {
             return Ok(());
         }
 
-        let row_source = if state.pointer.is_table_paged_manifest() {
-            TableRowSource::Paged(Arc::new(read_table_page_manifest_from_state(
-                &store, state,
-            )?))
+        let (row_source, from_paged_manifest_cache) = if state.pointer.is_table_paged_manifest() {
+            if let Some(cached) = self.get_cached_paged_manifest(&canonical_table_name, state) {
+                (TableRowSource::Paged(cached), true)
+            } else {
+                (
+                    TableRowSource::Paged(Arc::new(read_table_page_manifest_from_state(
+                        &store, state,
+                    )?)),
+                    false,
+                )
+            }
         } else {
-            TableRowSource::Resident(Arc::new(decode_persisted_table_data(&store, state)?))
+            (
+                TableRowSource::Resident(Arc::new(decode_persisted_table_data(&store, state)?)),
+                false,
+            )
         };
         let row_count = row_source.row_count();
         if let Some(ps) = self.persisted_tables_mut().get_mut(&canonical_table_name) {
             ps.row_count = row_count;
-            ps.tail = read_uncompressed_overflow_tail(&store, ps.pointer)?.unwrap_or_default();
+            if !from_paged_manifest_cache {
+                ps.tail = read_uncompressed_overflow_tail(&store, ps.pointer)?.unwrap_or_default();
+            }
         }
         self.tables_mut()
             .insert(canonical_table_name.clone(), row_source);
@@ -497,7 +672,9 @@ impl EngineRuntime {
             let chunks = Arc::clone(&manifest.chunks);
             self.cache_deferred_paged_row_locators(&canonical_table_name, state, chunks.as_ref())?;
         }
-        if let Some(runtime_index) = self.indexes.get(&index_schema.name).cloned() {
+        if let Some(cache_key) = btree_cache_key
+            && let Some(runtime_index) = self.indexes.get(&index_schema.name).cloned()
+        {
             let paged_locator_cache = self
                 .deferred_paged_row_locator_caches
                 .get(&canonical_table_name)
@@ -590,7 +767,12 @@ impl EngineRuntime {
             self.tables_mut().insert(table_name.clone(), data.into());
             self.deferred_tables_mut().remove(table_name);
         }
-        self.rebuild_stale_indexes(page_size)?;
+        if let Some(filter) = filter {
+            let scope = filter.iter().cloned().collect::<Vec<_>>();
+            self.rebuild_stale_indexes_for_tables(&scope, page_size)?;
+        } else {
+            self.rebuild_stale_indexes(page_size)?;
+        }
         Ok(())
     }
     fn materialize_deferred_table_row_sources_with_store<S: PageStore>(
@@ -620,20 +802,41 @@ impl EngineRuntime {
                     "deferred table '{table_name}' has no persisted state"
                 ))
             })?;
-            let row_source = if state.pointer.is_table_paged_manifest() {
-                TableRowSource::Paged(Arc::new(read_table_page_manifest_from_state(store, state)?))
+            let (row_source, from_paged_manifest_cache) = if state.pointer.is_table_paged_manifest()
+            {
+                if let Some(cached) = self.get_cached_paged_manifest(table_name, state) {
+                    (TableRowSource::Paged(cached), true)
+                } else {
+                    (
+                        TableRowSource::Paged(Arc::new(read_table_page_manifest_from_state(
+                            store, state,
+                        )?)),
+                        false,
+                    )
+                }
             } else {
-                TableRowSource::Resident(Arc::new(decode_persisted_table_data(store, state)?))
+                (
+                    TableRowSource::Resident(Arc::new(decode_persisted_table_data(store, state)?)),
+                    false,
+                )
             };
             let row_count = row_source.row_count();
             if let Some(ps) = self.persisted_tables_mut().get_mut(table_name) {
                 ps.row_count = row_count;
-                ps.tail = read_uncompressed_overflow_tail(store, ps.pointer)?.unwrap_or_default();
+                if !from_paged_manifest_cache {
+                    ps.tail =
+                        read_uncompressed_overflow_tail(store, ps.pointer)?.unwrap_or_default();
+                }
             }
             self.tables_mut().insert(table_name.clone(), row_source);
             self.deferred_tables_mut().remove(table_name);
         }
-        self.rebuild_stale_indexes(page_size)?;
+        if let Some(filter) = filter {
+            let scope = filter.iter().cloned().collect::<Vec<_>>();
+            self.rebuild_stale_indexes_for_tables(&scope, page_size)?;
+        } else {
+            self.rebuild_stale_indexes(page_size)?;
+        }
         Ok(())
     }
     pub(crate) fn prepare_resident_payload_offset_caches<S: PageStore>(
@@ -817,14 +1020,17 @@ impl EngineRuntime {
                     continue;
                 }
                 if previous_pointer.is_table_paged_manifest() {
-                    let (new_state, table_changed) =
-                        compact_paged_table_state_for_checkpoint(&mut store, previous_state)?;
+                    let collect_pk_chunks = db.config().persistent_pk_index;
+                    let (new_state, table_changed, chunk_payloads) =
+                        compact_paged_table_state_for_checkpoint(
+                            &mut store,
+                            previous_state,
+                            collect_pk_chunks,
+                        )?;
                     if table_changed {
                         self.persisted_tables_mut()
                             .insert(table_name.clone(), new_state);
-                        if db.config().persistent_pk_index {
-                            let chunk_payloads =
-                                read_paged_table_chunk_payloads(&store, new_state)?;
+                        if collect_pk_chunks {
                             let pk_index_root = build_persistent_pk_index_root_from_chunk_payloads(
                                 db,
                                 &chunk_payloads,
@@ -919,13 +1125,18 @@ impl EngineRuntime {
             let Some(table_name) = self.canonical_catalog_table_name(name) else {
                 continue;
             };
-            if self
-                .persisted_tables
-                .get(&table_name)
-                .is_some_and(|state| state.pointer.is_table_paged_manifest())
+            let is_clean = !self.dirty_tables.contains(&table_name);
+            let persisted_state = self.persisted_tables.get(&table_name).copied();
+            if persisted_state.is_some_and(|state| state.pointer.is_table_paged_manifest())
                 && let Some(row_source) = self.tables_mut().remove(&table_name)
             {
                 freed_bytes = freed_bytes.saturating_add(row_source.approximate_heap_bytes());
+                if is_clean
+                    && let Some(state) = persisted_state
+                    && let TableRowSource::Paged(ref manifest) = row_source
+                {
+                    self.cache_paged_manifest(&table_name, state, Arc::clone(manifest));
+                }
                 self.deferred_tables_mut().insert(table_name.clone());
                 self.dirty_tables_mut().remove(&table_name);
                 self.paged_mutations.remove(&table_name);

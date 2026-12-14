@@ -7,6 +7,19 @@ The JDBC driver exposes native `DATE`, `TIME`, and `TIMESTAMPTZ` values through
 standard JDBC temporal getters, and semantic `ENUM`, `IPADDR`, `CIDR`,
 `INTERVAL`, and `MACADDR` values as canonical strings.
 
+## Build
+
+From the repository root:
+
+```bash
+cargo build -p decentdb --release
+cd bindings/java
+./gradlew :driver:jar
+```
+
+The jar embeds the matching native libraries for the current OS/arch from
+`target/release/`.
+
 ## Standalone example
 
 From this directory:

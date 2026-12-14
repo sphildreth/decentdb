@@ -116,8 +116,8 @@ The REPL supports these dot commands:
 | `.once <file>` | Redirect the next command output only. |
 | `.import <csv-file> <table> [batch-size]` | Bulk-load CSV rows into a table. |
 | `.export <table> <file> [csv\|json]` | Export a table to CSV or JSON. |
-| `.explain <sql>`, `.plan <sql>` | Run `EXPLAIN`. |
-| `.explain-analyze <sql>` | Run `EXPLAIN ANALYZE`. |
+| `.explain <sql>`, `.plan <sql>` | Run `EXPLAIN` (plan only; does not execute). |
+| `.explain-analyze <sql>` | Run `EXPLAIN ANALYZE`; reports the dispatched path, actual rows, and timing. |
 | `.param list` | Show positional parameter values. |
 | `.param set <index> <type:value>` | Set a `$1`-style positional parameter. |
 | `.param unset <index>` | Reset a parameter to NULL. |
@@ -207,12 +207,9 @@ COMMIT;
 
 ## DDL Followed By DML
 
-`decentdb exec --sql` can run multiple statements, but it parses and binds the
-whole SQL string before execution. That means a single `exec` call can fail when
-it creates a table and then immediately inserts into that new table.
-
-The REPL is the recommended path for that workflow because each completed
-statement is executed before the next one is parsed:
+`decentdb exec --sql` can run multiple statements in order on a single
+connection, including a `CREATE TABLE` followed by inserts into that new table.
+The REPL is useful when you want to inspect results between statements:
 
 ```sql
 CREATE TABLE projects (

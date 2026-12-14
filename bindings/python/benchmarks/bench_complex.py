@@ -88,19 +88,19 @@ DEFAULT_SHOWDOWN_POINT_READS = 1_000
 
 GLM52_SHOWDOWN_MOVIES = 20_000
 
+DECENTDB_DURABLE_OPTIONS = (
+    "cache_size=64MB;"
+    "paged_row_storage=true;"
+    "wal_sync_mode=full"
+)
+
 DECENTDB_EMBEDDED_FAST_OPTIONS = (
     "cache_size=64MB;"
-    "retain_paged_row_sources_after_commit=true;"
-    "paged_row_storage=false;"
+    "paged_row_storage=true;"
     "wal_autocheckpoint=0;"
-    "process_coordination=single_process_unsafe;"
-    # Match SQLite's default benchmark PRAGMA synchronous=NORMAL so both
-    # engines use the same reduced-sync WAL durability. SQLite WAL mode with
-    # synchronous=NORMAL does NOT fsync per commit; it fsyncs the WAL only at
-    # checkpoint. WalSyncMode::Normal still fsyncs per commit (only omitting
-    # metadata sync), which is inconsistent with the target. Use async_commit
-    # with a 10ms background flusher so per-commit latency matches SQLite while
-    # retaining a tight durability window via the background flusher.
+    # Match SQLite's wal_normal profile (PRAGMA synchronous=NORMAL +
+    # wal_autocheckpoint=0) while keeping durable on-disk paged row storage and
+    # safe process coordination.
     "wal_sync_mode=async_commit:10"
 )
 
@@ -519,22 +519,24 @@ def setup_sqlite(
     *,
     profile="wal_full",
     cache_mb=64,
+    stmt_cache_size=128,
     initialize_complex=True,
 ):
     _cleanup_db_files(db_path)
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, cached_statements=stmt_cache_size)
     cur = conn.cursor()
     if profile in ("wal_full", "wal_normal"):
         cur.execute("PRAGMA journal_mode=WAL")
         cur.execute("PRAGMA synchronous=FULL" if profile == "wal_full" else "PRAGMA synchronous=NORMAL")
-        cur.execute("PRAGMA wal_autocheckpoint=0")
+        if profile == "wal_normal":
+            cur.execute("PRAGMA wal_autocheckpoint=0")
     elif profile == "delete_full":
         cur.execute("PRAGMA journal_mode=DELETE")
         cur.execute("PRAGMA synchronous=FULL")
     else:
         raise ValueError(f"unknown SQLite profile: {profile}")
     cur.execute("PRAGMA temp_store=MEMORY")
-    cur.execute(f"PRAGMA cache_size=-{cache_mb * 1000}")
+    cur.execute(f"PRAGMA cache_size=-{cache_mb * 1024}")
     cur.execute("PRAGMA foreign_keys=ON")
     if initialize_complex:
         setup_schema(conn, "sqlite")
@@ -545,7 +547,7 @@ def _sqlite_pragmas(profile, cache_mb):
     if profile in ("wal_full", "wal_normal"):
         journal_mode = "WAL"
         synchronous = "FULL" if profile == "wal_full" else "NORMAL"
-        wal_autocheckpoint = 0
+        wal_autocheckpoint = 0 if profile == "wal_normal" else None
     elif profile == "delete_full":
         journal_mode = "DELETE"
         synchronous = "FULL"
@@ -558,7 +560,7 @@ def _sqlite_pragmas(profile, cache_mb):
         "journal_mode": journal_mode,
         "synchronous": synchronous,
         "temp_store": "MEMORY",
-        "cache_size_kib": -(cache_mb * 1000),
+        "cache_size_kib": -(cache_mb * 1024),
         "foreign_keys": "ON",
     }
     if wal_autocheckpoint is not None:
@@ -860,11 +862,15 @@ def run_engine_benchmark(
             stmt_cache_size=decentdb_stmt_cache_size,
         )
     elif engine_name == "sqlite":
-        print(f"SQLite profile: {sqlite_profile}; cache_mb={sqlite_cache_mb}")
+        print(
+            f"SQLite profile: {sqlite_profile}; cache_mb={sqlite_cache_mb}; "
+            f"stmt_cache_size={decentdb_stmt_cache_size}"
+        )
         conn = setup_sqlite(
             db_path,
             profile=sqlite_profile,
             cache_mb=sqlite_cache_mb,
+            stmt_cache_size=decentdb_stmt_cache_size,
         )
     else:
         raise ValueError(f"Unknown engine: {engine_name}")
@@ -1631,11 +1637,15 @@ def run_movie_benchmark(
             initialize_complex=False,
         )
     elif engine_name == "sqlite":
-        print(f"SQLite profile: {sqlite_profile}; cache_mb={sqlite_cache_mb}")
+        print(
+            f"SQLite profile: {sqlite_profile}; cache_mb={sqlite_cache_mb}; "
+            f"stmt_cache_size={decentdb_stmt_cache_size}"
+        )
         conn = setup_sqlite(
             db_path,
             profile=sqlite_profile,
             cache_mb=sqlite_cache_mb,
+            stmt_cache_size=decentdb_stmt_cache_size,
             initialize_complex=False,
         )
         conn.execute("PRAGMA mmap_size=268435456")
@@ -2922,11 +2932,15 @@ def run_showdown_benchmark(
             initialize_complex=False,
         )
     elif engine_name == "sqlite":
-        print(f"SQLite profile: {sqlite_profile}; cache_mb={sqlite_cache_mb}")
+        print(
+            f"SQLite profile: {sqlite_profile}; cache_mb={sqlite_cache_mb}; "
+            f"stmt_cache_size={decentdb_stmt_cache_size}"
+        )
         conn = setup_sqlite(
             db_path,
             profile=sqlite_profile,
             cache_mb=sqlite_cache_mb,
+            stmt_cache_size=decentdb_stmt_cache_size,
             initialize_complex=False,
         )
         conn.execute("PRAGMA page_size=4096")
@@ -3732,24 +3746,24 @@ def parse_args():
     )
     parser.add_argument(
         "--decentdb-options",
-        default=DECENTDB_EMBEDDED_FAST_OPTIONS,
+        default=DECENTDB_DURABLE_OPTIONS,
         help=(
-            "DecentDB native open options. Default matches the embedded-fast "
-            "profile used to make this comparison fair against tuned SQLite. "
-            "Pass an empty string to test native defaults."
+            "DecentDB native open options. Default uses fair durable on-disk "
+            "paged storage (cache_size=64MB;paged_row_storage=true;wal_sync_mode=full) "
+            "matching SQLite wal_full. Pass an empty string to test native defaults."
         ),
     )
     parser.add_argument(
         "--decentdb-stmt-cache-size",
         type=int,
-        default=512,
-        help="DecentDB Python statement cache size (default: 512)",
+        default=128,
+        help="Statement cache size applied to both DecentDB and SQLite (default: 128)",
     )
     parser.add_argument(
         "--sqlite-profile",
         choices=["wal_normal", "wal_full", "delete_full"],
-        default="wal_normal",
-        help="SQLite PRAGMA profile (default: wal_normal, matching the MovieDB harness)",
+        default="wal_full",
+        help="SQLite PRAGMA profile (default: wal_full for fair durable parity)",
     )
     parser.add_argument(
         "--sqlite-cache-mb",

@@ -1942,3 +1942,448 @@ fn prepared_aggregate_cache_metrics_track_hits_and_distinct_parameters() {
         "distinct parameters must keep the hit rate below the 1% guard"
     );
 }
+
+#[test]
+fn agg_group_by_ordinal_and_qualified_keys_resolve_consistently() {
+    let db = mem_db();
+    exec(
+        &db,
+        "CREATE TABLE products (id INT64 PRIMARY KEY, category TEXT NOT NULL)",
+    );
+    exec(
+        &db,
+        "CREATE TABLE order_items (id INT64 PRIMARY KEY, product_id INT64 NOT NULL, line_total_cents INT64 NOT NULL)",
+    );
+    exec(
+        &db,
+        "INSERT INTO products (id, category) VALUES (1,'A'),(2,'B'),(3,'A')",
+    );
+    exec(
+        &db,
+        "INSERT INTO order_items (id, product_id, line_total_cents) VALUES (1,1,100),(2,2,200),(3,3,300),(4,1,400)",
+    );
+
+    let unqualified = rows(&exec(
+        &db,
+        "SELECT category, SUM(line_total_cents) AS revenue \
+         FROM order_items JOIN products ON products.id = order_items.product_id \
+         GROUP BY category ORDER BY revenue DESC",
+    ));
+    let qualified = rows(&exec(
+        &db,
+        "SELECT p.category, SUM(oi.line_total_cents) AS revenue \
+         FROM order_items oi JOIN products p ON p.id = oi.product_id \
+         GROUP BY p.category ORDER BY revenue DESC",
+    ));
+    let alias_qualified = rows(&exec(
+        &db,
+        "SELECT products.category, SUM(line_total_cents) AS revenue \
+         FROM order_items JOIN products ON products.id = order_items.product_id \
+         GROUP BY products.category ORDER BY revenue DESC",
+    ));
+    let ordinal = rows(&exec(
+        &db,
+        "SELECT p.category, SUM(oi.line_total_cents) AS revenue \
+         FROM order_items AS oi JOIN products AS p ON p.id = oi.product_id \
+         GROUP BY 1 ORDER BY 2 DESC",
+    ));
+
+    assert_eq!(unqualified.len(), 2);
+    assert_eq!(unqualified, qualified);
+    assert_eq!(unqualified, alias_qualified);
+    assert_eq!(unqualified, ordinal);
+    assert_eq!(unqualified[0][0], Value::Text("A".to_string()));
+    assert_eq!(unqualified[0][1], Value::Int64(800));
+    assert_eq!(unqualified[1][0], Value::Text("B".to_string()));
+    assert_eq!(unqualified[1][1], Value::Int64(200));
+
+    let cte = rows(&exec(
+        &db,
+        "WITH totals AS ( \
+           SELECT p.category AS cat, SUM(oi.line_total_cents) AS revenue \
+           FROM order_items oi JOIN products p ON p.id = oi.product_id \
+           GROUP BY 1 \
+         ) \
+         SELECT cat, revenue FROM totals ORDER BY 2 DESC",
+    ));
+    assert_eq!(cte, unqualified);
+}
+
+#[test]
+fn agg_group_by_ordinal_composes_with_having_and_order_by() {
+    let db = mem_db();
+    exec(&db, "CREATE TABLE items (category TEXT, amount INT64)");
+    exec(
+        &db,
+        "INSERT INTO items VALUES ('A',10),('A',20),('B',5),('C',50)",
+    );
+
+    let result = rows(&exec(
+        &db,
+        "SELECT category, SUM(amount) AS total FROM items \
+         GROUP BY 1 HAVING SUM(amount) > 10 ORDER BY 2 DESC",
+    ));
+    assert_eq!(
+        result,
+        vec![
+            vec![Value::Text("C".to_string()), Value::Int64(50)],
+            vec![Value::Text("A".to_string()), Value::Int64(30)],
+        ]
+    );
+}
+
+#[test]
+fn agg_group_by_ordinal_out_of_range_is_rejected() {
+    let db = mem_db();
+    exec(&db, "CREATE TABLE t(x INT64)");
+    let error = db
+        .execute("SELECT x, COUNT(*) FROM t GROUP BY 3")
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("GROUP BY position 3 is not in select list"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn aggregate_bivariate_statistics_basic() {
+    let db = mem_db();
+    db.execute("CREATE TABLE stats(y FLOAT64, x FLOAT64)")
+        .unwrap();
+    db.execute("INSERT INTO stats VALUES (1.0,1.0),(2.0,2.0),(3.0,3.0),(4.0,4.0)")
+        .unwrap();
+    let result = db
+        .execute(
+            "SELECT CORR(y,x), COVAR_POP(y,x), COVAR_SAMP(y,x), \
+             REGR_COUNT(y,x), REGR_SLOPE(y,x), REGR_INTERCEPT(y,x), REGR_R2(y,x), \
+             REGR_AVGX(y,x), REGR_AVGY(y,x), REGR_SXX(y,x), REGR_SYY(y,x), REGR_SXY(y,x) \
+             FROM stats",
+        )
+        .unwrap();
+    let row = &rows(&result)[0];
+    assert_float_close(&row[0], 1.0);
+    assert_float_close(&row[1], 1.25);
+    assert_float_close(&row[2], 5.0 / 3.0);
+    assert_eq!(row[3], Value::Int64(4));
+    assert_float_close(&row[4], 1.0);
+    assert_float_close(&row[5], 0.0);
+    assert_float_close(&row[6], 1.0);
+    assert_float_close(&row[7], 2.5);
+    assert_float_close(&row[8], 2.5);
+    assert_float_close(&row[9], 5.0);
+    assert_float_close(&row[10], 5.0);
+    assert_float_close(&row[11], 5.0);
+}
+
+#[test]
+fn aggregate_bivariate_skips_null_pairs() {
+    let db = mem_db();
+    db.execute("CREATE TABLE stats(y FLOAT64, x FLOAT64)")
+        .unwrap();
+    db.execute("INSERT INTO stats VALUES (1.0,1.0),(NULL,2.0),(3.0,NULL),(4.0,4.0)")
+        .unwrap();
+    let result = db
+        .execute("SELECT REGR_COUNT(y,x), CORR(y,x), COVAR_SAMP(y,x) FROM stats")
+        .unwrap();
+    let row = &rows(&result)[0];
+    assert_eq!(row[0], Value::Int64(2));
+    assert_float_close(&row[1], 1.0);
+    assert!(matches!(row[2], Value::Float64(_)));
+}
+
+#[test]
+fn aggregate_bivariate_zero_variance_and_small_counts() {
+    let db = mem_db();
+    db.execute("CREATE TABLE stats(y FLOAT64, x FLOAT64)")
+        .unwrap();
+    db.execute("INSERT INTO stats VALUES (1.0,5.0),(2.0,5.0),(3.0,5.0)")
+        .unwrap();
+    let result = db
+        .execute(
+            "SELECT CORR(y,x), REGR_SLOPE(y,x), REGR_INTERCEPT(y,x), REGR_R2(y,x), \
+             COVAR_POP(y,x), REGR_SXX(y,x) FROM stats",
+        )
+        .unwrap();
+    let row = &rows(&result)[0];
+    assert_eq!(row[0], Value::Null);
+    assert_eq!(row[1], Value::Null);
+    assert_eq!(row[2], Value::Null);
+    assert_eq!(row[3], Value::Null);
+    assert_float_close(&row[4], 0.0);
+    assert_float_close(&row[5], 0.0);
+
+    let singleton = mem_db();
+    singleton
+        .execute("CREATE TABLE stats(y FLOAT64, x FLOAT64)")
+        .unwrap();
+    singleton
+        .execute("INSERT INTO stats VALUES (7.0,3.0)")
+        .unwrap();
+    let result = singleton
+        .execute(
+            "SELECT REGR_COUNT(y,x), COVAR_POP(y,x), COVAR_SAMP(y,x), CORR(y,x), \
+             REGR_SLOPE(y,x), REGR_AVGX(y,x), REGR_SXX(y,x) FROM stats",
+        )
+        .unwrap();
+    let row = &rows(&result)[0];
+    assert_eq!(row[0], Value::Int64(1));
+    assert_float_close(&row[1], 0.0);
+    assert_eq!(row[2], Value::Null);
+    assert_eq!(row[3], Value::Null);
+    assert_eq!(row[4], Value::Null);
+    assert_float_close(&row[5], 3.0);
+    assert_float_close(&row[6], 0.0);
+}
+
+#[test]
+fn aggregate_bivariate_empty_input() {
+    let db = mem_db();
+    db.execute("CREATE TABLE stats(y FLOAT64, x FLOAT64)")
+        .unwrap();
+    let result = db
+        .execute(
+            "SELECT REGR_COUNT(y,x), CORR(y,x), COVAR_POP(y,x), COVAR_SAMP(y,x), \
+             REGR_SLOPE(y,x), REGR_AVGX(y,x) FROM stats",
+        )
+        .unwrap();
+    let row = &rows(&result)[0];
+    assert_eq!(row[0], Value::Int64(0));
+    for value in &row[1..] {
+        assert_eq!(*value, Value::Null);
+    }
+}
+
+#[test]
+fn aggregate_bivariate_is_numerically_stable_at_large_offsets() {
+    let db = mem_db();
+    db.execute("CREATE TABLE stats(y FLOAT64, x FLOAT64)")
+        .unwrap();
+    db.execute(
+        "INSERT INTO stats VALUES \
+         (1000000001.0,1000000001.0),(1000000002.0,1000000002.0),\
+         (1000000003.0,1000000003.0),(1000000004.0,1000000004.0)",
+    )
+    .unwrap();
+    let result = db
+        .execute("SELECT CORR(y,x), REGR_SLOPE(y,x), REGR_INTERCEPT(y,x) FROM stats")
+        .unwrap();
+    let row = &rows(&result)[0];
+    assert_float_close(&row[0], 1.0);
+    assert_float_close(&row[1], 1.0);
+    assert_float_close(&row[2], 0.0);
+}
+
+#[test]
+fn aggregate_bivariate_grouped() {
+    let db = mem_db();
+    db.execute("CREATE TABLE stats(grp TEXT, y FLOAT64, x FLOAT64)")
+        .unwrap();
+    db.execute(
+        "INSERT INTO stats VALUES \
+         ('a',1.0,1.0),('a',2.0,2.0),('b',1.0,2.0),('b',2.0,4.0)",
+    )
+    .unwrap();
+    let result = db
+        .execute("SELECT grp, CORR(y,x), REGR_COUNT(y,x) FROM stats GROUP BY grp ORDER BY grp")
+        .unwrap();
+    let rows = rows(&result);
+    assert_eq!(rows.len(), 2);
+    assert_float_close(&rows[0][1], 1.0);
+    assert_eq!(rows[0][2], Value::Int64(2));
+    assert_float_close(&rows[1][1], 1.0);
+    assert_eq!(rows[1][2], Value::Int64(2));
+}
+
+#[test]
+fn aggregate_mode_within_group_ties_and_nulls() {
+    let db = mem_db();
+    db.execute("CREATE TABLE modes(v INT64)").unwrap();
+    db.execute("INSERT INTO modes VALUES (1),(2),(2),(3),(3),(3),(NULL)")
+        .unwrap();
+    let result = db
+        .execute("SELECT MODE() WITHIN GROUP (ORDER BY v) FROM modes")
+        .unwrap();
+    assert_eq!(rows(&result)[0][0], Value::Int64(3));
+
+    let tied = mem_db();
+    tied.execute("CREATE TABLE modes(v INT64)").unwrap();
+    tied.execute("INSERT INTO modes VALUES (2),(2),(1),(1)")
+        .unwrap();
+    assert_eq!(
+        rows(
+            &tied
+                .execute("SELECT MODE() WITHIN GROUP (ORDER BY v) FROM modes")
+                .unwrap()
+        )[0][0],
+        Value::Int64(1)
+    );
+    assert_eq!(
+        rows(
+            &tied
+                .execute("SELECT MODE() WITHIN GROUP (ORDER BY v DESC) FROM modes")
+                .unwrap()
+        )[0][0],
+        Value::Int64(2)
+    );
+}
+
+#[test]
+fn aggregate_mode_grouped_text() {
+    let db = mem_db();
+    db.execute("CREATE TABLE modes(grp TEXT, v TEXT)").unwrap();
+    db.execute("INSERT INTO modes VALUES ('a','x'),('a','y'),('a','y'),('b','p'),('b','q')")
+        .unwrap();
+    let result = db
+        .execute(
+            "SELECT grp, MODE() WITHIN GROUP (ORDER BY v) FROM modes GROUP BY grp ORDER BY grp",
+        )
+        .unwrap();
+    let rows = rows(&result);
+    assert_eq!(rows[0][1], Value::Text("y".to_string()));
+    assert_eq!(rows[1][1], Value::Text("p".to_string()));
+}
+
+#[test]
+fn aggregate_mode_requires_within_group() {
+    let db = mem_db();
+    db.execute("CREATE TABLE modes(v INT64)").unwrap();
+    db.execute("INSERT INTO modes VALUES (1)").unwrap();
+    assert!(db.execute("SELECT MODE(v) FROM modes").is_err());
+}
+
+#[test]
+fn aggregate_bivariate_and_mode_on_paged_table_survive_reopen() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let path = dir.path().join("paged-stats.ddb");
+    let config = DbConfig {
+        paged_row_storage: true,
+        ..DbConfig::default()
+    };
+    {
+        let db = Db::open_or_create(&path, config.clone()).expect("open");
+        db.execute("CREATE TABLE stats(y FLOAT64, x FLOAT64, m INT64)")
+            .unwrap();
+        db.execute("INSERT INTO stats VALUES (1.0,1.0,1),(2.0,2.0,2),(3.0,3.0,2),(4.0,4.0,3)")
+            .unwrap();
+        db.checkpoint().unwrap();
+    }
+    let db = Db::open_or_create(&path, config).expect("reopen");
+    let result = db
+        .execute(
+            "SELECT CORR(y,x), REGR_SLOPE(y,x), REGR_COUNT(y,x), \
+             MODE() WITHIN GROUP (ORDER BY m) FROM stats",
+        )
+        .unwrap();
+    let row = &rows(&result)[0];
+    assert_float_close(&row[0], 1.0);
+    assert_float_close(&row[1], 1.0);
+    assert_eq!(row[2], Value::Int64(4));
+    assert_eq!(row[3], Value::Int64(2));
+}
+
+#[test]
+fn trigram_like_multi_needle_null_and_edge_patterns() {
+    let db = mem_db();
+    exec(&db, "CREATE TABLE docs(id INT64 PRIMARY KEY, content TEXT)");
+    let index = db.execute("CREATE INDEX docs_trgm ON docs USING TRIGRAM (content)");
+    assert!(index.is_ok(), "trigram index DDL failed: {index:?}");
+    exec(
+        &db,
+        "INSERT INTO docs VALUES \
+         (1, 'alpha beta gamma'), (2, 'alpha only'), (3, 'beta gamma'), \
+         (4, NULL), (5, ''), (6, 'Alpha BETA')",
+    );
+    let multi = exec(
+        &db,
+        "SELECT id FROM docs WHERE content LIKE '%alpha%' AND content LIKE '%beta%' ORDER BY id",
+    );
+    assert_eq!(rows(&multi), vec![vec![Value::Int64(1)]]);
+    let case_insensitive = exec(
+        &db,
+        "SELECT id FROM docs WHERE content ILIKE '%beta%' ORDER BY id",
+    );
+    assert_eq!(
+        rows(&case_insensitive),
+        vec![
+            vec![Value::Int64(1)],
+            vec![Value::Int64(3)],
+            vec![Value::Int64(6)],
+        ]
+    );
+    let anchored = exec(
+        &db,
+        "SELECT id FROM docs WHERE content LIKE 'alpha%' ORDER BY id",
+    );
+    assert_eq!(
+        rows(&anchored),
+        vec![vec![Value::Int64(1)], vec![Value::Int64(2)]]
+    );
+    let null_and_empty = exec(
+        &db,
+        "SELECT id FROM docs WHERE content LIKE '%a%' ORDER BY id",
+    );
+    let ids = rows(&null_and_empty)
+        .into_iter()
+        .map(|row| row[0].clone())
+        .collect::<Vec<_>>();
+    assert!(!ids.contains(&Value::Int64(4)));
+    assert!(!ids.contains(&Value::Int64(5)));
+}
+
+#[test]
+fn recursive_cte_empty_base_case() {
+    let db = mem_db();
+    let result = exec(
+        &db,
+        "WITH RECURSIVE r(n) AS (
+            SELECT 1 WHERE 1 = 0
+            UNION ALL
+            SELECT n + 1 FROM r WHERE n < 5
+         )
+         SELECT COUNT(*) FROM r",
+    );
+    assert_eq!(rows(&result)[0][0], Value::Int64(0));
+}
+
+#[test]
+fn multi_cte_projection_and_string_agg() {
+    let db = mem_db();
+    exec(&db, "CREATE TABLE people(id INT64 PRIMARY KEY, name TEXT)");
+    exec(
+        &db,
+        "CREATE TABLE roles(movie_id INT64, person_id INT64, job TEXT)",
+    );
+    exec(
+        &db,
+        "INSERT INTO people VALUES (1,'Ada'),(2,'Grace'),(3,'Linus')",
+    );
+    exec(
+        &db,
+        "INSERT INTO roles VALUES \
+         (10,1,'Director'),(10,2,'Director'),(20,3,'Director'),(20,1,'Actor')",
+    );
+    let result = exec(
+        &db,
+        "WITH directed AS (
+            SELECT movie_id, person_id FROM roles WHERE job = 'Director'
+         ),
+         names AS (
+            SELECT d.movie_id, p.name
+            FROM directed AS d
+            INNER JOIN people AS p ON p.id = d.person_id
+         )
+         SELECT movie_id, STRING_AGG(name, ', ' ORDER BY name)
+         FROM names
+         GROUP BY movie_id
+         ORDER BY movie_id",
+    );
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec![Value::Int64(10), Value::Text("Ada, Grace".to_string())],
+            vec![Value::Int64(20), Value::Text("Linus".to_string())],
+        ]
+    );
+}

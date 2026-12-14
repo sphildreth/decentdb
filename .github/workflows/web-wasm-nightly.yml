@@ -47,7 +47,7 @@ jobs:
 
       - name: Build wasm package artifact
         run: |
-          cargo build -p decentdb --target wasm32-unknown-unknown --release
+          cargo build --locked -p decentdb --target wasm32-unknown-unknown --release
           wasm-bindgen target/wasm32-unknown-unknown/release/decentdb.wasm \
             --target web \
             --out-dir bindings/web/dist \

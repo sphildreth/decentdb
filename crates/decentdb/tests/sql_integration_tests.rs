@@ -1155,9 +1155,6 @@ fn alter_table_bulk_load_and_rebuild_entry_points_work() {
             vec![Value::Int64(2), Value::Text("20".to_string())],
         ],
         BulkLoadOptions {
-            batch_size: 2,
-            sync_interval: 1,
-            disable_indexes: true,
             checkpoint_on_complete: false,
         },
     )

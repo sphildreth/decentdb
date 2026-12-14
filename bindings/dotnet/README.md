@@ -8,6 +8,17 @@ This directory contains the official .NET bindings for DecentDB:
 | `DecentDB.MicroOrm` | Lightweight micro-ORM with LINQ-style queries and `DbSet<T>`. Use for simple CRUD without EF Core overhead. |
 | `DecentDB.EntityFrameworkCore` | Full EF Core provider. Use when you need change tracking, migrations, and the full EF Core ecosystem. |
 
+## Install
+
+The packages are published on NuGet:
+
+```bash
+dotnet add package DecentDB.AdoNet
+dotnet add package DecentDB.MicroOrm
+dotnet add package DecentDB.EntityFrameworkCore
+dotnet add package DecentDB.EntityFrameworkCore.Design
+```
+
 ## Choosing a binding
 
 - **AdoNet** — Best for maximum performance and full SQL control. Ideal for migration scripts, bulk operations, and scenarios where you write SQL directly.

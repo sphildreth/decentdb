@@ -208,7 +208,11 @@ Scenario DSL (example):
   - Notes: coverage is collected via LLVM; treat the numbers as a trend signal for test completeness.
 - CI:
   - PR: unit + small property suite on all OSes
-  - nightly: extended crash suite + long property runs + fuzz (if adopted)
+  - nightly: extended crash suite + differential SQL corpus + long property runs + fuzz (if adopted).
+    See `.github/workflows/differential-crash-nightly.yml`; the differential
+    corpus lives in `crates/decentdb-sqlite-differential/tests/fixtures/differential_corpus.json`
+    and known intentional divergences must be allowlisted there with an issue
+    link and reason.
 
 ## 5.5 Binding Integration Testing
 
@@ -367,3 +371,26 @@ guardrail source:
 - Inject checksum mismatches in main DB pages
 - Verify database marked as read-only
 - Test recovery from backup (if available)
+
+## Differential SQL corpus
+
+`crates/decentdb-sqlite-differential/tests/differential_sqlite_tests.rs` loads a versioned,
+seeded corpus into DecentDB and SQLite (via `rusqlite`), executes every query,
+and compares ordered values, NULLs, row counts, numeric formatting, and error
+acceptance. Run it locally with:
+
+```bash
+cargo test --locked -p decentdb --test differential_sqlite_tests
+```
+
+Crash scenarios are preserved as artifacts on failure by
+`tests/harness/runner.py --artifacts-dir <dir>`; the nightly workflow uploads
+the scenario JSON, stdout/stderr, exact command, and effective scenario.
+
+## Test module size
+
+The large engine test modules are split into feature-oriented `partNN.rs`
+includes under `src/db/tests/` and `src/exec/tests/`. Each file must stay under
+2,000 lines; `scripts/check_test_module_sizes.py` runs in pre-commit and fails
+when a module grows past that limit. Assertions must name the behavior they
+check; tests that accept either success or failure are treated as coverage gaps.

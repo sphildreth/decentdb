@@ -2,7 +2,7 @@
 
 This document helps developers decide between **DecentDB** and **LMDB** (Lightning Memory-Mapped Database) for embedded storage workloads. Both use B-tree variants and prioritize read performance, but they operate at different abstraction levels.
 
-> **Versions compared:** DecentDB 2.15.x vs LMDB 0.9.33.
+> **Versions compared:** DecentDB 3.0.0 vs LMDB 0.9.33.
 >
 > **See also:** [SQL Feature Matrix](sql-feature-matrix.md) for DecentDB's full SQL surface, and [DecentDB vs SQLite](decentdb-vs-sqlite.md) for the comparison with SQLite.
 

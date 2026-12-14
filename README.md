@@ -15,6 +15,9 @@
     <a href="https://docs.rs/decentdb">
         <img src="https://img.shields.io/docsrs/decentdb" alt="docs.rs" />
     </a>
+    <a href="https://pypi.org/project/decentdb/">
+        <img src="https://img.shields.io/pypi/v/decentdb.svg" alt="PyPI" />
+    </a>
     <a href="https://github.com/sphildreth/decentdb/actions/workflows/ci.yml">
         <img src="https://github.com/sphildreth/decentdb/actions/workflows/ci.yml/badge.svg" alt="Build Tests" />
     </a>
@@ -57,8 +60,21 @@ It preserves a **one writer** and **many concurrent readers** concurrency model 
 - 🔎 **Trigram Index** - Fast text search for `LIKE '%pattern%'` queries
 - 🔍 **Full-Text Search** - Native `USING fulltext` indexes with phrase/prefix
   queries and BM25 ranking through `fulltext_match` and `bm25`
+- 🧾 **JSONB Binary Storage** - Canonical binary JSONB columns, casts, path
+  expression indexes, and `jsonb_*` functions
+- 🧭 **Vector And Hybrid Search** - `VECTOR(dim)` storage, L2/cosine/dot
+  distances, RRF, hybrid FTS/vector/scalar CTE queries, and exact payload
+  indexes (`USING vector`); ANN is future work
+- 💾 **Backup And Point-In-Time Restore** - Base/incremental WAL backups,
+  manifests, marker/LSN/timestamp restore, verification, and retention
+- 🧮 **Resource Governance** - Logical database quotas, query/result/temp
+  budgets, `sys.quota`, and Doctor quota findings
+- 🛡️ **Authenticated TDE** - XChaCha20-Poly1305 TDE v2 with HKDF/Argon2id keys,
+  file-bound AAD, tamper detection, and readable v1 files
+- 🧱 **Online-Safe Schema Tiers** - `schema classify`, online migration guards,
+  and resumable staged drop-column rewrites with `sys.staged_rewrites`
 - 🗺️ **Native Geospatial** - `GEOMETRY` / `GEOGRAPHY` values, `ST_*` functions, and `USING spatial` indexes
-- 🧪 **Comprehensive Testing** - Unit tests, property tests, crash injection, and differential testing
+- 🧪 **Comprehensive Testing** - Unit tests, property tests, crash injection, and a seeded DecentDB-vs-SQLite differential corpus
 - 🔄 **Foreign Key Constraints** - Automatic indexing and referential integrity enforcement
 - 📊 **Rich Query Support** - Aggregates (including DISTINCT), subqueries (FROM, EXISTS, scalar), UPSERT, set operations, generated columns, and scalar functions (string, math, UUID, JSON)
 - ⚡ **Triggers** - AFTER and INSTEAD OF triggers for complex logic
@@ -102,7 +118,7 @@ It preserves a **one writer** and **many concurrent readers** concurrency model 
 
 **How this chart is produced**
 
-- The native benchmark summary is generated with `cargo bench -p decentdb --bench embedded_compare`.
+- The native benchmark summary is generated with `cargo bench -p decentdb-benches --bench embedded_compare`.
 - Optional Python-harness engines (for example `H2` and `HSQLDB`) are merged into the README summary with `python scripts/aggregate_benchmarks.py`.
 - The README chart assets are rendered from `data/bench_summary.json` by `python scripts/make_readme_chart.py` and `python scripts/visualize_alternative.py`.
 - Checked-in chart assets use the accepted release benchmark snapshot. Local diagnostic benchmark runs should not replace `data/bench_summary.json` unless they were collected in the release benchmark lane.
@@ -131,13 +147,13 @@ It preserves a **one writer** and **many concurrent readers** concurrency model 
   - `read_p95_ms`, `join_p95_ms`, `range_scan_p95_ms`, `aggregate_p95_ms`, `concurrent_read_p95_ms`, `commit_p95_ms`, `insert_rows_per_sec`.
 - For "lower is better" latency metrics, inversion is applied so **higher bars mean better**.
 - For missing per-metric coverage, chart scripts render explicit N/A markers and keep H2/HSQLDB out of the all-axis radar panel rather than forcing zero scores.
-- Full methodology, per-metric SQL, and native-vs-Python reconciliation live in [Benchmark Methodology](docs/user-guide/benchmark-methodology.md); profile metadata is in `crates/decentdb/benches/embedded_compare.rs`, and the generated summary is `data/bench_summary.json`.
+- Full methodology, per-metric SQL, and native-vs-Python reconciliation live in [Benchmark Methodology](docs/user-guide/benchmark-methodology.md); profile metadata is in `crates/decentdb-benches/benches/embedded_compare.rs`, and the generated summary is `data/bench_summary.json`.
 
 **Regenerate**
 
 ```bash
 # Build the native benchmark summary
-cargo bench -p decentdb --bench embedded_compare
+cargo bench -p decentdb-benches --bench embedded_compare
 
 # After running benchmarks/python_embedded_compare, merge its extra engines
 python scripts/aggregate_benchmarks.py \
@@ -160,13 +176,24 @@ cargo run --release -- --engine sqlite --benchmark --out-dir ../../.tmp/rust-bas
 ### Rust crate
 
 Published on [crates.io](https://crates.io/crates/decentdb); API docs are on
-[docs.rs](https://docs.rs/decentdb).
+[docs.rs](https://docs.rs/decentdb). Rust applications should depend on the
+published crate rather than a Git or path dependency. The latest published
+crate is **3.1.0**; this README and the documentation site track `main`, so
+features and on-disk format changes added after that tag require the next
+published release.
 
 ```bash
 cargo add decentdb
-# or pin the first published release
-cargo add decentdb@3.0.0
+# or pin the current release
+cargo add decentdb@3.1.0
 ```
+
+Building the crate compiles the bundled PostgreSQL parser and, with the default
+features, vendored Lua 5.4. A C/C++ toolchain and libclang are required: on
+Debian/Ubuntu install `build-essential clang libclang-dev`, on macOS install the
+Xcode Command Line Tools, and on Windows install Visual Studio Build Tools plus
+LLVM. Use `--no-default-features` to skip the Lua build (Rust 1.100.1 or newer
+is still required).
 
 ```rust
 use decentdb::{Db, DbConfig};
@@ -184,10 +211,36 @@ fn main() -> decentdb::Result<()> {
 }
 ```
 
-The crate requires Rust 1.100.1 or newer. The default `lua-extensions` feature
-builds vendored Lua 5.4; use `--no-default-features` when extensions are not
-needed. See the [crate README](crates/decentdb/README.md) for details.
+The default `lua-extensions` feature builds vendored Lua 5.4; use
+`--no-default-features` when extensions are not needed. See the
+[crate README](crates/decentdb/README.md) and
+[Rust API reference](docs/api/rust-api.md) for details.
 
+### Python package
+
+The Python driver is published on [PyPI](https://pypi.org/project/decentdb/):
+
+```bash
+python3 -m pip install decentdb
+```
+
+Wheels bundle the native engine and the `_fastdecode` accelerator for Linux
+x86_64/aarch64, macOS x86_64/arm64, and Windows x86_64 on CPython 3.12+; no Rust
+toolchain is required. Optional integrations are extras:
+`decentdb[sqlalchemy]`, `decentdb[tools]`, `decentdb[numpy]`, and
+`decentdb[all]`.
+
+```python
+import decentdb
+
+with decentdb.connect("example.ddb") as conn:
+    conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+    conn.execute("INSERT INTO items (name) VALUES ('first')")
+    print(conn.execute("SELECT id, name FROM items").fetchone())
+```
+
+See the [Python API reference](docs/api/python.md) for DB-API 2.0, SQLAlchemy,
+columnar/NumPy fetch, and native library resolution.
 
 ### Download a prebuilt release
 
@@ -204,7 +257,8 @@ Each archive contains the DecentDB CLI plus the native C API library. Extract th
 
 JDBC and DBeaver assets are published alongside the CLI/native library bundles as
 `decentdb-jdbc-<tag>-...` and `decentdb-dbeaver-<tag>-...`, including Linux `arm64` variants for
-Raspberry Pi.
+Raspberry Pi. Check the release page for the assets attached to a specific tag;
+if an archive is unavailable, build from source below or consume the Rust crate.
 
 ### Build from source
 
@@ -346,7 +400,7 @@ DecentDB is organized into focused modules:
 - **Record** - Typed value encoding with overflow pages
 - **Catalog** - Schema metadata management
 - **SQL/Planner/Exec** - Query parsing, planning, and execution
-- **Search** - Trigram substring search and native full-text search
+- **Search** - Trigram substring, native full-text/BM25, JSONB, and exact vector search
 
 ## Project Management
 
@@ -357,16 +411,19 @@ Use Hamstik as the source of truth for planned work. Retired roadmap and design 
 ## Development
 
 ```bash
-# Run the main test suite (engine + harness + .NET/Go/Node/Python/Dart bindings)
+# Run the Rust workspace test suite
 cargo test
 
 cargo test -p decentdb
 
 # Run benchmarks
-cargo bench
+cargo bench -p decentdb-benches
 
 # Lint code
 cargo clippy
+
+# Run the full gate (harness and language bindings included)
+python scripts/do-pre-commit-checks.py --mode paranoid
 ```
 
 See [Contributing Guide](https://decentdb.org/development/contributing/) for development workflow and guidelines.

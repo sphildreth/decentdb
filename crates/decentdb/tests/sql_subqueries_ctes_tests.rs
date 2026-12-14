@@ -1933,3 +1933,135 @@ fn recursive_ctes_support_sequence_generation_and_tree_traversal() {
         ]
     );
 }
+
+#[test]
+fn uncorrelated_in_subquery_is_materialized_once_and_matches_join() {
+    let db = mem_db();
+    db.execute_batch(
+        "CREATE TABLE products (id INT64 PRIMARY KEY, category TEXT NOT NULL);
+         CREATE TABLE orders (id INT64 PRIMARY KEY, status TEXT NOT NULL);
+         CREATE TABLE order_items (
+             id INT64 PRIMARY KEY,
+             order_id INT64 NOT NULL,
+             product_id INT64 NOT NULL,
+             line_total_cents INT64 NOT NULL
+         );
+         CREATE INDEX idx_items_product ON order_items(product_id);
+         CREATE INDEX idx_orders_status ON orders(status);",
+    )
+    .unwrap();
+    let mut products = String::from("INSERT INTO products VALUES ");
+    for id in 1..=20 {
+        if id > 1 {
+            products.push(',');
+        }
+        products.push_str(&format!("({id},'cat{}')", id % 4));
+    }
+    products.push(';');
+    db.execute_batch(&products).unwrap();
+    let mut orders = String::from("INSERT INTO orders VALUES ");
+    for id in 1..=500 {
+        if id > 1 {
+            orders.push(',');
+        }
+        let status = ["completed", "pending", "cancelled"][id % 3];
+        orders.push_str(&format!("({id},'{status}')"));
+    }
+    orders.push(';');
+    db.execute_batch(&orders).unwrap();
+    let mut items = String::from(
+        "INSERT INTO order_items (id, order_id, product_id, line_total_cents) VALUES ",
+    );
+    for id in 1..=1000 {
+        if id > 1 {
+            items.push(',');
+        }
+        items.push_str(&format!(
+            "({id},{},{},{})",
+            1 + id % 500,
+            1 + id % 20,
+            id % 100
+        ));
+    }
+    items.push(';');
+    db.execute_batch(&items).unwrap();
+
+    let in_query = "SELECT p.category, SUM(oi.line_total_cents) AS revenue \
+                    FROM order_items oi JOIN products p ON p.id = oi.product_id \
+                    WHERE oi.order_id IN (SELECT id FROM orders WHERE status = 'completed') \
+                    GROUP BY p.category ORDER BY revenue DESC, p.category";
+    let join_query = "SELECT p.category, SUM(oi.line_total_cents) AS revenue \
+                      FROM order_items oi JOIN products p ON p.id = oi.product_id \
+                      JOIN orders o ON o.id = oi.order_id \
+                      WHERE o.status = 'completed' \
+                      GROUP BY p.category ORDER BY revenue DESC, p.category";
+
+    let in_rows = rows(&exec(&db, in_query));
+    let join_rows = rows(&exec(&db, join_query));
+    assert_eq!(in_rows, join_rows);
+    assert!(!in_rows.is_empty());
+
+    let generic = Db::open_or_create(
+        ":memory:",
+        DbConfig {
+            disable_fast_paths: true,
+            ..DbConfig::default()
+        },
+    )
+    .unwrap();
+    generic.execute_batch(&format!(
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        "CREATE TABLE products (id INT64 PRIMARY KEY, category TEXT NOT NULL);",
+        "CREATE TABLE orders (id INT64 PRIMARY KEY, status TEXT NOT NULL);",
+        "CREATE TABLE order_items (id INT64 PRIMARY KEY, order_id INT64 NOT NULL, product_id INT64 NOT NULL, line_total_cents INT64 NOT NULL);",
+        "CREATE INDEX idx_items_product ON order_items(product_id);",
+        "CREATE INDEX idx_orders_status ON orders(status);",
+        products,
+        orders,
+        items
+    ))
+    .unwrap();
+    assert_eq!(rows(&generic.execute(in_query).unwrap()), in_rows);
+
+    let explain = exec(
+        &db,
+        "EXPLAIN SELECT p.category FROM order_items oi \
+         JOIN products p ON p.id = oi.product_id \
+         WHERE oi.order_id IN (SELECT id FROM orders WHERE status = 'completed') \
+         GROUP BY p.category",
+    );
+    let plan = rows(&explain)
+        .into_iter()
+        .filter_map(|row| match row.first() {
+            Some(Value::Text(line)) => Some(line.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        plan.contains("MaterializedSubqueryFilter(materialize_once=true"),
+        "unexpected plan:\n{plan}"
+    );
+}
+
+#[test]
+fn uncorrelated_in_subquery_preserves_null_and_correlation_semantics() {
+    let db = mem_db();
+    exec(&db, "CREATE TABLE outer_t(id INT64, grp INT64)");
+    exec(&db, "CREATE TABLE inner_t(id INT64, grp INT64)");
+    exec(&db, "INSERT INTO outer_t VALUES (1, 1), (2, 2), (3, 3)");
+    exec(&db, "INSERT INTO inner_t VALUES (1, 1), (2, NULL)");
+
+    let not_in = rows(&exec(
+        &db,
+        "SELECT id FROM outer_t WHERE id NOT IN (SELECT id FROM inner_t) ORDER BY id",
+    ));
+    assert_eq!(not_in, vec![vec![Value::Int64(3)]]);
+
+    let correlated = rows(&exec(
+        &db,
+        "SELECT o.id FROM outer_t o \
+         WHERE o.id IN (SELECT i.id FROM inner_t i WHERE i.grp = o.grp) ORDER BY o.id",
+    ));
+    assert_eq!(correlated, vec![vec![Value::Int64(1)]]);
+}

@@ -1,0 +1,596 @@
+name: Publish to PyPI
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Where to publish the built distributions"
+        required: true
+        default: none
+        type: choice
+        options:
+          - none
+          - testpypi
+          - pypi
+      build_only:
+        description: "Build and validate wheels without publishing"
+        required: false
+        default: false
+        type: boolean
+  pull_request:
+    paths:
+      - "bindings/python/**"
+      - "scripts/build_python_native.sh"
+      - "scripts/verify_python_wheel.py"
+      - ".github/workflows/pypi-publish.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pypi-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Resolve package version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Resolve version from pyproject.toml
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(python3 - <<'PY'
+          import tomllib
+          with open("bindings/python/pyproject.toml", "rb") as handle:
+              print(tomllib.load(handle)["project"]["version"])
+          PY
+          )"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Resolved decentdb Python package version $VERSION"
+
+          if [ "${{ github.event_name }}" = "release" ]; then
+            TAG="${{ github.event.release.tag_name }}"
+            if [ "v$VERSION" != "$TAG" ]; then
+              echo "::error::release tag $TAG does not match package version v$VERSION"
+              exit 1
+            fi
+          fi
+
+  build-native:
+    name: Build native library (${{ matrix.platform }})
+    needs: plan
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            os: ubuntu-24.04
+            image: quay.io/pypa/manylinux_2_28_x86_64
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+            image: quay.io/pypa/manylinux_2_28_aarch64
+          - platform: macos-x64
+            os: macos-26-intel
+          - platform: macos-arm64
+            os: macos-latest
+          - platform: windows-x64
+            os: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Build native library in manylinux
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          MANYLINUX_IMAGE: ${{ matrix.image }}
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD:/project" -w /project "$MANYLINUX_IMAGE" bash -lc '
+            set -euo pipefail
+            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.1
+            . "$HOME/.cargo/env"
+            if command -v dnf >/dev/null 2>&1; then
+              dnf install -y clang
+            else
+              yum install -y clang
+            fi
+            export LIBCLANG_PATH="${LIBCLANG_PATH:-/usr/lib64}"
+            cargo build --locked -p decentdb --release
+            mkdir -p bindings/python/decentdb/_native
+            cp target/release/libdecentdb.so bindings/python/decentdb/_native/
+          '
+
+      - name: Install Rust
+        if: runner.os != 'Linux'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Select libclang for bindgen
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "C:\Program Files\LLVM\bin",
+            "C:\Program Files (x86)\LLVM\bin",
+            "C:\msys64\ucrt64\bin"
+          )
+          $libclang = $candidates |
+            Where-Object { Test-Path (Join-Path $_ "libclang.dll") } |
+            Select-Object -First 1
+          if (-not $libclang) {
+            throw "libclang.dll not found; install LLVM or the MSYS2 clang package"
+          }
+          "LIBCLANG_PATH=$libclang" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          Write-Host "LIBCLANG_PATH=$libclang"
+
+      - name: Build native library
+        if: runner.os != 'Linux'
+        shell: bash
+        run: bash scripts/build_python_native.sh
+
+      - name: Upload native library
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.platform }}
+          path: bindings/python/decentdb/_native/*
+          if-no-files-found: error
+
+  build-wheels:
+    name: Build wheels (${{ matrix.platform }})
+    needs: [plan, build-native]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            os: ubuntu-24.04
+            archs: x86_64
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+            archs: aarch64
+          - platform: macos-x64
+            os: macos-26-intel
+            archs: x86_64
+          - platform: macos-arm64
+            os: macos-latest
+            archs: arm64
+          - platform: windows-x64
+            os: windows-latest
+            archs: AMD64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Download native library
+        uses: actions/download-artifact@v4
+        with:
+          name: native-${{ matrix.platform }}
+          path: bindings/python/decentdb/_native
+
+      - name: Stage C header for the extension build
+        shell: bash
+        run: cp include/decentdb.h bindings/python/decentdb/_native/decentdb.h
+
+      - name: Build wheels
+        uses: pypa/cibuildwheel@v4.3.5
+        with:
+          package-dir: bindings/python
+          output-dir: wheelhouse
+        env:
+          CIBW_ARCHS: ${{ matrix.archs }}
+          CIBW_BUILD: ${{ github.event_name == 'pull_request' && 'cp313-*' || 'cp312-* cp313-* cp314-* cp315-*' }}
+          CIBW_SKIP: "*-musllinux_* *-manylinux_i686 *-manylinux_ppc64le *-manylinux_s390x"
+          CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
+          CIBW_MANYLINUX_AARCH64_IMAGE: manylinux_2_28
+          CIBW_REPAIR_WHEEL_COMMAND_WINDOWS: ""
+          CIBW_BUILD_VERBOSITY: 1
+
+      - name: Check wheel size budget
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          wheels=(wheelhouse/*.whl)
+          test "${#wheels[@]}" -gt 0
+          for wheel in "${wheels[@]}"; do
+            size="$(stat -c '%s' "$wheel" 2>/dev/null || stat -f '%z' "$wheel")"
+            echo "$wheel: $size bytes"
+            if [ "$size" -gt 100000000 ]; then
+              echo "::error::$wheel exceeds PyPI's 100 MB per-file limit"
+              exit 1
+            fi
+          done
+
+      - name: Upload wheels
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.platform }}
+          path: wheelhouse/*.whl
+          if-no-files-found: error
+
+  build-sdist:
+    name: Build source distribution
+    needs: plan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Build sdist
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip build twine
+          cd bindings/python
+          python -m build --sdist --outdir ../../dist
+
+      - name: Verify sdist has no bundled native binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          if tar -tzf dist/*.tar.gz | grep -E 'decentdb/_native/.*\.(so|dylib|dll|lib)$'; then
+            echo "::error::sdist must not bundle a native library"
+            exit 1
+          fi
+          python -m twine check --strict dist/*
+
+      - name: Upload sdist
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  verify-wheels:
+    name: Verify wheel (${{ matrix.platform }})
+    needs: [plan, build-wheels]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            os: ubuntu-24.04
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+          - platform: macos-x64
+            os: macos-26-intel
+          - platform: macos-arm64
+            os: macos-latest
+          - platform: windows-x64
+            os: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@v7.0.0
+        with:
+          python-version: "3.13"
+
+      - name: Download wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: wheels-${{ matrix.platform }}
+          path: dist
+
+      - name: Install and verify wheel
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          python -m pip install --no-index --find-links dist "decentdb==$VERSION"
+          python scripts/verify_python_wheel.py             --version "$VERSION"             --require-fastdecode             --expect-bundled             --skip-numpy
+
+  check-dist:
+    name: Validate distributions
+    needs: [plan, build-wheels, build-sdist, verify-wheels]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download wheels
+        uses: actions/download-artifact@v4
+        with:
+          pattern: wheels-*
+          path: dist
+          merge-multiple: true
+
+      - name: Download sdist
+        uses: actions/download-artifact@v4
+        with:
+          name: sdist
+          path: dist
+
+      - name: Set up Python
+        uses: actions/setup-python@v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Check metadata and contents
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip twine
+          python -m twine check --strict dist/*
+          ls -l dist
+          python - <<'PY'
+          import glob
+          import os
+          import sys
+          import zipfile
+
+          version = os.environ["VERSION"]
+          wheels = sorted(glob.glob("dist/*.whl"))
+          sdists = sorted(glob.glob("dist/*.tar.gz"))
+          if not wheels or not sdists:
+              sys.exit("missing wheels or sdist")
+
+          for wheel in wheels:
+              if f"-{version}-" not in os.path.basename(wheel):
+                  sys.exit(f"{wheel} does not carry version {version}")
+              with zipfile.ZipFile(wheel) as archive:
+                  names = archive.namelist()
+                  if not any(
+                      name.startswith("decentdb/_native/")
+                      and name.endswith((".so", ".dylib", ".dll"))
+                      for name in names
+                  ):
+                      sys.exit(f"{wheel} does not bundle the native engine")
+                  if not any("_fastdecode" in name for name in names):
+                      sys.exit(f"{wheel} does not bundle _fastdecode")
+                  metadata_name = next(
+                      name for name in names if name.endswith(".dist-info/METADATA")
+                  )
+                  metadata = archive.read(metadata_name).decode("utf-8")
+                  for line in metadata.splitlines():
+                      if line.startswith("Requires-Dist:") and "extra ==" not in line:
+                          sys.exit(f"{wheel} has a mandatory dependency: {line}")
+
+          for sdist in sdists:
+              if version not in os.path.basename(sdist):
+                  sys.exit(f"{sdist} does not carry version {version}")
+          print(f"validated {len(wheels)} wheel(s) and {len(sdists)} sdist for {version}")
+          PY
+
+  publish-testpypi:
+    name: Publish to TestPyPI
+    needs: [plan, check-dist]
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.target == 'testpypi' &&
+      inputs.build_only == false
+    runs-on: ubuntu-latest
+    environment: testpypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Download wheels
+        uses: actions/download-artifact@v4
+        with:
+          pattern: wheels-*
+          path: dist
+          merge-multiple: true
+
+      - name: Download sdist
+        uses: actions/download-artifact@v4
+        with:
+          name: sdist
+          path: dist
+
+      - name: Publish to TestPyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          packages-dir: dist
+          skip-existing: true
+          attestations: false
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: [plan, check-dist]
+    if: >-
+      github.event_name == 'release' ||
+      (github.event_name == 'workflow_dispatch' && inputs.target == 'pypi' && inputs.build_only == false)
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Download wheels
+        uses: actions/download-artifact@v4
+        with:
+          pattern: wheels-*
+          path: dist
+          merge-multiple: true
+
+      - name: Download sdist
+        uses: actions/download-artifact@v4
+        with:
+          name: sdist
+          path: dist
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist
+          skip-existing: true
+          attestations: true
+
+  verify-pypi:
+    name: Verify PyPI install (${{ matrix.platform }})
+    needs: [plan, publish-pypi]
+    if: needs.publish-pypi.result == 'success'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            os: ubuntu-24.04
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+          - platform: macos-x64
+            os: macos-26-intel
+          - platform: macos-arm64
+            os: macos-latest
+          - platform: windows-x64
+            os: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@v7.0.0
+        with:
+          python-version: "3.13"
+
+      - name: Install from PyPI
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          installed=0
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            if python -m pip install --disable-pip-version-check --only-binary=decentdb "decentdb==$VERSION"; then
+              installed=1
+              break
+            fi
+            echo "PyPI not ready (attempt $attempt); retrying..."
+            sleep 20
+          done
+          if [ "$installed" != "1" ]; then
+            echo "::error::could not install decentdb==$VERSION from PyPI"
+            exit 1
+          fi
+
+      - name: Verify wheel
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          python scripts/verify_python_wheel.py \
+            --version "$VERSION" \
+            --require-fastdecode \
+            --expect-bundled
+
+      - name: Verify SQLAlchemy extra
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          python -m pip install "decentdb[sqlalchemy]==$VERSION"
+          python scripts/verify_python_wheel.py \
+            --version "$VERSION" \
+            --require-sqlalchemy \
+            --skip-numpy
+
+  verify-sdist:
+    name: Verify sdist and ctypes fallback
+    needs: [plan, publish-pypi]
+    if: needs.publish-pypi.result == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@v7.0.0
+        with:
+          python-version: "3.13"
+
+      - name: Install from sdist
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          installed=0
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            if python -m pip install --no-binary=decentdb --no-deps "decentdb==$VERSION"; then
+              installed=1
+              break
+            fi
+            echo "sdist not ready (attempt $attempt); retrying..."
+            sleep 20
+          done
+          if [ "$installed" != "1" ]; then
+            echo "::error::could not install decentdb==$VERSION sdist"
+            exit 1
+          fi
+
+      - name: Verify ctypes fallback without a native library
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import decentdb
+
+          try:
+              decentdb.connect(":memory:")
+          except Exception as exc:
+              message = str(exc).lower()
+              assert "native library" in message, message
+          else:
+              raise SystemExit("expected a missing-native-library error")
+          print("sdist ctypes fallback: ok")
+          PY
+
+      - name: Verify sdist with an explicit native library
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          python -m pip download --only-binary=:all: --no-deps "decentdb==$VERSION" -d .tmp/pypi-wheel
+          NATIVE_LIB="$(python - <<'PY'
+          import glob
+          import os
+          import zipfile
+
+          wheel = glob.glob(".tmp/pypi-wheel/*.whl")[0]
+          with zipfile.ZipFile(wheel) as archive:
+              name = next(
+                  entry for entry in archive.namelist()
+                  if entry.endswith("libdecentdb.so")
+              )
+              target = ".tmp/pypi-wheel/native"
+              archive.extract(name, target)
+              print(os.path.join(target, name))
+          PY
+          )"
+          echo "using native library: $NATIVE_LIB"
+          DECENTDB_NATIVE_LIB="$NATIVE_LIB" python scripts/verify_python_wheel.py \
+            --version "$VERSION" \
+            --skip-numpy
+          python - <<'PY'
+          import decentdb
+
+          assert decentdb._fastdecode_native is None, (
+              "the sdist is documented as a pure-ctypes fallback, but it built "
+              "the optional _fastdecode accelerator"
+          )
+          print("sdist pure-ctypes override smoke: ok")
+          PY

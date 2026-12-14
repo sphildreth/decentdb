@@ -58,7 +58,7 @@ embeds the matching native libraries for the current OS/arch from
 ## Validate the Java binding
 
 The Java build itself targets Java 17 bytecode. In this repository, the Gradle
-test path is currently validated with JDK 21:
+test path is validated with JDK 25:
 
 ```bash
 export JAVA_HOME=/usr/lib/jvm/java-25-openjdk

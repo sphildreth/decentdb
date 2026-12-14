@@ -172,6 +172,10 @@ pub(crate) fn nested_loop_join(
     params: &[Value],
     ctes: &BTreeMap<String, Dataset>,
 ) -> Result<Dataset> {
+    #[cfg(test)]
+    super::add_nested_loop_join_pairs(
+        u64::try_from(left.rows.len().saturating_mul(right.rows.len())).unwrap_or(u64::MAX),
+    );
     let using_columns = resolve_join_using_columns(&left, &right, constraint)?;
 
     let mut eval_columns = left.columns.clone();
@@ -188,7 +192,10 @@ pub(crate) fn nested_loop_join(
     let mut matched_right = vec![false; right.rows.len()];
     let left_nulls = vec![Value::Null; left.columns.len()];
     let right_nulls = vec![Value::Null; right.columns.len()];
-    for left_row in left.rows.iter() {
+    for (left_index, left_row) in left.rows.iter().enumerate() {
+        if left_index & 255 == 0 {
+            crate::cancel::check_statement_cancelled()?;
+        }
         let mut matched = false;
         for (right_index, right_row) in right.rows.iter().enumerate() {
             let mut eval_row = left_row.clone();
@@ -218,6 +225,79 @@ pub(crate) fn nested_loop_join(
         }
     }
     Ok(Dataset::with_rows(columns, rows))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_indexed_join_limit_rows(
+    sources: &[VisibleTableRowSource<'_>],
+    keys: &[Option<&RuntimeBtreeKeys>],
+    plan: &IndexedJoinLimitPlan<'_>,
+    level: usize,
+    current: &mut Vec<Vec<Value>>,
+    second_table_order_column: Option<usize>,
+    offset_remaining: &mut usize,
+    limit_remaining: &mut usize,
+    rows: &mut Vec<QueryRow>,
+) -> Result<bool> {
+    if level == plan.tables.len() {
+        let current_refs = current.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        return Ok(push_indexed_join_limit_projection(
+            &current_refs,
+            &plan.projections,
+            offset_remaining,
+            limit_remaining,
+            rows,
+        ));
+    }
+    let step = &plan.steps[level - 1];
+    let Some(probe_value) = current
+        .get(step.previous_table_index)
+        .and_then(|row| row.get(step.previous_column_index))
+    else {
+        return Err(DbError::internal("join probe row is shorter than schema"));
+    };
+    let mut row_ids = indexed_join_row_ids_for_value(keys[level - 1], probe_value)?;
+    if level == 1
+        && let Some(column_index) = second_table_order_column
+    {
+        row_ids = sort_join_row_ids_by_column(sources[1], row_ids, column_index)?;
+    }
+    for row_id in row_ids {
+        let Some(row) = sources[level].row_by_id(row_id)? else {
+            continue;
+        };
+        current.push(row.values().to_vec());
+        let stop = walk_indexed_join_limit_rows(
+            sources,
+            keys,
+            plan,
+            level + 1,
+            current,
+            second_table_order_column,
+            offset_remaining,
+            limit_remaining,
+            rows,
+        )?;
+        current.pop();
+        if stop {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) enum FulltextProjection {
+    Column(usize),
+    Score,
+}
+
+pub(crate) struct FulltextTopKPlan {
+    pub(crate) table_name: String,
+    pub(crate) index_name: String,
+    pub(crate) query_text: String,
+    pub(crate) limit: usize,
+    pub(crate) projections: Vec<FulltextProjection>,
+    pub(crate) column_names: Vec<String>,
 }
 
 impl EngineRuntime {
@@ -399,53 +479,19 @@ impl EngineRuntime {
         let mut limit_remaining = plan.limit;
         for root_row in sources[0].rows() {
             let root_row = root_row?;
-            let current0 = root_row.values().to_vec();
-            if plan.tables.len() == 2 {
-                let step0 = &plan.steps[0];
-                let Some(probe_value) = current0.get(step0.previous_column_index) else {
-                    return Err(DbError::internal("join probe row is shorter than schema"));
-                };
-                for row1 in indexed_join_limit_rows_for_value(sources[1], keys[0], probe_value)? {
-                    let current = [&current0[..], &row1[..]];
-                    if push_indexed_join_limit_projection(
-                        &current,
-                        &plan.projections,
-                        &mut offset_remaining,
-                        &mut limit_remaining,
-                        &mut rows,
-                    ) {
-                        return Ok(indexed_join_limit_result(plan, rows));
-                    }
-                }
-            } else {
-                let step0 = &plan.steps[0];
-                let Some(probe_value0) = current0.get(step0.previous_column_index) else {
-                    return Err(DbError::internal("join probe row is shorter than schema"));
-                };
-                for row1 in indexed_join_limit_rows_for_value(sources[1], keys[0], probe_value0)? {
-                    let current01 = [&current0[..], &row1[..]];
-                    let step1 = &plan.steps[1];
-                    let Some(probe_value1) = current01
-                        .get(step1.previous_table_index)
-                        .and_then(|row| row.get(step1.previous_column_index))
-                    else {
-                        return Err(DbError::internal("join probe row is shorter than schema"));
-                    };
-                    for row2 in
-                        indexed_join_limit_rows_for_value(sources[2], keys[1], probe_value1)?
-                    {
-                        let current = [&current0[..], &row1[..], &row2[..]];
-                        if push_indexed_join_limit_projection(
-                            &current,
-                            &plan.projections,
-                            &mut offset_remaining,
-                            &mut limit_remaining,
-                            &mut rows,
-                        ) {
-                            return Ok(indexed_join_limit_result(plan, rows));
-                        }
-                    }
-                }
+            let mut current = vec![root_row.values().to_vec()];
+            if walk_indexed_join_limit_rows(
+                &sources,
+                &keys,
+                plan,
+                1,
+                &mut current,
+                None,
+                &mut offset_remaining,
+                &mut limit_remaining,
+                &mut rows,
+            )? {
+                break;
             }
         }
         Ok(indexed_join_limit_result(plan, rows))
@@ -512,61 +558,18 @@ impl EngineRuntime {
                 return Ok(false);
             }
 
-            if plan.tables.len() == 2 {
-                let step0 = &plan.steps[0];
-                let Some(probe_value) = root_row.values().get(step0.previous_column_index) else {
-                    return Err(DbError::internal("join probe row is shorter than schema"));
-                };
-                for row1_id in indexed_join_row_ids_for_value(keys[0], probe_value)? {
-                    let Some(row1) = sources[1].row_by_id(row1_id)? else {
-                        continue;
-                    };
-                    let current = [root_row.values(), row1.values()];
-                    if push_indexed_join_limit_projection(
-                        &current,
-                        &plan.projections,
-                        &mut offset_remaining,
-                        &mut limit_remaining,
-                        &mut rows,
-                    ) {
-                        return Ok(true);
-                    }
-                }
-            } else {
-                let step0 = &plan.steps[0];
-                let Some(probe_value0) = root_row.values().get(step0.previous_column_index) else {
-                    return Err(DbError::internal("join probe row is shorter than schema"));
-                };
-                for row1_id in indexed_join_row_ids_for_value(keys[0], probe_value0)? {
-                    let Some(row1) = sources[1].row_by_id(row1_id)? else {
-                        continue;
-                    };
-                    let current01 = [root_row.values(), row1.values()];
-                    let step1 = &plan.steps[1];
-                    let Some(probe_value1) = current01
-                        .get(step1.previous_table_index)
-                        .and_then(|row| row.get(step1.previous_column_index))
-                    else {
-                        return Err(DbError::internal("join probe row is shorter than schema"));
-                    };
-                    for row2_id in indexed_join_row_ids_for_value(keys[1], probe_value1)? {
-                        let Some(row2) = sources[2].row_by_id(row2_id)? else {
-                            continue;
-                        };
-                        let current = [root_row.values(), row1.values(), row2.values()];
-                        if push_indexed_join_limit_projection(
-                            &current,
-                            &plan.projections,
-                            &mut offset_remaining,
-                            &mut limit_remaining,
-                            &mut rows,
-                        ) {
-                            return Ok(true);
-                        }
-                    }
-                }
-            }
-            Ok(false)
+            let mut current = vec![root_row.values().to_vec()];
+            walk_indexed_join_limit_rows(
+                &sources,
+                &keys,
+                plan,
+                1,
+                &mut current,
+                None,
+                &mut offset_remaining,
+                &mut limit_remaining,
+                &mut rows,
+            )
         })?;
 
         Ok(indexed_join_limit_result(plan, rows))
@@ -576,12 +579,8 @@ impl EngineRuntime {
         plan: &IndexedJoinLimitPlan<'_>,
         enforce_root_rowid_order: bool,
         second_table_order_column: Option<usize>,
+        params: &[Value],
     ) -> Result<Vec<QueryRow>> {
-        if plan.tables.len() != 3 || plan.steps.len() != 2 {
-            return Err(DbError::internal(
-                "indexed join projection rows path expects a three-table chain",
-            ));
-        }
         let sources = plan
             .tables
             .iter()
@@ -607,10 +606,57 @@ impl EngineRuntime {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let mut root_row_ids = Vec::with_capacity(sources[0].row_count());
-        for root_row in sources[0].rows() {
-            root_row_ids.push(root_row?.row_id());
-        }
+        let root_row_ids = if let Some(driving_filter) = plan.driving_filter.as_ref() {
+            let root_schema = self
+                .table_schema(plan.tables[0].name)
+                .ok_or_else(|| DbError::internal("indexed join root table schema is missing"))?;
+            let value = self.eval_expr(
+                &driving_filter.value_expr,
+                &Dataset::empty(),
+                &[],
+                params,
+                &BTreeMap::new(),
+                None,
+            )?;
+            let column = root_schema
+                .columns
+                .get(driving_filter.column_index)
+                .ok_or_else(|| DbError::internal("indexed join driving column is invalid"))?;
+            let value = coerce_lookup_literal(
+                root_schema,
+                &column.name,
+                &driving_filter.value_expr,
+                value,
+            )?;
+            let Some(index) = self.catalog.indexes.values().find(|index| {
+                identifiers_equal(&index.table_name, plan.tables[0].name)
+                    && index.fresh
+                    && index.kind == IndexKind::Btree
+                    && index.columns.len() == 1
+                    && index.columns[0].expression_sql.is_none()
+                    && index.columns[0]
+                        .column_name
+                        .as_deref()
+                        .is_some_and(|indexed| identifiers_equal(indexed, &column.name))
+                    && index.predicate_sql.is_none()
+            }) else {
+                return Ok(Vec::new());
+            };
+            let Some(RuntimeIndex::Btree { keys, .. }) = self.index(&index.name) else {
+                return Ok(Vec::new());
+            };
+            let row_ids = keys.row_ids_for_value_set(&value)?;
+            let mut ids = Vec::new();
+            row_ids.for_each(|row_id| ids.push(row_id));
+            ids
+        } else {
+            let mut ids = Vec::with_capacity(sources[0].row_count());
+            for root_row in sources[0].rows() {
+                ids.push(root_row?.row_id());
+            }
+            ids
+        };
+        let mut root_row_ids = root_row_ids;
         if enforce_root_rowid_order {
             root_row_ids.sort_unstable();
         }
@@ -620,37 +666,24 @@ impl EngineRuntime {
             let Some(root_row) = sources[0].row_by_id(root_row_id)? else {
                 continue;
             };
-            let step0 = &plan.steps[0];
-            let Some(probe_value0) = root_row.values().get(step0.previous_column_index) else {
-                return Err(DbError::internal("join probe row is shorter than schema"));
-            };
-            let mut row1_ids = indexed_join_row_ids_for_value(keys[0], probe_value0)?;
-            if let Some(column_index) = second_table_order_column {
-                row1_ids = sort_join_row_ids_by_column(sources[1], row1_ids, column_index)?;
-            }
-            for row1_id in row1_ids {
-                let Some(row1) = sources[1].row_by_id(row1_id)? else {
-                    continue;
-                };
-                let current01 = [root_row.values(), row1.values()];
-                let step1 = &plan.steps[1];
-                let Some(probe_value1) = current01
-                    .get(step1.previous_table_index)
-                    .and_then(|row| row.get(step1.previous_column_index))
-                else {
-                    return Err(DbError::internal("join probe row is shorter than schema"));
-                };
-                for row2_id in indexed_join_row_ids_for_value(keys[1], probe_value1)? {
-                    let Some(row2) = sources[2].row_by_id(row2_id)? else {
-                        continue;
-                    };
-                    let current = [root_row.values(), row1.values(), row2.values()];
-                    rows.push(project_indexed_join_row(&current, &plan.projections)?);
-                }
-            }
+            let mut current = vec![root_row.values().to_vec()];
+            let mut offset_remaining = 0usize;
+            let mut limit_remaining = usize::MAX;
+            walk_indexed_join_limit_rows(
+                &sources,
+                &keys,
+                plan,
+                1,
+                &mut current,
+                second_table_order_column,
+                &mut offset_remaining,
+                &mut limit_remaining,
+                &mut rows,
+            )?;
         }
         Ok(rows)
     }
+
     pub(crate) fn execute_base_table_join_from_sources(
         &self,
         left_source: VisibleTableRowSource<'_>,
@@ -668,7 +701,7 @@ impl EngineRuntime {
         let left_binding_name = plan.left_alias.unwrap_or(plan.left_name);
         let right_binding_name = plan.right_alias.unwrap_or(plan.right_name);
 
-        let left_columns: Vec<ColumnBinding> = left_table
+        let mut left_columns: Vec<ColumnBinding> = left_table
             .columns
             .iter()
             .map(|c| {
@@ -680,7 +713,12 @@ impl EngineRuntime {
                 .with_type(c.column_type)
             })
             .collect();
-        let right_columns: Vec<ColumnBinding> = right_table
+        left_columns.push(ColumnBinding::hidden_source(
+            Some(left_binding_name.to_string()),
+            Some(plan.left_name.to_string()),
+            FTS_HIDDEN_ROW_ID_COLUMN.to_string(),
+        ));
+        let mut right_columns: Vec<ColumnBinding> = right_table
             .columns
             .iter()
             .map(|c| {
@@ -692,6 +730,11 @@ impl EngineRuntime {
                 .with_type(c.column_type)
             })
             .collect();
+        right_columns.push(ColumnBinding::hidden_source(
+            Some(right_binding_name.to_string()),
+            Some(plan.right_name.to_string()),
+            FTS_HIDDEN_ROW_ID_COLUMN.to_string(),
+        ));
 
         let using_columns = resolve_join_using_columns_for_schemas(
             &left_columns,
@@ -716,23 +759,32 @@ impl EngineRuntime {
         let right_nulls = vec![Value::Null; right_columns.len()];
 
         let mut right_rows: Vec<Vec<Value>> = Vec::new();
-        for row_result in right_source.rows() {
+        for (row_index, row_result) in right_source.rows().enumerate() {
+            if row_index & 1023 == 0 {
+                crate::cancel::check_statement_cancelled()?;
+            }
             let row_ref = row_result?;
             let mut values = row_ref.values().to_vec();
             if right_needs_virtual_generated {
                 self.apply_virtual_generated_columns(right_table, &mut values)?;
             }
+            values.push(Value::Int64(row_ref.row_id()));
             right_rows.push(values);
         }
 
         let mut matched_right = vec![false; right_rows.len()];
         let mut join_output: Vec<Vec<Value>> = Vec::new();
 
-        for left_row_result in left_source.rows() {
-            let mut left_values = left_row_result?.values().to_vec();
+        for (left_index, left_row_result) in left_source.rows().enumerate() {
+            if left_index & 255 == 0 {
+                crate::cancel::check_statement_cancelled()?;
+            }
+            let left_row = left_row_result?;
+            let mut left_values = left_row.values().to_vec();
             if left_needs_virtual_generated {
                 self.apply_virtual_generated_columns(left_table, &mut left_values)?;
             }
+            left_values.push(Value::Int64(left_row.row_id()));
 
             let mut matched = false;
             for (right_index, right_values) in right_rows.iter().enumerate() {
@@ -783,11 +835,35 @@ impl EngineRuntime {
             })
             .collect();
 
-        let join_ds_columns: Vec<ColumnBinding> = left_columns
+        let mut join_ds_columns: Vec<ColumnBinding> =
+            Vec::with_capacity(using_columns.len() + left_columns.len() + right_columns.len());
+        for using in &using_columns {
+            let mut binding = ColumnBinding::visible(None, using.name.clone());
+            binding.column_type = using.column_type;
+            join_ds_columns.push(binding);
+        }
+        let left_using = using_columns
             .iter()
-            .cloned()
-            .chain(right_columns.iter().cloned())
-            .collect();
+            .map(|column| column.left_index)
+            .collect::<BTreeSet<_>>();
+        for (index, column) in left_columns.iter().enumerate() {
+            let mut column = column.clone();
+            if left_using.contains(&index) {
+                column.hidden = true;
+            }
+            join_ds_columns.push(column);
+        }
+        let right_using = using_columns
+            .iter()
+            .map(|column| column.right_index)
+            .collect::<BTreeSet<_>>();
+        for (index, column) in right_columns.iter().enumerate() {
+            let mut column = column.clone();
+            if right_using.contains(&index) {
+                column.hidden = true;
+            }
+            join_ds_columns.push(column);
+        }
         let mut join_dataset = Dataset::with_rows(join_ds_columns, join_output);
         if let Some(filter) = plan.filter {
             let filter_ds = Dataset::with_rows(join_dataset.columns.clone(), Vec::new());
@@ -801,7 +877,14 @@ impl EngineRuntime {
             join_dataset.set_rows(filtered);
         }
 
-        let mut output_rows: Vec<Vec<Value>> = Vec::new();
+        let has_order_by = !plan.order_by.is_empty();
+        let order_projection_indexes = plan
+            .order_by
+            .iter()
+            .map(|order| order_by_projection_index(order, plan.projection))
+            .collect::<Vec<_>>();
+        let mut rows_with_order: Vec<(Vec<Value>, Vec<Value>)> =
+            Vec::with_capacity(join_dataset.rows.len());
         for row in join_dataset.rows.iter() {
             let mut projected = Vec::with_capacity(plan.projection.len());
             for item in plan.projection {
@@ -812,31 +895,24 @@ impl EngineRuntime {
                 };
                 projected.push(self.eval_expr(expr, &join_dataset, row, params, &ctes, None)?);
             }
-            output_rows.push(projected);
+            let order_values = if has_order_by {
+                plan.order_by
+                    .iter()
+                    .zip(&order_projection_indexes)
+                    .map(|(order, projection_index)| match projection_index {
+                        Some(index) => projected.get(*index).cloned().ok_or_else(|| {
+                            DbError::internal("order projection index is out of range")
+                        }),
+                        None => {
+                            self.eval_expr(&order.expr, &join_dataset, row, params, &ctes, None)
+                        }
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                Vec::new()
+            };
+            rows_with_order.push((projected, order_values));
         }
-
-        let has_order_by = !plan.order_by.is_empty();
-        let mut rows_with_order: Vec<(Vec<Value>, Vec<Value>)> = if has_order_by {
-            let order_ds = Dataset::with_rows(result_columns.clone(), output_rows.clone());
-            output_rows
-                .into_iter()
-                .map(|row| {
-                    let order_values: Vec<Value> = plan
-                        .order_by
-                        .iter()
-                        .map(|order| {
-                            self.eval_expr(&order.expr, &order_ds, &row, params, &ctes, None)
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    Ok((row, order_values))
-                })
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            output_rows
-                .into_iter()
-                .map(|row| (row, Vec::new()))
-                .collect()
-        };
 
         if has_order_by {
             let mut sort_error = None;
@@ -1289,7 +1365,11 @@ impl EngineRuntime {
 
         Ok(None)
     }
-    pub(crate) fn try_fulltext_bm25_top_k_select(
+    /// Resolves the query shape of a `fulltext_match(...) ORDER BY bm25(...)
+    /// DESC LIMIT n` select without touching any table rows. Both the runtime
+    /// path and the persisted-snapshot path use this single analysis so their
+    /// behavior can never diverge (DDB-115).
+    pub(crate) fn analyze_fulltext_top_k_plan(
         &self,
         select: &Select,
         order_by: &[crate::sql::ast::OrderBy],
@@ -1297,7 +1377,7 @@ impl EngineRuntime {
         offset: Option<&Expr>,
         params: &[Value],
         ctes: &BTreeMap<String, Dataset>,
-    ) -> Result<Option<Dataset>> {
+    ) -> Result<Option<FulltextTopKPlan>> {
         if offset.is_some()
             || select.distinct
             || !select.distinct_on.is_empty()
@@ -1335,9 +1415,6 @@ impl EngineRuntime {
         if !generated_columns_are_stored(table_schema) {
             return Ok(None);
         }
-        let Some(row_source) = self.table_row_source(name) else {
-            return Ok(None);
-        };
         let binding_name = alias.as_deref().unwrap_or(name.as_str());
         let Some(fulltext_lookup) = exact_fulltext_lookup(select.filter.as_ref()) else {
             return Ok(None);
@@ -1376,36 +1453,24 @@ impl EngineRuntime {
         if !order_by[0].descending {
             return Ok(None);
         }
-        let Some(RuntimeIndex::FullText { index }) = self.index(&index_schema.name) else {
-            return Ok(None);
-        };
-
-        enum ProjectionKind {
-            Column(usize),
-            Score,
-        }
-
-        let mut projection_kinds = Vec::with_capacity(select.projection.len());
+        let mut projections = Vec::with_capacity(select.projection.len());
         let mut column_names = Vec::with_capacity(select.projection.len());
         let mut score_alias = None;
         let mut score_expr = None;
         for (item_index, item) in select.projection.iter().enumerate() {
             match item {
                 SelectItem::Expr { expr, alias } => match expr {
-                    Expr::Column {
-                        table: column_table,
-                        column,
-                    } => {
+                    Expr::Column { table, column } => {
                         let Some(column_index) = simple_expression_projection_column_index(
                             table_schema,
                             name,
                             binding_name,
-                            column_table.as_deref(),
+                            table.as_deref(),
                             column,
                         ) else {
                             return Ok(None);
                         };
-                        projection_kinds.push(ProjectionKind::Column(column_index));
+                        projections.push(FulltextProjection::Column(column_index));
                         column_names.push(alias.clone().unwrap_or_else(|| column.clone()));
                     }
                     Expr::Function { name, args }
@@ -1424,7 +1489,7 @@ impl EngineRuntime {
                         }
                         score_alias = alias.clone();
                         score_expr = Some(expr);
-                        projection_kinds.push(ProjectionKind::Score);
+                        projections.push(FulltextProjection::Score);
                         column_names.push(
                             alias
                                 .clone()
@@ -1455,9 +1520,38 @@ impl EngineRuntime {
         if !identifiers_equal(score_index_name, index_name) {
             return Ok(None);
         }
+        Ok(Some(FulltextTopKPlan {
+            table_name: name.clone(),
+            index_name: index_schema.name.clone(),
+            query_text: query_text.to_string(),
+            limit,
+            projections,
+            column_names,
+        }))
+    }
 
+    pub(crate) fn try_fulltext_bm25_top_k_select(
+        &self,
+        select: &Select,
+        order_by: &[crate::sql::ast::OrderBy],
+        limit: Option<&Expr>,
+        offset: Option<&Expr>,
+        params: &[Value],
+        ctes: &BTreeMap<String, Dataset>,
+    ) -> Result<Option<Dataset>> {
+        let Some(plan) =
+            self.analyze_fulltext_top_k_plan(select, order_by, limit, offset, params, ctes)?
+        else {
+            return Ok(None);
+        };
+        let Some(row_source) = self.table_row_source(&plan.table_name) else {
+            return Ok(None);
+        };
+        let Some(RuntimeIndex::FullText { index }) = self.index(&plan.index_name) else {
+            return Ok(None);
+        };
         let hits = index
-            .search_top_k(query_text, limit)
+            .search_top_k(&plan.query_text, plan.limit)
             .map_err(|error| DbError::sql(error.message))?;
         let mut rows = Vec::with_capacity(hits.len());
         for hit in hits {
@@ -1467,10 +1561,10 @@ impl EngineRuntime {
             let Some(row) = row_source.row_by_id(row_id)? else {
                 continue;
             };
-            let mut values = Vec::with_capacity(projection_kinds.len());
-            for projection_kind in &projection_kinds {
-                match projection_kind {
-                    ProjectionKind::Column(index) => {
+            let mut values = Vec::with_capacity(plan.projections.len());
+            for projection in &plan.projections {
+                match projection {
+                    FulltextProjection::Column(index) => {
                         let Some(value) = row.values().get(*index) else {
                             return Err(DbError::internal(
                                 "fulltext fast path projection index is out of bounds",
@@ -1478,17 +1572,45 @@ impl EngineRuntime {
                         };
                         values.push(value.clone());
                     }
-                    ProjectionKind::Score => values.push(Value::Float64(hit.score)),
+                    FulltextProjection::Score => values.push(Value::Float64(hit.score)),
                 }
             }
             rows.push(values);
         }
-
-        let columns = column_names
+        let columns = plan
+            .column_names
             .into_iter()
             .map(|name| ColumnBinding::visible(None, name))
             .collect();
         Ok(Some(Dataset::with_rows(columns, rows)))
+    }
+    /// Resolves the fresh trigram index that can serve a simple
+    /// `column ILIKE/LIKE '%pattern%'` filter for the given table binding.
+    ///
+    /// Both the execution path and the db-layer lazy-materialization
+    /// detector use this single lookup so they can never disagree about
+    /// which index a query needs.
+    pub(crate) fn trigram_index_for_filter(
+        &self,
+        table_name: &str,
+        alias: &Option<String>,
+        filter: &Expr,
+    ) -> Option<&IndexSchema> {
+        let lookup = simple_trigram_lookup(filter)?;
+        if !matches_filter_binding(table_name, alias, lookup.table_qualifier) {
+            return None;
+        }
+        self.catalog.indexes.values().find(|index| {
+            identifiers_equal(&index.table_name, table_name)
+                && index.fresh
+                && index.kind == IndexKind::Trigram
+                && index.predicate_sql.is_none()
+                && index.columns.len() == 1
+                && index.columns[0]
+                    .column_name
+                    .as_deref()
+                    .is_some_and(|index_column| identifiers_equal(index_column, lookup.column_name))
+        })
     }
     pub(crate) fn trigram_candidate_row_ids_for_filter(
         &self,
@@ -1501,20 +1623,7 @@ impl EngineRuntime {
         let Some(lookup) = simple_trigram_lookup(filter) else {
             return Ok(None);
         };
-        if !matches_filter_binding(table_name, alias, lookup.table_qualifier) {
-            return Ok(None);
-        }
-        let Some(index_schema) = self.catalog.indexes.values().find(|index| {
-            identifiers_equal(&index.table_name, table_name)
-                && index.fresh
-                && index.kind == IndexKind::Trigram
-                && index.predicate_sql.is_none()
-                && index.columns.len() == 1
-                && index.columns[0]
-                    .column_name
-                    .as_deref()
-                    .is_some_and(|index_column| identifiers_equal(index_column, lookup.column_name))
-        }) else {
+        let Some(index_schema) = self.trigram_index_for_filter(table_name, alias, filter) else {
             return Ok(None);
         };
         let pattern = self.eval_expr(
@@ -1534,6 +1643,14 @@ impl EngineRuntime {
         if !index.planner_may_use_index() {
             return Ok(None);
         }
+        if let Some(ref tracing) = self.tracing {
+            tracing.record_index_usage(
+                table_name,
+                &index_schema.name,
+                "trigram",
+                crate::tracing::index_usage::IndexUsageKind::Read,
+            );
+        }
         let row_ids = match index.query_candidates(&pattern, lookup.has_additional_filter)? {
             TrigramQueryResult::Candidates(ids) | TrigramQueryResult::Capped(ids) => ids
                 .into_iter()
@@ -1544,6 +1661,69 @@ impl EngineRuntime {
             | TrigramQueryResult::RebuildRequired => return Ok(None),
         };
         Ok(Some(row_ids))
+    }
+    /// Store-aware trigram candidate resolution used by the deferred paged
+    /// execution path. Falls back to a persisted trigram snapshot when the
+    /// runtime index is absent (ADR 0235), and keeps the existing runtime path
+    /// otherwise.
+    pub(crate) fn trigram_candidate_row_ids_for_filter_at_snapshot<S: PageStore>(
+        &self,
+        deferred: crate::exec::search_snapshots::DeferredTrigramContext<'_, S>,
+        table_name: &str,
+        alias: &Option<String>,
+        filter: &Expr,
+        params: &[Value],
+        ctes: &BTreeMap<String, Dataset>,
+    ) -> Result<Option<Vec<i64>>> {
+        let Some(lookup) = simple_trigram_lookup(filter) else {
+            return Ok(None);
+        };
+        let Some(index_schema) = self.trigram_index_for_filter(table_name, alias, filter) else {
+            return Ok(None);
+        };
+        if self.index(&index_schema.name).is_some() {
+            return self
+                .trigram_candidate_row_ids_for_filter(table_name, alias, filter, params, ctes);
+        }
+        let Some(root_page_id) = self.catalog.index_roots.get(&index_schema.name).copied() else {
+            return Ok(None);
+        };
+        let pattern = self.eval_expr(
+            lookup.pattern_expr,
+            &Dataset::empty(),
+            &[],
+            params,
+            ctes,
+            None,
+        )?;
+        let Value::Text(pattern) = pattern else {
+            return Ok(None);
+        };
+        if let Some(ref tracing) = self.tracing {
+            tracing.record_index_usage(
+                table_name,
+                &index_schema.name,
+                "trigram",
+                crate::tracing::index_usage::IndexUsageKind::Read,
+            );
+        }
+        let Some(row_ids) = crate::exec::search_snapshots::persisted_trigram_candidates(
+            deferred.store,
+            root_page_id,
+            deferred.state,
+            table_name,
+            &pattern,
+            lookup.has_additional_filter,
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(
+            row_ids
+                .into_iter()
+                .filter_map(|row_id| i64::try_from(row_id).ok())
+                .collect(),
+        ))
     }
     pub(crate) fn try_spatial_join(
         &self,
@@ -1835,17 +2015,29 @@ impl EngineRuntime {
                         .visible_view(name, NameResolutionScope::Session)
                         .is_none()
                     && !self.visible_table_is_temporary(name)
-                    && let Some(dataset) = self.indexed_table_lookup(
+                {
+                    if let Some(dataset) = self.indexed_table_lookup(
                         name,
                         alias,
                         filter_column,
                         value_expr,
                         params,
                         ctes,
-                    )?
-                {
-                    *applied_prefilter = true;
-                    return Ok(dataset);
+                    )? {
+                        *applied_prefilter = true;
+                        return Ok(dataset);
+                    }
+                    if let Some(dataset) = self.equality_prefiltered_table_scan(
+                        name,
+                        alias,
+                        filter_column,
+                        value_expr,
+                        params,
+                        ctes,
+                    )? {
+                        *applied_prefilter = true;
+                        return Ok(dataset);
+                    }
                 }
                 self.evaluate_from_item(item, params, ctes)
             }
@@ -1963,6 +2155,95 @@ impl EngineRuntime {
         let row_ids = keys.row_ids_for_value_set(&value)?;
         self.dataset_from_row_id_set(table, row_source, alias, row_ids, false)
             .map(Some)
+    }
+    fn table_has_fulltext_index(&self, table_name: &str) -> bool {
+        self.catalog.indexes.values().any(|index| {
+            identifiers_equal(&index.table_name, table_name) && index.kind == IndexKind::FullText
+        })
+    }
+
+    /// Non-indexed equality prefilter for inner join trees.
+    ///
+    /// When a join tree is filtered by `column = <literal|parameter>` and no
+    /// B-tree index can serve that predicate, scanning the single filtered
+    /// table and dropping non-matching rows before the join is still much
+    /// cheaper than materializing every row and evaluating the predicate
+    /// after the join. Only exact type matches are filtered here; the caller
+    /// keeps the original predicate, so any mismatch simply falls back to
+    /// post-join filtering.
+    fn equality_prefiltered_table_scan(
+        &self,
+        table_name: &str,
+        alias: &Option<String>,
+        column_name: &str,
+        value_expr: &Expr,
+        params: &[Value],
+        ctes: &BTreeMap<String, Dataset>,
+    ) -> Result<Option<Dataset>> {
+        let Some(table) = self.table_schema(table_name) else {
+            return Ok(None);
+        };
+        if !generated_columns_are_stored(table) {
+            return Ok(None);
+        }
+        let Some(column_index) = super::schema_column_index(table, column_name) else {
+            return Ok(None);
+        };
+        let Some(row_source) = self.visible_table_row_source(table_name) else {
+            return Ok(None);
+        };
+        let value = self.eval_expr(value_expr, &Dataset::empty(), &[], params, ctes, None)?;
+        let column_type = table.columns[column_index].column_type;
+        let exact_type_match = matches!(
+            (&value, column_type),
+            (Value::Text(_), ColumnType::Text)
+                | (Value::Int64(_), ColumnType::Int64)
+                | (Value::Float64(_), ColumnType::Float64)
+                | (Value::Bool(_), ColumnType::Bool)
+        );
+        if !exact_type_match {
+            return Ok(None);
+        }
+        let table_name_binding = alias.clone().unwrap_or_else(|| table.name.clone());
+        let mut columns = table
+            .columns
+            .iter()
+            .map(|column| {
+                ColumnBinding::visible_source(
+                    Some(table_name_binding.clone()),
+                    Some(table.name.clone()),
+                    column.name.clone(),
+                )
+                .with_type(column.column_type)
+            })
+            .collect::<Vec<_>>();
+        columns.push(ColumnBinding::hidden_source(
+            Some(table_name_binding),
+            Some(table.name.clone()),
+            FTS_HIDDEN_ROW_ID_COLUMN.to_string(),
+        ));
+        if matches!(value, Value::Null) {
+            return Ok(Some(Dataset::with_rows(columns, Vec::new())));
+        }
+        let mut rows = Vec::new();
+        for (row_index, row) in row_source.rows().enumerate() {
+            if row_index & 1023 == 0 {
+                crate::cancel::check_statement_cancelled()?;
+            }
+            let row = row?;
+            if row
+                .values()
+                .get(column_index)
+                .is_some_and(|cell| *cell == value)
+            {
+                let mut values = row.values().to_vec();
+                values.push(Value::Int64(row.row_id()));
+                rows.push(values);
+            }
+        }
+        let mut dataset = Dataset::with_rows(columns, rows);
+        self.apply_row_policies(table, &mut dataset)?;
+        Ok(Some(dataset))
     }
     pub(crate) fn indexed_inner_join_filtered(
         &self,
@@ -2360,6 +2641,7 @@ impl EngineRuntime {
         } else {
             None
         };
+        let include_right_row_id = self.table_has_fulltext_index(right_name);
         let right_hash_rows = if let Some(right_join_indexes) = right_hash_join_indexes.as_ref() {
             let Some(right_source) = right_source else {
                 return Ok(None);
@@ -2372,37 +2654,47 @@ impl EngineRuntime {
                 else {
                     continue;
                 };
+                let mut right_values = right_row.values().to_vec();
+                if include_right_row_id {
+                    right_values.push(Value::Int64(right_row.row_id()));
+                }
                 hashed
                     .entry(join_key)
                     .or_default()
-                    .push((right_row.row_id(), right_row.values().to_vec()));
+                    .push((right_row.row_id(), right_values));
             }
             Some(hashed)
         } else {
             None
         };
 
-        let use_right_row_position_map = right_hash_rows.is_none()
-            && right_source
-                .map_or(0, |source| source.row_count())
-                .saturating_mul(left.rows.len())
-                > 8_192;
-        let right_row_positions = if use_right_row_position_map {
-            let mut positions = Int64Map::<usize>::default();
-            for (position, row) in right_source
-                .map(|source| source.rows())
-                .unwrap_or_else(TableRowIter::empty)
-                .enumerate()
-            {
-                positions.insert(row?.row_id(), position);
-            }
-            Some(positions)
-        } else {
-            None
-        };
-
         let right_binding_name = right_alias.clone().unwrap_or_else(|| right_name.clone());
-        let mut columns = left.columns.clone();
+        // Base-table datasets always carry a hidden full-text row-id binding.
+        // That binding is only observable through full-text predicates, which
+        // can only exist for tables owning a full-text index, so preserve
+        // hidden columns only for those tables. Keeping the projection in
+        // sync with the general nested-loop join keeps expression binding
+        // positions identical on both paths.
+        let keep_left_hidden = |column: &ColumnBinding| {
+            !column.hidden
+                || column
+                    .source_table
+                    .as_deref()
+                    .is_some_and(|source| self.table_has_fulltext_index(source))
+        };
+        let left_join_output_indexes = left
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(_, column)| keep_left_hidden(column))
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        let mut columns = left
+            .columns
+            .iter()
+            .filter(|column| keep_left_hidden(column))
+            .cloned()
+            .collect::<Vec<_>>();
         columns.extend(right_table.columns.iter().map(|column| {
             ColumnBinding::visible_source(
                 Some(right_binding_name.clone()),
@@ -2411,7 +2703,14 @@ impl EngineRuntime {
             )
             .with_type(column.column_type)
         }));
-        let right_column_count = right_table.columns.len();
+        if include_right_row_id {
+            columns.push(ColumnBinding::hidden_source(
+                Some(right_binding_name.clone()),
+                Some(right_name.clone()),
+                FTS_HIDDEN_ROW_ID_COLUMN.to_string(),
+            ));
+        }
+        let right_column_count = right_table.columns.len() + usize::from(include_right_row_id);
         let is_left_outer = matches!(kind, JoinKind::Left | JoinKind::Full);
         let is_right_outer = matches!(kind, JoinKind::Right | JoinKind::Full);
         let mut rows = Vec::new();
@@ -2430,8 +2729,11 @@ impl EngineRuntime {
                 .any(|join_value| matches!(join_value, Value::Null))
             {
                 if is_left_outer {
-                    let mut row = Vec::with_capacity(left_row.len() + right_column_count);
-                    row.extend_from_slice(left_row);
+                    let mut row =
+                        Vec::with_capacity(left_join_output_indexes.len() + right_column_count);
+                    for index in &left_join_output_indexes {
+                        row.push(left_row[*index].clone());
+                    }
                     row.extend(std::iter::repeat_n(Value::Null, right_column_count));
                     rows.push(row);
                 }
@@ -2451,8 +2753,11 @@ impl EngineRuntime {
                         if let Some(matched_right_row_ids) = matched_right_row_ids.as_mut() {
                             matched_right_row_ids.insert(*row_id, ());
                         }
-                        let mut row = Vec::with_capacity(left_row.len() + right_values.len());
-                        row.extend_from_slice(left_row);
+                        let mut row =
+                            Vec::with_capacity(left_join_output_indexes.len() + right_values.len());
+                        for index in &left_join_output_indexes {
+                            row.push(left_row[*index].clone());
+                        }
                         row.extend_from_slice(right_values);
                         rows.push(row);
                     }
@@ -2477,46 +2782,41 @@ impl EngineRuntime {
                     RuntimeRowIdSet::Empty
                 };
                 row_ids.for_each(|row_id| {
-                    let right_values = if let Some(positions) = right_row_positions.as_ref() {
-                        let Some(right_position) = positions.get(&row_id).copied() else {
-                            return;
-                        };
-                        match right_source
-                            .map(|source| source.row_at_position(right_position))
-                            .transpose()
-                        {
-                            Ok(Some(Some(right_row))) => right_row.values().to_vec(),
-                            Ok(Some(None)) | Ok(None) => return,
-                            Err(_) => return,
-                        }
-                    } else {
-                        match right_source
-                            .map(|source| source.row_by_id(row_id))
-                            .transpose()
-                        {
-                            Ok(Some(Some(right_row))) => right_row.values().to_vec(),
-                            Ok(Some(None)) | Ok(None) => return,
-                            Err(_) => return,
-                        }
+                    let mut right_values = match right_source
+                        .map(|source| source.row_by_id(row_id))
+                        .transpose()
+                    {
+                        Ok(Some(Some(right_row))) => right_row.values().to_vec(),
+                        Ok(Some(None)) | Ok(None) => return,
+                        Err(_) => return,
                     };
+                    if include_right_row_id {
+                        right_values.push(Value::Int64(row_id));
+                    }
                     if let Some(matched_right_row_ids) = matched_right_row_ids.as_mut() {
                         matched_right_row_ids.insert(row_id, ());
                     }
-                    let mut row = Vec::with_capacity(left_row.len() + right_values.len());
-                    row.extend_from_slice(left_row);
+                    let mut row =
+                        Vec::with_capacity(left_join_output_indexes.len() + right_values.len());
+                    for index in &left_join_output_indexes {
+                        row.push(left_row[*index].clone());
+                    }
                     row.extend_from_slice(&right_values);
                     rows.push(row);
                 });
             }
             if is_left_outer && rows.len() == rows_before {
-                let mut row = Vec::with_capacity(left_row.len() + right_column_count);
-                row.extend_from_slice(left_row);
+                let mut row =
+                    Vec::with_capacity(left_join_output_indexes.len() + right_column_count);
+                for index in &left_join_output_indexes {
+                    row.push(left_row[*index].clone());
+                }
                 row.extend(std::iter::repeat_n(Value::Null, right_column_count));
                 rows.push(row);
             }
         }
         if let Some(matched_right_row_ids) = matched_right_row_ids.as_ref() {
-            let left_nulls = vec![Value::Null; left.columns.len()];
+            let left_nulls = vec![Value::Null; left_join_output_indexes.len()];
             for right_row in right_source
                 .map(|source| source.rows())
                 .unwrap_or_else(TableRowIter::empty)
@@ -2525,9 +2825,12 @@ impl EngineRuntime {
                 if matched_right_row_ids.contains_key(&right_row.row_id()) {
                     continue;
                 }
-                let mut row = Vec::with_capacity(left_nulls.len() + right_row.values().len());
+                let mut row = Vec::with_capacity(left_nulls.len() + right_column_count);
                 row.extend_from_slice(&left_nulls);
                 row.extend_from_slice(right_row.values());
+                if include_right_row_id {
+                    row.push(Value::Int64(right_row.row_id()));
+                }
                 rows.push(row);
             }
         }

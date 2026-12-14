@@ -13,6 +13,7 @@ import warnings
 import weakref
 from collections.abc import Mapping
 
+from ._version import __version__
 from . import native as _native
 
 _native.preload_library_for_extensions()
@@ -705,6 +706,666 @@ def _string_out(lib, func, *args):
         lib.ddb_string_free(ctypes.byref(out))
 
 
+try:
+    import array as _array_module
+except ImportError:  # pragma: no cover - stdlib always provides array
+    _array_module = None
+
+try:
+    import numpy as _numpy_module
+except ImportError:  # pragma: no cover - NumPy stays optional
+    _numpy_module = None
+
+
+class _PythonColumnBuffer:
+    """Pure-stdlib columnar buffer used when the native accelerator is absent."""
+
+    __slots__ = (
+        "_view",
+        "dtype",
+        "length",
+        "has_nulls",
+        "null_mask",
+        "offsets",
+        "data",
+        "objects",
+    )
+
+    def __init__(
+        self,
+        *,
+        view,
+        dtype,
+        length,
+        has_nulls,
+        null_mask=None,
+        offsets=None,
+        data=None,
+        objects=None,
+    ):
+        self._view = view
+        self.dtype = dtype
+        self.length = length
+        self.has_nulls = has_nulls
+        self.null_mask = null_mask
+        self.offsets = offsets
+        self.data = data
+        self.objects = objects
+
+    def __buffer__(self, flags):
+        return self._view
+
+    def __release_buffer__(self, view):
+        return None
+
+    def __repr__(self):
+        return f"<_PythonColumnBuffer dtype={self.dtype!r} length={self.length}>"
+
+
+def _python_column_buffer(values):
+    length = len(values)
+    non_null = [value for value in values if value is not None]
+    has_nulls = len(non_null) != length
+
+    def _validity():
+        if not has_nulls:
+            return None
+        mask = bytearray(length)
+        for index, value in enumerate(values):
+            if value is not None:
+                mask[index] = 1
+        return memoryview(bytes(mask))
+
+    if not non_null:
+        return _PythonColumnBuffer(
+            view=memoryview(b""),
+            dtype="null",
+            length=length,
+            has_nulls=True,
+            objects=list(values),
+        )
+    if all(type(value) is bool for value in non_null):
+        packed = _array_module.array(
+            "b", (1 if value else 0 for value in values)
+        )
+        return _PythonColumnBuffer(
+            view=memoryview(packed),
+            dtype="bool",
+            length=length,
+            has_nulls=has_nulls,
+            null_mask=_validity(),
+        )
+    if all(type(value) is int for value in non_null):
+        packed = _array_module.array(
+            "q", (0 if value is None else int(value) for value in values)
+        )
+        return _PythonColumnBuffer(
+            view=memoryview(packed),
+            dtype="int64",
+            length=length,
+            has_nulls=has_nulls,
+            null_mask=_validity(),
+        )
+    if all(type(value) in (int, float) for value in non_null):
+        packed = _array_module.array(
+            "d", (0.0 if value is None else float(value) for value in values)
+        )
+        return _PythonColumnBuffer(
+            view=memoryview(packed),
+            dtype="float64",
+            length=length,
+            has_nulls=has_nulls,
+            null_mask=_validity(),
+        )
+    if all(isinstance(value, str) for value in non_null):
+        offsets = _array_module.array("q", bytes(8 * (length + 1)))
+        data = bytearray()
+        for value in values:
+            if value is not None:
+                data.extend(value.encode("utf-8"))
+            offsets[len(offsets) - 1] = len(data)
+        return _PythonColumnBuffer(
+            view=memoryview(bytes(data)),
+            dtype="utf8",
+            length=length,
+            has_nulls=has_nulls,
+            null_mask=_validity(),
+            offsets=memoryview(offsets),
+            data=memoryview(bytes(data)),
+        )
+    if all(isinstance(value, (bytes, bytearray, memoryview)) for value in non_null):
+        offsets = _array_module.array("q", bytes(8 * (length + 1)))
+        data = bytearray()
+        for value in values:
+            if value is not None:
+                data.extend(bytes(value))
+            offsets[len(offsets) - 1] = len(data)
+        return _PythonColumnBuffer(
+            view=memoryview(bytes(data)),
+            dtype="binary",
+            length=length,
+            has_nulls=has_nulls,
+            null_mask=_validity(),
+            offsets=memoryview(offsets),
+            data=memoryview(bytes(data)),
+        )
+    return _PythonColumnBuffer(
+        view=memoryview(b""),
+        dtype="object",
+        length=length,
+        has_nulls=has_nulls,
+        objects=list(values),
+    )
+
+
+_INGEST_KIND_INT64 = 1
+_INGEST_KIND_FLOAT64 = 2
+_INGEST_KIND_BOOL = 3
+_INGEST_KIND_TEXT = 4
+_INGEST_KIND_BINARY = 5
+
+
+def _ingest_mask_view(mask):
+    if mask is None:
+        return None
+    if _numpy_module is not None and isinstance(mask, _numpy_module.ndarray):
+        valid = _numpy_module.where(_numpy_module.asarray(mask), 0, 1).astype(
+            _numpy_module.uint8, copy=False
+        )
+        return memoryview(_numpy_module.ascontiguousarray(valid))
+    packed = _array_module.array(
+        "B", (0 if value else 1 for value in mask)
+    )
+    return memoryview(packed)
+
+
+def _ingest_column_length(spec):
+    kind, buffer, values, mask = spec
+    if buffer is not None:
+        if kind in (_INGEST_KIND_INT64, _INGEST_KIND_FLOAT64):
+            return buffer.nbytes // 8
+        return buffer.nbytes
+    return len(values)
+
+
+def _ingest_numeric_from_list(values, kind):
+    if kind == _INGEST_KIND_FLOAT64:
+        numbers = _array_module.array(
+            "d", (0.0 if value is None else float(value) for value in values)
+        )
+    elif kind == _INGEST_KIND_BOOL:
+        numbers = _array_module.array(
+            "b", (0 if value is None else (1 if value else 0) for value in values)
+        )
+    else:
+        numbers = _array_module.array(
+            "q", (0 if value is None else int(value) for value in values)
+        )
+    mask = None
+    if any(value is None for value in values):
+        mask = _array_module.array(
+            "B", (0 if value is None else 1 for value in values)
+        )
+    return numbers, mask
+
+
+def _normalize_ingest_column(column):
+    """Normalize one insert column to ``(kind, buffer, values, null_mask)``."""
+    mask = None
+    values = column
+    if (
+        isinstance(column, tuple)
+        and len(column) == 2
+        and not isinstance(column[0], (str, bytes, bytearray))
+    ):
+        values, mask = column
+
+    numpy = _numpy_module
+    if numpy is not None and isinstance(values, numpy.ma.MaskedArray):
+        if mask is None:
+            mask = numpy.ma.getmaskarray(values)
+        values = values.data
+
+    if numpy is not None and isinstance(values, numpy.ndarray):
+        if values.ndim != 1:
+            raise ValueError("insert_columns accepts only one-dimensional arrays")
+        values = numpy.ascontiguousarray(values)
+        kind = values.dtype.kind
+        if kind in ("i", "u"):
+            return (
+                _INGEST_KIND_INT64,
+                memoryview(values.astype(numpy.int64, copy=False)),
+                None,
+                _ingest_mask_view(mask),
+            )
+        if kind == "f":
+            return (
+                _INGEST_KIND_FLOAT64,
+                memoryview(values.astype(numpy.float64, copy=False)),
+                None,
+                _ingest_mask_view(mask),
+            )
+        if kind == "b":
+            return (
+                _INGEST_KIND_BOOL,
+                memoryview(values.astype(numpy.uint8, copy=False)),
+                None,
+                _ingest_mask_view(mask),
+            )
+        if kind in ("U",):
+            return (
+                _INGEST_KIND_TEXT,
+                None,
+                [None if value is None else str(value) for value in values.tolist()],
+                _ingest_mask_view(mask),
+            )
+        if kind in ("S", "V"):
+            return (
+                _INGEST_KIND_BINARY,
+                None,
+                [None if value is None else bytes(value) for value in values.tolist()],
+                _ingest_mask_view(mask),
+            )
+        if kind == "O":
+            materialized = values.tolist()
+            return _normalize_ingest_sequence(materialized, mask)
+        raise TypeError(f"unsupported NumPy dtype {values.dtype!r} for insert_columns")
+
+    if isinstance(values, memoryview):
+        fmt = values.format
+        itemsize = values.itemsize
+        if fmt in ("q", "l") and itemsize == 8:
+            return (_INGEST_KIND_INT64, values, None, _ingest_mask_view(mask))
+        if fmt == "d" and itemsize == 8:
+            return (_INGEST_KIND_FLOAT64, values, None, _ingest_mask_view(mask))
+        if fmt in ("?",):
+            return (_INGEST_KIND_BOOL, values, None, _ingest_mask_view(mask))
+        if fmt in ("b", "B") and itemsize == 1:
+            return (_INGEST_KIND_BOOL, values, None, _ingest_mask_view(mask))
+        if fmt in ("q", "l", "i", "h", "d", "f"):
+            return _normalize_ingest_sequence(values.tolist(), mask)
+        raise TypeError(f"unsupported memoryview format {fmt!r} for insert_columns")
+
+    if _array_module is not None and isinstance(values, _array_module.array):
+        typecode = values.typecode
+        if typecode in ("q", "l", "i", "h"):
+            packed = _array_module.array("q", values)
+            return (_INGEST_KIND_INT64, memoryview(packed), None, _ingest_mask_view(mask))
+        if typecode in ("d", "f"):
+            packed = _array_module.array("d", values)
+            return (_INGEST_KIND_FLOAT64, memoryview(packed), None, _ingest_mask_view(mask))
+        if typecode == "b":
+            return (_INGEST_KIND_BOOL, memoryview(values), None, _ingest_mask_view(mask))
+        return _normalize_ingest_sequence(values.tolist(), mask)
+
+    return _normalize_ingest_sequence(list(values), mask)
+
+
+def _normalize_ingest_sequence(values, mask=None):
+    if not values:
+        return (_INGEST_KIND_INT64, memoryview(_array_module.array("q")), None, None)
+    present = [value for value in values if value is not None]
+    if not present:
+        packed = _array_module.array("q", [0] * len(values))
+        valid = _array_module.array("B", [0] * len(values))
+        return (_INGEST_KIND_INT64, memoryview(packed), None, memoryview(valid))
+    if all(type(value) is bool for value in present):
+        packed, generated = _ingest_numeric_from_list(values, _INGEST_KIND_BOOL)
+        return (
+            _INGEST_KIND_BOOL,
+            memoryview(packed),
+            None,
+            _ingest_mask_view(mask) if mask is not None else (
+                memoryview(generated) if generated is not None else None
+            ),
+        )
+    if all(type(value) is int for value in present):
+        packed, generated = _ingest_numeric_from_list(values, _INGEST_KIND_INT64)
+        return (
+            _INGEST_KIND_INT64,
+            memoryview(packed),
+            None,
+            _ingest_mask_view(mask) if mask is not None else (
+                memoryview(generated) if generated is not None else None
+            ),
+        )
+    if all(type(value) in (int, float) for value in present):
+        packed, generated = _ingest_numeric_from_list(values, _INGEST_KIND_FLOAT64)
+        return (
+            _INGEST_KIND_FLOAT64,
+            memoryview(packed),
+            None,
+            _ingest_mask_view(mask) if mask is not None else (
+                memoryview(generated) if generated is not None else None
+            ),
+        )
+    if all(isinstance(value, str) for value in present):
+        return (_INGEST_KIND_TEXT, None, list(values), _ingest_mask_view(mask))
+    if all(isinstance(value, (bytes, bytearray, memoryview)) for value in present):
+        return (
+            _INGEST_KIND_BINARY,
+            None,
+            [None if value is None else bytes(value) for value in values],
+            _ingest_mask_view(mask),
+        )
+    raise TypeError("insert_columns supports numeric, bool, str, and bytes columns")
+
+
+class _ArrowSchemaStruct(ctypes.Structure):
+    pass
+
+
+_ArrowSchemaStructPtr = ctypes.POINTER(_ArrowSchemaStruct)
+_ArrowSchemaStruct._fields_ = [
+    ("format", ctypes.c_char_p),
+    ("name", ctypes.c_char_p),
+    ("metadata", ctypes.c_char_p),
+    ("flags", ctypes.c_int64),
+    ("n_children", ctypes.c_int64),
+    ("children", ctypes.POINTER(_ArrowSchemaStructPtr)),
+    ("dictionary", _ArrowSchemaStructPtr),
+    ("release", ctypes.c_void_p),
+    ("private_data", ctypes.c_void_p),
+]
+
+
+class _ArrowArrayStruct(ctypes.Structure):
+    pass
+
+
+_ArrowArrayStructPtr = ctypes.POINTER(_ArrowArrayStruct)
+_ArrowArrayStruct._fields_ = [
+    ("length", ctypes.c_int64),
+    ("null_count", ctypes.c_int64),
+    ("offset", ctypes.c_int64),
+    ("n_buffers", ctypes.c_int64),
+    ("n_children", ctypes.c_int64),
+    ("buffers", ctypes.POINTER(ctypes.c_void_p)),
+    ("children", ctypes.POINTER(_ArrowArrayStructPtr)),
+    ("dictionary", _ArrowArrayStructPtr),
+    ("release", ctypes.c_void_p),
+    ("private_data", ctypes.c_void_p),
+]
+
+
+_GetArrowSchema = ctypes.CFUNCTYPE(
+    ctypes.c_int, ctypes.c_void_p, _ArrowSchemaStructPtr
+)
+_GetArrowArray = ctypes.CFUNCTYPE(
+    ctypes.c_int, ctypes.c_void_p, _ArrowArrayStructPtr
+)
+_GetArrowLastError = ctypes.CFUNCTYPE(ctypes.c_char_p, ctypes.c_void_p)
+_ReleaseArrowStream = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+_ReleaseArrowArray = ctypes.CFUNCTYPE(None, _ArrowArrayStructPtr)
+_ReleaseArrowSchema = ctypes.CFUNCTYPE(None, _ArrowSchemaStructPtr)
+
+
+class _ArrowArrayStreamStruct(ctypes.Structure):
+    pass
+
+
+_ArrowArrayStreamStruct._fields_ = [
+    ("get_schema", _GetArrowSchema),
+    ("get_next", _GetArrowArray),
+    ("get_last_error", _GetArrowLastError),
+    ("release", _ReleaseArrowStream),
+    ("private_data", ctypes.c_void_p),
+]
+
+
+_arrow_capsule_get_pointer = ctypes.pythonapi.PyCapsule_GetPointer
+_arrow_capsule_get_pointer.restype = ctypes.c_void_p
+_arrow_capsule_get_pointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
+
+
+def _arrow_pointer(capsule, name):
+    pointer = _arrow_capsule_get_pointer(capsule, name.encode("ascii"))
+    if not pointer:
+        raise NotSupportedError(f"invalid {name} PyCapsule")
+    return pointer
+
+
+def _arrow_release_schema(schema):
+    if schema.contents.release:
+        _ReleaseArrowSchema(schema.contents.release)(schema)
+
+
+def _arrow_schema_columns(schema):
+    if schema.contents.format != b"+s":
+        raise NotSupportedError("insert_arrow expects an Arrow struct stream")
+    columns = []
+    for index in range(schema.contents.n_children):
+        child = schema.contents.children[index]
+        name = child.contents.name.decode("utf-8") if child.contents.name else f"col{index}"
+        columns.append((name, child.contents.format.decode("ascii")))
+    return columns
+
+
+def _arrow_validity(child, length):
+    if not child.null_count or not child.buffers[0]:
+        return None
+    bitmap = ctypes.cast(child.buffers[0], ctypes.POINTER(ctypes.c_uint8))
+    return [
+        bool(
+            bitmap[(child.offset + index) >> 3]
+            & (1 << ((child.offset + index) & 7))
+        )
+        for index in range(length)
+    ]
+
+
+def _arrow_read_batch(array, info):
+    result = {}
+    child_count = min(int(array.contents.n_children), len(info))
+    for index in range(child_count):
+        name, fmt = info[index]
+        child = array.contents.children[index].contents
+        length = int(child.length)
+        valid = _arrow_validity(child, length)
+        if fmt == "n":
+            values = [None] * length
+        elif fmt == "l":
+            data = ctypes.cast(child.buffers[1], ctypes.POINTER(ctypes.c_int64))
+            values = [int(data[child.offset + i]) for i in range(length)]
+        elif fmt == "g":
+            data = ctypes.cast(child.buffers[1], ctypes.POINTER(ctypes.c_double))
+            values = [float(data[child.offset + i]) for i in range(length)]
+        elif fmt == "b":
+            data = ctypes.cast(child.buffers[1], ctypes.POINTER(ctypes.c_uint8))
+            values = [
+                bool(
+                    data[(child.offset + i) >> 3]
+                    & (1 << ((child.offset + i) & 7))
+                )
+                for i in range(length)
+            ]
+        elif fmt in ("u", "U", "z", "Z"):
+            large = fmt in ("U", "Z")
+            offset_type = ctypes.c_int64 if large else ctypes.c_int32
+            offsets = ctypes.cast(child.buffers[1], ctypes.POINTER(offset_type))
+            data_pointer = child.buffers[2]
+            data_length = int(
+                offsets[child.offset + length] - offsets[child.offset]
+            )
+            payload = (
+                ctypes.string_at(data_pointer, data_length) if data_pointer else b""
+            )
+            values = []
+            for i in range(length):
+                start = int(offsets[child.offset + i] - offsets[child.offset])
+                end = int(offsets[child.offset + i + 1] - offsets[child.offset])
+                raw = payload[start:end]
+                if fmt in ("u", "U"):
+                    values.append(raw.decode("utf-8"))
+                else:
+                    values.append(raw)
+        else:
+            raise NotSupportedError(
+                f"insert_arrow does not support Arrow format {fmt!r} for column {name!r}"
+            )
+        if valid is not None:
+            values = [
+                value if is_valid else None
+                for value, is_valid in zip(values, valid)
+            ]
+        result[name] = values
+    return result
+
+
+def _ArrowArrayStructRelease(array):
+    if array.contents.release:
+        _ReleaseArrowArray(array.contents.release)(array)
+
+
+def _arrow_columns_from_object(source):
+    """Read an Arrow C stream/array object into column lists without pyarrow."""
+    if hasattr(source, "__arrow_c_stream__"):
+        capsule = source.__arrow_c_stream__()
+        stream_pointer = _arrow_pointer(capsule, "arrow_array_stream")
+        stream = ctypes.cast(
+            stream_pointer, ctypes.POINTER(_ArrowArrayStreamStruct)
+        )
+        schema = _ArrowSchemaStruct()
+        if stream.contents.get_schema(stream_pointer, ctypes.byref(schema)) != 0:
+            raise NotSupportedError("Arrow stream failed to export its schema")
+        try:
+            info = _arrow_schema_columns(ctypes.pointer(schema))
+        finally:
+            _arrow_release_schema(ctypes.pointer(schema))
+        columns = {name: [] for name, _ in info}
+        while True:
+            array = _ArrowArrayStruct()
+            if stream.contents.get_next(stream_pointer, ctypes.byref(array)) != 0:
+                error = stream.contents.get_last_error(stream_pointer)
+                message = error.decode("utf-8") if error else "unknown Arrow error"
+                raise NotSupportedError(message)
+            if not array.release:
+                break
+            try:
+                batch = _arrow_read_batch(ctypes.pointer(array), info)
+            finally:
+                _ArrowArrayStructRelease(ctypes.pointer(array))
+            for name, _ in info:
+                columns[name].extend(batch[name])
+        stream.contents.release(stream_pointer)
+        return columns
+
+    if hasattr(source, "__arrow_c_array__"):
+        schema_capsule, array_capsule = source.__arrow_c_array__()
+        schema_pointer = _arrow_pointer(schema_capsule, "arrow_schema")
+        schema = ctypes.cast(schema_pointer, _ArrowSchemaStructPtr)
+        info = _arrow_schema_columns(schema)
+        _arrow_release_schema(schema)
+        array_pointer = _arrow_pointer(array_capsule, "arrow_array")
+        array = ctypes.cast(array_pointer, _ArrowArrayStructPtr)
+        try:
+            batch = _arrow_read_batch(array, info)
+        finally:
+            _ArrowArrayStructRelease(array)
+        return {name: batch[name] for name, _ in info}
+
+    raise NotSupportedError(
+        "insert_arrow requires an object implementing __arrow_c_stream__ or __arrow_c_array__"
+    )
+
+
+def _quote_identifier(name):
+    return '"' + str(name).replace('"', '""') + '"'
+
+
+def _quote_qualified_identifier(name):
+    return ".".join(_quote_identifier(part) for part in str(name).split("."))
+
+
+def _looks_like_insert(sql):
+    return sql.lstrip().lower().startswith(("insert", "replace"))
+
+
+def _build_insert_sql(table_name, names):
+    columns = ", ".join(_quote_identifier(name) for name in names)
+    placeholders = ", ".join("?" for _ in names)
+    return (
+        f"INSERT INTO {_quote_qualified_identifier(table_name)} ({columns}) "
+        f"VALUES ({placeholders})"
+    )
+
+
+def _materialize_ingest_column(spec):
+    kind, buffer, values, mask = spec
+    if values is not None:
+        return list(values)
+    if kind in (_INGEST_KIND_INT64, _INGEST_KIND_FLOAT64):
+        decoded = list(memoryview(buffer).cast("q" if kind == _INGEST_KIND_INT64 else "d"))
+    elif kind == _INGEST_KIND_BOOL:
+        decoded = [bool(value) for value in bytes(buffer)]
+    else:
+        raise TypeError("unsupported insert column for the pure-Python fallback")
+    if mask is None:
+        return decoded
+    valid = memoryview(mask)
+    return [None if not valid[index] else value for index, value in enumerate(decoded)]
+
+
+
+def _python_columns_from_rows(names, rows):
+    rows = list(rows)
+    columns = {}
+    for index, name in enumerate(names):
+        columns[name] = _python_column_buffer([row[index] for row in rows])
+    return columns
+
+
+def _column_to_numpy(numpy, column):
+    dtype = column.dtype
+    length = int(column.length)
+    if dtype == "null":
+        result = numpy.empty(length, dtype=object)
+        result[:] = None
+        return result
+    if dtype == "object":
+        objects = column.objects
+        if objects is None:
+            objects = [None] * length
+        return numpy.array(list(objects), dtype=object)
+    if dtype in ("utf8", "binary"):
+        result = numpy.empty(length, dtype=object)
+        offsets = (
+            numpy.frombuffer(memoryview(column.offsets), dtype=numpy.int64)
+            if column.offsets is not None
+            else None
+        )
+        data = bytes(memoryview(column))
+        valid = (
+            memoryview(column.null_mask) if column.null_mask is not None else None
+        )
+        for index in range(length):
+            if valid is not None and not valid[index]:
+                result[index] = None
+                continue
+            start = int(offsets[index])
+            end = int(offsets[index + 1])
+            if dtype == "utf8":
+                result[index] = data[start:end].decode("utf-8")
+            else:
+                result[index] = data[start:end]
+        return result
+    numpy_dtype = {
+        "int64": numpy.int64,
+        "float64": numpy.float64,
+        "bool": numpy.bool_,
+    }.get(dtype)
+    if numpy_dtype is None:
+        raise NotSupportedError(f"unsupported columnar dtype {dtype!r}")
+    result = numpy.frombuffer(memoryview(column), dtype=numpy_dtype)
+    if column.null_mask is not None:
+        valid = numpy.frombuffer(
+            memoryview(column.null_mask), dtype=numpy.uint8
+        ).astype(bool)
+        return numpy.ma.MaskedArray(result.copy(), mask=~valid)
+    return result.copy()
+
+
+
 class Cursor:
     def __init__(self, connection):
         self._connection = connection
@@ -733,7 +1394,7 @@ class Cursor:
         if self._batch_rows <= 0:
             self._batch_rows = 32768
         self._fetchall_chunk_rows = int(
-            os.environ.get("DECENTDB_PY_FETCHALL_CHUNK_ROWS", "0") or "0"
+            os.environ.get("DECENTDB_PY_FETCHALL_CHUNK_ROWS", "1000") or "0"
         )
         if self._fetchall_chunk_rows < 0:
             self._fetchall_chunk_rows = 0
@@ -909,11 +1570,83 @@ class Cursor:
             if _fastdecode_native is not None
             else None
         )
+        self._native_decode_row_generic = (
+            getattr(_fastdecode_native, "decode_row_generic", None)
+            if _fastdecode_native is not None
+            else None
+        )
+        self._native_decode_matrix_generic = (
+            getattr(_fastdecode_native, "decode_matrix_generic", None)
+            if _fastdecode_native is not None
+            else None
+        )
+        self._native_execute_generic = (
+            getattr(_fastdecode_native, "execute_generic", None)
+            if _fastdecode_native is not None
+            else None
+        )
+        self._native_execute_generic_fast = (
+            getattr(_fastdecode_native, "execute_generic_fast", None)
+            if _fastdecode_native is not None
+            else None
+        )
+        self._native_execute_fetchone_generic = (
+            getattr(_fastdecode_native, "execute_fetchone_generic", None)
+            if _fastdecode_native is not None
+            else None
+        )
+        self._native_fetch_one_generic = (
+            getattr(_fastdecode_native, "fetch_one_generic", None)
+            if _fastdecode_native is not None
+            else None
+        )
+        self._native_fetch_rows_generic = (
+            getattr(_fastdecode_native, "fetch_rows_generic", None)
+            if _fastdecode_native is not None
+            else None
+        )
+        self._native_executemany_generic = (
+            getattr(_fastdecode_native, "executemany_generic", None)
+            if _fastdecode_native is not None
+            else None
+        )
+        self._native_decode_generic_unsupported_sql = set()
         self._native_reset_step_fetch_all_row_views = (
             getattr(_fastdecode_native, "reset_step_fetch_all_row_views", None)
             if _fastdecode_native is not None
             else None
         )
+        self._native_fetch_columns = (
+            getattr(_fastdecode_native, "fetch_columns_native", None)
+            if _fastdecode_native is not None
+            else None
+        )
+        self._native_batch_from_rows = (
+            getattr(_fastdecode_native, "batch_from_python_rows", None)
+            if _fastdecode_native is not None
+            else None
+        )
+        self._native_insert_columns = (
+            getattr(_fastdecode_native, "insert_columns_native", None)
+            if _fastdecode_native is not None
+            else None
+        )
+        self._native_arrow_schema = (
+            getattr(_fastdecode_native, "arrow_schema_capsule", None)
+            if _fastdecode_native is not None
+            else None
+        )
+        self._native_arrow_stream = (
+            getattr(_fastdecode_native, "arrow_stream_capsule", None)
+            if _fastdecode_native is not None
+            else None
+        )
+        self._last_column_batch = None
+        self._arrow_batch_rows = int(
+            os.environ.get("DECENTDB_PY_ARROW_BATCH_ROWS", "65536") or "65536"
+        )
+        if self._arrow_batch_rows <= 0:
+            self._arrow_batch_rows = 65536
         self._native_bind_text_fetch_all_row_views = (
             getattr(_fastdecode_native, "bind_text_fetch_all_row_views", None)
             if _fastdecode_native is not None
@@ -1133,6 +1866,14 @@ class Cursor:
                 self._lib.ddb_string_free(ctypes.byref(name))
             desc.append((column_name, None, None, None, None, None, None))
         self.description = desc
+
+    def _native_bind_param(self, index_1_based, param):
+        """Bind one parameter for the C generic binder (exotic Python types)."""
+        self._bind_param(int(index_1_based), param, self._last_sql, None)
+
+    def _native_raise_error(self, code, context):
+        """Raise the DB-API exception for a native status code from C."""
+        _raise_error(int(code), sql=self._last_sql, params=None)
 
     def _bind_param(self, index_1_based, param, sql, params):
         if param is None:
@@ -1615,6 +2356,22 @@ class Cursor:
                 has_row, bound_count, affected_rowcount = (
                     self._execute_current_statement_bind_text_i64_step(sql, params)
                 )
+        elif (
+            self._native_execute_generic is not None
+            and (type(params) is tuple or type(params) is list)
+        ):
+            clear_bindings = 0 if self._bound_param_count == param_count else 1
+            affected_rowcount = int(
+                self._native_execute_generic(
+                    self._stmt.value,
+                    params,
+                    self,
+                    clear_bindings,
+                    0 if self._connection._in_explicit_txn else 1,
+                )
+            )
+            has_row = 0
+            bound_count = param_count
         else:
             return None
 
@@ -1625,6 +2382,7 @@ class Cursor:
         self._has_buffered_row = False
         self._buffered_row = None
         self._prefetched_rows = None
+        self._last_column_batch = None
         if affected_rowcount is None:
             affected = ctypes.c_uint64()
             code = self._lib.ddb_stmt_affected_rows(self._stmt, ctypes.byref(affected))
@@ -1709,6 +2467,13 @@ class Cursor:
             elif t0 is int and t1 is str:
                 if self._native_reset_bind_i64_text_step_affected_enabled:
                     code = 3
+        if (
+            not code
+            and self._native_execute_generic is not None
+            and self._last_sql is not None
+            and self._get_cached_metadata(self._last_sql) == (0, None)
+        ):
+            code = 8
         if code:
             self._fast_repeat_cache[id(operation)] = (code, operation, self._last_sql)
 
@@ -1830,7 +2595,9 @@ class Cursor:
                 if type(value) is not str:
                     return False
             elif code == "f":
-                if type(value) not in (float, int):
+                # Only real floats take the FLOAT64 fast path. Accepting ints
+                # here silently bound an INTEGER column as FLOAT64 (DDB-94).
+                if type(value) is not float:
                     return False
             else:
                 return False
@@ -2038,21 +2805,6 @@ class Cursor:
 
         batch_size = self._batch_rows
 
-        if (
-            self._native_execute_batch_i64_text_f64_iter is not None
-            and self._stmt is not None
-        ):
-            total_affected = int(
-                self._native_execute_batch_i64_text_f64_iter(
-                    self._stmt.value,
-                    first_params,
-                    iterator,
-                    batch_size,
-                )
-            )
-            self._bound_param_count = expected_count
-            return total_affected
-
         total_affected = 0
         fast_batch = [first_params]
 
@@ -2107,79 +2859,117 @@ class Cursor:
         self._bound_param_count = expected_count
         return total_affected
 
-    def _executemany_typed_iter(
-        self, expected_count, first_params, iterator, signature, row_predicate
+    def _executemany_native_generic(
+        self, sql, expected_count, first_params, iterator
     ):
-        if self._stmt is None:
+        """Run executemany() entirely in C for arbitrary schemas and types."""
+        native = self._native_executemany_generic
+        if native is None or self._stmt is None:
             return None
-        if len(signature) != expected_count or not row_predicate(first_params):
+        first_type = type(first_params)
+        if first_type is not tuple and first_type is not list:
             return None
-
-        # Prefer the collected batch path (single FFI crossing).
-        if self._native_execute_batch_typed_collected is not None:
-
-            def checked_rows():
-                for params in iterator:
-                    params_type = type(params)
-                    if params_type is tuple or params_type is list:
-                        param_len = len(params)
-                    else:
-                        if isinstance(params, Mapping):
-                            raise ProgrammingError(
-                                "Mixed parameter styles are not supported in executemany"
-                            )
-                        try:
-                            param_len = len(params)
-                        except TypeError:
-                            raise ProgrammingError(
-                                "Incorrect number of parameters: "
-                                f"expected {expected_count}, got unknown"
-                            )
-                        if param_len != expected_count:
-                            raise ProgrammingError(
-                                f"Incorrect number of parameters: expected {expected_count}, got {param_len}"
-                            )
-                    yield params
-
-            total_affected = int(
-                self._native_execute_batch_typed_collected(
-                    self._stmt.value, first_params, checked_rows(), signature
+        try:
+            return int(
+                native(
+                    self._stmt.value,
+                    first_params,
+                    iterator,
+                    expected_count,
+                    self,
                 )
             )
-            self._bound_param_count = expected_count
-            return total_affected
+        except ValueError as exc:
+            raise ProgrammingError(str(exc)) from None
 
-        if self._native_execute_batch_typed_iter is None:
+    def _executemany_typed_iter(
+        self, sql, expected_count, first_params, iterator, signature, row_predicate
+    ):
+        if self._stmt is None or len(signature) != expected_count:
+            return None
+        if not row_predicate(first_params):
+            return None
+        native_batch = self._native_execute_batch_typed_collected
+        if native_batch is None:
             return None
 
-        def checked_rows():
-            for params in iterator:
-                params_type = type(params)
-                if params_type is tuple or params_type is list:
-                    param_len = len(params)
-                else:
-                    if isinstance(params, Mapping):
-                        raise ProgrammingError(
-                            "Mixed parameter styles are not supported in executemany"
-                        )
-                    try:
-                        param_len = len(params)
-                    except TypeError:
-                        raise ProgrammingError(
-                            "Incorrect number of parameters: "
-                            f"expected {expected_count}, got unknown"
-                        )
-                if param_len != expected_count:
-                    raise ProgrammingError(
-                        f"Incorrect number of parameters: expected {expected_count}, got {param_len}"
-                    )
-                yield params
+        step_out = ctypes.c_uint8()
+        step_stmt = self._lib.ddb_stmt_step
+        reset_stmt = self._lib.ddb_stmt_reset
+        bind_param = self._bind_param
+        fetch_affected = self._lib.ddb_stmt_affected_rows
+        affected = ctypes.c_uint64()
+        affected_byref = ctypes.byref(affected)
+        batch_size = self._batch_rows
 
-        total_affected = int(
-            self._native_execute_batch_typed_iter(
-                self._stmt.value, first_params, checked_rows(), signature
+        def checked_len(params):
+            params_type = type(params)
+            if params_type is tuple or params_type is list:
+                param_len = len(params)
+            else:
+                if isinstance(params, Mapping):
+                    raise ProgrammingError(
+                        "Mixed parameter styles are not supported in executemany"
+                    )
+                try:
+                    param_len = len(params)
+                except TypeError:
+                    raise ProgrammingError(
+                        "Incorrect number of parameters: "
+                        f"expected {expected_count}, got unknown"
+                    )
+            if param_len != expected_count:
+                raise ProgrammingError(
+                    f"Incorrect number of parameters: expected {expected_count}, got {param_len}"
+                )
+
+        total_affected = 0
+        fast_batch = [first_params]
+
+        def flush_fast_batch():
+            nonlocal total_affected
+            if not fast_batch:
+                return
+            total_affected += int(
+                native_batch(
+                    self._stmt.value,
+                    fast_batch[0],
+                    iter(fast_batch[1:]),
+                    signature,
+                )
             )
-        )
+            fast_batch.clear()
+
+        def execute_row_generic(params):
+            nonlocal total_affected
+            code = reset_stmt(self._stmt)
+            if code != ERR_OK:
+                _raise_error(code, sql=sql, params=params)
+            for i, param in enumerate(params, start=1):
+                bind_param(i, param, sql, params)
+            code = step_stmt(self._stmt, ctypes.byref(step_out))
+            if code != ERR_OK:
+                _raise_error(code, sql=sql, params=params)
+            code = fetch_affected(self._stmt, affected_byref)
+            if code != ERR_OK:
+                _raise_error(code, sql=sql, params=params)
+            total_affected += int(affected.value)
+
+        # Validate each row against the chosen fast-path signature before it
+        # reaches the native batch. Rows with NULLs or mismatched types fall
+        # back to generic bound execution instead of raising TypeError from
+        # inside the native typed-batch extractor (DDB-94).
+        for params in iterator:
+            checked_len(params)
+            if row_predicate(params):
+                fast_batch.append(params)
+                if len(fast_batch) >= batch_size:
+                    flush_fast_batch()
+            else:
+                flush_fast_batch()
+                execute_row_generic(params)
+
+        flush_fast_batch()
         self._bound_param_count = expected_count
         return total_affected
 
@@ -2326,6 +3116,63 @@ class Cursor:
         return total_affected
 
     def execute(self, operation, parameters=None):
+        if parameters is not None and self._fast_repeat_cache:
+            cached = self._fast_repeat_cache.get(id(operation))
+            if cached is not None:
+                frc, op_ref, cached_sql = cached
+                if (
+                    op_ref is operation
+                    and self._last_sql == cached_sql
+                    and self._stmt is not None
+                    and not self._connection._closed
+                ):
+                    if frc == 8:
+                        # Minimal repeated-DML fast path: one native call covers
+                        # reset, generic binding, execution, and affected rows.
+                        try:
+                            fast_execute = self._native_execute_generic_fast
+                            if fast_execute is not None:
+                                affected = fast_execute(
+                                    self._stmt.value, parameters, self
+                                )
+                                if affected is not None:
+                                    self.rowcount = affected
+                                    self._has_buffered_row = False
+                                    self._query_active = False
+                                    return self
+                            self.rowcount = self._native_execute_generic(
+                                self._stmt.value, parameters, self, 0, 0
+                            )
+                            self._has_buffered_row = False
+                            self._query_active = False
+                            return self
+                        except Exception as exc:
+                            self._fast_repeat_cache.clear()
+                            if isinstance(exc, Error):
+                                raise
+                    elif frc == 9 and (
+                        type(parameters) is tuple or type(parameters) is list
+                    ):
+                        # Minimal repeated point-lookup fast path: one native call
+                        # resets, binds, steps with GIL released, and decodes.
+                        sel_info = self._select_fast_info.get(cached_sql)
+                        if sel_info is not None:
+                            try:
+                                buffered_row = self._native_execute_fetchone_generic(
+                                    self._stmt.value, parameters, self
+                                )
+                                self._buffered_row = buffered_row
+                                self._has_buffered_row = buffered_row is not None
+                                self._prefetched_rows = None
+                                self._query_active = True
+                                self.description = sel_info[0]
+                                self._col_count = sel_info[1]
+                                self.rowcount = -1
+                                return self
+                            except Exception as exc:
+                                self._fast_repeat_cache.clear()
+                                if isinstance(exc, Error):
+                                    raise
         if parameters is None and self._fast_repeat_cache:
             cached = self._fast_repeat_cache.get(id(operation))
             if cached is not None:
@@ -2347,8 +3194,10 @@ class Cursor:
                                 self._col_count = sel_info[1]
                                 self.rowcount = -1
                                 return self
-                        except Exception:
+                        except Exception as exc:
                             self._fast_repeat_cache.clear()
+                            if isinstance(exc, Error):
+                                raise
         if parameters is not None and self._fast_repeat_cache:
             cached = self._fast_repeat_cache.get(id(operation))
             if cached is not None:
@@ -2395,6 +3244,44 @@ class Cursor:
                                         sv, parameters[0], parameters[1]
                                     )
                                 )
+                            elif frc == 8:
+                                param_count = len(parameters)
+                                clear_bindings = (
+                                    0
+                                    if self._bound_param_count == param_count
+                                    else 1
+                                )
+                                affected = int(
+                                    self._native_execute_generic(
+                                        sv,
+                                        parameters,
+                                        self,
+                                        clear_bindings,
+                                        0
+                                        if self._connection._in_explicit_txn
+                                        else 1,
+                                    )
+                                )
+                                self._bound_param_count = param_count
+                            elif frc == 9 and (
+                                type(parameters) is tuple or type(parameters) is list
+                            ):
+                                sel_info = self._select_fast_info.get(cached_sql)
+                                if sel_info is not None:
+                                    buffered_row = (
+                                        self._native_execute_fetchone_generic(
+                                            sv, parameters, self
+                                        )
+                                    )
+                                    self._buffered_row = buffered_row
+                                    self._has_buffered_row = buffered_row is not None
+                                    self._prefetched_rows = None
+                                    self._query_active = True
+                                    self.description = sel_info[0]
+                                    self._col_count = sel_info[1]
+                                    self.rowcount = -1
+                                    return self
+                                affected = None
                             elif frc == 4:
                                 rows = (
                                     self._native_reset_bind_int64_fetch_all_row_views(
@@ -2417,13 +3304,16 @@ class Cursor:
                                 self._has_buffered_row = False
                                 self._query_active = False
                                 return self
-                        except Exception:
+                        except Exception as exc:
                             self._fast_repeat_cache.clear()
+                            if isinstance(exc, Error):
+                                raise
 
         self._ensure_open()
         self._has_buffered_row = False
         self._buffered_row = None
         self._prefetched_rows = None
+        self._last_column_batch = None
         self._query_active = False
         self.description = None
         self.rowcount = -1
@@ -2556,6 +3446,23 @@ class Cursor:
                     self._execute_current_statement_bind_text_i64_step(sql, params)
                 )
                 buffered_row = None
+            elif (
+                self._native_execute_fetchone_generic is not None
+                and (type(params) is tuple or type(params) is list)
+                and self._should_buffer_first_row(sql)
+            ):
+                # Combined reset + generic bind + step + decode in one native
+                # call: the point-lookup fast path for arbitrary schemas.
+                try:
+                    buffered_row = self._native_execute_fetchone_generic(
+                        self._stmt.value, params, self
+                    )
+                    has_row = buffered_row is not None
+                except ValueError:
+                    self._native_decode_generic_unsupported_sql.add(sql)
+                    buffered_row = self._decode_current_row()
+                    has_row = True
+                bound_count = param_count
             else:
                 has_row, bound_count = self._execute_current_statement(sql, params)
                 buffered_row = None
@@ -2610,6 +3517,24 @@ class Cursor:
                         operation,
                         sql,
                     )
+                elif (
+                    self._prefetched_rows is None
+                    and self._native_execute_fetchone_generic is not None
+                    and self._should_buffer_first_row(sql)
+                    and sql not in self._native_decode_generic_unsupported_sql
+                    and (type(params) is tuple or type(params) is list)
+                    and param_count is not None
+                    and param_count > 0
+                ):
+                    self._select_fast_info[sql] = (
+                        self.description,
+                        self._col_count,
+                    )
+                    self._fast_repeat_cache[id(operation)] = (
+                        9,
+                        operation,
+                        sql,
+                    )
             else:
                 self._buffered_row = None
                 self._prefetched_rows = None
@@ -2645,6 +3570,23 @@ class Cursor:
         return self
 
     def executemany(self, operation, seq_of_parameters):
+        """Execute ``operation`` once for every parameter row.
+
+        DecentDB's Python driver runs in autocommit mode: each row is committed
+        by its own implicit transaction, including the WAL sync. For bulk
+        inserts, wrap the call in an explicit transaction so commit cost is
+        amortized across the whole batch (per-row autocommit is typically
+        hundreds of rows/second, while a wrapped batch runs at native ingest
+        speed)::
+
+            cur.execute("BEGIN")
+            cur.executemany("INSERT INTO t VALUES (?, ?)", rows)
+            conn.commit()
+
+        Typed fast paths validate every row before using the native batch
+        helpers; rows containing ``None`` or mixed types fall back to generic
+        bound execution without aborting the batch.
+        """
         self._ensure_open()
         iterator = iter(seq_of_parameters)
         try:
@@ -2681,6 +3623,18 @@ class Cursor:
 
         self._activate_statement(sql, normalized_first, expected_count)
 
+        fast_rowcount = self._executemany_native_generic(
+            sql, expected_count, normalized_first, iterator
+        )
+        if fast_rowcount is not None:
+            self._col_count = 0
+            self.description = None
+            self._store_cached_non_query_metadata(sql)
+            self._query_active = False
+            self._has_buffered_row = False
+            self.rowcount = fast_rowcount
+            return self
+
         fast_rowcount = self._executemany_i64(
             sql, expected_count, normalized_first, iterator
         )
@@ -2694,6 +3648,7 @@ class Cursor:
             return self
 
         fast_rowcount = self._executemany_typed_iter(
+            sql,
             expected_count,
             normalized_first,
             iterator,
@@ -2710,6 +3665,7 @@ class Cursor:
             return self
 
         fast_rowcount = self._executemany_typed_iter(
+            sql,
             expected_count,
             normalized_first,
             iterator,
@@ -2726,6 +3682,7 @@ class Cursor:
             return self
 
         fast_rowcount = self._executemany_typed_iter(
+            sql,
             expected_count,
             normalized_first,
             iterator,
@@ -2742,6 +3699,7 @@ class Cursor:
             return self
 
         fast_rowcount = self._executemany_typed_iter(
+            sql,
             expected_count,
             normalized_first,
             iterator,
@@ -2758,6 +3716,7 @@ class Cursor:
             return self
 
         fast_rowcount = self._executemany_typed_iter(
+            sql,
             expected_count,
             normalized_first,
             iterator,
@@ -2990,6 +3949,16 @@ class Cursor:
         if count == 0:
             return ()
 
+        generic = self._native_decode_row_generic
+        if (
+            generic is not None
+            and self._last_sql not in self._native_decode_generic_unsupported_sql
+        ):
+            try:
+                return generic(ctypes.addressof(values_ptr.contents), count)
+            except ValueError:
+                self._native_decode_generic_unsupported_sql.add(self._last_sql)
+
         string_at = ctypes.string_at
 
         if count == 3:
@@ -3180,6 +4149,18 @@ class Cursor:
             return []
         if col_count == 0:
             return [()] * row_count
+
+        generic = self._native_decode_matrix_generic
+        if (
+            generic is not None
+            and self._last_sql not in self._native_decode_generic_unsupported_sql
+        ):
+            try:
+                return generic(
+                    ctypes.addressof(values_ptr.contents), row_count, col_count
+                )
+            except ValueError:
+                self._native_decode_generic_unsupported_sql.add(self._last_sql)
 
         rows = []
         append_rows = rows.append
@@ -3795,6 +4776,17 @@ class Cursor:
                 return row
             return self._decode_current_row()
 
+        if (
+            self._native_fetch_one_generic is not None
+            and self._stmt is not None
+            and self._last_sql not in self._native_decode_generic_unsupported_sql
+        ):
+            try:
+                return self._native_fetch_one_generic(self._stmt.value, self)
+            except ValueError:
+                self._native_decode_generic_unsupported_sql.add(self._last_sql)
+                return self._decode_current_row()
+
         if self._use_step_row_view:
             values_ptr = ctypes.POINTER(DdbValueView)()
             out_count = ctypes.c_size_t()
@@ -3972,6 +4964,192 @@ class Cursor:
             append_row(decode_row())
 
         return rows
+
+    # ------------------------------------------------------------------
+    # Zero-copy columnar fetch and Arrow C stream export (DDB-126)
+    # ------------------------------------------------------------------
+
+    def _fetch_column_batch(self, names):
+        if self._prefetched_rows is not None:
+            rows = self._prefetched_rows
+            self._prefetched_rows = None
+            self._has_buffered_row = False
+            self._buffered_row = None
+            self._query_active = False
+            if self._native_batch_from_rows is not None:
+                return self._native_batch_from_rows(rows, names)
+            return _python_columns_from_rows(names, rows)
+        if self._native_fetch_columns is None or not self._col_count:
+            rows = self.fetchall()
+            if self._native_batch_from_rows is not None:
+                return self._native_batch_from_rows(rows, names)
+            return _python_columns_from_rows(names, rows)
+        include_current_row = 1 if self._has_buffered_row else 0
+        batch = self._native_fetch_columns(
+            self._stmt.value,
+            include_current_row,
+            0,
+            self._col_count,
+            names,
+            self,
+        )
+        self._has_buffered_row = False
+        self._buffered_row = None
+        self._prefetched_rows = None
+        self._query_active = False
+        return batch
+
+    def fetch_columns(self):
+        """Fetch all remaining rows into contiguous per-column buffers.
+
+        Returns a mapping of column name to a PEP 3118 buffer object. Numeric,
+        boolean, UTF-8, and binary columns expose raw contiguous memory with an
+        optional ``null_mask`` (1 = valid). Columns whose values cannot be
+        represented by a single physical type fall back to a Python ``object``
+        column. No NumPy or pyarrow dependency is required.
+        """
+        self._ensure_open()
+        if not self._stmt:
+            raise ProgrammingError("No statement")
+        if not self._query_active:
+            return {}
+        names = [entry[0] for entry in (self.description or ())]
+        batch = self._fetch_column_batch(names)
+        if isinstance(batch, dict):
+            return batch
+        self._last_column_batch = batch
+        return {
+            batch.names[index]: batch.column(index)
+            for index in range(batch.column_count)
+        }
+
+    def fetchnumpy(self):
+        """Fetch all remaining rows as a mapping of ``numpy.ndarray`` values.
+
+        Columns containing NULLs are returned as ``numpy.ma.MaskedArray`` so
+        nullness is preserved. NumPy is an optional runtime dependency; a clear
+        ``ImportError`` is raised when it is not installed.
+        """
+        try:
+            import numpy as _numpy
+        except ImportError as exc:
+            raise ImportError(
+                "Cursor.fetchnumpy() requires NumPy; install it with `pip install numpy`."
+            ) from exc
+        return {
+            name: _column_to_numpy(_numpy, column)
+            for name, column in self.fetch_columns().items()
+        }
+
+    def insert_columns(self, table_or_sql, columns):
+        """Insert contiguous column arrays without per-row Python tuples.
+
+        ``table_or_sql`` is either a table name (the statement is derived) or a
+        full ``INSERT`` statement using positional placeholders. ``columns`` is
+        an ordered mapping or sequence of one-dimensional arrays. Supported
+        column values are NumPy arrays, PEP 3118 ``memoryview`` objects,
+        ``array.array`` values, ``(values, null_mask)`` pairs, and Python
+        sequences. A null mask marks truthy entries as NULL, matching NumPy's
+        masked-array convention.
+        """
+        self._ensure_open()
+        if isinstance(columns, dict):
+            names = list(columns.keys())
+            column_values = list(columns.values())
+        else:
+            names = None
+            column_values = list(columns)
+        if not column_values:
+            raise ProgrammingError("insert_columns requires at least one column")
+        if names is None and not _looks_like_insert(table_or_sql):
+            probe = self._connection.cursor()
+            try:
+                probe.execute(f"SELECT * FROM {_quote_qualified_identifier(table_or_sql)} LIMIT 0")
+                names = [entry[0] for entry in (probe.description or ())]
+            finally:
+                probe.close()
+        if names is not None and not _looks_like_insert(table_or_sql):
+            sql = _build_insert_sql(table_or_sql, names)
+        else:
+            sql = table_or_sql
+        specs = [_normalize_ingest_column(column) for column in column_values]
+        row_count = _ingest_column_length(specs[0])
+        if any(_ingest_column_length(spec) != row_count for spec in specs):
+            raise ProgrammingError("all insert_columns columns must have the same length")
+
+        sql, _ = _convert_params(sql, (None,) * len(specs))
+        self._activate_statement(sql, None, len(specs))
+        self.description = None
+        self._col_count = 0
+        self._has_buffered_row = False
+        self._buffered_row = None
+        self._prefetched_rows = None
+        self._last_column_batch = None
+        self._query_active = False
+
+        connection = self._connection
+        started_transaction = False
+        if not connection.in_transaction:
+            connection.begin_transaction()
+            started_transaction = True
+        try:
+            if self._native_insert_columns is not None:
+                total = int(
+                    self._native_insert_columns(
+                        self._stmt.value, specs, self
+                    )
+                )
+            else:
+                materialized = [
+                    _materialize_ingest_column(spec) for spec in specs
+                ]
+                total = int(self.executemany(sql, zip(*materialized)))
+            if started_transaction:
+                connection.commit()
+        except Exception:
+            if started_transaction:
+                try:
+                    connection.rollback()
+                except Exception:
+                    pass
+            raise
+        self.rowcount = total
+        return total
+
+    def _arrow_column_batch(self):
+        if self._last_column_batch is not None:
+            return self._last_column_batch
+        self._ensure_open()
+        if self._native_arrow_stream is None or self._native_fetch_columns is None:
+            raise NotSupportedError(
+                "Arrow C stream export requires the optional decentdb._fastdecode "
+                "extension; rebuild it with scripts/build_python_fastdecode.py."
+            )
+        names = [entry[0] for entry in (self.description or ())]
+        if not self._query_active:
+            if self._native_batch_from_rows is None:
+                raise NotSupportedError(
+                    "Arrow C stream export requires a native column batch."
+                )
+            batch = self._native_batch_from_rows((), names)
+            self._last_column_batch = batch
+            return batch
+        batch = self._fetch_column_batch(names)
+        if isinstance(batch, dict):
+            raise NotSupportedError(
+                "Arrow C stream export requires the optional decentdb._fastdecode "
+                "extension; rebuild it with scripts/build_python_fastdecode.py."
+            )
+        self._last_column_batch = batch
+        return batch
+
+    def __arrow_c_schema__(self):
+        batch = self._arrow_column_batch()
+        return self._native_arrow_schema(batch)
+
+    def __arrow_c_stream__(self, requested_schema=None):
+        batch = self._arrow_column_batch()
+        return self._native_arrow_stream(batch, self._arrow_batch_rows)
 
     def __iter__(self):
         return self
@@ -4237,6 +5415,25 @@ class Connection:
         cur.execute_queued(operation, parameters, timeout_ms=timeout_ms)
         return cur
 
+    def insert_arrow(self, table_name, source):
+        """Bulk-insert an Arrow C stream or array into ``table_name``.
+
+        ``source`` may be any object exposing ``__arrow_c_stream__`` (for
+        example a pyarrow Table or a Polars DataFrame) or ``__arrow_c_array__``.
+        The data is decoded through the standard Arrow C data interface with
+        stdlib ``ctypes``; pyarrow is never required to build or install the
+        DecentDB driver.
+        """
+        self._ensure_open()
+        columns = _arrow_columns_from_object(source)
+        if not columns:
+            return 0
+        cursor = self.cursor()
+        try:
+            return cursor.insert_columns(table_name, columns)
+        finally:
+            cursor.close()
+
     def write_queue_metrics(self):
         self._ensure_open()
         if not hasattr(self._lib, "ddb_db_write_queue_metrics"):
@@ -4439,6 +5636,61 @@ class Connection:
         if code != ERR_OK:
             _raise_error(code, sql="save_as", params=None)
 
+    def quota_usage(self):
+        self._ensure_open()
+        return self._call_json_api(self._lib.ddb_db_quota_json)
+
+    def backup_create(self, dir_path, replace=False):
+        self._ensure_open()
+        return self._call_json_api(
+            self._lib.ddb_db_backup_create_json,
+            os.fspath(dir_path).encode("utf-8"),
+            1 if replace else 0,
+        )
+
+    def backup_incremental(self, dir_path, marker=None):
+        self._ensure_open()
+        marker_bytes = marker.encode("utf-8") if marker is not None else None
+        return self._call_json_api(
+            self._lib.ddb_db_backup_incremental_json,
+            os.fspath(dir_path).encode("utf-8"),
+            marker_bytes,
+        )
+
+    def backup_verify(self, dir_path):
+        self._ensure_open()
+        return self._call_json_api(
+            self._lib.ddb_db_backup_verify_json,
+            os.fspath(dir_path).encode("utf-8"),
+        )
+
+    def backup_list(self, dir_path):
+        self._ensure_open()
+        return self._call_json_api(
+            self._lib.ddb_db_backup_list_json,
+            os.fspath(dir_path).encode("utf-8"),
+        )
+
+    @staticmethod
+    def backup_restore(dir_path, dest_path, target="latest", key_hex=None):
+        lib = load_library()
+        out = ctypes.c_char_p()
+        key_bytes = key_hex.encode("utf-8") if key_hex is not None else None
+        code = lib.ddb_backup_restore_json(
+            os.fspath(dir_path).encode("utf-8"),
+            os.fspath(dest_path).encode("utf-8"),
+            target.encode("utf-8"),
+            key_bytes,
+            ctypes.byref(out),
+        )
+        if code != ERR_OK:
+            _raise_error(code)
+        try:
+            raw = out.value.decode("utf-8") if out.value else ""
+            return json.loads(raw)
+        finally:
+            lib.ddb_string_free(ctypes.byref(out))
+
     def __enter__(self):
         return self
 
@@ -4454,6 +5706,14 @@ def connect(dsn, **kwargs):
     stmt_cache_size = kwargs.pop("stmt_cache_size", 128)
     mode = kwargs.pop("mode", "open_or_create")
     options = kwargs.pop("options", "")
+    for budget in ("max_database_bytes", "max_result_rows", "max_result_bytes", "max_query_bytes", "max_temp_rows"):
+        value = kwargs.pop(budget, None)
+        if value is not None:
+            options = f"{options};{budget}={int(value)}" if options else f"{budget}={int(value)}"
+    read_only = kwargs.pop("read_only", None)
+    if read_only is not None:
+        flag = "true" if read_only else "false"
+        options = f"{options};read_only={flag}" if options else f"read_only={flag}"
     process_coordination = kwargs.pop("process_coordination", None)
     process_coordination_timeout_ms = kwargs.pop("process_coordination_timeout_ms", None)
     write_queue_enabled = kwargs.pop("write_queue_enabled", None)
@@ -4485,3 +5745,5 @@ def evict_shared_wal(path):
     code = lib.ddb_evict_shared_wal(raw)
     if code != ERR_OK:
         _raise_error(code)
+
+from .observability import child_traceparent, create_traceparent, parse_traceparent

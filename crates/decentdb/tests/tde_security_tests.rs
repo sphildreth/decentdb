@@ -40,7 +40,7 @@ fn encrypted_database_hides_header_and_payload_and_reopens() {
     }
 
     let db_bytes = std::fs::read(&path).expect("read encrypted db");
-    assert!(db_bytes.starts_with(b"DDBTDE1\0"));
+    assert!(db_bytes.starts_with(b"DDBTDE1\0") || db_bytes.starts_with(b"DDBTDE2\0"));
     assert!(!contains_bytes(&db_bytes, b"DECENTDB"));
     assert!(!contains_bytes(&db_bytes, b"ssn-111-22-3333"));
 
@@ -73,7 +73,7 @@ fn encrypted_fresh_wal_overlap_reopens_empty_database() {
     wal_path.push(".wal");
     let wal_bytes = std::fs::read(std::path::Path::new(&wal_path)).expect("read fresh TDE WAL");
     assert!(
-        wal_bytes.starts_with(b"DDBTDE1\0"),
+        wal_bytes.starts_with(b"DDBTDE1\0") || wal_bytes.starts_with(b"DDBTDE2\0"),
         "the WAL atomically created during bootstrap overlap must retain its TDE prefix"
     );
     drop(db);
@@ -135,7 +135,7 @@ fn encrypted_save_as_preserves_tde() {
     drop(db);
 
     let backup_bytes = std::fs::read(&dest).expect("read backup");
-    assert!(backup_bytes.starts_with(b"DDBTDE1\0"));
+    assert!(backup_bytes.starts_with(b"DDBTDE1\0") || backup_bytes.starts_with(b"DDBTDE2\0"));
     assert!(!contains_bytes(&backup_bytes, b"backup-secret"));
 
     let reopened = Db::open(&dest, config).expect("open encrypted backup");
@@ -183,4 +183,109 @@ fn encrypted_database_wrong_key_open_does_not_corrupt_file_for_future_recovery()
         recovered.rows()[0].values(),
         &[Value::Int64(1), Value::Text("top-secret".to_string())]
     );
+}
+
+#[test]
+fn legacy_v1_encrypted_database_remains_readable() {
+    use chacha20::ChaCha20;
+    use chacha20::cipher::{KeyIvInit, StreamCipher};
+    use sha2::{Digest, Sha256};
+
+    fn hash(parts: &[&[u8]]) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        for part in parts {
+            hasher.update(part);
+        }
+        hasher.finalize().into()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let plain = dir.path().join("plain.ddb");
+    let legacy = dir.path().join("legacy.ddb");
+    let config = tde_config();
+    {
+        let db = Db::create(&plain, DbConfig::default()).unwrap();
+        db.execute("CREATE TABLE legacy_data (id INT64 PRIMARY KEY, value TEXT)")
+            .unwrap();
+        db.execute("INSERT INTO legacy_data VALUES (1, 'old-format')")
+            .unwrap();
+        db.checkpoint().unwrap();
+    }
+    let plaintext = std::fs::read(&plain).unwrap();
+    let key = b"test-only-32-byte-local-tde-key-material";
+    let salt = [7u8; 32];
+    let master = hash(&[b"decentdb tde master key v1", key]);
+    let verifier = hash(&[b"decentdb tde verifier v1", &master, &salt]);
+    let kind = [1u8];
+    let stream_key = hash(&[b"decentdb tde file key v1", &master, &salt, &kind]);
+    let nonce_hash = hash(&[b"decentdb tde nonce v1", &master, &salt, &kind]);
+    let mut prefix = [0u8; 128];
+    prefix[..8].copy_from_slice(b"DDBTDE1\0");
+    prefix[8..12].copy_from_slice(&1u32.to_le_bytes());
+    prefix[12] = 1;
+    prefix[13] = 1;
+    prefix[16..48].copy_from_slice(&salt);
+    prefix[48..80].copy_from_slice(&verifier);
+    let mut encrypted = plaintext;
+    let mut cipher = ChaCha20::new(
+        (&stream_key).into(),
+        (&nonce_hash[..12]).try_into().unwrap(),
+    );
+    cipher.apply_keystream(&mut encrypted);
+    let mut file = prefix.to_vec();
+    file.extend_from_slice(&encrypted);
+    std::fs::write(&legacy, file).unwrap();
+
+    let db = Db::open(&legacy, config.clone()).expect("open v1 encrypted database");
+    let value = db
+        .execute("SELECT value FROM legacy_data WHERE id = 1")
+        .unwrap();
+    assert_eq!(
+        value.rows()[0].values()[0],
+        Value::Text("old-format".into())
+    );
+    let upgraded = dir.path().join("upgraded.ddb");
+    db.save_as(&upgraded).expect("migrate v1 to v2 via save_as");
+    drop(db);
+    let upgraded_bytes = std::fs::read(&upgraded).unwrap();
+    assert!(upgraded_bytes.starts_with(b"DDBTDE2\0"));
+    let upgraded = Db::open(&upgraded, config).unwrap();
+    assert_eq!(
+        upgraded
+            .execute("SELECT value FROM legacy_data")
+            .unwrap()
+            .rows()[0]
+            .values()[0],
+        Value::Text("old-format".into())
+    );
+}
+
+#[test]
+fn passphrase_argon2id_tde_round_trips_and_wrong_passphrase_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("passphrase.ddb");
+    let config = DbConfig {
+        encryption: Some(
+            DbEncryptionConfig::from_passphrase(b"correct horse battery staple").unwrap(),
+        ),
+        ..DbConfig::default()
+    };
+    {
+        let db = Db::create(&path, config.clone()).unwrap();
+        db.execute("CREATE TABLE t (id INT64 PRIMARY KEY, value TEXT)")
+            .unwrap();
+        db.execute("INSERT INTO t VALUES (1, 'secret')").unwrap();
+        db.checkpoint().unwrap();
+    }
+    let reopened = Db::open(&path, config).unwrap();
+    assert_eq!(
+        reopened.execute("SELECT value FROM t").unwrap().rows()[0].values()[0],
+        Value::Text("secret".into())
+    );
+    drop(reopened);
+    let wrong = DbConfig {
+        encryption: Some(DbEncryptionConfig::from_passphrase(b"wrong passphrase").unwrap()),
+        ..DbConfig::default()
+    };
+    assert!(Db::open(&path, wrong).is_err());
 }

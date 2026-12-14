@@ -852,6 +852,8 @@ mod tests {
             insert_indexes: vec![],
             use_generic_validation: false,
             use_generic_index_updates: false,
+            check_exprs: vec![],
+            check_dataset: Dataset::empty(),
             direct_positional_param_count: Some(0),
             has_auto_increment: false,
             compiled_index_state_epoch: runtime.index_state_epoch,
@@ -861,6 +863,65 @@ mod tests {
 
     #[test]
     fn generic_validation_prepared_simple_insert_remains_reusable() {
+        let mut runtime = EngineRuntime::empty(1);
+        let table = crate::catalog::TableSchema {
+            name: "t".to_string(),
+            temporary: false,
+            columns: vec![
+                crate::catalog::ColumnSchema {
+                    name: "id".to_string(),
+                    column_type: crate::catalog::ColumnType::Int64,
+                    spatial_type: None,
+                    enum_type: None,
+                    nullable: false,
+                    default_sql: None,
+                    generated_sql: None,
+                    generated_stored: false,
+                    primary_key: false,
+                    unique: false,
+                    auto_increment: false,
+                    checks: vec![],
+                    foreign_key: None,
+                },
+                crate::catalog::ColumnSchema {
+                    name: "doubled".to_string(),
+                    column_type: crate::catalog::ColumnType::Int64,
+                    spatial_type: None,
+                    enum_type: None,
+                    nullable: false,
+                    default_sql: None,
+                    generated_sql: Some("id * 2".to_string()),
+                    generated_stored: false,
+                    primary_key: false,
+                    unique: false,
+                    auto_increment: false,
+                    checks: vec![],
+                    foreign_key: None,
+                },
+            ],
+            checks: vec![],
+            foreign_keys: vec![],
+            primary_key_columns: vec![],
+            next_row_id: 1,
+            pk_index_root: None,
+        };
+        runtime.catalog_mut().tables.insert("t".to_string(), table);
+
+        let stmt = parse_sql_statement("INSERT INTO t (id) VALUES (1)").expect("parse insert");
+        let insert = match stmt {
+            Statement::Insert(insert) => insert,
+            _ => panic!("expected insert"),
+        };
+        let prepared = runtime
+            .prepare_simple_insert(&insert)
+            .expect("prepare insert")
+            .expect("prepared insert");
+        assert!(prepared.use_generic_validation);
+        assert!(runtime.can_reuse_prepared_simple_insert(&prepared));
+    }
+
+    #[test]
+    fn check_constraint_prepared_simple_insert_compiles_without_generic_validation() {
         let mut runtime = EngineRuntime::empty(1);
         let table = crate::catalog::TableSchema {
             name: "t".to_string(),
@@ -889,9 +950,15 @@ mod tests {
             next_row_id: 1,
             pk_index_root: None,
         };
-        runtime.catalog_mut().tables.insert("t".to_string(), table);
+        runtime
+            .catalog_mut()
+            .tables
+            .insert("t".to_string(), table.clone());
+        runtime
+            .tables_mut()
+            .insert("t".to_string(), TableData::from_rows(vec![]).into());
 
-        let stmt = parse_sql_statement("INSERT INTO t VALUES (1)").expect("parse insert");
+        let stmt = parse_sql_statement("INSERT INTO t VALUES ($1)").expect("parse insert");
         let insert = match stmt {
             Statement::Insert(insert) => insert,
             _ => panic!("expected insert"),
@@ -900,8 +967,20 @@ mod tests {
             .prepare_simple_insert(&insert)
             .expect("prepare insert")
             .expect("prepared insert");
-        assert!(prepared.use_generic_validation);
-        assert!(runtime.can_reuse_prepared_simple_insert(&prepared));
+        assert!(!prepared.use_generic_validation);
+        assert_eq!(prepared.check_exprs.len(), 1);
+        assert!(
+            runtime
+                .execute_prepared_simple_insert(&prepared, &[Value::Int64(0)], 4096)
+                .is_err()
+        );
+        assert_eq!(
+            runtime
+                .execute_prepared_simple_insert(&prepared, &[Value::Int64(1)], 4096)
+                .expect("valid CHECK insert")
+                .affected_rows(),
+            1
+        );
     }
 
     #[test]
@@ -1868,5 +1947,124 @@ mod tests {
             &rows[0].values,
             &[Value::Int64(1), Value::Int64(7), Value::Int64(9)]
         );
+    }
+
+    #[test]
+    fn append_only_paged_batch_insert_rolls_chunks_and_enforces_not_null() {
+        let mut runtime = EngineRuntime::empty(1);
+        let table = crate::catalog::TableSchema {
+            name: "metrics".to_string(),
+            temporary: false,
+            columns: vec![
+                crate::catalog::ColumnSchema {
+                    name: "id".to_string(),
+                    column_type: crate::catalog::ColumnType::Int64,
+                    spatial_type: None,
+                    enum_type: None,
+                    nullable: false,
+                    default_sql: None,
+                    generated_sql: None,
+                    generated_stored: false,
+                    primary_key: false,
+                    unique: false,
+                    auto_increment: false,
+                    checks: vec![],
+                    foreign_key: None,
+                },
+                crate::catalog::ColumnSchema {
+                    name: "val".to_string(),
+                    column_type: crate::catalog::ColumnType::Float64,
+                    spatial_type: None,
+                    enum_type: None,
+                    nullable: false,
+                    default_sql: None,
+                    generated_sql: None,
+                    generated_stored: false,
+                    primary_key: false,
+                    unique: false,
+                    auto_increment: false,
+                    checks: vec![],
+                    foreign_key: None,
+                },
+            ],
+            checks: vec![],
+            foreign_keys: vec![],
+            primary_key_columns: vec![],
+            next_row_id: 1,
+            pk_index_root: None,
+        };
+        runtime
+            .catalog_mut()
+            .tables
+            .insert(table.name.clone(), table);
+        runtime
+            .tables_mut()
+            .insert("metrics".to_string(), paged_row_source(vec![]));
+
+        let stmt = parse_sql_statement("INSERT INTO metrics (id, val) VALUES ($1, $2)")
+            .expect("parse insert");
+        let insert = match stmt {
+            Statement::Insert(insert) => insert,
+            _ => panic!("expected insert"),
+        };
+        let prepared = runtime
+            .prepare_simple_insert(&insert)
+            .expect("prepare insert")
+            .expect("expected prepared insert");
+        assert!(runtime.can_use_append_only_paged_batch_insert(&prepared));
+
+        let mut next_row_id = runtime
+            .prepared_insert_initial_next_row_id(&prepared)
+            .expect("initial row id");
+        let mut params = vec![Value::Null; 2];
+        let mut build_ok = |idx: usize, slot: &mut [Value]| -> Result<()> {
+            slot[0] = Value::Int64(idx as i64);
+            slot[1] = Value::Float64(idx as f64 * 0.5);
+            Ok(())
+        };
+        let inserted = runtime
+            .execute_prepared_simple_insert_batch_append_only(
+                &prepared,
+                5_000,
+                &mut params,
+                &mut build_ok,
+                &mut next_row_id,
+                4096,
+            )
+            .expect("batch append");
+        assert_eq!(inserted, 5_000);
+        assert_eq!(next_row_id, 5_001);
+
+        let TableRowSource::Paged(manifest) = runtime.table_row_source("metrics").unwrap() else {
+            panic!("expected paged source");
+        };
+        assert!(manifest.chunks.len() > 1, "expected multi-chunk rollover");
+        assert_eq!(manifest.row_count(), 5_000);
+        let last = manifest.row_by_id(5_000).unwrap().expect("last row");
+        assert_eq!(
+            last.values(),
+            &[Value::Int64(4_999), Value::Float64(4_999.0 * 0.5)]
+        );
+
+        let mut build_null = |idx: usize, slot: &mut [Value]| -> Result<()> {
+            slot[0] = Value::Int64(idx as i64);
+            slot[1] = if idx == 2 {
+                Value::Null
+            } else {
+                Value::Float64(1.0)
+            };
+            Ok(())
+        };
+        let err = runtime
+            .execute_prepared_simple_insert_batch_append_only(
+                &prepared,
+                5,
+                &mut params,
+                &mut build_null,
+                &mut next_row_id,
+                4096,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("may not be NULL"));
     }
 }

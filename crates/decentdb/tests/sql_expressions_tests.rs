@@ -4230,7 +4230,7 @@ fn slice_6_scalar_function_type_errors_are_explicit() {
     assert!(
         json_operator_error
             .to_string()
-            .contains("JSON operators expect text JSON input")
+            .contains("JSON operators expect text JSON or JSONB input")
     );
 
     let json_each_error = db

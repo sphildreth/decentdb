@@ -26,11 +26,12 @@ use crate::exec::dml::{
     PreparedSimpleValueSource, resolve_prepared_simple_value, row_id_alias_column_name,
 };
 use crate::exec::{
-    BulkLoadOptions, EngineRuntime, QueryResult, QueryRow, ResolvedSimpleJoinProjection,
-    ResolvedSimpleOrderedRowIdProjectionRequest, ResolvedSimpleRowIdJoinProjectionRequest,
-    ResolvedSimpleRowIdProjectionRequest, ResolvedSimpleRowIdRangeProjectionRequest, RuntimeIndex,
-    RuntimeRowIdSet, SimpleJoinProjectionSide, SimpleRangeBoundValue, SimpleRowIdProjectionRequest,
-    TableData, contiguous_row_ids, read_persisted_table_row_count,
+    BulkLoadOptions, BulkLoadStreamOptions, EngineRuntime, QueryResult, QueryRow,
+    ResolvedSimpleJoinProjection, ResolvedSimpleOrderedRowIdProjectionRequest,
+    ResolvedSimpleRowIdJoinProjectionRequest, ResolvedSimpleRowIdProjectionRequest,
+    ResolvedSimpleRowIdRangeProjectionRequest, RuntimeIndex, RuntimeRowIdSet,
+    SimpleJoinProjectionSide, SimpleRangeBoundValue, SimpleRowIdProjectionRequest, TableData,
+    contiguous_row_ids, read_persisted_table_row_count,
     read_table_payload_live_row_count_from_bytes, row_satisfies_expression, statement_is_read_only,
 };
 use crate::metadata::{
@@ -48,9 +49,9 @@ use crate::reactive::{
 use crate::record::overflow::read_overflow;
 use crate::record::value::{
     Value, format_cidr, format_date_days, format_interval, format_ip_addr, format_mac_addr,
-    format_time_micros, format_timestamp_tz_micros, normalize_decimal, parse_cidr, parse_date_days,
-    parse_decimal_text, parse_interval, parse_ip_addr, parse_mac_addr, parse_time_micros,
-    parse_timestamp_tz_micros,
+    format_time_micros, format_timestamp_micros, format_timestamp_tz_micros, normalize_decimal,
+    parse_cidr, parse_date_days, parse_decimal_text, parse_interval, parse_ip_addr, parse_mac_addr,
+    parse_time_micros, parse_timestamp_tz_micros,
 };
 use crate::search::fulltext::analyzer::{
     AnalyzerConfig, AnalyzerDiacritics, AnalyzerLanguage, AnalyzerStemmer, AnalyzerStopwords,
@@ -96,9 +97,11 @@ mod schema;
 mod sync_api;
 
 mod branch_ops;
+mod persisted_search;
 mod pragmas;
 mod prepared_fast_paths;
 mod reactive_ops;
+#[allow(missing_docs)]
 mod sync_ops;
 
 use audit::*;
@@ -289,6 +292,34 @@ impl PageStore for PagerReadStore<'_> {
 ///
 /// Prepared statements become invalid after schema changes and must be
 /// re-prepared. Data changes remain visible across executions.
+/// Result of [`Db::warm_search_indexes`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SearchIndexWarmupReport {
+    /// Number of full-text/trigram runtime indexes rebuilt.
+    pub rebuilt: usize,
+    /// Number of search indexes already loaded and fresh.
+    pub already_loaded: usize,
+    /// Wall-clock time spent warming indexes.
+    pub elapsed_micros: u64,
+}
+
+/// Reusable prepared statement bound to one database handle.
+/// Current logical database quota usage.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct QuotaUsage {
+    /// Configured quota, or `None` when unlimited.
+    pub max_database_bytes: Option<u64>,
+    /// Logical database page bytes.
+    pub database_bytes: u64,
+    /// WAL sidecar bytes when coordination metadata is available.
+    pub wal_bytes: u64,
+    /// `database_bytes + wal_bytes`.
+    pub used_bytes: u64,
+    /// Integer percentage of the quota in use (`0` when unlimited).
+    pub usage_percent: u32,
+}
+
+/// Reusable prepared statement bound to one database handle.
 #[derive(Clone, Debug)]
 pub struct PreparedStatement {
     db: Db,
@@ -303,6 +334,7 @@ pub struct PreparedStatement {
     simple_row_id_join_projection: Option<PreparedSimpleRowIdJoinProjection>,
     simple_scalar_filtered_aggregate: Option<PreparedSimpleScalarFilteredAggregate>,
     prepared_insert: Option<Arc<PreparedSimpleInsert>>,
+    prepared_insert_returning: Option<Arc<PreparedSimpleInsert>>,
     prepared_update: Option<Arc<PreparedSimpleUpdate>>,
     prepared_delete: Option<Arc<PreparedSimpleDelete>>,
     read_only: bool,
@@ -318,6 +350,7 @@ pub(crate) struct PreparedPlanBundle {
     simple_row_id_join_projection: Option<PreparedSimpleRowIdJoinProjection>,
     simple_scalar_filtered_aggregate: Option<PreparedSimpleScalarFilteredAggregate>,
     prepared_insert: Option<Arc<PreparedSimpleInsert>>,
+    prepared_insert_returning: Option<Arc<PreparedSimpleInsert>>,
     prepared_update: Option<Arc<PreparedSimpleUpdate>>,
     prepared_delete: Option<Arc<PreparedSimpleDelete>>,
     read_only: bool,
@@ -705,7 +738,9 @@ impl PreparedStatement {
     /// Executes the prepared statement with the provided positional `$n`
     /// parameters.
     pub fn execute(&self, params: &[Value]) -> Result<QueryResult> {
-        self.db.execute_prepared_statement(self, params)
+        let result = self.db.execute_prepared_statement(self, params)?;
+        self.db.enforce_result_budget(&result, &self.prepared_sql)?;
+        Ok(result)
     }
 
     /// Executes the prepared statement with mutable positional parameters.
@@ -714,7 +749,19 @@ impl PreparedStatement {
     /// that consume all parameters directly. Callers should treat parameter
     /// values as consumed once execution completes.
     pub fn execute_mut(&self, params: &mut [Value]) -> Result<QueryResult> {
-        self.db.execute_prepared_statement_mut(self, params)
+        let result = self.db.execute_prepared_statement_mut(self, params)?;
+        self.db.enforce_result_budget(&result, &self.prepared_sql)?;
+        Ok(result)
+    }
+
+    /// Executes the prepared statement with a cooperative cancellation token.
+    pub fn execute_cancellable(
+        &self,
+        params: &[Value],
+        token: &crate::CancellationToken,
+    ) -> Result<QueryResult> {
+        let _scope = crate::cancel::enter_statement(token.clone());
+        self.execute(params)
     }
 
     /// Executes the prepared statement inside an active [`SqlTransaction`].
@@ -1226,7 +1273,16 @@ impl StatementCache {
             return Ok(statement);
         }
 
-        let statement = Arc::new(parse_sql_statement(sql)?);
+        // Simple literal point-lookup selects dominate many application
+        // workloads. Recognizing them with a hand-written scanner avoids the
+        // general `pg_query` parse on every fresh literal (DDB-112); anything
+        // outside that grammar falls back to the general parser.
+        let statement = Arc::new(
+            match crate::sql::simple_select::parse_simple_select_sql(sql) {
+                Some(statement) => statement,
+                None => parse_sql_statement(sql)?,
+            },
+        );
         if self.capacity == 0 {
             return Ok(statement);
         }
@@ -1376,6 +1432,210 @@ fn simple_row_id_range_delete_statement(request: &SimpleRowIdRangeDeleteSql) -> 
         }),
         returning: Vec::new(),
     })
+}
+
+/// Incremental, bounded-memory bulk loader returned by [`Db::begin_bulk_load`].
+///
+/// Rows are buffered in batches; each full batch commits one transaction that
+/// appends paged chunks without materializing the table. Call [`finish`] to
+/// flush the final partial batch and obtain the committed row count.
+///
+/// [`finish`]: BulkLoadSession::finish
+pub struct BulkLoadSession<'a> {
+    db: &'a Db,
+    table: String,
+    columns: Vec<String>,
+    options: BulkLoadStreamOptions,
+    batch: Vec<Vec<Value>>,
+    inserted: u64,
+    batches: usize,
+    finished: bool,
+    pk_column_index: Option<usize>,
+    seen_primary_keys: std::collections::BTreeSet<i64>,
+}
+
+impl<'a> BulkLoadSession<'a> {
+    /// Buffer one row. The row must contain exactly the values for the
+    /// columns passed to [`Db::begin_bulk_load`].
+    pub fn push_row(&mut self, values: &[Value]) -> Result<()> {
+        if self.finished {
+            return Err(DbError::sql("bulk load session is already finished"));
+        }
+        if values.len() != self.columns.len() {
+            return Err(DbError::sql(format!(
+                "bulk load row has {} values but {} columns were requested",
+                values.len(),
+                self.columns.len()
+            )));
+        }
+        if let Some(pk_index) = self.pk_column_index
+            && let Some(Value::Int64(pk)) = values.get(pk_index)
+            && !self.seen_primary_keys.insert(*pk)
+        {
+            return Err(DbError::constraint(format!(
+                "streaming bulk load received duplicate primary key {pk}"
+            )));
+        }
+        self.batch.push(values.to_vec());
+        if self.batch.len() >= self.options.batch_size {
+            self.flush_batch()?;
+        }
+        Ok(())
+    }
+
+    /// Flush the final batch and return the number of committed rows.
+    pub fn finish(mut self) -> Result<u64> {
+        if self.finished {
+            return Ok(self.inserted);
+        }
+        self.flush_batch()?;
+        self.finished = true;
+        if self.options.checkpoint_every_batches == 0 {
+            self.db.checkpoint_wal()?;
+        }
+        Ok(self.inserted)
+    }
+
+    fn flush_batch(&mut self) -> Result<()> {
+        if self.batch.is_empty() {
+            return Ok(());
+        }
+        let rows = std::mem::take(&mut self.batch);
+        let inserted = self
+            .db
+            .bulk_load_stream_batch(&self.table, &self.columns, &rows)?;
+        self.inserted += inserted;
+        self.batches += 1;
+        let checkpoint = if self.options.checkpoint_every_batches > 0 {
+            self.batches
+                .is_multiple_of(self.options.checkpoint_every_batches)
+        } else {
+            // `checkpoint_every_batches == 0` historically deferred every
+            // checkpoint until `finish`, leaving the whole load's WAL (and
+            // every superseded page-manifest rewrite) to be copied back at
+            // once. Bound that by the configured WAL threshold instead so
+            // freed pages are recycled and the post-load checkpoint is small.
+            let threshold = self.db.inner.config.wal_checkpoint_threshold_bytes;
+            threshold > 0
+                && self
+                    .db
+                    .inner
+                    .wal
+                    .file_size()
+                    .is_ok_and(|size| size >= threshold)
+        };
+        if checkpoint {
+            self.db.checkpoint_wal()?;
+        }
+        Ok(())
+    }
+}
+
+impl Db {
+    /// Starts a bounded-memory streaming bulk load.
+    ///
+    /// Each `batch_size` rows are committed as paged chunks without loading
+    /// the target table. The table must have no secondary indexes, foreign
+    /// keys, CHECK constraints, triggers, or generated columns, and must start
+    /// empty or deferred. See `BulkLoadStreamOptions` for checkpoint cadence.
+    pub fn begin_bulk_load(
+        &self,
+        table: &str,
+        columns: &[&str],
+        options: BulkLoadStreamOptions,
+    ) -> Result<BulkLoadSession<'_>> {
+        self.ensure_writable()?;
+        if options.batch_size == 0 {
+            return Err(DbError::sql("bulk load batch size must be greater than 0"));
+        }
+        if columns.is_empty() {
+            return Err(DbError::sql("bulk load requires at least one column"));
+        }
+        let runtime = self.engine_snapshot()?;
+        runtime.validate_streaming_bulk_table(table)?;
+        let table_schema = runtime
+            .catalog
+            .table(table)
+            .ok_or_else(|| DbError::sql(format!("unknown table {}", table)))?;
+        if runtime
+            .persisted_tables
+            .get(&table_schema.name)
+            .is_some_and(|state| state.pointer.head_page_id != 0)
+            || runtime
+                .tables
+                .get(&table_schema.name)
+                .is_some_and(|source| source.row_count() > 0)
+        {
+            return Err(DbError::sql(
+                "streaming bulk load requires an empty target table",
+            ));
+        }
+        let pk_column_index = if table_schema.primary_key_columns.is_empty() {
+            None
+        } else if table_schema.primary_key_columns.len() == 1 {
+            let pk = &table_schema.primary_key_columns[0];
+            let index = table_schema
+                .columns
+                .iter()
+                .position(|column| crate::catalog::identifiers_equal(&column.name, pk))
+                .ok_or_else(|| DbError::internal("primary key column is missing from schema"))?;
+            if table_schema.columns[index].column_type != crate::catalog::ColumnType::Int64 {
+                return Err(DbError::sql(
+                    "streaming bulk load supports only a single INT64 primary key or no primary key",
+                ));
+            }
+            Some(index)
+        } else {
+            return Err(DbError::sql(
+                "streaming bulk load supports only a single INT64 primary key or no primary key",
+            ));
+        };
+        Ok(BulkLoadSession {
+            db: self,
+            table: table_schema.name.clone(),
+            columns: columns.iter().map(|column| (*column).to_string()).collect(),
+            options,
+            batch: Vec::with_capacity(options.batch_size.min(65_536)),
+            inserted: 0,
+            batches: 0,
+            finished: false,
+            pk_column_index,
+            seen_primary_keys: std::collections::BTreeSet::new(),
+        })
+    }
+
+    fn bulk_load_stream_batch(
+        &self,
+        table: &str,
+        columns: &[String],
+        rows: &[Vec<Value>],
+    ) -> Result<u64> {
+        let lw_start = if self.inner.tracing.config.lock_wait.enabled {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+        let _writer = self
+            .inner
+            .sql_write_lock
+            .lock()
+            .map_err(|_| DbError::internal("SQL writer lock poisoned"))?;
+        self.record_lock_wait(lw_start, "sql_write", "ok");
+        if !self.inner.config.paged_row_storage {
+            return Err(DbError::sql(
+                "streaming bulk load requires paged_row_storage",
+            ));
+        }
+        let reader = self.inner.wal.begin_reader_with_pager(&self.inner.pager)?;
+        let snapshot_lsn = reader.snapshot_lsn();
+        self.refresh_engine_from_snapshot(snapshot_lsn)?;
+        let mut working = self.engine_snapshot()?;
+        let inserted =
+            working.stage_streaming_bulk_rows(table, columns, rows, self.inner.config.page_size)?;
+        drop(reader);
+        self.persist_runtime(working)?;
+        Ok(inserted)
+    }
 }
 
 impl Db {
@@ -1896,9 +2156,60 @@ impl Db {
         })
     }
 
+    /// Returns logical database/WAL bytes and current quota usage.
+    pub fn quota_usage(&self) -> Result<QuotaUsage> {
+        let page_count = self.inner.pager.on_disk_page_count()?;
+        let database_bytes =
+            u64::from(page_count).saturating_mul(u64::from(self.inner.config.page_size));
+        let wal_bytes = self
+            .inner
+            .wal
+            .process_coordination_snapshot()?
+            .map(|snapshot| snapshot.wal_end_lsn)
+            .map_or(0, |_| {
+                std::fs::metadata(format!("{}.wal", self.path().display()))
+                    .map(|metadata| metadata.len())
+                    .unwrap_or(0)
+            });
+        let used_bytes = database_bytes.saturating_add(wal_bytes);
+        let usage_percent = self.inner.config.max_database_bytes.map_or(0, |max| {
+            used_bytes
+                .saturating_mul(100)
+                .checked_div(max)
+                .and_then(|percent| u32::try_from(percent).ok())
+                .unwrap_or(100)
+        });
+        Ok(QuotaUsage {
+            max_database_bytes: self.inner.config.max_database_bytes,
+            database_bytes,
+            wal_bytes,
+            used_bytes,
+            usage_percent,
+        })
+    }
+
     /// Writes a checkpointed snapshot of the database into a new destination file.
     pub fn save_as(&self, dest: impl AsRef<Path>) -> Result<()> {
+        self.save_as_with_config(dest, &self.inner.config)
+    }
+
+    /// Materialize a consistent copy with a different encryption configuration.
+    ///
+    /// The source is checkpointed first, then pages are read through the source
+    /// VFS (decrypting when needed) and written through the destination VFS
+    /// (encrypting when needed). This is the primitive used by key rotation and
+    /// plaintext-to-encrypted migration; it does not mutate the source.
+    pub fn save_as_with_config(
+        &self,
+        dest: impl AsRef<Path>,
+        target_config: &DbConfig,
+    ) -> Result<()> {
         let dest = dest.as_ref();
+        if target_config.page_size != self.inner.config.page_size {
+            return Err(DbError::transaction(
+                "save_as target page size must match the source page size",
+            ));
+        }
         if is_memory_path(dest) {
             return Err(DbError::transaction(
                 "save_as destination must be an on-disk path",
@@ -1921,17 +2232,21 @@ impl Db {
         }
         if latest_snapshot != 0 {
             self.checkpoint_wal()?;
-            latest_snapshot = self.inner.wal.latest_snapshot();
         }
 
-        let vfs = VfsHandle::for_path(dest).with_config(&self.inner.config);
+        let vfs = VfsHandle::for_path(dest).with_config(target_config);
         if vfs.file_exists(dest)? {
             return Err(DbError::io(
                 format!("destination {} already exists", dest.display()),
                 std::io::Error::new(std::io::ErrorKind::AlreadyExists, "destination exists"),
             ));
         }
-        if latest_snapshot == 0 && self.try_save_as_checkpointed_file_copy(dest, &vfs)? {
+
+        if self.inner.config.encryption.is_none()
+            && target_config.encryption.is_none()
+            && latest_snapshot == 0
+            && self.try_save_as_checkpointed_file_copy(dest, &vfs)?
+        {
             return Ok(());
         }
 
@@ -2148,6 +2463,15 @@ impl Db {
                 "database page-id space exhausted; maximum page id {max_allocated_page_id} is already allocated"
             ))
         })?;
+        if let Some(max_bytes) = self.inner.config.max_database_bytes {
+            let projected_bytes =
+                u64::from(next_page_id).saturating_mul(u64::from(self.inner.config.page_size));
+            if projected_bytes > max_bytes {
+                return Err(DbError::constraint(format!(
+                    "database quota exceeded: allocating page {next_page_id} would use {projected_bytes} bytes, limit is {max_bytes}"
+                )));
+            }
+        }
         txn.staged_pages
             .entry(next_page_id)
             .or_insert_with(|| page::zeroed_page(self.inner.config.page_size));
@@ -2378,10 +2702,17 @@ impl Db {
     /// Flushes committed WAL frames into the database file without running the
     /// optional pre-checkpoint payload compaction pass.
     pub fn checkpoint_wal(&self) -> Result<()> {
+        self.checkpoint_wal_with_outcome().map(|_| ())
+    }
+
+    /// Checkpoints the WAL and reports whether reclamation was skipped and why.
+    pub fn checkpoint_wal_with_outcome(&self) -> Result<crate::wal::checkpoint::CheckpointOutcome> {
+        self.ensure_writable()?;
         let checkpoint_epoch_before = self.inner.wal.checkpoint_epoch();
-        self.inner
+        let outcome = self
+            .inner
             .wal
-            .checkpoint(&self.inner.pager, self.inner.config.checkpoint_timeout_sec)?;
+            .checkpoint_with_outcome(&self.inner.pager, self.inner.config.checkpoint_timeout_sec)?;
         let checkpoint_epoch_after = self.inner.wal.checkpoint_epoch();
         if checkpoint_epoch_after != checkpoint_epoch_before {
             self.inner
@@ -2389,7 +2720,7 @@ impl Db {
                 .store(checkpoint_epoch_after, Ordering::Release);
             self.try_mark_runtime_current_after_explicit_checkpoint(checkpoint_epoch_after)?;
         }
-        Ok(())
+        Ok(outcome)
     }
 
     #[cfg(test)]
@@ -2442,6 +2773,52 @@ impl Db {
 
     /// Executes a single SQL statement with positional `$n` parameters.
     pub fn execute_with_params(&self, sql: &str, params: &[Value]) -> Result<QueryResult> {
+        if let Some(max_bytes) = self.inner.config.max_query_bytes
+            && sql.len() > max_bytes
+        {
+            return Err(DbError::constraint(format!(
+                "query byte budget exceeded: {} bytes, limit {max_bytes}",
+                sql.len()
+            )));
+        }
+        let _quota_scope = sql
+            .to_ascii_lowercase()
+            .contains("sys.quota")
+            .then(|| crate::quota::QuotaScope::new(self.quota_usage().ok()));
+        let result = self.execute_with_params_unbounded(sql, params)?;
+        self.enforce_result_budget(&result, sql)?;
+        Ok(result)
+    }
+
+    fn enforce_result_budget(&self, result: &QueryResult, sql: &str) -> Result<()> {
+        if let Some(max_rows) = self.inner.config.max_result_rows
+            && result.rows().len() > max_rows
+        {
+            return Err(DbError::constraint(format!(
+                "result row budget exceeded for statement `{sql}`: {} rows, limit {max_rows}",
+                result.rows().len()
+            )));
+        }
+        if let Some(max_bytes) = self.inner.config.max_result_bytes {
+            let bytes = result.rows().iter().fold(0u64, |total, row| {
+                total.saturating_add(
+                    row.values()
+                        .iter()
+                        .map(estimated_value_bytes)
+                        .sum::<u64>()
+                        .saturating_add(16),
+                )
+            });
+            if bytes > max_bytes {
+                return Err(DbError::constraint(format!(
+                    "result byte budget exceeded for statement `{sql}`: {bytes} bytes, limit {max_bytes}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn execute_with_params_unbounded(&self, sql: &str, params: &[Value]) -> Result<QueryResult> {
         if let Some(trimmed) = simple_single_statement_fast_path_sql(sql) {
             if let Some(result) = self.try_execute_simple_count_sql_fast_path(trimmed, params)? {
                 self.record_statement_trace(
@@ -2492,6 +2869,42 @@ impl Db {
     /// Executes one or more semicolon-delimited SQL statements.
     pub fn execute_batch(&self, sql: &str) -> Result<Vec<QueryResult>> {
         self.execute_batch_with_params(sql, &[])
+    }
+
+    /// Executes a single SQL statement with a cooperative cancellation token.
+    ///
+    /// A token may be cloned into another thread and signalled with
+    /// [`crate::CancellationToken::cancel`] while the statement runs. The
+    /// statement returns [`DbError::Canceled`] at the next cooperative
+    /// checkpoint. If the statement was mutating, the normal statement
+    /// savepoint rolls the partial work back before the error is returned.
+    pub fn execute_cancellable(
+        &self,
+        sql: &str,
+        token: &crate::CancellationToken,
+    ) -> Result<QueryResult> {
+        self.execute_with_params_cancellable(sql, &[], token)
+    }
+
+    /// Executes one SQL statement with positional parameters and cancellation.
+    pub fn execute_with_params_cancellable(
+        &self,
+        sql: &str,
+        params: &[Value],
+        token: &crate::CancellationToken,
+    ) -> Result<QueryResult> {
+        let _scope = crate::cancel::enter_statement(token.clone());
+        self.execute_with_params(sql, params)
+    }
+
+    /// Executes a semicolon-delimited batch with a cancellation token.
+    pub fn execute_batch_cancellable(
+        &self,
+        sql: &str,
+        token: &crate::CancellationToken,
+    ) -> Result<Vec<QueryResult>> {
+        let _scope = crate::cancel::enter_statement(token.clone());
+        self.execute_batch(sql)
     }
 
     /// Executes one SQL statement through the engine-owned write queue.
@@ -2713,11 +3126,21 @@ impl Db {
             .ok_or_else(|| DbError::internal("branch current head is missing"))?;
         let dump = self.dump_sql_at_snapshot_lsn(branch_lsn)?;
         let branch_db = Db::open_or_create(":memory:", self.inner.config.clone())?;
-        if !dump.trim().is_empty() {
-            branch_db.execute_batch(&dump)?;
-        }
-        for entry in crate::branch::branch_sql_log_for_head(self, head_id)? {
-            branch_db.execute_batch(&entry.sql)?;
+        execute_dump_with_context(
+            &branch_db,
+            &dump,
+            &format!("materializing branch '{}' at lsn {branch_lsn}", branch.name),
+        )?;
+        for (index, entry) in crate::branch::branch_sql_log_for_head(self, head_id)?
+            .into_iter()
+            .enumerate()
+        {
+            branch_db.execute_batch(&entry.sql).map_err(|error| {
+                DbError::sql(format!(
+                    "replaying branch '{}' log entry {index} failed: {error}; sql: {}",
+                    branch.name, entry.sql
+                ))
+            })?;
         }
         Ok(branch_db)
     }
@@ -2726,9 +3149,21 @@ impl Db {
         let branch_lsn = crate::branch::branch_head_lsn_by_id(self, head_id)?
             .ok_or_else(|| DbError::transaction(format!("unknown branch head '{head_id}'")))?;
         let dump = self.dump_sql_at_snapshot_lsn(branch_lsn)?;
-        let branch_db = self.materialize_dump_db(&dump)?;
-        for entry in crate::branch::branch_sql_log_for_head(self, head_id)? {
-            branch_db.execute_batch(&entry.sql)?;
+        let branch_db = self.materialize_dump_db(&dump).map_err(|error| {
+            DbError::sql(format!(
+                "materializing branch head '{head_id}' at lsn {branch_lsn} failed: {error}"
+            ))
+        })?;
+        for (index, entry) in crate::branch::branch_sql_log_for_head(self, head_id)?
+            .into_iter()
+            .enumerate()
+        {
+            branch_db.execute_batch(&entry.sql).map_err(|error| {
+                DbError::sql(format!(
+                    "replaying branch head '{head_id}' log entry {index} failed: {error}; sql: {}",
+                    entry.sql
+                ))
+            })?;
         }
         Ok(branch_db)
     }
@@ -2745,9 +3180,7 @@ impl Db {
 
     fn materialize_dump_db(&self, dump: &str) -> Result<Db> {
         let db = Db::open_or_create(":memory:", self.inner.config.clone())?;
-        if !dump.trim().is_empty() {
-            db.execute_batch(dump)?;
-        }
+        execute_dump_with_context(&db, dump, "materializing database dump")?;
         Ok(db)
     }
 
@@ -3214,6 +3647,14 @@ impl Db {
         if statements.is_empty() {
             return Ok(Some(Vec::new()));
         }
+        // A deferred `CREATE INDEX` must not load the table: let the ordinary
+        // write dispatcher take the catalog-only path and build the snapshot
+        // from persisted pages at commit (DDB-114).
+        for statement in &statements {
+            if self.statement_is_externally_buildable_index(statement.as_ref())? {
+                return Ok(None);
+            }
+        }
 
         let lw_start = if self.inner.tracing.config.lock_wait.enabled {
             Some(std::time::Instant::now())
@@ -3671,6 +4112,7 @@ impl Db {
         rows: &[Vec<Value>],
         options: BulkLoadOptions,
     ) -> Result<u64> {
+        self.ensure_writable()?;
         let lw_start = if self.inner.tracing.config.lock_wait.enabled {
             Some(std::time::Instant::now())
         } else {
@@ -3688,7 +4130,17 @@ impl Db {
             self.refresh_engine_from_snapshot(snapshot_lsn)?;
             let mut working = self.engine_snapshot()?;
             let deferred_table_names = working.deferred_table_names().cloned().collect::<Vec<_>>();
-            self.load_all_runtime_row_sources_at_snapshot(&mut working, snapshot_lsn)?;
+            if let Some(table) = working.catalog.table(table_name) {
+                if table.foreign_keys.is_empty() {
+                    self.load_runtime_table_row_sources_at_snapshot(
+                        &mut working,
+                        &[table_name],
+                        snapshot_lsn,
+                    )?;
+                } else {
+                    self.load_all_runtime_row_sources_at_snapshot(&mut working, snapshot_lsn)?;
+                }
+            }
             drop(reader);
             let inserted = working.bulk_load_rows(
                 table_name,
@@ -3800,6 +4252,60 @@ impl Db {
         let mut working = self.engine_snapshot()?;
         working.rebuild_indexes(self.inner.config.page_size)?;
         self.persist_runtime(working).map(|_| ())
+    }
+
+    /// Builds any missing or stale full-text and trigram runtime indexes and
+    /// returns a timing report.
+    ///
+    /// Runtime search indexes are connection-local. Opening a handle normally
+    /// rebuilds them, but applications that defer table materialization or
+    /// that want a deterministic first-search latency can call this after open
+    /// (or after a bulk load) instead of issuing `ALTER INDEX ... REBUILD` for
+    /// every search index.
+    pub fn warm_search_indexes(&self) -> Result<SearchIndexWarmupReport> {
+        let started = std::time::Instant::now();
+        let lw_start = if self.inner.tracing.config.lock_wait.enabled {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+        let _writer = self
+            .inner
+            .sql_write_lock
+            .lock()
+            .map_err(|_| DbError::internal("SQL writer lock poisoned"))?;
+        self.record_lock_wait(lw_start, "sql_write", "ok");
+        self.refresh_and_ensure_all_tables_loaded()?;
+        let mut runtime = self.engine_snapshot()?;
+        let names = runtime
+            .catalog
+            .indexes
+            .values()
+            .filter(|index| {
+                matches!(
+                    index.kind,
+                    crate::catalog::IndexKind::FullText | crate::catalog::IndexKind::Trigram
+                )
+            })
+            .map(|index| index.name.clone())
+            .collect::<Vec<_>>();
+        let mut report = SearchIndexWarmupReport::default();
+        for name in names {
+            let loaded = runtime
+                .catalog
+                .index(&name)
+                .is_some_and(|index| index.fresh)
+                && runtime.index(&name).is_some();
+            if loaded {
+                report.already_loaded = report.already_loaded.saturating_add(1);
+            } else {
+                runtime.rebuild_index(&name, self.inner.config.page_size)?;
+                report.rebuilt = report.rebuilt.saturating_add(1);
+            }
+        }
+        self.persist_runtime(runtime)?;
+        report.elapsed_micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        Ok(report)
     }
 
     /// Holds a snapshot open until `release_snapshot` is called.
@@ -4095,6 +4601,36 @@ impl Db {
         self.ensure_inspection_table_row_source(&mut runtime, &table_name, snapshot_lsn)?;
         runtime.rebuild_stale_indexes(self.inner.config.page_size)?;
         let existing = runtime.index(name).map_or(0, runtime_index_entry_count);
+        let index_kind = runtime.catalog.index(name).map(|index| index.kind);
+        let chunk_root = runtime.catalog.index_roots.get(name).copied();
+        let native_root = runtime.catalog.native_index_roots.get(name).copied();
+        let snapshot_valid = match (chunk_root, native_root, snapshot_lsn) {
+            (_, Some(root), Some(snapshot_lsn)) => {
+                let store = crate::exec::SnapshotPageStore {
+                    pager: &self.inner.pager,
+                    wal: &self.inner.wal,
+                    snapshot_lsn,
+                };
+                let stats = crate::btree::secondary::SecondaryBtreeView::new(&store, Some(root))
+                    .validate()?;
+                stats.entry_count == existing as u64
+            }
+            (Some(root), None, Some(snapshot_lsn)) => {
+                let store = crate::exec::SnapshotPageStore {
+                    pager: &self.inner.pager,
+                    wal: &self.inner.wal,
+                    snapshot_lsn,
+                };
+                match index_kind {
+                    Some(crate::catalog::IndexKind::FullText)
+                    | Some(crate::catalog::IndexKind::Trigram) => {
+                        crate::exec::search_snapshots::validate_search_snapshot(&store, root)?
+                    }
+                    _ => crate::exec::persisted_indexes::validate_index_snapshot(&store, root)?,
+                }
+            }
+            _ => true,
+        };
 
         let mut rebuilt = runtime.clone();
         rebuilt.rebuild_index(name, self.inner.config.page_size)?;
@@ -4102,7 +4638,7 @@ impl Db {
 
         Ok(IndexVerification {
             name: name.to_string(),
-            valid: existing == actual,
+            valid: snapshot_valid && existing == actual,
             expected_entries: existing,
             actual_entries: actual,
         })
@@ -4460,6 +4996,7 @@ impl Db {
         Ok(OpenWithVfsOutcome::Opened(db))
     }
 
+    /// Returns the configuration this handle was opened with.
     #[must_use]
     pub fn config(&self) -> &DbConfig {
         &self.inner.config
@@ -4472,6 +5009,7 @@ impl Db {
         self.inner.fast_paths_disabled
     }
 
+    /// Returns the on-disk path for this handle (`:memory:` for memory databases).
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.inner.path
@@ -4511,6 +5049,7 @@ impl Db {
             .snapshot())
     }
 
+    /// Returns the current catalog schema cookie.
     pub fn schema_cookie(&self) -> Result<u32> {
         self.inner.catalog.schema_cookie()
     }
@@ -4589,6 +5128,7 @@ impl Db {
         self.inner.policy_mask_generation.current()
     }
 
+    /// Returns a session-scoped extension manager view.
     #[must_use]
     pub fn extensions(&self) -> crate::extensions::ExtensionManager<'_> {
         crate::extensions::ExtensionManager::new(self)
@@ -4603,6 +5143,12 @@ impl Db {
         statement: &crate::sql::ast::Statement,
         params: &[Value],
     ) -> Result<QueryResult> {
+        if let SqlStatement::Explain(explain) = statement
+            && explain.analyze
+            && matches!(explain.statement.as_ref(), SqlStatement::Query(_))
+        {
+            return self.execute_explain_analyze_query(explain, params);
+        }
         if self.inner.sql_txn_active.load(Ordering::Acquire) {
             let mut txn = self
                 .inner
@@ -4626,6 +5172,57 @@ impl Db {
         }
 
         self.execute_nontransaction_read_statement(statement, params, None)
+    }
+
+    /// Executes `EXPLAIN ANALYZE <query>` through the same read dispatcher a
+    /// plain query uses, including the persisted secondary-index snapshot fast
+    /// path, instead of the engine-only runtime dispatch that materialized
+    /// every runtime index in the database (DDB-103).
+    fn execute_explain_analyze_query(
+        &self,
+        explain: &crate::sql::ast::ExplainStatement,
+        params: &[Value],
+    ) -> Result<QueryResult> {
+        let plan_only = SqlStatement::Explain(crate::sql::ast::ExplainStatement {
+            analyze: false,
+            statement: explain.statement.clone(),
+        });
+        let mut lines = {
+            let runtime = self
+                .inner
+                .engine
+                .read()
+                .map_err(|_| DbError::internal("engine runtime lock poisoned"))?;
+            let result =
+                runtime.execute_read_statement(&plan_only, params, self.inner.config.page_size)?;
+            let mut lines = result.explain_lines().to_vec();
+            if lines
+                .last()
+                .is_some_and(|line| line.starts_with("Execution: planner"))
+            {
+                lines.pop();
+            }
+            lines
+        };
+        lines.insert(0, "ANALYZE true".to_string());
+
+        let started = std::time::Instant::now();
+        crate::exec::begin_execution_path_capture();
+        let result = self.execute_read_statement(explain.statement.as_ref(), params);
+        crate::exec::end_execution_path_capture();
+        let execution_path = crate::exec::take_execution_path();
+        let result = result?;
+        let elapsed = started.elapsed();
+        lines.push(format!(
+            "Execution Path: {}",
+            execution_path.unwrap_or_else(|| "generic (unreported)".to_string())
+        ));
+        lines.push(format!("Actual Rows: {}", result.rows().len()));
+        lines.push(format!(
+            "Actual Time: {:.3} ms",
+            elapsed.as_secs_f64() * 1_000.0
+        ));
+        Ok(QueryResult::with_explain(lines))
     }
 
     fn execute_nontransaction_read_statement(
@@ -4737,12 +5334,19 @@ impl Db {
                     .as_ref()
                     .ok_or_else(|| DbError::internal("runtime guard missing"))?;
                 self.validate_prepared_against_runtime(prepared, runtime)?;
+                if let Some(result) = EngineRuntime::try_execute_simple_integer_series_query(query)
+                {
+                    crate::exec::record_execution_path("fast-path simple_integer_series");
+                    drop(runtime_guard);
+                    return self.finalize_row_source_autocommit_statement(statement, Ok(result));
+                }
                 if let Some(result) = runtime.try_execute_simple_deferred_count_query(
                     query,
                     &self.inner.pager,
                     &self.inner.wal,
                     snapshot_lsn,
                 )? {
+                    crate::exec::record_execution_path("fast-path simple_deferred_count");
                     drop(runtime_guard);
                     return self.finalize_row_source_autocommit_statement(statement, Ok(result));
                 }
@@ -4752,6 +5356,7 @@ impl Db {
                     &self.inner.wal,
                     snapshot_lsn,
                 )? {
+                    crate::exec::record_execution_path("fast-path simple_deferred_min_max");
                     drop(runtime_guard);
                     return self.finalize_row_source_autocommit_statement(statement, Ok(result));
                 }
@@ -4787,6 +5392,33 @@ impl Db {
                     .as_ref()
                     .ok_or_else(|| DbError::internal("runtime guard missing"))?;
                 self.validate_prepared_against_runtime(prepared, runtime)?;
+                if let Some(result) = runtime.try_execute_persisted_index_point_lookup(
+                    query,
+                    params,
+                    &self.inner.pager,
+                    &self.inner.wal,
+                    snapshot_lsn,
+                    self.inner.config.persistent_pk_index,
+                )? {
+                    crate::exec::record_execution_path(
+                        "fast-path persisted_secondary_index_snapshot",
+                    );
+                    drop(runtime_guard);
+                    return self.finalize_row_source_autocommit_statement(statement, Ok(result));
+                }
+                if let Some(result) = runtime.try_execute_persisted_indexed_join_projection(
+                    query,
+                    params,
+                    &self.inner.pager,
+                    &self.inner.wal,
+                    snapshot_lsn,
+                )? {
+                    crate::exec::record_execution_path(
+                        "fast-path persisted_indexed_join_projection",
+                    );
+                    drop(runtime_guard);
+                    return self.finalize_row_source_autocommit_statement(statement, Ok(result));
+                }
                 if let Some(result) = runtime.try_execute_simple_deferred_indexed_projection_query(
                     query,
                     params,
@@ -4795,6 +5427,7 @@ impl Db {
                     snapshot_lsn,
                     self.inner.config.persistent_pk_index,
                 )? {
+                    crate::exec::record_execution_path("fast-path deferred_indexed_projection");
                     drop(runtime_guard);
                     return self.finalize_row_source_autocommit_statement(statement, Ok(result));
                 }
@@ -4821,7 +5454,39 @@ impl Db {
                     .as_ref()
                     .ok_or_else(|| DbError::internal("runtime guard missing"))?;
                 self.validate_prepared_against_runtime(prepared, runtime)?;
+                if let Some(result) = runtime.try_execute_persisted_index_point_lookup(
+                    query,
+                    params,
+                    &self.inner.pager,
+                    &self.inner.wal,
+                    snapshot_lsn,
+                    self.inner.config.persistent_pk_index,
+                )? {
+                    crate::exec::record_execution_path(
+                        "fast-path persisted_secondary_index_snapshot",
+                    );
+                    drop(runtime_guard);
+                    return self.finalize_row_source_autocommit_statement(statement, Ok(result));
+                }
                 if let Some(result) = runtime.try_execute_simple_deferred_indexed_projection_query(
+                    query,
+                    params,
+                    &self.inner.pager,
+                    &self.inner.wal,
+                    snapshot_lsn,
+                    self.inner.config.persistent_pk_index,
+                )? {
+                    crate::exec::record_execution_path("fast-path deferred_indexed_projection");
+                    drop(runtime_guard);
+                    return self.finalize_row_source_autocommit_statement(statement, Ok(result));
+                }
+            }
+
+            {
+                let runtime = runtime_guard
+                    .as_ref()
+                    .ok_or_else(|| DbError::internal("runtime guard missing"))?;
+                if let Some(result) = runtime.try_execute_native_ordered_projection_query(
                     query,
                     params,
                     &self.inner.pager,
@@ -4832,6 +5497,39 @@ impl Db {
                     drop(runtime_guard);
                     return self.finalize_row_source_autocommit_statement(statement, Ok(result));
                 }
+            }
+
+            {
+                let runtime = runtime_guard
+                    .as_ref()
+                    .ok_or_else(|| DbError::internal("runtime guard missing"))?;
+                if let Some(result) =
+                    self.try_execute_persisted_fulltext_top_k(runtime, query, params, snapshot_lsn)?
+                {
+                    drop(runtime_guard);
+                    return self.finalize_row_source_autocommit_statement(statement, Ok(result));
+                }
+            }
+
+            let missing_runtime_trigram = {
+                let runtime = runtime_guard
+                    .as_ref()
+                    .ok_or_else(|| DbError::internal("runtime guard missing"))?;
+                runtime.simple_deferred_query_missing_runtime_trigram(query)?
+            };
+            if let Some((table_name, index_name)) = missing_runtime_trigram {
+                drop(runtime_guard.take());
+                self.hydrate_deferred_runtime_index_at_snapshot(
+                    table_name.as_str(),
+                    index_name.as_str(),
+                    snapshot_lsn,
+                )?;
+                runtime_guard = Some(
+                    self.inner
+                        .engine
+                        .read()
+                        .map_err(|_| DbError::internal("engine runtime lock poisoned"))?,
+                );
             }
 
             let runtime = runtime_guard
@@ -4846,6 +5544,7 @@ impl Db {
                 snapshot_lsn,
                 self.inner.config.persistent_pk_index,
             )? {
+                crate::exec::record_execution_path("fast-path simple_deferred_paged");
                 drop(runtime_guard);
                 return self.finalize_row_source_autocommit_statement(statement, Ok(result));
             }
@@ -4858,6 +5557,7 @@ impl Db {
                         snapshot_lsn,
                     )?
                 {
+                    crate::exec::record_execution_path("fast-path indexed_join_grouped_count");
                     drop(runtime_guard);
                     return self.finalize_row_source_autocommit_statement(statement, Ok(result));
                 }
@@ -4870,6 +5570,7 @@ impl Db {
                         snapshot_lsn,
                     )?
                 {
+                    crate::exec::record_execution_path("fast-path simple_indexed_join_projection");
                     drop(runtime_guard);
                     return self.finalize_row_source_autocommit_statement(statement, Ok(result));
                 }
@@ -5290,18 +5991,55 @@ impl Db {
                             prepared_insert.as_ref(),
                             param_count,
                         ) {
-                            let mut candidate = Vec::with_capacity(prepared_insert.columns.len());
-                            for row_index in 0..row_count {
-                                build_params(row_index, &mut params)?;
-                                let affected = state
+                            let mut cached_next_row_id = state
+                                .runtime
+                                .prepared_insert_initial_next_row_id(prepared_insert.as_ref())?;
+                            if state
+                                .runtime
+                                .can_use_append_only_paged_batch_insert(prepared_insert.as_ref())
+                            {
+                                total_affected = state
+                                    .runtime
+                                    .execute_prepared_simple_insert_batch_append_only(
+                                        prepared_insert.as_ref(),
+                                        row_count,
+                                        &mut params,
+                                        &mut build_params,
+                                        &mut cached_next_row_id,
+                                        self.inner.config.page_size,
+                                    )?;
+                            } else {
+                                let mut candidate =
+                                    Vec::with_capacity(prepared_insert.columns.len());
+                                let mut encoded_values = Vec::new();
+                                for row_index in 0..row_count {
+                                    build_params(row_index, &mut params)?;
+                                    let affected = state
                                         .runtime
-                                        .execute_prepared_simple_insert_positional_params_in_place_with_candidate(
+                                        .execute_prepared_simple_insert_positional_params_in_place_with_reusable_buffers(
                                             prepared_insert.as_ref(),
                                             &mut params,
                                             &mut candidate,
+                                            &mut encoded_values,
+                                            &mut cached_next_row_id,
                                             self.inner.config.page_size,
                                         )?;
-                                total_affected = total_affected.saturating_add(affected);
+                                    total_affected = total_affected.saturating_add(affected);
+                                }
+                            }
+                            if let Some(table_name) = prepared_insert.catalog_table_name.as_deref()
+                            {
+                                let catalog = std::sync::Arc::make_mut(&mut state.runtime.catalog);
+                                catalog
+                                    .tables
+                                    .get_mut(table_name)
+                                    .ok_or_else(|| {
+                                        DbError::sql(format!(
+                                            "unknown table {}",
+                                            prepared_insert.table_name
+                                        ))
+                                    })?
+                                    .next_row_id = cached_next_row_id;
                             }
                             state.persistent_changed = true;
                             return Ok(total_affected);
@@ -5533,6 +6271,7 @@ impl Db {
         prepared: &PreparedStatement,
         params: &[Value],
     ) -> Result<QueryResult> {
+        self.ensure_writable()?;
         if self.inner.sql_txn_active.load(Ordering::Acquire) {
             let mut txn = self
                 .inner
@@ -5559,6 +6298,10 @@ impl Db {
             .lock()
             .map_err(|_| DbError::internal("SQL writer lock poisoned"))?;
         self.record_lock_wait(lw_start, "sql_write", "ok");
+        if let crate::sql::ast::Statement::Analyze { table_name } = prepared.statement.as_ref() {
+            return self
+                .execute_autocommit_analyze(prepared.statement.as_ref(), table_name.as_deref());
+        }
         if let Some(prepared_update) = prepared.prepared_update.as_deref()
             && let Some(result) = self.try_execute_autocommit_prepared_update_in_place(
                 prepared,
@@ -5615,6 +6358,20 @@ impl Db {
             return self
                 .execute_autocommit_temp_only_statement(prepared.statement.as_ref(), params);
         }
+        if self.statement_is_externally_buildable_index(prepared.statement.as_ref())? {
+            // Build the snapshot from persisted pages at commit instead of
+            // materializing the table (DDB-114).
+            let _savepoint = StatementSavepoint::new(self.inner.wal.latest_snapshot());
+            let result = self.execute_autocommit_in_place(|runtime| {
+                runtime.execute_statement(
+                    prepared.statement.as_ref(),
+                    params,
+                    self.inner.config.page_size,
+                )
+            });
+            return self
+                .finalize_row_source_autocommit_statement(prepared.statement.as_ref(), result);
+        }
         if self.can_execute_statement_with_row_sources_at_latest_snapshot(
             prepared.statement.as_ref(),
         )? && self.load_statement_row_sources_at_latest_snapshot(prepared.statement.as_ref())?
@@ -5646,6 +6403,7 @@ impl Db {
         prepared: &PreparedStatement,
         params: &mut [Value],
     ) -> Result<QueryResult> {
+        self.ensure_writable()?;
         if self.inner.sql_txn_active.load(Ordering::Acquire) {
             let mut txn = self
                 .inner
@@ -5687,12 +6445,71 @@ impl Db {
         self.execute_prepared_write_statement(prepared, params)
     }
 
+    fn ensure_writable(&self) -> Result<()> {
+        if self.inner.config.read_only {
+            return Err(DbError::sql("database is read-only"));
+        }
+        Ok(())
+    }
+
+    /// Reports whether a `CREATE INDEX` statement can build its snapshot
+    /// directly from the table's persisted paged state, without materializing
+    /// the whole table in memory (DDB-114).
+    fn statement_is_externally_buildable_index(
+        &self,
+        statement: &crate::sql::ast::Statement,
+    ) -> Result<bool> {
+        let crate::sql::ast::Statement::CreateIndex(create) = statement else {
+            return Ok(false);
+        };
+        if !self.inner.config.defer_table_materialization || !self.inner.config.paged_row_storage {
+            return Ok(false);
+        }
+        let access_method = if create.access_method.is_empty() {
+            "btree"
+        } else {
+            create.access_method.as_str()
+        };
+        if !access_method.eq_ignore_ascii_case("btree")
+            && !access_method.eq_ignore_ascii_case("vector")
+        {
+            return Ok(false);
+        }
+        let runtime = self
+            .inner
+            .engine
+            .read()
+            .map_err(|_| DbError::internal("engine runtime lock poisoned"))?;
+        let Some(table) = runtime.catalog.table(&create.table_name) else {
+            return Ok(false);
+        };
+        if !crate::exec::generated_columns_are_stored(table) {
+            return Ok(false);
+        }
+        if runtime.temp_table_schema(&create.table_name).is_some()
+            || runtime
+                .catalog
+                .views
+                .keys()
+                .any(|view| identifiers_equal(view, &create.table_name))
+            || runtime.table_row_source(&create.table_name).is_some()
+            || runtime.persisted_table_state(&create.table_name).is_none()
+            || !runtime
+                .deferred_table_names()
+                .any(|name| identifiers_equal(name, &create.table_name))
+        {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     fn execute_write_statement(
         &self,
         sql: &str,
         statement: &crate::sql::ast::Statement,
         params: &[Value],
     ) -> Result<QueryResult> {
+        self.ensure_writable()?;
         if let Some(result) =
             self.try_execute_write_statement_in_active_sql_txn(sql, statement, params)?
         {
@@ -5792,6 +6609,28 @@ impl Db {
         if temp_only {
             return self.execute_autocommit_temp_only_statement(statement, params);
         }
+        if let crate::sql::ast::Statement::Analyze { table_name } = statement {
+            return self.execute_autocommit_analyze(statement, table_name.as_deref());
+        }
+        let external_index_build = self.statement_is_externally_buildable_index(statement)?;
+        if external_index_build || !EngineRuntime::statement_requires_row_sources(statement) {
+            // Catalog-only DDL must not materialize deferred row sources.
+            // Deferred `CREATE INDEX` builds its snapshot from persisted pages
+            // during the commit instead of loading the table (DDB-114).
+            // Refresh the catalog from the latest snapshot, then apply the
+            // statement in place against the shared runtime.
+            if self.inner.config.defer_table_materialization {
+                let reader = self.inner.wal.begin_reader_with_pager(&self.inner.pager)?;
+                let snapshot_lsn = reader.snapshot_lsn();
+                self.refresh_engine_from_snapshot(snapshot_lsn)?;
+                drop(reader);
+            }
+            let _savepoint = StatementSavepoint::new(self.inner.wal.latest_snapshot());
+            let result = self.execute_autocommit_in_place(|runtime| {
+                runtime.execute_statement(statement, params, self.inner.config.page_size)
+            });
+            return self.finalize_row_source_autocommit_statement(statement, result);
+        }
         if self.can_execute_statement_with_row_sources_at_latest_snapshot(statement)?
             && self.load_statement_row_sources_at_latest_snapshot(statement)?
         {
@@ -5806,6 +6645,53 @@ impl Db {
         self.execute_autocommit_in_place(|runtime| {
             runtime.execute_statement(statement, params, self.inner.config.page_size)
         })
+    }
+
+    /// Executes autocommit `ANALYZE` without needlessly materializing deferred
+    /// tables or rewriting unchanged index trees (DDB-123).
+    fn execute_autocommit_analyze(
+        &self,
+        statement: &SqlStatement,
+        table_name: Option<&str>,
+    ) -> Result<QueryResult> {
+        let reader = self.inner.wal.begin_reader_with_pager(&self.inner.pager)?;
+        let snapshot_lsn = reader.snapshot_lsn();
+        self.refresh_engine_from_snapshot(snapshot_lsn)?;
+        if self.inner.config.defer_table_materialization {
+            let materialize = {
+                let runtime = self
+                    .inner
+                    .engine
+                    .read()
+                    .map_err(|_| DbError::internal("engine runtime lock poisoned"))?;
+                runtime.analyze_requires_table_materialization(table_name)?
+            };
+            if !materialize.is_empty() {
+                let mut runtime = self
+                    .inner
+                    .engine
+                    .write()
+                    .map_err(|_| DbError::internal("engine runtime lock poisoned"))?;
+                let table_refs = materialize.iter().map(String::as_str).collect::<Vec<_>>();
+                self.load_runtime_table_row_sources_at_snapshot(
+                    &mut runtime,
+                    &table_refs,
+                    snapshot_lsn,
+                )?;
+            }
+        }
+        let _savepoint = StatementSavepoint::new(self.inner.wal.latest_snapshot());
+        let result = self.execute_autocommit_in_place(|runtime| {
+            let store = crate::exec::SnapshotPageStore {
+                pager: &self.inner.pager,
+                wal: &self.inner.wal,
+                snapshot_lsn,
+            };
+            runtime.execute_analyze_with_store(&store, table_name)?;
+            Ok(QueryResult::with_affected_rows(0))
+        });
+        drop(reader);
+        self.finalize_row_source_autocommit_statement(statement, result)
     }
 
     fn try_execute_write_statement_in_active_sql_txn(
@@ -5932,7 +6818,12 @@ impl Db {
     }
 
     fn runtime_has_persistent_commit_work(&self, runtime: &EngineRuntime) -> Result<bool> {
-        if !runtime.dirty_tables.is_empty() {
+        if !runtime.dirty_tables.is_empty()
+            || !runtime.dirty_indexes.is_empty()
+            || runtime.stats_dirty
+        {
+            // ANALYZE does not change table rows or the schema cookie, but its
+            // refreshed statistics still need a commit (DDB-115, DDB-123).
             return Ok(true);
         }
         Ok(self.inner.catalog.schema_cookie()? != runtime.catalog.schema_cookie)
@@ -6156,6 +7047,27 @@ impl Db {
         self.engine_snapshot()
     }
 
+    /// Validate every persisted table row state against the latest WAL snapshot.
+    ///
+    /// The returned entries include one row per catalog table that has persisted
+    /// state, with `error` set when the state's checksum, manifest, or row
+    /// payload cannot be decoded. Intended for read-only integrity checks such
+    /// as `decentdb doctor`; no pages are allocated or freed.
+    pub(crate) fn verify_persisted_table_states(
+        &self,
+    ) -> Result<Vec<crate::exec::TableStateVerification>> {
+        let runtime = self.engine_snapshot_without_index_rebuild()?;
+        let reader = self.inner.wal.begin_reader_with_pager(&self.inner.pager)?;
+        let snapshot_lsn = reader.snapshot_lsn();
+        let verifications = runtime.verify_persisted_table_states_at_snapshot(
+            &self.inner.pager,
+            &self.inner.wal,
+            snapshot_lsn,
+        );
+        drop(reader);
+        Ok(verifications)
+    }
+
     fn apply_temp_state_to_runtime(&self, runtime: &mut EngineRuntime) -> Result<()> {
         self.inner
             .temp_state
@@ -6265,20 +7177,28 @@ impl Db {
     }
 
     fn parsed_statement(&self, sql: &str) -> Result<Arc<SqlStatement>> {
+        let prepared_sql = prepared_statement_sql(sql)?;
+        self.parsed_prepared_statement(&prepared_sql)
+    }
+
+    /// Parses (or reuses) an already-normalized single-statement SQL text.
+    ///
+    /// Callers that already ran [`prepared_statement_sql`] use this to skip a
+    /// redundant statement split on the parse path (DDB-112).
+    fn parsed_prepared_statement(&self, prepared_sql: &str) -> Result<Arc<SqlStatement>> {
         // Try the connection-local plan cache first. The cache is keyed
         // by the prepared SQL text plus the current schema cookies and
         // policy/mask generation; on a hit we still get a fresh
         // `PreparedStatement` (which is cheap to construct) but we
         // skip the parse step.
-        let prepared_sql = prepared_statement_sql(sql)?;
-        let parameter_shape = parameter_shape_for_prepared_sql(&prepared_sql);
+        let parameter_shape = parameter_shape_for_prepared_sql(prepared_sql);
         if parameter_shape.arity() == 0 {
             return self
                 .inner
                 .statement_cache
                 .lock()
                 .map_err(|_| DbError::internal("statement cache lock poisoned"))?
-                .get_or_parse(&prepared_sql);
+                .get_or_parse(prepared_sql);
         }
 
         let temp_cookie = self
@@ -6295,7 +7215,7 @@ impl Db {
             .lock()
             .map_err(|_| DbError::internal("plan cache lock poisoned"))?;
         let key = crate::plan_cache::PlanCacheKey::new(
-            prepared_sql,
+            prepared_sql.to_string(),
             parameter_shape,
             persistent_cookie,
             temp_cookie,
@@ -6363,6 +7283,7 @@ impl Db {
                 simple_row_id_join_projection: bundle.simple_row_id_join_projection,
                 simple_scalar_filtered_aggregate: bundle.simple_scalar_filtered_aggregate,
                 prepared_insert: bundle.prepared_insert,
+                prepared_insert_returning: bundle.prepared_insert_returning,
                 prepared_update: bundle.prepared_update,
                 prepared_delete: bundle.prepared_delete,
                 read_only: bundle.read_only,
@@ -6386,6 +7307,7 @@ impl Db {
                 simple_row_id_join_projection: None,
                 simple_scalar_filtered_aggregate: None,
                 prepared_insert: None,
+                prepared_insert_returning: None,
                 prepared_update: None,
                 prepared_delete: Some(Arc::new(prepared_delete)),
                 read_only: false,
@@ -6410,12 +7332,13 @@ impl Db {
                 simple_row_id_join_projection: None,
                 simple_scalar_filtered_aggregate: None,
                 prepared_insert: None,
+                prepared_insert_returning: None,
                 prepared_update: None,
                 prepared_delete: bundle.prepared_delete,
                 read_only: false,
             });
         }
-        let statement = self.parsed_statement(&prepared_sql)?;
+        let statement = self.parsed_prepared_statement(&prepared_sql)?;
         let read_only = statement_is_read_only(statement.as_ref());
         let (prepared_insert, prepared_update, prepared_delete) = match statement.as_ref() {
             SqlStatement::Insert(insert) => (
@@ -6447,6 +7370,12 @@ impl Db {
             Self::prepared_simple_row_id_join_projection(statement.as_ref(), runtime);
         let simple_scalar_filtered_aggregate =
             Self::prepared_simple_scalar_filtered_aggregate(statement.as_ref(), runtime);
+        let prepared_insert_returning = match statement.as_ref() {
+            SqlStatement::Insert(insert) if !insert.returning.is_empty() => {
+                self.prepared_simple_insert_returning(&prepared_sql, insert, runtime)?
+            }
+            _ => None,
+        };
         let bundle = PreparedPlanBundle {
             statement: Arc::clone(&statement),
             simple_row_id_projection,
@@ -6456,6 +7385,7 @@ impl Db {
             simple_row_id_join_projection,
             simple_scalar_filtered_aggregate,
             prepared_insert,
+            prepared_insert_returning,
             prepared_update,
             prepared_delete,
             read_only,
@@ -6482,6 +7412,7 @@ impl Db {
             simple_row_id_join_projection: bundle.simple_row_id_join_projection,
             simple_scalar_filtered_aggregate: bundle.simple_scalar_filtered_aggregate,
             prepared_insert: bundle.prepared_insert,
+            prepared_insert_returning: bundle.prepared_insert_returning,
             prepared_update: bundle.prepared_update,
             prepared_delete: bundle.prepared_delete,
             read_only,
@@ -8261,9 +9192,19 @@ impl Db {
         snapshot_lsn: u64,
     ) -> Result<()> {
         self.load_runtime_table_row_sources_at_snapshot(runtime, names, snapshot_lsn)?;
-        for (_, index_name) in child_index_targets {
+        for (table_name, index_name) in child_index_targets {
             if runtime.index(index_name).is_none() {
-                runtime.rebuild_index(index_name, self.inner.config.page_size)?;
+                runtime.hydrate_deferred_runtime_index_at_snapshot(
+                    &self.inner.pager,
+                    &self.inner.wal,
+                    self.inner.config.page_size,
+                    table_name,
+                    index_name,
+                    snapshot_lsn,
+                )?;
+                if runtime.index(index_name).is_none() {
+                    runtime.rebuild_index(index_name, self.inner.config.page_size)?;
+                }
             }
         }
         Ok(())
@@ -8462,7 +9403,9 @@ impl Db {
         params: &[Value],
         snapshot_lsn: u64,
     ) -> Result<Option<QueryResult>> {
-        if !runtime.has_deferred_tables() {
+        if !runtime.has_deferred_tables()
+            || crate::exec::query_select_contains_fulltext_function(query)
+        {
             return Ok(None);
         }
         let Some(base_tables) = self.safe_referenced_base_tables_in_runtime(runtime, statement)
@@ -8566,6 +9509,20 @@ impl Db {
             self.load_security_tables_for_runtime_at_snapshot(runtime, snapshot_lsn)?;
         if self.statement_is_temp_only(runtime, statement) {
             return runtime.execute_read_statement(statement, params, self.inner.config.page_size);
+        }
+        if !security_active
+            && let SqlStatement::Query(query) = statement
+            && let Some((table_name, index_name)) =
+                runtime.simple_deferred_query_missing_runtime_trigram(query)?
+        {
+            runtime.hydrate_deferred_runtime_index_at_snapshot(
+                &self.inner.pager,
+                &self.inner.wal,
+                self.inner.config.page_size,
+                &table_name,
+                &index_name,
+                snapshot_lsn,
+            )?;
         }
         if !security_active
             && !*indexes_maybe_stale
@@ -8719,6 +9676,14 @@ impl Db {
                 }
             }
             _ => {}
+        }
+
+        if !EngineRuntime::statement_requires_row_sources(statement) {
+            // Catalog-only DDL must not materialize deferred row sources.
+            let result =
+                runtime.execute_statement(statement, params, self.inner.config.page_size)?;
+            *persistent_changed |= !temp_only;
+            return Ok(result);
         }
 
         if runtime.can_execute_statement_in_state_without_clone(statement) {
@@ -8986,6 +9951,16 @@ impl Db {
         )? {
             return Ok(result);
         }
+        if let Some(result) = self.try_execute_prepared_insert_returning_in_runtime_state(
+            prepared,
+            params,
+            &mut state.runtime,
+            snapshot_lsn,
+            &mut state.persistent_changed,
+            &mut state.indexes_maybe_stale,
+        )? {
+            return Ok(result);
+        }
         if let Some(prepared_update) = prepared.prepared_update.as_deref()
             && let Some(result) = self.try_execute_prepared_update_in_runtime_state(
                 prepared,
@@ -9061,6 +10036,16 @@ impl Db {
             &mut state.persistent_changed,
             &mut state.indexes_maybe_stale,
             &mut state.prepared_insert_runtime_cache,
+        )? {
+            return Ok(result);
+        }
+        if let Some(result) = self.try_execute_prepared_insert_returning_in_runtime_state(
+            prepared,
+            params,
+            &mut state.runtime,
+            snapshot_lsn,
+            &mut state.persistent_changed,
+            &mut state.indexes_maybe_stale,
         )? {
             return Ok(result);
         }
@@ -10343,3 +11328,34 @@ pub fn evict_shared_wal(path: impl AsRef<Path>) -> Result<()> {
 
 #[cfg(test)]
 mod tests;
+
+/// Executes a dump statement-by-statement so a failure names the statement and
+/// the object being materialized instead of surfacing an opaque parser error.
+fn execute_dump_with_context(db: &Db, dump: &str, context: &str) -> Result<()> {
+    for statement in split_sql_batch(dump) {
+        let statement = statement.trim();
+        if statement.is_empty() {
+            continue;
+        }
+        db.execute(statement).map_err(|error| {
+            let mut preview = statement.chars().take(240).collect::<String>();
+            if statement.chars().count() > 240 {
+                preview.push_str("...");
+            }
+            DbError::sql(format!(
+                "{context} failed while executing: {preview} ({error})"
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+fn estimated_value_bytes(value: &Value) -> u64 {
+    match value {
+        Value::Null => 0,
+        Value::Text(text) => text.len() as u64 + 8,
+        Value::Blob(bytes) => bytes.len() as u64 + 8,
+        Value::Geometry(bytes) | Value::Geography(bytes) => bytes.len() as u64 + 8,
+        _ => 8,
+    }
+}

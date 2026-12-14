@@ -5,7 +5,7 @@ local, embedded, browser, and JavaScript-first database workloads. Both can
 place a relational database inside an application process, but they optimize
 for very different ecosystems.
 
-> **Versions compared:** DecentDB 2.15.0 workspace behavior vs public PGlite
+> **Versions compared:** DecentDB 3.0.0 workspace behavior vs public PGlite
 > documentation as of 2026-06-28.
 >
 > **Scope note:** PGlite is a WASM build of Postgres packaged as a
@@ -104,7 +104,7 @@ DecentDB treats snapshots and branches as database workflows:
 decentdb snapshot create --db local.ddb --name before-sync
 decentdb branch create --db local.ddb --name sync-test --from before-sync
 decentdb branch diff --db local.ddb --left main --right sync-test --format json
-decentdb branch restore --db local.ddb --branch main --snapshot before-sync --dry-run
+decentdb branch restore --db local.ddb --name sync-test --to before-sync --dry-run
 ```
 
 PGlite users can use Postgres-compatible dumps, filesystem copies, or

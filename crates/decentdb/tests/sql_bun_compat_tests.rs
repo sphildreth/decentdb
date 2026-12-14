@@ -27,7 +27,7 @@ fn bun_generated_serial_defaults_and_bulk_returning_work() {
         "INSERT INTO bun_items AS item (id, name, created_at, metadata, receipt)
         VALUES (DEFAULT, 'one', DEFAULT, '{\"a\":1}', '\\x0001ff'),
                (DEFAULT, 'two', DEFAULT, NULL, '\\x')
-        RETURNING item.id, item.created_at, item.metadata, item.receipt",
+        RETURNING item.id, item.created_at, CAST(item.metadata AS TEXT), item.receipt",
     );
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0][0], Value::Int64(1));

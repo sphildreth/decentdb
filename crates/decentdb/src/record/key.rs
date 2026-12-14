@@ -97,12 +97,7 @@ pub(crate) fn encode_runtime_index_key(value: &Value) -> Result<RuntimeEncodedKe
             encoded.extend_from_slice(value);
             Ok(encoded)
         }
-        Value::Text(value) => {
-            let mut encoded = RuntimeEncodedKey::with_capacity(1 + value.len());
-            encoded.push(TAG_TEXT);
-            encoded.extend_from_slice(value.as_bytes());
-            Ok(encoded)
-        }
+        Value::Text(value) => Ok(encode_runtime_index_key_text(value)),
         Value::Blob(value) => {
             let mut encoded = RuntimeEncodedKey::with_capacity(1 + value.len());
             encoded.push(TAG_BLOB);
@@ -185,6 +180,13 @@ pub(crate) fn encode_runtime_index_key(value: &Value) -> Result<RuntimeEncodedKe
             "spatial values cannot be encoded as generic BTREE index keys",
         )),
     }
+}
+
+pub(crate) fn encode_runtime_index_key_text(value: &str) -> RuntimeEncodedKey {
+    let mut encoded = RuntimeEncodedKey::with_capacity(1 + value.len());
+    encoded.push(TAG_TEXT);
+    encoded.extend_from_slice(value.as_bytes());
+    encoded
 }
 
 pub(crate) fn compare_index_values(left: &Value, right: &Value) -> Result<Ordering> {

@@ -14,6 +14,12 @@ from ctypes import (
     c_void_p,
 )
 
+from ._version import __version__ as _package_version
+
+# Stable C ABI revision from include/decentdb.h. Keep this in sync with the
+# header; the Python package refuses to load a library built for another ABI.
+EXPECTED_ABI_VERSION = 7
+
 # Stable engine status codes from include/decentdb.h.
 ERR_OK = 0
 ERR_IO = 1
@@ -144,33 +150,43 @@ class DdbWriteQueueMetrics(Structure):
 
 _lib = None
 _preloaded_lib = None
+_dll_directory = None
+
+_NATIVE_LIBRARY_NAMES = (
+    "libdecentdb.so",
+    "libdecentdb.dylib",
+    "decentdb.dll",
+    "libc_api.so",
+    "libc_api.dylib",
+    "c_api.dll",
+)
+_NATIVE_SUBDIR = "_native"
 
 
-def _candidate_library_paths():
+def _candidate_library_paths(package_dir=None, cwd=None):
     lib_path = os.environ.get("DECENTDB_NATIVE_LIB")
     if lib_path:
         return [lib_path]
 
-    here = os.path.abspath(__file__)
-    candidates = []
-    lib_names = [
-        "libdecentdb.so",
-        "libdecentdb.dylib",
-        "decentdb.dll",
-        "libc_api.so",
-        "libc_api.dylib",
-        "c_api.dll",
-    ]
+    if package_dir is None:
+        package_dir = os.path.dirname(os.path.abspath(__file__))
+    if cwd is None:
+        cwd = os.getcwd()
 
-    cwd = os.getcwd()
-    for name in lib_names:
+    candidates = []
+    # PyPI wheels bundle the engine next to the package.
+    for name in _NATIVE_LIBRARY_NAMES:
+        candidates.append(os.path.join(package_dir, _NATIVE_SUBDIR, name))
+
+    # Source checkouts and editable installs keep the usual Cargo output dirs.
+    for name in _NATIVE_LIBRARY_NAMES:
         candidates.append(os.path.join(cwd, "build", name))
         candidates.append(os.path.join(cwd, "target", "release", name))
         candidates.append(os.path.join(cwd, "target", "debug", name))
 
-    cur_dir = os.path.dirname(here)
+    cur_dir = os.path.dirname(package_dir)
     for _ in range(0, 8):
-        for name in lib_names:
+        for name in _NATIVE_LIBRARY_NAMES:
             candidates.append(os.path.join(cur_dir, "build", name))
             candidates.append(os.path.join(cur_dir, "target", "release", name))
             candidates.append(os.path.join(cur_dir, "target", "debug", name))
@@ -187,13 +203,46 @@ def resolve_library_path():
         if os.path.exists(candidate):
             return candidate
     raise RuntimeError(
-        "Could not find decentdb native library. Set DECENTDB_NATIVE_LIB "
-        "or build with `cargo build -p decentdb`."
+        "Could not find the decentdb native library. Install a matching "
+        "`decentdb` wheel (which bundles it), set DECENTDB_NATIVE_LIB to the "
+        "shared library path, or build it with `cargo build -p decentdb`."
     )
 
 
+def _configure_version_api(lib):
+    lib.ddb_abi_version.argtypes = []
+    lib.ddb_abi_version.restype = c_uint32
+    lib.ddb_version.argtypes = []
+    lib.ddb_version.restype = c_char_p
+
+
+def _check_native_compatibility(lib, lib_path):
+    try:
+        abi_version = int(lib.ddb_abi_version())
+        raw_version = lib.ddb_version()
+    except AttributeError as exc:
+        raise RuntimeError(
+            f"decentdb Python package {_package_version} could not read the ABI "
+            f"version from the native library at {lib_path}. The library is too "
+            "old for this package; install a matching decentdb wheel or point "
+            "DECENTDB_NATIVE_LIB at a matching library."
+        ) from exc
+
+    if abi_version != EXPECTED_ABI_VERSION:
+        native_version = (
+            raw_version.decode("utf-8", "replace") if raw_version else "unknown"
+        )
+        raise RuntimeError(
+            f"decentdb Python package {_package_version} requires C ABI "
+            f"{EXPECTED_ABI_VERSION}, but the native library at {lib_path} "
+            f"reports ABI {abi_version} (decentdb {native_version}). Install the "
+            "matching decentdb wheel/version, or point DECENTDB_NATIVE_LIB at a "
+            "matching library."
+        )
+
+
 def preload_library_for_extensions():
-    global _preloaded_lib
+    global _dll_directory, _preloaded_lib
     if _preloaded_lib is not None:
         return _preloaded_lib
 
@@ -201,6 +250,13 @@ def preload_library_for_extensions():
         lib_path = resolve_library_path()
     except RuntimeError:
         return None
+
+    # Windows resolves the _fastdecode import table by DLL name. Keep the
+    # bundled _native directory on the DLL search path for the process.
+    if os.name == "nt" and hasattr(os, "add_dll_directory") and _dll_directory is None:
+        _dll_directory = os.add_dll_directory(
+            os.path.dirname(os.path.abspath(lib_path))
+        )
 
     try:
         if hasattr(ctypes, "RTLD_GLOBAL"):
@@ -210,6 +266,8 @@ def preload_library_for_extensions():
     except OSError:
         return None
 
+    _configure_version_api(_preloaded_lib)
+    _check_native_compatibility(_preloaded_lib, lib_path)
     return _preloaded_lib
 
 
@@ -232,6 +290,9 @@ def load_library():
         raise RuntimeError(
             f"Failed to load decentdb native library at {lib_path}: {exc}"
         )
+
+    _configure_version_api(_lib)
+    _check_native_compatibility(_lib, lib_path)
 
     _lib.ddb_last_error_message.argtypes = []
     _lib.ddb_last_error_message.restype = c_char_p
@@ -283,6 +344,40 @@ def load_library():
     _lib.ddb_db_checkpoint.restype = c_uint32
     _lib.ddb_db_save_as.argtypes = [c_void_p, c_char_p]
     _lib.ddb_db_save_as.restype = c_uint32
+    if hasattr(_lib, "ddb_db_quota_json"):
+        _lib.ddb_db_quota_json.argtypes = [c_void_p, POINTER(c_char_p)]
+        _lib.ddb_db_quota_json.restype = c_uint32
+    if hasattr(_lib, "ddb_db_backup_create_json"):
+        _lib.ddb_db_backup_create_json.argtypes = [
+            c_void_p,
+            c_char_p,
+            c_uint8,
+            POINTER(c_char_p),
+        ]
+        _lib.ddb_db_backup_create_json.restype = c_uint32
+    if hasattr(_lib, "ddb_db_backup_incremental_json"):
+        _lib.ddb_db_backup_incremental_json.argtypes = [
+            c_void_p,
+            c_char_p,
+            c_char_p,
+            POINTER(c_char_p),
+        ]
+        _lib.ddb_db_backup_incremental_json.restype = c_uint32
+    if hasattr(_lib, "ddb_db_backup_verify_json"):
+        _lib.ddb_db_backup_verify_json.argtypes = [c_void_p, c_char_p, POINTER(c_char_p)]
+        _lib.ddb_db_backup_verify_json.restype = c_uint32
+    if hasattr(_lib, "ddb_db_backup_list_json"):
+        _lib.ddb_db_backup_list_json.argtypes = [c_void_p, c_char_p, POINTER(c_char_p)]
+        _lib.ddb_db_backup_list_json.restype = c_uint32
+    if hasattr(_lib, "ddb_backup_restore_json"):
+        _lib.ddb_backup_restore_json.argtypes = [
+            c_char_p,
+            c_char_p,
+            c_char_p,
+            c_char_p,
+            POINTER(c_char_p),
+        ]
+        _lib.ddb_backup_restore_json.restype = c_uint32
     _lib.ddb_db_list_tables_json.argtypes = [c_void_p, POINTER(c_char_p)]
     _lib.ddb_db_list_tables_json.restype = c_uint32
     _lib.ddb_db_describe_table_json.argtypes = [c_void_p, c_char_p, POINTER(c_char_p)]
@@ -496,12 +591,6 @@ def load_library():
         POINTER(c_size_t),
     ]
     _lib.ddb_stmt_fetch_row_views.restype = c_uint32
-
-    _lib.ddb_abi_version.argtypes = []
-    _lib.ddb_abi_version.restype = c_uint32
-
-    _lib.ddb_version.argtypes = []
-    _lib.ddb_version.restype = c_char_p
 
     _lib.ddb_db_create.argtypes = [c_char_p, POINTER(c_void_p)]
     _lib.ddb_db_create.restype = c_uint32

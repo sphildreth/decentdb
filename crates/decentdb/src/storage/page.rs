@@ -56,6 +56,36 @@ pub(crate) trait PageStore: std::fmt::Debug {
     }
 }
 
+impl<S: PageStore + ?Sized> PageStore for &mut S {
+    fn page_size(&self) -> u32 {
+        (**self).page_size()
+    }
+
+    fn allocate_page(&mut self) -> Result<PageId> {
+        (**self).allocate_page()
+    }
+
+    fn free_page(&mut self, page_id: PageId) -> Result<()> {
+        (**self).free_page(page_id)
+    }
+
+    fn read_page(&self, page_id: PageId) -> Result<Arc<[u8]>> {
+        (**self).read_page(page_id)
+    }
+
+    fn write_page(&mut self, page_id: PageId, data: &[u8]) -> Result<()> {
+        (**self).write_page(page_id, data)
+    }
+
+    fn advise_sequential(&self) -> Result<()> {
+        (**self).advise_sequential()
+    }
+
+    fn write_page_owned(&mut self, page_id: PageId, data: Vec<u8>) -> Result<()> {
+        (**self).write_page_owned(page_id, data)
+    }
+}
+
 /// Simple in-memory page store used by the Phase 2 record, B+Tree, and search
 /// unit tests before the structures are wired into the full pager lifecycle.
 #[allow(dead_code)]

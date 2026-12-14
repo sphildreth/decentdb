@@ -106,7 +106,7 @@ or external tools; DecentDB exposes these as named database operations.
 | ALTER TABLE DROP COLUMN | ✅ | ✅ | ✅ | ✅ |
 | ALTER TABLE RENAME TO | ✅ | ✅ | ✅ | ✅ |
 | ALTER TABLE RENAME COLUMN | ✅ | ✅ (via ALTER TABLE RENAME) | ✅ | ✅ |
-| ALTER TABLE ALTER COLUMN TYPE | ✅ | ✅ | ✅ | ✅ |
+| ALTER TABLE ALTER COLUMN TYPE | ✅ | ❌ | ✅ | ✅ |
 | ALTER TABLE ADD CONSTRAINT (CHECK) | ✅ | ✅ | ✅ | ✅ |
 | ALTER TABLE DROP CONSTRAINT (CHECK) | ✅ | ⚠️ (limited support) | ✅ | ✅ |
 | CREATE VIEW | ✅ | ✅ | ✅ | ✅ |
@@ -117,7 +117,7 @@ or external tools; DecentDB exposes these as named database operations.
 | CREATE TEMP VIEW | ✅ | ✅ | ✅ | ✅ |
 | Generated columns (STORED, VIRTUAL) | ✅ | ✅ | ✅ | ✅ |
 | Table-level FOREIGN KEY | ✅ | ✅ | ✅ | ⚠️ (parsed, not enforced) |
-| CREATE SCHEMA | ✅ (catalog registration) | ✅ | ✅ | ✅ |
+| CREATE SCHEMA | ✅ (catalog registration) | ❌ | ✅ | ✅ |
 
 DecentDB note: `ALTER TABLE ... ADD/DROP CONSTRAINT` supports named `CHECK`, `FOREIGN KEY`, and `UNIQUE` constraints, validates existing rows before commit, persists across reopen, and rejects duplicate constraint names.
 
@@ -193,9 +193,9 @@ END;
 | INSERT | ✅ | ✅ | ✅ | ✅ |
 | UPDATE | ✅ | ✅ | ✅ | ✅ |
 | DELETE | ✅ | ✅ | ✅ | ✅ |
-| INSERT ... RETURNING | ✅ | ❌ | ✅ | ✅ |
-| UPDATE ... RETURNING | ✅ | ❌ | ✅ | ✅ |
-| DELETE ... RETURNING | ✅ | ❌ | ✅ | ✅ |
+| INSERT ... RETURNING | ✅ | ✅ (3.35+) | ✅ | ✅ |
+| UPDATE ... RETURNING | ✅ | ✅ (3.35+) | ✅ | ✅ |
+| DELETE ... RETURNING | ✅ | ✅ (3.35+) | ✅ | ✅ |
 | TRUNCATE TABLE | ✅ | ❌ | ✅ | ✅ |
 | INSERT ... ON CONFLICT | ✅ (DO NOTHING/DO UPDATE) | ✅ (ON CONFLICT) | ✅ (ON CONFLICT) | ✅ (ON CONFLICT) |
 | Bulk INSERT | ✅ | ✅ | ✅ | ✅ |
@@ -527,6 +527,7 @@ FROM orders;
 | QUOTE_LITERAL() | ✅ | ❌ | ✅ | ✅ |
 | MD5() | ✅ | ❌ | ✅ | ✅ |
 | SHA256() | ✅ | ❌ | ✅ | ✅ |
+| PRINTF() | ❌ (not implemented) | ✅ | ❌ | ✅ |
 
 ### Date/Time Functions
 
@@ -565,6 +566,10 @@ FROM orders;
 | ->> | ✅ | ✅ | ✅ | ✅ |
 | json_each() | ✅ | ✅ | ❌ | ❌ (use unnest) |
 | json_tree() | ✅ | ✅ | ❌ | ❌ |
+| JSONB_VALID/EXTRACT/TYPE/ARRAY_LENGTH/OBJECT/ARRAY | ✅ (binary or text JSON) | ❌ | ❌ | ❌ |
+| vector_l2/vector_cosine/vector_dot | ✅ (aliases l2_distance/cosine_distance/dot_product) | ❌ | ⚠️ (pgvector operators) | ⚠️ (extension) |
+| rrf()/reciprocal_rank_fusion() | ✅ (rank fusion) | ❌ | ❌ | ❌ |
+| CREATE INDEX ... USING vector | ✅ (durable exact payload index) | ❌ | ⚠️ (pgvector) | ❌ |
 
 ### Table-Valued And Compatibility Functions
 
@@ -889,6 +894,8 @@ SELECT name FROM users ORDER BY name COLLATE NOCASE;
 | TIMESTAMP | ✅ (native int64 µs UTC) | ✅ | ✅ | ✅ (native) |
 | GEOMETRY | ✅ | ⚠️ (extension) | ✅ (PostGIS) | ✅ (spatial extension) |
 | GEOGRAPHY | ✅ (SRID 4326) | ⚠️ (extension) | ✅ (PostGIS) | ⚠️ (via GEOMETRY) |
+| JSONB | ✅ (canonical binary, overflow-backed) | ❌ (JSON text) | ✅ | ✅ (JSON) |
+| VECTOR(dim) | ✅ (f32, dim 1–4096) | ❌ | ⚠️ (pgvector) | ⚠️ (extension) |
 
 ### Examples
 
@@ -974,9 +981,9 @@ CREATE TABLE posts (
 | UNION | ✅ | ✅ | ✅ | ✅ |
 | UNION ALL | ✅ | ✅ | ✅ | ✅ |
 | INTERSECT | ✅ | ✅ | ✅ | ✅ |
-| INTERSECT ALL | ✅ | ✅ | ✅ | ✅ |
+| INTERSECT ALL | ✅ | ❌ | ✅ | ✅ |
 | EXCEPT | ✅ | ✅ | ✅ | ✅ |
-| EXCEPT ALL | ✅ | ✅ | ✅ | ✅ |
+| EXCEPT ALL | ✅ | ❌ | ✅ | ✅ |
 
 ### Examples
 

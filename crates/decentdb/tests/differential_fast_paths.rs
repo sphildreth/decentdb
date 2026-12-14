@@ -243,6 +243,16 @@ fn static_cases() -> Vec<Case> {
             vec![],
         ),
         Case::new(
+            "group by ordinal",
+            "SELECT status, COUNT(*) AS n, SUM(amount) AS total FROM events GROUP BY 1 ORDER BY 2 DESC, 1 ASC NULLS LAST",
+            vec![],
+        ),
+        Case::new(
+            "group by qualified key and order by ordinal",
+            "SELECT u.team_id, COUNT(*) AS n FROM users u WHERE u.team_id IS NOT NULL GROUP BY u.team_id ORDER BY 1, 2 DESC",
+            vec![],
+        ),
+        Case::new(
             "min max",
             "SELECT MIN(amount), MAX(amount), MIN(created_at), MAX(created_at) FROM events WHERE user_id = $1",
             vec![Value::Int64(9)],

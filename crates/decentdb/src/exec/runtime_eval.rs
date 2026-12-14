@@ -162,6 +162,340 @@ pub(crate) fn compute_single_column_index_key_fast<'a>(
     Ok(Some(value))
 }
 
+/// Pre-parsed index-key and partial-predicate evaluator.
+///
+/// Index builds and maintenance call this once per transaction (or once per
+/// `CREATE INDEX`) instead of re-parsing the index expression SQL and
+/// rebuilding a one-row dataset for every row. Plain-column keys read values
+/// directly by position; expressions reuse a columns-only dataset; and the
+/// common partial-index predicate shapes (`IS NOT NULL`, `= literal`,
+/// `<> literal`, `AND`) are compiled to direct value checks (DDB-114).
+pub(crate) struct PreparedIndexKeyEval<'a> {
+    index: &'a IndexSchema,
+    table: &'a TableSchema,
+    int64_typed: bool,
+    uuid_typed: bool,
+    plain_positions: Option<Vec<usize>>,
+    expressions: Vec<Option<Expr>>,
+    dataset: Dataset,
+    predicate: Option<CompiledIndexPredicate>,
+    needed_columns: Vec<usize>,
+}
+
+enum CompiledIndexPredicate {
+    IsNotNull(usize),
+    EqualLiteral(usize, Value),
+    NotEqualLiteral(usize, Value),
+    And(Vec<CompiledIndexPredicate>),
+    Expr(Expr),
+}
+
+impl<'a> PreparedIndexKeyEval<'a> {
+    /// Builds a prepared evaluator, returning `None` when the index uses a
+    /// shape the projection collector cannot resolic (for example a subquery
+    /// in an expression).
+    pub(crate) fn new(index: &'a IndexSchema, table: &'a TableSchema) -> Result<Option<Self>> {
+        if !generated_columns_are_stored(table) {
+            return Ok(None);
+        }
+        let int64_typed = btree_uses_typed_int64_keys(index, table);
+        let uuid_typed = btree_uses_typed_uuid_keys(index, table);
+        let plain_positions = plain_index_column_positions(index, table);
+        let mut expressions = Vec::with_capacity(index.columns.len());
+        let mut names = Vec::new();
+        let mut decode_all_columns = false;
+        for column in &index.columns {
+            if let Some(expression_sql) = &column.expression_sql {
+                let expr = crate::sql::parser::parse_expression_sql(expression_sql)?;
+                if !collect_expr_column_names(&expr, &mut names) {
+                    decode_all_columns = true;
+                }
+                expressions.push(Some(expr));
+            } else if let Some(column_name) = &column.column_name {
+                names.push(column_name.clone());
+                expressions.push(None);
+            } else {
+                return Ok(None);
+            }
+        }
+        let predicate = match index.predicate_sql.as_ref() {
+            Some(predicate_sql) => {
+                let expr = crate::sql::parser::parse_expression_sql(predicate_sql)?;
+                if !collect_expr_column_names(&expr, &mut names) {
+                    decode_all_columns = true;
+                }
+                Some(compile_index_predicate(&expr, table))
+            }
+            None => None,
+        };
+        let dataset = Dataset::with_rows(index_dataset_columns(table), Vec::new());
+        let mut needed_columns = Vec::with_capacity(names.len());
+        for name in names {
+            let Some(position) = column_position(table, &name) else {
+                return Ok(None);
+            };
+            needed_columns.push(position);
+        }
+        if decode_all_columns {
+            needed_columns = (0..table.columns.len()).collect();
+        }
+        needed_columns.sort_unstable();
+        needed_columns.dedup();
+        Ok(Some(Self {
+            index,
+            table,
+            int64_typed,
+            uuid_typed,
+            plain_positions,
+            expressions,
+            dataset,
+            predicate,
+            needed_columns,
+        }))
+    }
+
+    /// Column indexes the scan must decode to evaluate this index.
+    pub(crate) fn needed_columns(&self) -> &[usize] {
+        &self.needed_columns
+    }
+
+    pub(crate) fn row_satisfies(
+        &self,
+        runtime: &EngineRuntime,
+        row_values: &[Value],
+    ) -> Result<bool> {
+        let Some(predicate) = self.predicate.as_ref() else {
+            return Ok(true);
+        };
+        evaluate_compiled_index_predicate(runtime, &self.dataset, predicate, row_values)
+    }
+
+    pub(crate) fn key(
+        &self,
+        runtime: &EngineRuntime,
+        row_values: &[Value],
+    ) -> Result<Option<RuntimeBtreeKey>> {
+        if self.int64_typed {
+            let [column] = self.index.columns.as_slice() else {
+                return Err(DbError::internal(
+                    "typed INT64 runtime indexes require exactly one indexed column",
+                ));
+            };
+            let position = column
+                .column_name
+                .as_ref()
+                .and_then(|name| column_position(self.table, name))
+                .ok_or_else(|| DbError::constraint("index column does not exist"))?;
+            let Value::Int64(value) = row_values
+                .get(position)
+                .ok_or_else(|| DbError::internal("row is shorter than table schema"))?
+            else {
+                return Err(DbError::internal(
+                    "typed INT64 runtime index expected an INT64 row value",
+                ));
+            };
+            return Ok(Some(RuntimeBtreeKey::Int64(*value)));
+        }
+        if self.uuid_typed {
+            let [column] = self.index.columns.as_slice() else {
+                return Err(DbError::internal(
+                    "typed UUID runtime indexes require exactly one indexed column",
+                ));
+            };
+            let position = column
+                .column_name
+                .as_ref()
+                .and_then(|name| column_position(self.table, name))
+                .ok_or_else(|| DbError::constraint("index column does not exist"))?;
+            let Value::Uuid(value) = row_values
+                .get(position)
+                .ok_or_else(|| DbError::internal("row is shorter than table schema"))?
+            else {
+                return Err(DbError::internal(
+                    "typed UUID runtime index expected a UUID row value",
+                ));
+            };
+            return Ok(Some(RuntimeBtreeKey::Uuid(*value)));
+        }
+        if let Some(positions) = self.plain_positions.as_ref() {
+            if positions.len() == 1 {
+                let value = row_values
+                    .get(positions[0])
+                    .ok_or_else(|| DbError::internal("row is shorter than table schema"))?;
+                if self.index.unique && matches!(value, Value::Null) {
+                    return Ok(None);
+                }
+                return Ok(Some(RuntimeBtreeKey::Encoded(encode_runtime_index_key(
+                    value,
+                )?)));
+            }
+            let values = positions
+                .iter()
+                .map(|position| {
+                    row_values
+                        .get(*position)
+                        .cloned()
+                        .ok_or_else(|| DbError::internal("row is shorter than table schema"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if self.index.unique && values.iter().any(|value| matches!(value, Value::Null)) {
+                return Ok(None);
+            }
+            return Ok(Some(RuntimeBtreeKey::Encoded(RuntimeEncodedKey::from_vec(
+                Row::new(values).encode()?,
+            ))));
+        }
+
+        let mut values = Vec::with_capacity(self.index.columns.len());
+        for (column_index, column) in self.index.columns.iter().enumerate() {
+            if let Some(column_name) = &column.column_name {
+                let position = column_position(self.table, column_name)
+                    .ok_or_else(|| DbError::constraint("index column does not exist"))?;
+                values.push(
+                    row_values
+                        .get(position)
+                        .cloned()
+                        .ok_or_else(|| DbError::internal("row is shorter than table schema"))?,
+                );
+            } else if let Some(expr) = self.expressions.get(column_index).and_then(Option::as_ref) {
+                values.push(runtime.eval_expr(
+                    expr,
+                    &self.dataset,
+                    row_values,
+                    &[],
+                    &BTreeMap::new(),
+                    None,
+                )?);
+            } else {
+                return Err(DbError::constraint("index column definition is empty"));
+            }
+        }
+        if self.index.unique && values.iter().any(|value| matches!(value, Value::Null)) {
+            return Ok(None);
+        }
+        let key = if values.len() == 1 {
+            encode_runtime_index_key(&values[0])?
+        } else {
+            RuntimeEncodedKey::from_vec(Row::new(values).encode()?)
+        };
+        Ok(Some(RuntimeBtreeKey::Encoded(key)))
+    }
+}
+
+fn index_dataset_columns(table: &TableSchema) -> Vec<ColumnBinding> {
+    table
+        .columns
+        .iter()
+        .map(|column| {
+            ColumnBinding::visible(Some(table.name.clone()), column.name.clone())
+                .with_type(column.column_type)
+        })
+        .collect()
+}
+
+fn readable_column_position(expr: &Expr, table: &TableSchema, binding_name: &str) -> Option<usize> {
+    let Expr::Column {
+        table: qualifier,
+        column,
+    } = expr
+    else {
+        return None;
+    };
+    if qualifier.as_deref().is_some_and(|qualifier| {
+        !identifiers_equal(qualifier, binding_name) && !identifiers_equal(qualifier, &table.name)
+    }) {
+        return None;
+    }
+    column_position(table, column)
+}
+
+fn compile_index_predicate(expr: &Expr, table: &TableSchema) -> CompiledIndexPredicate {
+    let binding_name = table.name.as_str();
+    match expr {
+        Expr::IsNull {
+            expr,
+            negated: true,
+        } => {
+            if let Some(position) = readable_column_position(expr, table, binding_name) {
+                return CompiledIndexPredicate::IsNotNull(position);
+            }
+        }
+        Expr::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => {
+            let left = compile_index_predicate(left, table);
+            let right = compile_index_predicate(right, table);
+            if !matches!(left, CompiledIndexPredicate::Expr(_))
+                && !matches!(right, CompiledIndexPredicate::Expr(_))
+            {
+                return CompiledIndexPredicate::And(vec![left, right]);
+            }
+        }
+        Expr::Binary { left, op, right } if matches!(op, BinaryOp::Eq | BinaryOp::NotEq) => {
+            for (column_expr, literal_expr) in [(left, right), (right, left)] {
+                let Some(position) = readable_column_position(column_expr, table, binding_name)
+                else {
+                    continue;
+                };
+                let Expr::Literal(literal) = literal_expr.as_ref() else {
+                    continue;
+                };
+                return if *op == BinaryOp::Eq {
+                    CompiledIndexPredicate::EqualLiteral(position, literal.clone())
+                } else {
+                    CompiledIndexPredicate::NotEqualLiteral(position, literal.clone())
+                };
+            }
+        }
+        _ => {}
+    }
+    CompiledIndexPredicate::Expr(expr.clone())
+}
+
+fn evaluate_compiled_index_predicate(
+    runtime: &EngineRuntime,
+    dataset: &Dataset,
+    predicate: &CompiledIndexPredicate,
+    row_values: &[Value],
+) -> Result<bool> {
+    match predicate {
+        CompiledIndexPredicate::IsNotNull(position) => Ok(!matches!(
+            row_values.get(*position),
+            None | Some(Value::Null)
+        )),
+        CompiledIndexPredicate::EqualLiteral(position, literal) => {
+            match row_values.get(*position) {
+                Some(value) if !matches!(value, Value::Null) && !matches!(literal, Value::Null) => {
+                    Ok(compare_values(value, literal)? == std::cmp::Ordering::Equal)
+                }
+                _ => Ok(false),
+            }
+        }
+        CompiledIndexPredicate::NotEqualLiteral(position, literal) => {
+            match row_values.get(*position) {
+                Some(value) if !matches!(value, Value::Null) && !matches!(literal, Value::Null) => {
+                    Ok(compare_values(value, literal)? != std::cmp::Ordering::Equal)
+                }
+                _ => Ok(false),
+            }
+        }
+        CompiledIndexPredicate::And(terms) => {
+            for term in terms {
+                if !evaluate_compiled_index_predicate(runtime, dataset, term, row_values)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        CompiledIndexPredicate::Expr(expr) => Ok(matches!(
+            runtime.eval_expr(expr, dataset, row_values, &[], &BTreeMap::new(), None)?,
+            Value::Bool(true)
+        )),
+    }
+}
+
 pub(super) fn compute_index_values(
     runtime: &EngineRuntime,
     index: &IndexSchema,
@@ -197,11 +531,49 @@ pub(super) fn compute_index_values(
         .collect()
 }
 
+fn compare_sort_key_rows(
+    runtime: Option<&EngineRuntime>,
+    sort_keys: &[Vec<Value>],
+    left_index: usize,
+    right_index: usize,
+    order_by: &[crate::sql::ast::OrderBy],
+) -> Result<std::cmp::Ordering> {
+    let Some(left_key) = sort_keys.get(left_index) else {
+        return Err(DbError::internal("sort key index is invalid"));
+    };
+    let Some(right_key) = sort_keys.get(right_index) else {
+        return Err(DbError::internal("sort key index is invalid"));
+    };
+    for (order, (left_value, right_value)) in order_by.iter().zip(left_key.iter().zip(right_key)) {
+        let ordering = compare_order_values(
+            runtime,
+            left_value,
+            right_value,
+            order.collation.clone(),
+            order.descending,
+            order.nulls_first,
+        )?;
+        if ordering != std::cmp::Ordering::Equal {
+            return Ok(ordering);
+        }
+    }
+    // Match `sort_dataset`'s deterministic tie-break by original row index.
+    Ok(left_index.cmp(&right_index))
+}
+
 pub(crate) fn sort_dataset_by_projection_order(
     runtime: Option<&EngineRuntime>,
     dataset: &mut Dataset,
     order_by: &[SimpleOrderByPlan],
 ) -> Result<()> {
+    if let Some(max_rows) = runtime.and_then(|runtime| runtime.max_temp_rows)
+        && dataset.rows.len() > max_rows
+    {
+        return Err(crate::DbError::constraint(format!(
+            "temporary row budget exceeded: {} rows would be sorted, limit {max_rows}",
+            dataset.rows.len()
+        )));
+    }
     let mut sort_error = None;
     dataset.rows_mut().sort_by(|left, right| {
         for order in order_by {
@@ -1747,6 +2119,7 @@ impl EngineRuntime {
         params: &[Value],
         ctes: &BTreeMap<String, Dataset>,
     ) -> Result<Dataset> {
+        crate::cancel::check_statement_cancelled()?;
         if select.group_by.iter().any(expr_contains_collation) {
             return Err(DbError::sql(
                 "COLLATE in GROUP BY keys is not supported in this compatibility slice",
@@ -1827,8 +2200,27 @@ impl EngineRuntime {
         params: &[Value],
         ctes: &BTreeMap<String, Dataset>,
     ) -> Result<()> {
+        self.sort_dataset_with_bounded_rows(dataset, order_by, params, ctes, None)
+    }
+
+    /// Like [`Self::sort_dataset`] but keeps only the first `max_rows` rows when
+    /// a `LIMIT`/`OFFSET` bound is present, using an O(n log k) heap instead of
+    /// sorting the whole dataset (DDB-81).
+    pub(crate) fn sort_dataset_with_bounded_rows(
+        &self,
+        dataset: &mut Dataset,
+        order_by: &[crate::sql::ast::OrderBy],
+        params: &[Value],
+        ctes: &BTreeMap<String, Dataset>,
+        max_rows: Option<usize>,
+    ) -> Result<()> {
         if order_by.is_empty() || dataset.rows.len() <= 1 {
             return Ok(());
+        }
+        if let Some(max_rows) = max_rows
+            && dataset.rows.len() > max_rows
+        {
+            return self.sort_dataset_top_k(dataset, order_by, params, ctes, max_rows);
         }
         let eval_dataset = Dataset::with_rows(dataset.columns.clone(), Vec::new());
         let projected_order_indexes = order_by
@@ -1905,6 +2297,139 @@ impl EngineRuntime {
         );
         Ok(())
     }
+
+    fn sort_dataset_top_k(
+        &self,
+        dataset: &mut Dataset,
+        order_by: &[crate::sql::ast::OrderBy],
+        params: &[Value],
+        ctes: &BTreeMap<String, Dataset>,
+        max_rows: usize,
+    ) -> Result<()> {
+        if max_rows == 0 {
+            dataset.set_rows(Vec::new());
+            return Ok(());
+        }
+        let eval_dataset = Dataset::with_rows(dataset.columns.clone(), Vec::new());
+        let projected_order_indexes = order_by
+            .iter()
+            .map(|order| projected_dataset_order_column_index(dataset, &order.expr))
+            .collect::<Vec<_>>();
+        let sort_keys = dataset
+            .rows
+            .iter()
+            .map(|row| {
+                order_by
+                    .iter()
+                    .zip(&projected_order_indexes)
+                    .map(|(order, projected_index)| {
+                        if let Some(index) = projected_index {
+                            row.get(*index).cloned().unwrap_or(Value::Null)
+                        } else {
+                            self.eval_expr(&order.expr, &eval_dataset, row, params, ctes, None)
+                                .unwrap_or(Value::Null)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+
+        let mut heap: Vec<usize> = Vec::with_capacity(max_rows.min(sort_keys.len()));
+        for row_index in 0..sort_keys.len() {
+            if heap.len() < max_rows {
+                heap.push(row_index);
+                let mut index = heap.len() - 1;
+                while index > 0 {
+                    let parent = (index - 1) / 2;
+                    if compare_sort_key_rows(
+                        Some(self),
+                        &sort_keys,
+                        heap[index],
+                        heap[parent],
+                        order_by,
+                    )? == std::cmp::Ordering::Greater
+                    {
+                        heap.swap(index, parent);
+                        index = parent;
+                    } else {
+                        break;
+                    }
+                }
+            } else if compare_sort_key_rows(Some(self), &sort_keys, row_index, heap[0], order_by)?
+                == std::cmp::Ordering::Less
+            {
+                heap[0] = row_index;
+                let mut index = 0usize;
+                loop {
+                    let left = index.saturating_mul(2).saturating_add(1);
+                    if left >= heap.len() {
+                        break;
+                    }
+                    let right = left + 1;
+                    let mut largest = left;
+                    if right < heap.len()
+                        && compare_sort_key_rows(
+                            Some(self),
+                            &sort_keys,
+                            heap[right],
+                            heap[left],
+                            order_by,
+                        )? == std::cmp::Ordering::Greater
+                    {
+                        largest = right;
+                    }
+                    if compare_sort_key_rows(
+                        Some(self),
+                        &sort_keys,
+                        heap[largest],
+                        heap[index],
+                        order_by,
+                    )? == std::cmp::Ordering::Greater
+                    {
+                        heap.swap(largest, index);
+                        index = largest;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut sort_error = None;
+        heap.sort_by(|left_index, right_index| {
+            match compare_sort_key_rows(Some(self), &sort_keys, *left_index, *right_index, order_by)
+            {
+                Ok(ordering) if ordering != std::cmp::Ordering::Equal => ordering,
+                Ok(_) => left_index.cmp(right_index),
+                Err(error) => {
+                    if sort_error.is_none() {
+                        sort_error = Some(error);
+                    }
+                    std::cmp::Ordering::Equal
+                }
+            }
+        });
+        if let Some(error) = sort_error {
+            return Err(error);
+        }
+
+        let mut rows = dataset
+            .take_rows()
+            .into_iter()
+            .map(Some)
+            .collect::<Vec<_>>();
+        dataset.set_rows(
+            heap.into_iter()
+                .map(|row_index| {
+                    rows.get_mut(row_index)
+                        .and_then(Option::take)
+                        .ok_or_else(|| DbError::internal("sorted row index is invalid"))
+                })
+                .collect::<Result<Vec<_>>>()?,
+        );
+        Ok(())
+    }
+
     pub(crate) fn eval_constant_i64(
         &self,
         expr: &Expr,
@@ -1988,7 +2513,7 @@ impl EngineRuntime {
                 order_by,
                 within_group,
             } => match name.as_str() {
-                "array_agg" | "median" | "percentile_cont" | "percentile_disc" => {
+                "array_agg" | "median" | "percentile_cont" | "percentile_disc" | "mode" => {
                     match name.as_str() {
                         "array_agg" => {
                             if *within_group {
@@ -2075,11 +2600,82 @@ impl EngineRuntime {
                                 ctes,
                             )
                         }
+                        "mode" => {
+                            if !*within_group {
+                                return Err(DbError::sql(
+                                    "MODE requires WITHIN GROUP (ORDER BY ...)",
+                                ));
+                            }
+                            if *distinct {
+                                return Err(DbError::sql("MODE does not support DISTINCT"));
+                            }
+                            if *star || !args.is_empty() {
+                                return Err(DbError::sql(
+                                    "MODE expects no direct arguments; use MODE() WITHIN GROUP (ORDER BY expr)",
+                                ));
+                            }
+                            if order_by.len() != 1 {
+                                return Err(DbError::sql(
+                                    "MODE requires exactly one WITHIN GROUP (ORDER BY ...) expression",
+                                ));
+                            }
+                            aggregate_mode(
+                                &aggregate_ctx,
+                                group_row_indexes,
+                                &order_by[0].expr,
+                                order_by[0].descending,
+                            )
+                        }
                         _ => Err(DbError::sql(format!(
                             "unsupported aggregate function {}",
                             name.to_ascii_uppercase()
                         ))),
                     }
+                }
+                "corr" | "covar_samp" | "covar_pop" | "regr_count" | "regr_slope"
+                | "regr_intercept" | "regr_r2" | "regr_avgx" | "regr_avgy" | "regr_sxx"
+                | "regr_syy" | "regr_sxy" => {
+                    if *within_group {
+                        return Err(DbError::sql(format!(
+                            "{} does not support WITHIN GROUP",
+                            name.to_ascii_uppercase()
+                        )));
+                    }
+                    if *star || args.len() != 2 {
+                        return Err(DbError::sql(format!(
+                            "{} expects exactly 2 arguments",
+                            name.to_ascii_uppercase()
+                        )));
+                    }
+                    if !order_by.is_empty() {
+                        return Err(DbError::sql(format!(
+                            "{} does not support aggregate ORDER BY",
+                            name.to_ascii_uppercase()
+                        )));
+                    }
+                    let kind = match name.as_str() {
+                        "corr" => BivariateAgg::Corr,
+                        "covar_samp" => BivariateAgg::CovarSamp,
+                        "covar_pop" => BivariateAgg::CovarPop,
+                        "regr_count" => BivariateAgg::RegrCount,
+                        "regr_slope" => BivariateAgg::RegrSlope,
+                        "regr_intercept" => BivariateAgg::RegrIntercept,
+                        "regr_r2" => BivariateAgg::RegrR2,
+                        "regr_avgx" => BivariateAgg::RegrAvgX,
+                        "regr_avgy" => BivariateAgg::RegrAvgY,
+                        "regr_sxx" => BivariateAgg::RegrSxx,
+                        "regr_syy" => BivariateAgg::RegrSyy,
+                        "regr_sxy" => BivariateAgg::RegrSxy,
+                        _ => unreachable!("bivariate aggregate name was matched above"),
+                    };
+                    aggregate_bivariate(
+                        &aggregate_ctx,
+                        group_row_indexes,
+                        &args[0],
+                        &args[1],
+                        kind,
+                        *distinct,
+                    )
                 }
                 name if *within_group => Err(DbError::sql(format!(
                     "{} does not support WITHIN GROUP",
@@ -2640,11 +3236,32 @@ impl EngineRuntime {
                 if membership_value_has_nulls(&value) {
                     return Ok(Value::Null);
                 }
-                let subquery = self.evaluate_query_with_outer(query, params, ctes, dataset, row)?;
                 let expected_width = match &value {
                     MembershipValue::Scalar(_) => 1,
                     MembershipValue::Row(values) => values.len(),
                 };
+                if !query_references_outer_scope(query, dataset) {
+                    // Uncorrelated IN subqueries must not be re-executed for
+                    // every outer row. Materialize once per statement and
+                    // answer membership from a hashed set.
+                    let cached =
+                        self.uncorrelated_in_subquery_result(query, params, ctes, expected_width)?;
+                    let key = match &value {
+                        MembershipValue::Scalar(value) => {
+                            row_identity(std::slice::from_ref(value))?
+                        }
+                        MembershipValue::Row(values) => row_identity(values)?,
+                    };
+                    if cached.keys.contains(&key) {
+                        return Ok(Value::Bool(!*negated));
+                    }
+                    return Ok(if cached.has_null {
+                        Value::Null
+                    } else {
+                        Value::Bool(*negated)
+                    });
+                }
+                let subquery = self.evaluate_query_with_outer(query, params, ctes, dataset, row)?;
                 if subquery.columns.len() != expected_width {
                     return Err(DbError::sql(format!(
                         "IN subquery must return exactly {} column{}",
@@ -2653,7 +3270,10 @@ impl EngineRuntime {
                     )));
                 }
                 let mut saw_null = false;
-                for subquery_row in subquery.rows.iter() {
+                for (row_index, subquery_row) in subquery.rows.iter().enumerate() {
+                    if row_index & 1023 == 0 {
+                        crate::cancel::check_statement_cancelled()?;
+                    }
                     let candidate = if expected_width == 1 {
                         MembershipValue::Scalar(
                             subquery_row.first().cloned().unwrap_or(Value::Null),
@@ -2862,6 +3482,64 @@ impl EngineRuntime {
             Err(DbError::sql(format!("unknown column {column}")))
         }
     }
+    fn uncorrelated_in_subquery_result(
+        &self,
+        query: &Query,
+        params: &[Value],
+        ctes: &BTreeMap<String, Dataset>,
+        expected_width: usize,
+    ) -> Result<Arc<InSubqueryResult>> {
+        let key = std::ptr::from_ref(query) as usize;
+        if let Some(cached) = self
+            .in_subquery_cache
+            .lock()
+            .map_err(|_| DbError::internal("IN subquery cache lock poisoned"))?
+            .entries
+            .get(&key)
+            .cloned()
+        {
+            if cached.width != expected_width {
+                return Err(DbError::sql(format!(
+                    "IN subquery must return exactly {} column{}",
+                    expected_width,
+                    if expected_width == 1 { "" } else { "s" }
+                )));
+            }
+            return Ok(cached);
+        }
+        let subquery = self.evaluate_query(query, params, ctes)?;
+        if subquery.columns.len() != expected_width {
+            return Err(DbError::sql(format!(
+                "IN subquery must return exactly {} column{}",
+                expected_width,
+                if expected_width == 1 { "" } else { "s" }
+            )));
+        }
+        let mut keys = HashSet::with_capacity(subquery.rows.len());
+        let mut has_null = false;
+        for subquery_row in subquery.rows.iter() {
+            if subquery_row
+                .iter()
+                .any(|value| matches!(value, Value::Null))
+            {
+                has_null = true;
+                continue;
+            }
+            keys.insert(row_identity(subquery_row)?);
+        }
+        let result = Arc::new(InSubqueryResult {
+            width: expected_width,
+            keys,
+            has_null,
+        });
+        self.in_subquery_cache
+            .lock()
+            .map_err(|_| DbError::internal("IN subquery cache lock poisoned"))?
+            .entries
+            .insert(key, Arc::clone(&result));
+        Ok(result)
+    }
+
     pub(super) fn apply_virtual_generated_columns(
         &self,
         table: &TableSchema,

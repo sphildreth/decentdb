@@ -220,6 +220,29 @@ impl TrigramIndex {
             )
     }
 
+    #[must_use]
+    pub(crate) fn postings_threshold(&self) -> usize {
+        self.postings_threshold
+    }
+
+    /// Materializes the live postings for every token in ascending token
+    /// order. Used once when a persisted search snapshot is written (ADR 0235).
+    pub(crate) fn snapshot_entries(&self) -> Result<Vec<(u32, Vec<u64>)>> {
+        let mut tokens = BTreeSet::new();
+        tokens.extend(self.postings.keys().copied());
+        tokens.extend(self.pending.keys().copied());
+        tokens.extend(self.deleted_postings.keys().copied());
+        let mut entries = Vec::with_capacity(tokens.len());
+        for token in tokens {
+            let postings = self.materialized_live_postings(token)?;
+            if postings.is_empty() {
+                continue;
+            }
+            entries.push((token, postings.into_iter().collect()));
+        }
+        Ok(entries)
+    }
+
     pub(crate) fn query_candidates(
         &self,
         pattern: &str,

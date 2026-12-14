@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Published decentdb version to install (for example 3.0.0)"
+        description: "Published decentdb version to install (for example 3.1.0)"
         required: true
         type: string
 

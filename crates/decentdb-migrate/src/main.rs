@@ -40,6 +40,30 @@ struct Args {
     /// Path to the destination database to create
     #[arg(short, long)]
     dest: String,
+
+    /// Raw TDE key in hex for encrypted sources (migrates v1 TDE to v2)
+    #[arg(long)]
+    tde_key_hex: Option<String>,
+}
+
+fn read_prefix_bytes(path: &Path) -> Result<[u8; 8]> {
+    let mut file = std::fs::File::open(path)?;
+    let mut prefix = [0u8; 8];
+    file.read_exact(&mut prefix)?;
+    Ok(prefix)
+}
+
+fn decode_hex_key(value: &str) -> Result<Vec<u8>> {
+    let value = value.trim();
+    if !value.len().is_multiple_of(2) {
+        return Err(anyhow!("TDE key hex must have an even length"));
+    }
+    let mut bytes = Vec::with_capacity(value.len() / 2);
+    for pair in value.as_bytes().as_chunks::<2>().0 {
+        let text = std::str::from_utf8(pair)?;
+        bytes.push(u8::from_str_radix(text, 16)?);
+    }
+    Ok(bytes)
 }
 
 fn main() -> Result<()> {
@@ -63,6 +87,30 @@ fn main() -> Result<()> {
             "Destination WAL file already exists. Please provide a destination whose sidecar is absent: {}",
             dest_wal_path.display()
         ));
+    }
+
+    // Encrypted sources are migrated logically: open with the key (v1 or v2
+    // readable) and re-encrypt the destination with the current v2 format.
+    let prefix = read_prefix_bytes(&source_path)?;
+    if prefix.starts_with(b"DDBTDE1\0") || prefix.starts_with(b"DDBTDE2\0") {
+        let Some(key_hex) = args.tde_key_hex.as_deref() else {
+            return Err(anyhow!(
+                "Source is TDE-encrypted; pass --tde-key-hex to migrate it"
+            ));
+        };
+        let key = decode_hex_key(key_hex)?;
+        let config = decentdb::DbConfig {
+            encryption: Some(decentdb::DbEncryptionConfig::from_key_bytes(key)?),
+            ..decentdb::DbConfig::default()
+        };
+        let db = Db::open(&source_path, config)?;
+        db.save_as(&dest_path)?;
+        println!(
+            "Migrated encrypted database {} to current TDE v2 at {}",
+            source_path.display(),
+            dest_path.display()
+        );
+        return Ok(());
     }
 
     // Determine the source format version
@@ -120,6 +168,14 @@ fn main() -> Result<()> {
         13 => {
             println!("Detected DecentDB Version 13 format.");
             migrate_v13_file(&source_path, &dest_path)?;
+        }
+        14 => {
+            println!("Detected DecentDB Version 14 format.");
+            migrate_v14_file(&source_path, &dest_path)?;
+        }
+        15 => {
+            println!("Detected DecentDB Version 15 format.");
+            migrate_v15_file(&source_path, &dest_path)?;
         }
         _ => {
             return Err(anyhow!(
@@ -196,6 +252,21 @@ fn migrate_v13_file(source: &Path, dest: &Path) -> Result<()> {
     // engine reads them unchanged; the migration is a header-version patch plus
     // WAL-sidecar carry-forward, matching the version-10/11 precedent.
     copy_file_and_patch_format_version(source, dest, 13)?;
+    copy_wal_sidecar_if_present(source, dest)
+}
+
+fn migrate_v14_file(source: &Path, dest: &Path) -> Result<()> {
+    // Format 14 -> 15 adds the JSONB column type tag. Existing payloads never
+    // contain JSONB values, so the engine reads them unchanged; migration is a
+    // header-version patch plus WAL-sidecar carry-forward.
+    copy_file_and_patch_format_version(source, dest, 14)?;
+    copy_wal_sidecar_if_present(source, dest)
+}
+
+fn migrate_v15_file(source: &Path, dest: &Path) -> Result<()> {
+    // Format 15 -> 16 adds the VECTOR column type tag. Existing payloads never
+    // contain VECTOR values, so migration is a header patch plus WAL carry.
+    copy_file_and_patch_format_version(source, dest, 15)?;
     copy_wal_sidecar_if_present(source, dest)
 }
 

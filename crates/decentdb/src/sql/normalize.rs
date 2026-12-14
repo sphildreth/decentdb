@@ -187,6 +187,9 @@ fn normalize_query(statement: &protobuf::SelectStmt) -> Result<Query> {
         .as_deref()
         .map(normalize_expr_node)
         .transpose()?;
+    let mut body = body;
+    let mut order_by = order_by;
+    resolve_select_ordinals(&mut body, &mut order_by)?;
     Ok(Query {
         recursive,
         ctes,
@@ -195,6 +198,68 @@ fn normalize_query(statement: &protobuf::SelectStmt) -> Result<Query> {
         limit,
         offset,
     })
+}
+
+/// Resolves integer ordinals in `GROUP BY`, `DISTINCT ON`, and `ORDER BY` to
+/// the corresponding select-list expression.
+///
+/// PostgreSQL (and therefore application/ORM-generated SQL) treats a bare
+/// integer in these clauses as a 1-based reference to the select list:
+/// `GROUP BY 1` groups by the first output expression. DecentDB previously
+/// left the integer as a literal expression, which silently collapsed a
+/// `GROUP BY 1` query to a single global group. Resolve the reference during
+/// normalization so every downstream planning/execution path sees the same
+/// expression it would see for the equivalent column or alias reference.
+fn resolve_select_ordinals(body: &mut QueryBody, order_by: &mut [OrderBy]) -> Result<()> {
+    let QueryBody::Select(select) = body else {
+        // Set operations expose positional ordering over the combined output;
+        // resolving those requires output-column construction, which happens
+        // later. Leave them untouched rather than guessing.
+        return Ok(());
+    };
+    let projection = select.projection.clone();
+    resolve_ordinal_exprs(&mut select.group_by, &projection, "GROUP BY")?;
+    for entry in order_by.iter_mut() {
+        resolve_ordinal_expr(&mut entry.expr, &projection, "ORDER BY")?;
+    }
+    Ok(())
+}
+
+fn resolve_ordinal_exprs(
+    exprs: &mut [Expr],
+    projection: &[SelectItem],
+    clause: &str,
+) -> Result<()> {
+    for expr in exprs.iter_mut() {
+        resolve_ordinal_expr(expr, projection, clause)?;
+    }
+    Ok(())
+}
+
+fn resolve_ordinal_expr(expr: &mut Expr, projection: &[SelectItem], clause: &str) -> Result<()> {
+    let Expr::Literal(Value::Int64(position)) = expr else {
+        return Ok(());
+    };
+    let position = *position;
+    let Some(item) = usize::try_from(position)
+        .ok()
+        .and_then(|position| position.checked_sub(1))
+        .and_then(|index| projection.get(index))
+    else {
+        return Err(DbError::sql(format!(
+            "{clause} position {position} is not in select list"
+        )));
+    };
+    match item {
+        SelectItem::Expr { expr: resolved, .. } => {
+            *expr = resolved.clone();
+            Ok(())
+        }
+        SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => Err(DbError::sql(format!(
+            "{clause} position {position} refers to a wildcard select item; \
+             name the column explicitly"
+        ))),
+    }
 }
 
 fn normalize_query_body(statement: &protobuf::SelectStmt) -> Result<QueryBody> {
@@ -776,7 +841,11 @@ fn normalize_column_definition(
     };
     if is_json_type(type_name)? {
         checks.push(Expr::Function {
-            name: "json_valid".to_string(),
+            name: if column_type == ColumnType::Jsonb {
+                "jsonb_valid".to_string()
+            } else {
+                "json_valid".to_string()
+            },
             args: vec![Expr::Column {
                 table: None,
                 column: column.colname.clone(),
@@ -2093,9 +2162,10 @@ fn normalize_function_call(call: &protobuf::FuncCall) -> Result<Expr> {
                 | "bool_or"
         );
         if !supports_window {
-            return Err(unsupported(
-                "unsupported window function in OVER (...) clause",
-            ));
+            return Err(unsupported(format!(
+                "unsupported window function {} in OVER (...) clause",
+                name.to_ascii_uppercase()
+            )));
         }
         let window = call
             .over
@@ -2176,6 +2246,19 @@ fn normalize_function_call(call: &protobuf::FuncCall) -> Result<Expr> {
             | "median"
             | "percentile_cont"
             | "percentile_disc"
+            | "mode"
+            | "corr"
+            | "covar_samp"
+            | "covar_pop"
+            | "regr_count"
+            | "regr_slope"
+            | "regr_intercept"
+            | "regr_r2"
+            | "regr_avgx"
+            | "regr_avgy"
+            | "regr_sxx"
+            | "regr_syy"
+            | "regr_sxy"
     ) {
         if call.agg_filter.is_some() {
             return Err(unsupported("aggregate FILTER clauses are not supported"));
@@ -2518,9 +2601,8 @@ fn normalize_column_type_name(
         | "pg_catalog.float8" => Ok((ColumnType::Float64, None, None)),
         "text" | "varchar" | "character varying" | "char" | "character" | "pg_catalog.text"
         | "pg_catalog.varchar" | "pg_catalog.bpchar" => Ok((ColumnType::Text, None, None)),
-        "json" | "jsonb" | "pg_catalog.json" | "pg_catalog.jsonb" => {
-            Ok((ColumnType::Text, None, None))
-        }
+        "json" | "pg_catalog.json" => Ok((ColumnType::Text, None, None)),
+        "jsonb" | "pg_catalog.jsonb" => Ok((ColumnType::Jsonb, None, None)),
         "bool" | "boolean" | "pg_catalog.bool" => Ok((ColumnType::Bool, None, None)),
         "bytea" | "blob" | "pg_catalog.bytea" => Ok((ColumnType::Blob, None, None)),
         "decimal" | "numeric" | "pg_catalog.numeric" => Ok((ColumnType::Decimal, None, None)),
@@ -2543,6 +2625,11 @@ fn normalize_column_type_name(
             ColumnType::Enum,
             None,
             Some(normalize_enum_type_modifier(&type_name.typmods)?),
+        )),
+        "vector" => Ok((
+            ColumnType::Vector(normalize_vector_dim(&type_name.typmods)?),
+            None,
+            None,
         )),
         "geometry" | "pg_catalog.geometry" => Ok((
             ColumnType::Geometry,
@@ -2593,6 +2680,27 @@ fn normalize_enum_label(node: &protobuf::Node) -> Result<String> {
             describe_node(other)
         ))),
     }
+}
+
+fn normalize_vector_dim(typmods: &[protobuf::Node]) -> Result<u32> {
+    let Some(node) = typmods.first() else {
+        return Ok(0);
+    };
+    let dim = match node_kind(node)? {
+        NodeEnum::AConst(value) => match value.val.as_ref() {
+            Some(protobuf::a_const::Val::Ival(value)) => value.ival,
+            Some(protobuf::a_const::Val::Fval(value)) => value
+                .fval
+                .parse::<i32>()
+                .map_err(|_| unsupported("VECTOR dimension must be an integer"))?,
+            _ => return Err(unsupported("VECTOR dimension must be an integer")),
+        },
+        _ => return Err(unsupported("VECTOR dimension must be an integer")),
+    };
+    if !(1..=4096).contains(&dim) {
+        return Err(unsupported("VECTOR dimension must be between 1 and 4096"));
+    }
+    Ok(dim as u32)
 }
 
 fn normalize_spatial_type_modifier(

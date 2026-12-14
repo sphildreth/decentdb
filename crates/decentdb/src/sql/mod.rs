@@ -9,6 +9,7 @@ pub(crate) mod parser;
 pub(crate) mod parser_tests;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) mod pg_query_support;
+pub(crate) mod simple_select;
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
 pub(crate) mod wasm_minimal;
 

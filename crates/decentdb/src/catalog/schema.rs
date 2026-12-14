@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::storage::page::PageId;
+
 #[must_use]
 pub(crate) fn identifiers_equal(left: &str, right: &str) -> bool {
     left.eq_ignore_ascii_case(right)
@@ -35,6 +37,8 @@ pub(crate) enum ColumnType {
     Interval,
     Geometry,
     Geography,
+    Jsonb,
+    Vector(u32),
 }
 
 impl ColumnType {
@@ -59,6 +63,8 @@ impl ColumnType {
             Self::Interval => "INTERVAL",
             Self::Geometry => "GEOMETRY",
             Self::Geography => "GEOGRAPHY",
+            Self::Jsonb => "JSONB",
+            Self::Vector(_) => "VECTOR",
         }
     }
 
@@ -258,6 +264,15 @@ pub(crate) struct CatalogState {
     pub(crate) triggers: BTreeMap<String, TriggerSchema>,
     pub(crate) table_stats: BTreeMap<String, TableStats>,
     pub(crate) index_stats: BTreeMap<String, IndexStats>,
+    /// Root pages for persisted secondary-index snapshots. Kept separate from
+    /// `indexes` so the catalog layout stays backward-compatible.
+    pub(crate) index_roots: BTreeMap<String, PageId>,
+    /// Root pages for native, incrementally updatable secondary B+Trees
+    /// (ADR 0236). Stored separately from chunk-snapshot roots.
+    pub(crate) native_index_roots: BTreeMap<String, PageId>,
+    /// Planner-only row-count estimates derived from persisted table metadata
+    /// when `ANALYZE` statistics are absent. Never used for query results.
+    pub(crate) estimated_row_counts: BTreeMap<String, i64>,
 }
 
 impl CatalogState {
@@ -272,6 +287,9 @@ impl CatalogState {
             triggers: BTreeMap::new(),
             table_stats: BTreeMap::new(),
             index_stats: BTreeMap::new(),
+            index_roots: BTreeMap::new(),
+            native_index_roots: BTreeMap::new(),
+            estimated_row_counts: BTreeMap::new(),
         }
     }
 

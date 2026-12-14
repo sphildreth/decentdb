@@ -545,25 +545,14 @@ impl ReplSession {
 
     fn import_csv(&mut self, value: &str) -> Result<()> {
         let args = split_args(value)?;
-        if args.len() < 2 || args.len() > 3 {
-            return Err(anyhow!("usage: .import <csv-file> <table> [batch-size]"));
+        if args.len() != 2 {
+            return Err(anyhow!("usage: .import <csv-file> <table>"));
         }
-        let batch_size = if let Some(raw) = args.get(2) {
-            raw.parse::<usize>()?
-        } else {
-            10_000
-        };
         let (columns, rows) = parse_csv_file(Path::new(&args[0]))?;
         let column_refs = columns.iter().map(String::as_str).collect::<Vec<_>>();
-        let inserted = self.db.bulk_load_rows(
-            &args[1],
-            &column_refs,
-            &rows,
-            BulkLoadOptions {
-                batch_size,
-                ..BulkLoadOptions::default()
-            },
-        )?;
+        let inserted =
+            self.db
+                .bulk_load_rows(&args[1], &column_refs, &rows, BulkLoadOptions::default())?;
         self.emit(format!("{inserted}"))?;
         Ok(())
     }

@@ -105,14 +105,6 @@ Higher throughput for embedded workloads that can tolerate losing the latest
 acknowledged commits inside the configured interval after an OS crash or power
 loss. Use `Db::sync()` as an explicit durability barrier.
 
-**DEFERRED Mode (Bulk Load):**
-```
-write(WAL frames)  // Batch many frames
-fsync(WAL file)    // Periodically
-```
-
-Faster for bulk operations, risk of losing last batch.
-
 ## Cross-Process Coordination
 
 For local on-disk databases, DecentDB can coordinate WAL ownership across native
@@ -132,8 +124,9 @@ Coordination preserves the existing one-writer/many-readers model:
 - stale reader slots are reclaimed only when lock liveness can be proven.
 
 The default `process_coordination=auto` enables this path when the VFS supports
-local file locks. `process_coordination=required` fails open on unsupported
-VFSes, and `single_process_unsafe` skips sidecar registration for callers that
+local file locks. `process_coordination=required` fails closed: the open returns
+an error when coordination is unavailable, rather than silently running without
+protection. `single_process_unsafe` skips sidecar registration for callers that
 know no other native process is concurrently using the file.
 
 ## Snapshot Isolation
@@ -362,8 +355,8 @@ post-load checkpoint options.
    - Indicates reader or checkpoint issue
 
 5. **Use bulk load intentionally**
-   - `--batchSize` controls application-level batch sizing
-   - `--disableIndexes` can reduce index-maintenance cost during load
+   - `--noCheckpoint` defers the post-load checkpoint; batch/index flags are not
+     exposed because the loader commits and rebuilds indexes once
    - `--noCheckpoint` defers post-load checkpoint work until your maintenance
      window
 
@@ -422,3 +415,13 @@ decentdb verify-index --db=my.ddb --index=idx_users_name
 - [Storage Engine](storage.md) - Page format
 - [Configuration](../api/configuration.md) - WAL settings
 - [Transactions](../user-guide/transactions.md) - ACID details
+
+## Checkpoint outcome and reader retention
+
+`Db::checkpoint_wal_with_outcome()` and `decentdb checkpoint` report whether
+reclamation ran. When a held snapshot, named snapshot, or process reader pins a
+WAL version, the checkpoint is skipped with a reason (`active_reader`,
+`named_snapshot`, or `process_reader`) and the active reader LSN. The WAL keeps
+growing until the reader drains or is released; there is no silent discard of
+pinned versions. Applications that need a hard WAL cap must bound snapshot
+lifetime or checkpoint after readers finish.

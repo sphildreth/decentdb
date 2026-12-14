@@ -31,23 +31,51 @@ The DB-API layer also declares the C ABI write-queue entry points. Queue
 configuration can be passed through `connect(...)`, and queued execution is
 available as `Connection.execute_queued(...)` or `Cursor.execute_queued(...)`.
 
-## Use the packaged Python binding
+## Install the packaged Python binding
 
 For application development, prefer the packaged `decentdb` Python binding
 instead of calling the raw FFI validation script directly.
 
-If you are consuming a published release, install `decentdb` from your package
-index. From a source checkout, the equivalent is:
-
 ```bash
-python3 -m pip install -e bindings/python
+python3 -m pip install decentdb
+# or with one of the optional integrations
+python3 -m pip install 'decentdb[sqlalchemy]'
+python3 -m pip install 'decentdb[tools]'
+python3 -m pip install 'decentdb[numpy]'
+python3 -m pip install 'decentdb[all]'
 ```
 
-The Python package still needs the DecentDB shared library at runtime. The
-easiest ways to satisfy that are:
+The PyPI wheels are self-contained: they bundle the platform native library in
+`decentdb/_native/` and the compiled `_fastdecode` accelerator. Supported wheel
+targets are Linux x86_64/aarch64 (`manylinux_2_28`), macOS x86_64/arm64, and
+Windows x86_64 for CPython 3.12–3.15. The core package has no mandatory
+third-party dependencies; `SQLAlchemy`, `rich`, and `numpy` live behind the
+extras above.
 
-- use a DecentDB release bundle that includes the native library
-- or build it locally with `cargo build -p decentdb`
+To override the bundled library, point `DECENTDB_NATIVE_LIB` at a specific
+shared library:
+
+```bash
+DECENTDB_NATIVE_LIB=/path/to/libdecentdb.so python3 app.py
+```
+
+The Python package checks the native C ABI at load time. A mismatched native
+library raises a clear error naming the package version, the library path, and
+both ABI versions instead of failing later with an `AttributeError`.
+
+Source installs (the sdist) do not bundle a native library. They keep the pure
+`ctypes` driver and therefore need `DECENTDB_NATIVE_LIB` or a DecentDB release
+bundle that includes the shared library:
+
+```bash
+python3 -m pip install --no-binary decentdb decentdb
+```
+
+For development from a checkout use an editable install instead:
+
+```bash
+python3 -m pip install -e 'bindings/python[test]'
+```
 
 ## Connecting to a database
 
@@ -154,13 +182,20 @@ cur.execute("SELECT id, name FROM users WHERE id = ?", [1])
 row = cur.fetchone()  # (1, "Alice")
 rows = cur.fetchall() # [(1, "Alice"), ...]
 
-# Many inserts
+# Many inserts (autocommit by default: wrap in a transaction for bulk loads)
 cur.executemany(
     "INSERT INTO users (name) VALUES (?)",
     [["Bob"], ["Carol"], ["Dave"]]
 )
 conn.commit()
 ```
+
+`executemany` runs in the driver's default autocommit mode, so each row is its
+own implicit transaction. For large batches start an explicit transaction
+(`conn.begin_transaction()` / `BEGIN`) and commit once at the end. Typed fast
+paths validate each row first: rows with `None` or mixed types fall back to
+generic bound execution instead of raising `TypeError`, and integer-only rows
+are never bound as `FLOAT64`.
 
 For sqlite3-style convenience, `Connection.execute(...)` creates and returns a
 fresh cursor on each call. Keeping multiple returned cursors alive at once is
@@ -212,8 +247,8 @@ contract = conn.describe_query_contract(
 ## Version introspection
 
 ```python
-abi = decentdb.abi_version()        # e.g. 4
-ver = decentdb.engine_version()     # e.g. "2.0.0"
+abi = decentdb.abi_version()        # e.g. 7
+ver = decentdb.engine_version()     # e.g. "3.1.0"
 ```
 
 ## Native Result Types
@@ -314,3 +349,9 @@ DECENTDB_NATIVE_LIB=/path/to/libdecentdb.so python3 tests/bindings/python/test_f
 
 See `bindings/python/README.md` for higher-level usage examples with DB-API and
 SQLAlchemy.
+
+### Read-only connections
+
+`decentdb.connect(path, read_only=True)` opens a read-only handle. Queries and
+metadata reads work; write SQL fails with a `ProgrammingError` containing
+`database is read-only`.

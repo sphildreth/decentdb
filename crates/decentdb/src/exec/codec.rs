@@ -52,7 +52,7 @@ pub(crate) fn encode_runtime_payload(runtime: &EngineRuntime) -> Result<Vec<u8>>
         encode_u32(&mut output, table.columns.len() as u32);
         for column in &table.columns {
             encode_string(&mut output, &column.name)?;
-            output.push(encode_column_type(column.column_type));
+            encode_column_type_with_dim(&mut output, column.column_type);
             output.push(u8::from(column.nullable));
             encode_optional_string(&mut output, column.default_sql.as_deref())?;
             output.push(u8::from(column.primary_key));
@@ -155,7 +155,7 @@ pub(crate) fn decode_runtime_payload(bytes: &[u8]) -> Result<EngineRuntime> {
         };
         for _ in 0..column_count {
             let name = cursor.read_string()?;
-            let column_type = decode_column_type(cursor.read_u8()?)?;
+            let column_type = decode_column_type_with_dim(&mut cursor)?;
             let nullable = cursor.read_bool()?;
             let default_sql = cursor.read_optional_string()?;
             let primary_key = cursor.read_bool()?;
@@ -300,7 +300,7 @@ pub(crate) fn decode_runtime_payload(bytes: &[u8]) -> Result<EngineRuntime> {
         decode_enum_columns_section(&mut cursor, &mut runtime.catalog_mut().tables)?;
     }
     if cursor.offset < cursor.bytes.len() {
-        decode_pk_index_roots_section(&mut cursor, &mut runtime.catalog_mut().tables)?;
+        decode_pk_index_roots_section(&mut cursor, runtime.catalog_mut())?;
     }
     Ok(runtime)
 }
@@ -329,7 +329,7 @@ pub(crate) fn encode_manifest_payload_with_offsets(
         encode_u32(&mut output, table.columns.len() as u32);
         for column in &table.columns {
             encode_string(&mut output, &column.name)?;
-            output.push(encode_column_type(column.column_type));
+            encode_column_type_with_dim(&mut output, column.column_type);
             output.push(u8::from(column.nullable));
             encode_optional_string(&mut output, column.default_sql.as_deref())?;
             output.push(u8::from(column.primary_key));
@@ -430,6 +430,8 @@ pub(crate) fn encode_manifest_payload_with_offsets(
     encode_pk_index_roots_section(
         &mut output,
         &runtime.catalog.tables,
+        &runtime.catalog.index_roots,
+        &runtime.catalog.native_index_roots,
         Some(&mut table_pk_index_root_offsets),
     )?;
     Ok(ManifestEncoding {
@@ -441,7 +443,7 @@ pub(crate) fn encode_manifest_payload_with_offsets(
 }
 
 pub(crate) fn decode_manifest_payload<S: PageStore>(
-    _store: &S,
+    store: &S,
     bytes: &[u8],
 ) -> Result<EngineRuntime> {
     let mut cursor = Cursor::new(bytes);
@@ -466,7 +468,7 @@ pub(crate) fn decode_manifest_payload<S: PageStore>(
         };
         for _ in 0..column_count {
             let name = cursor.read_string()?;
-            let column_type = decode_column_type(cursor.read_u8()?)?;
+            let column_type = decode_column_type_with_dim(&mut cursor)?;
             let nullable = cursor.read_bool()?;
             let default_sql = cursor.read_optional_string()?;
             let primary_key = cursor.read_bool()?;
@@ -647,7 +649,49 @@ pub(crate) fn decode_manifest_payload<S: PageStore>(
         decode_enum_columns_section(&mut cursor, &mut runtime.catalog_mut().tables)?;
     }
     if cursor.offset < cursor.bytes.len() {
-        decode_pk_index_roots_section(&mut cursor, &mut runtime.catalog_mut().tables)?;
+        decode_pk_index_roots_section(&mut cursor, runtime.catalog_mut())?;
+    }
+    // Planner-only estimates for paged tables whose manifest predates
+    // `ANALYZE` statistics. Derive from plain chunks (no tombstones/overlays)
+    // so query-result count paths keep their existing semantics.
+    let paged_tables_missing_counts = runtime
+        .persisted_tables
+        .iter()
+        .filter(|(name, state)| {
+            !runtime.catalog.table_stats.contains_key(*name)
+                && state.row_count == 0
+                && state.pointer.is_table_paged_manifest()
+                && state.pointer.head_page_id != 0
+                && state.pointer.logical_len != 0
+        })
+        .map(|(name, state)| (name.clone(), *state))
+        .collect::<Vec<_>>();
+    for (table_name, state) in paged_tables_missing_counts {
+        let payload = read_overflow(store, state.pointer)?;
+        if crc32c_parts(&[payload.as_slice()]) != state.checksum {
+            return Err(DbError::corruption(
+                "paged table manifest checksum mismatch",
+            ));
+        }
+        let manifest = decode_paged_table_manifest_payload(&payload)?;
+        if manifest
+            .chunks
+            .iter()
+            .any(|chunk| !chunk.tombstoned_row_ids.is_empty() || chunk.overlay_pointer.is_some())
+        {
+            continue;
+        }
+        let row_count = manifest
+            .chunks
+            .iter()
+            .map(|chunk| chunk.row_count)
+            .sum::<usize>();
+        if row_count > 0 {
+            runtime
+                .catalog_mut()
+                .estimated_row_counts
+                .insert(table_name, i64::try_from(row_count).unwrap_or(i64::MAX));
+        }
     }
     let table_pk_roots = runtime
         .catalog
@@ -1212,16 +1256,21 @@ pub(crate) fn encode_schemas_section(
     Ok(())
 }
 
+pub(crate) const PERSISTED_INDEX_ROOT_PREFIX: &str = "__decentdb_index__:";
+pub(crate) const NATIVE_INDEX_ROOT_PREFIX: &str = "__decentdb_native__:";
+
 pub(crate) fn encode_pk_index_roots_section(
     output: &mut Vec<u8>,
     tables: &BTreeMap<String, TableSchema>,
+    index_roots: &BTreeMap<String, crate::storage::page::PageId>,
+    native_index_roots: &BTreeMap<String, crate::storage::page::PageId>,
     mut offsets: Option<&mut BTreeMap<String, usize>>,
 ) -> Result<()> {
     output.extend_from_slice(PK_INDEX_ROOTS_SECTION_MAGIC);
     output.push(1);
     encode_u32(
         output,
-        u32::try_from(tables.len())
+        u32::try_from(tables.len() + index_roots.len() + native_index_roots.len())
             .map_err(|_| DbError::constraint("pk index root entry count exceeds u32"))?,
     );
     for table in tables.values() {
@@ -1230,6 +1279,17 @@ pub(crate) fn encode_pk_index_roots_section(
             offsets.insert(table.name.clone(), output.len());
         }
         encode_u32(output, table.pk_index_root.unwrap_or(0));
+    }
+    for (index_name, root) in index_roots {
+        encode_string(
+            output,
+            &format!("{PERSISTED_INDEX_ROOT_PREFIX}{index_name}"),
+        )?;
+        encode_u32(output, *root);
+    }
+    for (index_name, root) in native_index_roots {
+        encode_string(output, &format!("{NATIVE_INDEX_ROOT_PREFIX}{index_name}"))?;
+        encode_u32(output, *root);
     }
     Ok(())
 }
@@ -1483,7 +1543,7 @@ pub(crate) fn decode_enum_columns_section(
 
 pub(crate) fn decode_pk_index_roots_section(
     cursor: &mut Cursor<'_>,
-    tables: &mut BTreeMap<String, TableSchema>,
+    catalog: &mut crate::catalog::CatalogState,
 ) -> Result<()> {
     let section_is_present = cursor
         .bytes
@@ -1502,11 +1562,26 @@ pub(crate) fn decode_pk_index_roots_section(
     let entry_count = cursor.read_u32()?;
     for _ in 0..entry_count {
         let table_name = cursor.read_string()?;
-        let pk_index_root = match cursor.read_u32()? {
+        let root = cursor.read_u32()?;
+        if let Some(index_name) = table_name.strip_prefix(PERSISTED_INDEX_ROOT_PREFIX) {
+            if root != 0 {
+                catalog.index_roots.insert(index_name.to_string(), root);
+            }
+            continue;
+        }
+        if let Some(index_name) = table_name.strip_prefix(NATIVE_INDEX_ROOT_PREFIX) {
+            if root != 0 {
+                catalog
+                    .native_index_roots
+                    .insert(index_name.to_string(), root);
+            }
+            continue;
+        }
+        let pk_index_root = match root {
             0 => None,
             page_id => Some(page_id),
         };
-        let table = tables.get_mut(&table_name).ok_or_else(|| {
+        let table = catalog.tables.get_mut(&table_name).ok_or_else(|| {
             DbError::corruption(format!(
                 "pk index root metadata referenced unknown table {table_name}"
             ))
@@ -1562,6 +1637,22 @@ pub(crate) fn decode_spatial_dimensions_tag(tag: u8) -> Result<crate::catalog::S
     }
 }
 
+fn encode_column_type_with_dim(output: &mut Vec<u8>, column_type: crate::catalog::ColumnType) {
+    output.push(encode_column_type(column_type));
+    if let crate::catalog::ColumnType::Vector(dim) = column_type {
+        encode_u32(output, dim);
+    }
+}
+
+fn decode_column_type_with_dim(cursor: &mut Cursor<'_>) -> Result<crate::catalog::ColumnType> {
+    let tag = cursor.read_u8()?;
+    if tag == 19 {
+        Ok(crate::catalog::ColumnType::Vector(cursor.read_u32()?))
+    } else {
+        decode_column_type(tag)
+    }
+}
+
 pub(crate) fn encode_column_type(column_type: crate::catalog::ColumnType) -> u8 {
     match column_type {
         crate::catalog::ColumnType::Int64 => 0,
@@ -1582,6 +1673,8 @@ pub(crate) fn encode_column_type(column_type: crate::catalog::ColumnType) -> u8 
         crate::catalog::ColumnType::TimestampTz => 15,
         crate::catalog::ColumnType::Interval => 16,
         crate::catalog::ColumnType::MacAddr => 17,
+        crate::catalog::ColumnType::Jsonb => 18,
+        crate::catalog::ColumnType::Vector(_) => 19,
     }
 }
 
@@ -1605,6 +1698,7 @@ pub(crate) fn decode_column_type(tag: u8) -> Result<crate::catalog::ColumnType> 
         15 => Ok(crate::catalog::ColumnType::TimestampTz),
         16 => Ok(crate::catalog::ColumnType::Interval),
         17 => Ok(crate::catalog::ColumnType::MacAddr),
+        18 => Ok(crate::catalog::ColumnType::Jsonb),
         _ => Err(DbError::corruption("unknown column type tag")),
     }
 }

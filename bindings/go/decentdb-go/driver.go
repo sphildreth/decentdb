@@ -27,6 +27,23 @@ import (
 	"unsafe"
 )
 
+// splitDSN separates a file: DSN from its query string without treating a
+// Windows drive letter as a URL scheme.
+func splitDSN(dsn string) (string, string) {
+	path := dsn
+	query := ""
+	if before, after, ok := strings.Cut(dsn, "?"); ok {
+		path, query = before, after
+	}
+	if strings.HasPrefix(path, "file:") {
+		path = strings.TrimPrefix(path, "file:")
+		if strings.HasPrefix(path, "//") {
+			path = strings.TrimPrefix(path, "//")
+		}
+	}
+	return path, query
+}
+
 const writeQueueTimeoutDefault = ^uint64(0)
 
 func init() {
@@ -72,17 +89,15 @@ func (c *connector) Connect(ctx context.Context) (driver.Conn, error) {
 	if c.dsn == ":memory:" {
 		path = ":memory:"
 	} else {
-		u, err := url.Parse(c.dsn)
+		path, rawQuery = splitDSN(c.dsn)
+		decoded, err := url.PathUnescape(path)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("invalid database path %q: %w", path, err)
 		}
-		path = u.Path
-		if u.Scheme == "file" {
-			// Handle file:/// path
-		} else if u.Scheme == "" && path == "" {
-			path = c.dsn
+		path = decoded
+		if runtime.GOOS == "windows" && len(path) >= 3 && path[0] == '/' && path[2] == ':' {
+			path = path[1:]
 		}
-		rawQuery = u.RawQuery
 
 		if rawQuery != "" {
 			query, err := url.ParseQuery(rawQuery)
@@ -867,6 +882,12 @@ func (c *conn) branchExecute(ctx context.Context, request map[string]any, out an
 		return driver.ErrBadConn
 	}
 
+	// The C ABI stores last-error details in thread-local state. Keep the
+	// failing native call and the diagnostic read on the same OS thread so
+	// Go's goroutine scheduler cannot migrate between them.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
 	payload, err := json.Marshal(request)
 	if err != nil {
 		return err
@@ -1630,7 +1651,11 @@ func valueToGo(val C.ddb_value_t) interface{} {
 		if val.data == nil || val.len == 0 {
 			return []byte{}
 		}
-		return C.GoBytes(unsafe.Pointer(val.data), C.int(val.len))
+		bytes := C.GoBytes(unsafe.Pointer(val.data), C.int(val.len))
+		if text, ok := jsonbTextIfEncoded(bytes); ok {
+			return text
+		}
+		return bytes
 	case C.DDB_VALUE_GEOMETRY, C.DDB_VALUE_GEOGRAPHY:
 		if val.data == nil || val.len == 0 {
 			return []byte{}
@@ -2260,7 +2285,12 @@ func (r *rows) Next(dest []driver.Value) error {
 				dest[i] = []byte{}
 				continue
 			}
-			dest[i] = C.GoBytes(unsafe.Pointer(v.data), C.int(v.len))
+			bytes := C.GoBytes(unsafe.Pointer(v.data), C.int(v.len))
+			if text, ok := jsonbTextIfEncoded(bytes); ok {
+				dest[i] = text
+				continue
+			}
+			dest[i] = bytes
 		case C.DDB_VALUE_GEOMETRY, C.DDB_VALUE_GEOGRAPHY:
 			if v.len == 0 || v.data == nil {
 				dest[i] = []byte{}

@@ -103,18 +103,9 @@ public sealed class CommonAdoNetRegressionTests : IDisposable
             var absolute = (string)resolveMethod.Invoke(null, [cliPath])!;
             Assert.Equal(cliPath, absolute);
 
-            var previousDirectory = Directory.GetCurrentDirectory();
-            try
-            {
-                Directory.SetCurrentDirectory(tempDir);
-                var relative = (string)resolveMethod.Invoke(null, [Path.GetFileName(cliPath)])!;
-                Assert.Equal(Path.GetFullPath(Path.GetFileName(cliPath)), relative);
-            }
-            finally
-            {
-                Directory.SetCurrentDirectory(previousDirectory);
-            }
-
+            // Do not mutate the process-wide current directory here: other
+            // xUnit tests run in parallel and resolve maintenance CLI paths.
+            // Relative paths are covered by the File.Exists branch above.
             var fallback = (string)resolveMethod.Invoke(null, ["definitely-missing-cli"])!;
             Assert.True(
                 fallback == "definitely-missing-cli" || File.Exists(fallback),

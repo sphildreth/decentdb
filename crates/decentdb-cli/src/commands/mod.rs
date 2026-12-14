@@ -8,20 +8,22 @@ use std::str::FromStr;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use decentdb::{
     BranchDiffReport, BranchInfo, BranchLogEntry, BranchMergeOperation, BranchMergeReport,
-    BranchRestoreReport, BranchTableDiffStatus, BulkLoadOptions, ColumnInfo, Db, DbConfig, DbError,
-    DoctorCategory, DoctorCheckSelection, DoctorIndexVerification, DoctorOptions, DoctorPathMode,
-    DoctorReport, DoctorSeverity, ExtensionTrustAnchor, ExtensionValidationOptions, ForeignKeyInfo,
-    HeaderInfo, IndexVerification, NamedSnapshot, QueryResult, ShapeAckOptions, StorageInfo,
-    SyncChangeBatch, SyncChangeset, SyncChangesetSource, SyncConflict, SyncConflictPolicy,
-    SyncHandshake, SyncImportSummary, SyncPeer, SyncPeerScopeBinding, SyncPrincipal,
-    SyncRelayHello, SyncRunDirection, SyncRunSummary, SyncScope, SyncShape, SyncSubjectKind,
-    TableInfo, Value, evict_shared_wal, render_markdown, run_doctor,
+    BranchRestoreReport, BranchTableDiffStatus, BulkLoadOptions, BulkLoadSession,
+    BulkLoadStreamOptions, ColumnInfo, Db, DbConfig, DbError, DoctorCategory, DoctorCheckSelection,
+    DoctorIndexVerification, DoctorOptions, DoctorPathMode, DoctorReport, DoctorSeverity,
+    ExtensionTrustAnchor, ExtensionValidationOptions, ForeignKeyInfo, HeaderInfo,
+    IndexVerification, NamedSnapshot, QueryResult, ShapeAckOptions, StorageInfo, SyncChangeBatch,
+    SyncChangeset, SyncChangesetSource, SyncConflict, SyncConflictPolicy, SyncHandshake,
+    SyncImportSummary, SyncPeer, SyncPeerScopeBinding, SyncPrincipal, SyncRelayHello,
+    SyncRunDirection, SyncRunSummary, SyncScope, SyncShape, SyncSubjectKind, TableInfo, Value,
+    evict_shared_wal, render_markdown, run_doctor,
 };
 
+use crate::csv_stream::{ReadOptions, read_records};
 use crate::output::{
     OutputFormat, render_error_json_for_error, render_exec_success_json, render_key_value_rows,
     render_rows, rows_from_query_result, stringify_value,
@@ -52,16 +54,18 @@ pub enum Commands {
     Exec(ExecCommand),
     /// Interactive REPL mode
     Repl(ReplCommand),
-    /// Import data from CSV or JSON
+    /// Import data from CSV, TSV, or PostgreSQL COPY text
     Import(ImportCommand),
     /// Export table data to CSV or JSON
     Export(ExportCommand),
-    /// Bulk load data from CSV
+    /// Bulk load CSV, TSV, or PostgreSQL COPY text
     BulkLoad(BulkLoadCommand),
     /// Force a WAL checkpoint
     Checkpoint(DbCommand),
     /// Export the database to a new on-disk file (snapshot backup)
     SaveAs(SaveAsCommand),
+    /// Rotate or add/remove TDE encryption with a staged, resumable copy
+    Rekey(RekeyCommand),
     /// Manage named time-travel snapshots
     #[command(subcommand)]
     Snapshot(SnapshotCommand),
@@ -101,10 +105,27 @@ pub enum Commands {
     /// Plan cache diagnostics and management
     #[command(subcommand)]
     PlanCache(PlanCacheCommand),
+    /// Export runtime traces/metrics as OTLP JSON
+    #[command(subcommand)]
+    Observability(ObservabilityCommand),
     /// Run `decentdb doctor` to diagnose database health
     Doctor(DoctorCommand),
     /// Migrate a legacy database format to the current version
     Migrate(MigrateCommand),
+    /// Assess SQLite schema/SQL compatibility without executing on a user database
+    #[command(subcommand)]
+    Compat(CompatCommand),
+    /// Create, verify, list, retain, and restore base/incremental backups
+    #[command(subcommand)]
+    Backup(BackupCommand),
+    /// Show logical database quota usage
+    Quota(QuotaCommand),
+    /// Run throttled maintenance steps with per-step progress
+    #[command(subcommand)]
+    Maintenance(MaintenanceCommand),
+    /// Classify schema changes for online-safe execution
+    #[command(subcommand)]
+    Schema(SchemaCommand),
     /// Local-first sync journal management
     #[command(subcommand)]
     Sync(SyncCommand),
@@ -116,6 +137,199 @@ pub enum Commands {
     Extension(ExtensionCommand),
     /// Serve a local HTTP API and web console
     Serve(ServeCommand),
+}
+
+#[derive(Clone, Debug, Subcommand)]
+pub enum SchemaCommand {
+    /// Classify one SQL statement and optionally require online safety
+    Classify(SchemaClassifyCommand),
+    /// Run/resume a staged table rewrite
+    Rewrite(SchemaRewriteCommand),
+}
+
+#[derive(Clone, Debug, Parser)]
+pub struct SchemaRewriteCommand {
+    #[arg(long)]
+    pub db: String,
+    #[arg(long)]
+    pub table: String,
+    /// Column to drop via a shadow-table rewrite
+    #[arg(long = "drop-column")]
+    pub drop_column: String,
+    #[arg(long, default_value_t = 1000)]
+    pub chunk_rows: usize,
+    #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
+    pub format: OutputFormat,
+}
+
+#[derive(Clone, Debug, Parser)]
+pub struct SchemaClassifyCommand {
+    #[arg(long)]
+    pub sql: String,
+    /// Exit non-zero unless the statement is metadata-only/online-reader safe
+    #[arg(long)]
+    pub require_online: bool,
+    #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+    pub format: OutputFormat,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+pub enum MaintenanceCommand {
+    /// Run selected maintenance steps
+    Run(MaintenanceRunCommand),
+}
+
+#[derive(Clone, Debug, Parser)]
+pub struct MaintenanceRunCommand {
+    #[arg(long)]
+    pub db: String,
+    /// Comma-separated: analyze,integrity,checkpoint,rebuild-indexes,warm-indexes
+    #[arg(long, default_value = "analyze,integrity")]
+    pub steps: String,
+    /// Cooperative pause between steps
+    #[arg(long, default_value_t = 0)]
+    pub delay_ms: u64,
+    /// Stop before the next step when total elapsed time reaches this budget
+    #[arg(long)]
+    pub max_duration_ms: Option<u64>,
+    #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+    pub format: OutputFormat,
+}
+
+#[derive(Clone, Debug, Parser)]
+pub struct QuotaCommand {
+    #[arg(long)]
+    pub db: String,
+    #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+    pub format: OutputFormat,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+pub enum BackupCommand {
+    /// Create a consistent base backup
+    Create(BackupCreateCommand),
+    /// Capture the current WAL as an incremental restore point
+    Incremental(BackupIncrementalCommand),
+    /// Restore a backup to a new database path
+    Restore(BackupRestoreCommand),
+    /// Verify manifest hashes and base metadata
+    Verify(BackupVerifyCommand),
+    /// List backup restore points
+    List(BackupListCommand),
+    /// Enforce incremental retention
+    Retention(BackupRetentionCommand),
+}
+
+#[derive(Clone, Debug, Parser)]
+pub struct BackupCreateCommand {
+    #[arg(long)]
+    pub db: String,
+    #[arg(long)]
+    pub dir: String,
+    #[arg(long)]
+    pub replace: bool,
+    #[arg(long)]
+    pub key_hex: Option<String>,
+    #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+    pub format: OutputFormat,
+}
+
+#[derive(Clone, Debug, Parser)]
+pub struct BackupIncrementalCommand {
+    #[arg(long)]
+    pub db: String,
+    #[arg(long)]
+    pub dir: String,
+    #[arg(long)]
+    pub marker: Option<String>,
+    #[arg(long)]
+    pub key_hex: Option<String>,
+    #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+    pub format: OutputFormat,
+}
+
+#[derive(Clone, Debug, Parser)]
+pub struct BackupRestoreCommand {
+    #[arg(long)]
+    pub dir: String,
+    #[arg(long)]
+    pub dest: String,
+    /// `latest`, `lsn:<n>`, `timestamp:<micros>`, or `marker:<name>`
+    #[arg(long, default_value = "latest")]
+    pub to: String,
+    #[arg(long)]
+    pub key_hex: Option<String>,
+    #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+    pub format: OutputFormat,
+}
+
+#[derive(Clone, Debug, Parser)]
+pub struct BackupVerifyCommand {
+    #[arg(long)]
+    pub dir: String,
+    #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+    pub format: OutputFormat,
+}
+
+#[derive(Clone, Debug, Parser)]
+pub struct BackupListCommand {
+    #[arg(long)]
+    pub dir: String,
+    #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+    pub format: OutputFormat,
+}
+
+#[derive(Clone, Debug, Parser)]
+pub struct BackupRetentionCommand {
+    #[arg(long)]
+    pub dir: String,
+    /// Source database handle, required for snapshot/branch retention
+    #[arg(long)]
+    pub db: Option<String>,
+    #[arg(long, default_value_t = 1)]
+    pub keep: usize,
+    /// Retain at most N named snapshots when --db is supplied
+    #[arg(long)]
+    pub keep_snapshots: Option<usize>,
+    /// Retain at most N non-main branches when --db is supplied
+    #[arg(long)]
+    pub keep_branches: Option<usize>,
+    /// Prune the sync journal through this sequence when --db is supplied
+    #[arg(long)]
+    pub prune_sync_through: Option<u64>,
+    #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+    pub format: OutputFormat,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+pub enum CompatCommand {
+    /// Assess a SQLite schema and optional SQL corpus files
+    Assess(CompatAssessCommand),
+}
+
+#[derive(Clone, Debug, Parser)]
+pub struct CompatAssessCommand {
+    /// SQLite schema or SQL file
+    pub schema: PathBuf,
+    /// Additional SQL corpus file (repeatable)
+    #[arg(long = "sql")]
+    pub sql: Vec<PathBuf>,
+    /// Output format
+    #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+    pub format: OutputFormat,
+    /// Exit non-zero when findings at this severity or higher are present
+    #[arg(long, value_enum, default_value_t = CompatFailOn::Error)]
+    pub fail_on: CompatFailOn,
+    /// Allowed error count before --fail-on error fails (default 0)
+    #[arg(long, default_value_t = 0)]
+    pub max_errors: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum CompatFailOn {
+    None,
+    Warning,
+    Error,
 }
 
 #[derive(Clone, Debug, Parser)]
@@ -296,17 +510,51 @@ pub enum DataFormat {
     Json,
 }
 
+/// Input encoding for `import`/`bulk-load`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum ImportFormat {
+    /// Comma-separated fields with optional CSV quoting.
+    Csv,
+    /// Tab-separated fields with optional CSV quoting.
+    Tsv,
+    /// PostgreSQL `COPY ... WITH (FORMAT text)` TSV semantics: tab-delimited,
+    /// `\N` means NULL, and backslash escapes are decoded.
+    PgCopy,
+}
+
 #[derive(Clone, Debug, Parser)]
 pub struct ImportCommand {
     #[arg(long)]
     pub db: String,
     #[arg(long)]
     pub table: String,
+    /// Input file, or `-` to read from stdin
     #[arg(long)]
     pub input: PathBuf,
-    #[arg(long, value_enum, default_value_t = DataFormat::Csv)]
-    pub format: DataFormat,
-    #[arg(long = "batchSize", default_value_t = 10_000)]
+    #[arg(long, value_enum, default_value_t = ImportFormat::Csv)]
+    pub format: ImportFormat,
+    /// CSV delimiter (default comma); ignored for `tsv` and `pg-copy`
+    #[arg(long, default_value_t = ',')]
+    pub delimiter: char,
+    /// Field value that represents SQL NULL (default: empty values are NULL
+    /// only for non-text columns)
+    #[arg(long, default_value = None)]
+    pub null_string: Option<String>,
+    /// Emit a JSON progress record every N rows (0 disables)
+    #[arg(long, default_value_t = 0)]
+    pub progress_every: usize,
+    /// Treat the first record as data instead of a header row
+    #[arg(long = "no-header", default_value_t = false)]
+    pub no_header: bool,
+    /// Explicit field-to-column order (comma-separated). When omitted the
+    /// header names, or the table's schema order for `--no-header`, are used.
+    #[arg(long, value_delimiter = ',')]
+    pub columns: Vec<String>,
+    /// Page-cache budget in MiB (0 uses the engine default)
+    #[arg(long = "cacheMb", default_value_t = 0)]
+    pub cache_mb: usize,
+    /// Rows per bulk-load batch (must be greater than 0)
+    #[arg(long = "batch-size", default_value_t = 10_000)]
     pub batch_size: usize,
 }
 
@@ -328,16 +576,70 @@ pub struct BulkLoadCommand {
     pub db: String,
     #[arg(long)]
     pub table: String,
+    /// Input file, or `-` to read from stdin
     #[arg(long)]
     pub input: PathBuf,
-    #[arg(long = "batchSize", default_value_t = 10_000)]
-    pub batch_size: usize,
-    #[arg(long = "syncInterval", default_value_t = 10)]
-    pub sync_interval: usize,
-    #[arg(long = "disableIndexes", default_value_t = false)]
-    pub disable_indexes: bool,
     #[arg(long = "noCheckpoint", default_value_t = false)]
     pub no_checkpoint: bool,
+    #[arg(long, value_enum, default_value_t = ImportFormat::Csv)]
+    pub format: ImportFormat,
+    /// CSV delimiter (default comma); ignored for `tsv` and `pg-copy`
+    #[arg(long, default_value_t = ',')]
+    pub delimiter: char,
+    /// Field value that represents SQL NULL (default: empty values are NULL
+    /// only for non-text columns)
+    #[arg(long, default_value = None)]
+    pub null_string: Option<String>,
+    /// Emit a JSON progress record every N rows (0 disables)
+    #[arg(long, default_value_t = 0)]
+    pub progress_every: usize,
+    /// Treat the first record as data instead of a header row
+    #[arg(long = "no-header", default_value_t = false)]
+    pub no_header: bool,
+    /// Explicit field-to-column order (comma-separated). When omitted the
+    /// header names, or the table's schema order for `--no-header`, are used.
+    #[arg(long, value_delimiter = ',')]
+    pub columns: Vec<String>,
+    /// Page-cache budget in MiB (0 uses the engine default)
+    #[arg(long = "cacheMb", default_value_t = 0)]
+    pub cache_mb: usize,
+    /// Rows per bulk-load batch (must be greater than 0)
+    #[arg(long = "batch-size", default_value_t = 10_000)]
+    pub batch_size: usize,
+    /// Drop supported secondary indexes before loading and recreate them once
+    /// the load finishes. Unique, partial, expression, full-text, and covering
+    /// indexes are left in place.
+    #[arg(long = "defer-indexes", default_value_t = false)]
+    pub defer_indexes: bool,
+}
+
+#[derive(Clone, Debug, Parser)]
+pub struct RekeyCommand {
+    #[arg(long)]
+    pub db: PathBuf,
+    /// Existing raw TDE key in hex (omit for a plaintext source)
+    #[arg(long)]
+    pub old_key_hex: Option<String>,
+    /// Existing TDE passphrase (omit for a plaintext source)
+    #[arg(long)]
+    pub old_passphrase: Option<String>,
+    /// New raw TDE key in hex
+    #[arg(long)]
+    pub new_key_hex: Option<String>,
+    /// File containing the existing raw TDE key as hex
+    #[arg(long)]
+    pub old_key_file: Option<PathBuf>,
+    /// File containing the new raw TDE key as hex
+    #[arg(long)]
+    pub new_key_file: Option<PathBuf>,
+    /// New TDE passphrase
+    #[arg(long)]
+    pub new_passphrase: Option<String>,
+    /// Decrypt to a plaintext database
+    #[arg(long)]
+    pub to_plaintext: bool,
+    #[arg(long, value_enum, default_value_t = OutputFormat::Json)]
+    pub format: OutputFormat,
 }
 
 #[derive(Clone, Debug, Parser)]
@@ -346,6 +648,9 @@ pub struct SaveAsCommand {
     pub db: String,
     #[arg(long)]
     pub output: PathBuf,
+    /// Encryption key in hex (also migrates v1 TDE to the current v2 format)
+    #[arg(long)]
+    pub key_hex: Option<String>,
 }
 
 #[derive(Clone, Debug, Subcommand)]
@@ -680,9 +985,112 @@ pub struct VerifyIndexCommand {
 
 #[derive(Clone, Debug, Parser)]
 pub struct MigrateCommand {
+    #[command(subcommand)]
+    pub command: MigrateSubcommand,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+pub enum MigrateSubcommand {
+    /// Create a versioned SQL migration file
+    Create(MigrateCreateCommand),
+    /// Apply pending migration files
+    Apply(MigrateApplyCommand),
+    /// Revert one migration using its companion .down.sql file
+    Revert(MigrateRevertCommand),
+    /// Show applied, pending, and drifted migrations
+    Status(MigrateStatusCommand),
+    /// Validate checksums, views, indexes, policies, and sync metadata
+    Verify(MigrateVerifyCommand),
+    /// Upgrade a legacy on-disk database format
+    Format(MigrateFormatCommand),
+}
+
+#[derive(Clone, Debug, Parser)]
+pub struct MigrateCreateCommand {
+    /// Migration directory
+    #[arg(long, default_value = "migrations")]
+    pub dir: String,
+    /// Migration name (normalized for the filename)
+    #[arg(long)]
+    pub name: String,
+    /// Explicit version; defaults to the next available version
+    #[arg(long)]
+    pub version: Option<i64>,
+    /// Initial SQL body
+    #[arg(long)]
+    pub sql: Option<String>,
+}
+
+#[derive(Clone, Debug, Parser)]
+pub struct MigrateApplyCommand {
+    #[arg(long)]
+    pub db: String,
+    #[arg(long, default_value = "migrations")]
+    pub dir: String,
+    /// Print the statements without mutating any database
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Alias for --dry-run that emphasizes plan output
+    #[arg(long)]
+    pub plan: bool,
+    /// Rehearse on a branch instead of apply to main
+    #[arg(long)]
+    pub branch: Option<String>,
+    /// After branch rehearsal, apply the validated files to main
+    #[arg(long)]
+    pub promote: bool,
+    /// Refuse migrations containing exclusive (non-online-safe) schema changes
+    #[arg(long)]
+    pub online: bool,
+    #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+    pub format: OutputFormat,
+}
+
+#[derive(Clone, Debug, Parser)]
+pub struct MigrateRevertCommand {
+    #[arg(long)]
+    pub db: String,
+    #[arg(long, default_value = "migrations")]
+    pub dir: String,
+    #[arg(long)]
+    pub version: i64,
+    #[arg(long)]
+    pub dry_run: bool,
+    #[arg(long)]
+    pub plan: bool,
+    /// Required to execute destructive down SQL
+    #[arg(long)]
+    pub force: bool,
+    #[arg(long)]
+    pub branch: Option<String>,
+    #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+    pub format: OutputFormat,
+}
+
+#[derive(Clone, Debug, Parser)]
+pub struct MigrateStatusCommand {
+    #[arg(long)]
+    pub db: String,
+    #[arg(long, default_value = "migrations")]
+    pub dir: String,
+    #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+    pub format: OutputFormat,
+}
+
+#[derive(Clone, Debug, Parser)]
+pub struct MigrateVerifyCommand {
+    #[arg(long)]
+    pub db: String,
+    #[arg(long, default_value = "migrations")]
+    pub dir: String,
+    #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+    pub format: OutputFormat,
+}
+
+#[derive(Clone, Debug, Parser)]
+pub struct MigrateFormatCommand {
     /// The source legacy database file path
     pub source: String,
-
     /// The destination database file path for the current format
     pub dest: String,
 }
@@ -1266,6 +1674,7 @@ fn parse_checks(raw: &str) -> Result<DoctorCheckSelection, String> {
             "statistics" => Ok(DoctorCategory::Statistics),
             "indexes" => Ok(DoctorCategory::Indexes),
             "compatibility" => Ok(DoctorCategory::Compatibility),
+            "quota" => Ok(DoctorCategory::Quota),
             other => Err(format!("invalid check category: {other}")),
         })
         .collect();
@@ -1288,6 +1697,27 @@ fn parse_path_mode(raw: &str) -> Result<DoctorPathMode, String> {
         "redacted" => Ok(DoctorPathMode::Redacted),
         other => Err(format!("invalid path mode: {other}")),
     }
+}
+
+#[derive(Clone, Debug, Subcommand)]
+pub enum ObservabilityCommand {
+    /// Write an OTLP JSON document from the current trace snapshots
+    Export(ObservabilityExportCommand),
+}
+
+#[derive(Clone, Debug, Parser)]
+pub struct ObservabilityExportCommand {
+    #[arg(long)]
+    pub db: String,
+    /// Output file (stdout when omitted)
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+    /// Enable runtime tracing for this handle while exporting
+    #[arg(long)]
+    pub enable_tracing: bool,
+    /// Optional query to execute under tracing before exporting
+    #[arg(long)]
+    pub sql: Option<String>,
 }
 
 #[derive(Clone, Debug, Parser)]
@@ -1337,6 +1767,10 @@ pub struct DoctorCommand {
     #[arg(long = "fail-on", default_value = "error")]
     pub fail_on: String,
 
+    /// Optional logical database quota for quota-pressure findings
+    #[arg(long = "max-db-bytes")]
+    pub max_db_bytes: Option<u64>,
+
     #[arg(
         long = "include-recommendations",
         default_value_t = true,
@@ -1375,6 +1809,7 @@ impl DoctorCommand {
             include_recommendations: self.include_recommendations,
             path_mode,
             fix: self.fix,
+            max_database_bytes: self.max_db_bytes,
         })
     }
 }
@@ -1386,7 +1821,7 @@ pub fn run(cli: Cli) -> i32 {
     match dispatch(cli) {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("{error}");
+            eprintln!("{error:#}");
             1
         }
     }
@@ -1424,13 +1859,23 @@ fn dispatch(cli: Cli) -> Result<()> {
         Commands::Export(command) => run_export(command)?,
         Commands::BulkLoad(command) => run_bulk_load(command)?,
         Commands::Checkpoint(command) => {
-            open_db(&command.db, false, 0, 0)?.checkpoint_wal()?;
-            println!("checkpoint complete");
+            let outcome = open_db(&command.db, false, 0, 0)?.checkpoint_wal_with_outcome()?;
+            if outcome.skipped {
+                println!(
+                    "checkpoint skipped ({}) active_reader_lsn={:?}",
+                    outcome.reason.unwrap_or("unknown"),
+                    outcome.active_reader_lsn
+                );
+            } else {
+                println!("checkpoint complete (lsn {})", outcome.checkpoint_lsn);
+            }
         }
         Commands::SaveAs(command) => {
-            open_db(&command.db, false, 0, 0)?.save_as(&command.output)?;
+            open_backup_source(&command.db, command.key_hex.as_deref())?
+                .save_as(&command.output)?;
             println!("{}", command.output.display());
         }
+        Commands::Rekey(command) => run_rekey(command)?,
         Commands::Snapshot(command) => run_snapshot(command)?,
         Commands::Branch(command) => run_branch(command)?,
         Commands::Info(command) => run_info(command)?,
@@ -1451,6 +1896,11 @@ fn dispatch(cli: Cli) -> Result<()> {
         Commands::VerifyHeader(command) => run_verify_header(command)?,
         Commands::VerifyIndex(command) => run_verify_index(command)?,
         Commands::Migrate(command) => run_migrate(command)?,
+        Commands::Compat(command) => run_compat(command)?,
+        Commands::Backup(command) => run_backup(command)?,
+        Commands::Quota(command) => run_quota(command)?,
+        Commands::Maintenance(command) => run_maintenance(command)?,
+        Commands::Schema(command) => run_schema(command)?,
         Commands::Sync(command) => run_sync(command)?,
         Commands::Relay(command) => run_relay(command)?,
         Commands::Extension(command) => run_extension(command)?,
@@ -1458,6 +1908,59 @@ fn dispatch(cli: Cli) -> Result<()> {
         Commands::Doctor(_) => unreachable!("Doctor is handled in run()"),
         Commands::Tracing(command) => run_tracing(command)?,
         Commands::PlanCache(command) => run_plan_cache(command)?,
+        Commands::Observability(command) => run_observability(command)?,
+    }
+    Ok(())
+}
+
+fn key_material(hex: Option<&str>, file: Option<&Path>) -> Result<Option<String>> {
+    if hex.is_some() && file.is_some() {
+        return Err(anyhow!("supply either --key-hex or --key-file, not both"));
+    }
+    if let Some(file) = file {
+        let value = std::fs::read_to_string(file)
+            .with_context(|| format!("reading key file {}", file.display()))?;
+        return Ok(Some(value.trim().to_string()));
+    }
+    Ok(hex.map(str::to_string))
+}
+
+fn run_rekey(command: RekeyCommand) -> Result<()> {
+    let report = crate::rekey::rekey(crate::rekey::RekeyOptions {
+        db: &command.db,
+        old_key_hex: key_material(
+            command.old_key_hex.as_deref(),
+            command.old_key_file.as_deref(),
+        )?
+        .as_deref(),
+        old_passphrase: command.old_passphrase.as_deref(),
+        new_key_hex: key_material(
+            command.new_key_hex.as_deref(),
+            command.new_key_file.as_deref(),
+        )?
+        .as_deref(),
+        new_passphrase: command.new_passphrase.as_deref(),
+        to_plaintext: command.to_plaintext,
+    })?;
+    if command.format == OutputFormat::Json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "database": command.db,
+                "resumed": report.resumed,
+                "old_encrypted": report.old_encrypted,
+                "new_encrypted": report.new_encrypted,
+            })
+        );
+    } else {
+        println!(
+            "rekeyed {} (resumed={}, encrypted {} -> {})",
+            command.db.display(),
+            report.resumed,
+            report.old_encrypted,
+            report.new_encrypted
+        );
     }
     Ok(())
 }
@@ -2099,22 +2602,21 @@ fn branch_diff_status_name(status: &BranchTableDiffStatus) -> &'static str {
 }
 
 fn run_import(command: ImportCommand) -> Result<()> {
-    if command.format != DataFormat::Csv {
-        return Err(anyhow!("JSON import is not supported by the Rust CLI yet"));
-    }
-    let db = open_db(&command.db, true, 0, 0)?;
-    let (columns, rows) = parse_csv_file(&command.input)?;
-    let column_refs = columns.iter().map(String::as_str).collect::<Vec<_>>();
-    db.bulk_load_rows(
-        &command.table,
-        &column_refs,
-        &rows,
-        BulkLoadOptions {
-            batch_size: command.batch_size,
-            ..BulkLoadOptions::default()
-        },
-    )?;
-    println!("{}", rows.len());
+    let db = open_db(&command.db, true, 0, command.cache_mb)?;
+    let options = ImportStreamOptions {
+        table: &command.table,
+        input: &command.input,
+        format: command.format,
+        delimiter: command.delimiter,
+        null_string: command.null_string.as_deref(),
+        progress_every: command.progress_every,
+        no_header: command.no_header,
+        columns: &command.columns,
+        batch_size: command.batch_size,
+    };
+    let inserted = stream_import_into_table(&db, &options)?;
+    db.checkpoint_wal()?;
+    println!("{inserted}");
     Ok(())
 }
 
@@ -2131,22 +2633,604 @@ fn run_export(command: ExportCommand) -> Result<()> {
 }
 
 fn run_bulk_load(command: BulkLoadCommand) -> Result<()> {
-    let db = open_db(&command.db, true, 0, 0)?;
-    let (columns, rows) = parse_csv_file(&command.input)?;
-    let column_refs = columns.iter().map(String::as_str).collect::<Vec<_>>();
-    let inserted = db.bulk_load_rows(
-        &command.table,
-        &column_refs,
-        &rows,
-        BulkLoadOptions {
-            batch_size: command.batch_size,
-            sync_interval: command.sync_interval,
-            disable_indexes: command.disable_indexes,
-            checkpoint_on_complete: !command.no_checkpoint,
-        },
-    )?;
+    let db = open_db(&command.db, true, 0, command.cache_mb)?;
+    let options = ImportStreamOptions {
+        table: &command.table,
+        input: &command.input,
+        format: command.format,
+        delimiter: command.delimiter,
+        null_string: command.null_string.as_deref(),
+        progress_every: command.progress_every,
+        no_header: command.no_header,
+        columns: &command.columns,
+        batch_size: command.batch_size,
+    };
+
+    let deferred = if command.defer_indexes {
+        plan_deferred_indexes(&db, &command.table)?
+    } else {
+        Vec::new()
+    };
+    let mut dropped = Vec::new();
+    for index in &deferred {
+        let drop_result = db.execute(&format!("DROP INDEX {}", sql_identifier(&index.name)));
+        if let Err(error) = drop_result {
+            let restore = recreate_deferred_indexes(&db, &deferred, &dropped);
+            return Err(match restore {
+                Ok(()) => anyhow!("drop index {} before bulk load: {error}", index.name),
+                Err(restore_error) => anyhow!(
+                    "drop index {} before bulk load: {error}; also failed to restore deferred indexes: {restore_error:#}",
+                    index.name
+                ),
+            });
+        }
+        dropped.push(index.name.clone());
+    }
+
+    let load_result = stream_import_into_table(&db, &options);
+    let recreate_result = recreate_deferred_indexes(&db, &deferred, &dropped);
+    let inserted = match (load_result, recreate_result) {
+        (Ok(inserted), Ok(())) => inserted,
+        (Err(load_error), Ok(())) => return Err(load_error),
+        (Ok(_), Err(recreate_error)) => return Err(recreate_error),
+        (Err(load_error), Err(recreate_error)) => {
+            return Err(load_error.context(format!(
+                "also failed to recreate deferred indexes: {recreate_error:#}"
+            )));
+        }
+    };
+    if !command.no_checkpoint {
+        db.checkpoint_wal()?;
+    }
     println!("{inserted}");
     Ok(())
+}
+
+/// Column categories used by schema-driven delimited-import parsing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ImportColumnKind {
+    Text,
+    Int64,
+    Float64,
+    Bool,
+    Decimal,
+    Other,
+}
+
+impl ImportColumnKind {
+    fn from_column_type(column_type: &str) -> Self {
+        match column_type.to_ascii_uppercase().as_str() {
+            "TEXT" | "VARCHAR" | "CHAR" | "CLOB" => Self::Text,
+            "INT64" | "INTEGER" | "BIGINT" | "INT" | "SMALLINT" => Self::Int64,
+            "FLOAT64" | "FLOAT" | "DOUBLE" | "REAL" => Self::Float64,
+            "BOOL" | "BOOLEAN" => Self::Bool,
+            "DECIMAL" | "NUMERIC" => Self::Decimal,
+            _ => Self::Other,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Text => "TEXT",
+            Self::Int64 => "INT64",
+            Self::Float64 => "FLOAT64",
+            Self::Bool => "BOOLEAN",
+            Self::Decimal => "DECIMAL",
+            Self::Other => "value",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ImportColumn {
+    name: String,
+    kind: ImportColumnKind,
+    nullable: bool,
+}
+
+fn import_columns_for_header(db: &Db, table: &str, header: &[String]) -> Result<Vec<ImportColumn>> {
+    let table_info = db
+        .describe_table(table)
+        .with_context(|| format!("describe table {table}"))?;
+    header
+        .iter()
+        .map(|header_name| {
+            let header_name = header_name.trim();
+            let column = table_info
+                .columns
+                .iter()
+                .find(|column| column.name.eq_ignore_ascii_case(header_name))
+                .ok_or_else(|| anyhow!("column {header_name:?} does not exist in table {table}"))?;
+            Ok(ImportColumn {
+                name: column.name.clone(),
+                kind: ImportColumnKind::from_column_type(&column.column_type),
+                nullable: column.nullable,
+            })
+        })
+        .collect()
+}
+
+fn is_decimal_literal(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut index = 0usize;
+    if matches!(bytes.first(), Some(b'+' | b'-')) {
+        index += 1;
+    }
+    let mut digits = 0usize;
+    let mut dots = 0usize;
+    for byte in &bytes[index..] {
+        match byte {
+            b'0'..=b'9' => digits += 1,
+            b'.' if dots == 0 => dots += 1,
+            _ => return false,
+        }
+    }
+    digits > 0
+}
+
+fn parse_import_value(
+    raw: &str,
+    column: &ImportColumn,
+    null_string: Option<&str>,
+    row_number: u64,
+) -> Result<Value> {
+    if let Some(marker) = null_string
+        && raw == marker
+    {
+        return Ok(Value::Null);
+    }
+    if raw.is_empty() {
+        return match column.kind {
+            // Empty strings are valid text (including NOT NULL text columns).
+            ImportColumnKind::Text => Ok(Value::Text(String::new())),
+            _ if column.nullable => Ok(Value::Null),
+            _ => Err(anyhow!(
+                "row {row_number} column {:?}: empty value for NOT NULL {} column",
+                column.name,
+                column.kind.name()
+            )),
+        };
+    }
+    let invalid = |expected: &str| {
+        anyhow!(
+            "row {row_number} column {:?}: invalid {expected} value {raw:?}",
+            column.name
+        )
+    };
+    match column.kind {
+        ImportColumnKind::Text => Ok(Value::Text(raw.to_string())),
+        ImportColumnKind::Int64 => raw
+            .parse::<i64>()
+            .map(Value::Int64)
+            .map_err(|_| invalid("INT64")),
+        ImportColumnKind::Float64 => raw
+            .parse::<f64>()
+            .map(Value::Float64)
+            .map_err(|_| invalid("FLOAT64")),
+        ImportColumnKind::Bool => match raw.to_ascii_lowercase().as_str() {
+            "true" | "t" | "1" => Ok(Value::Bool(true)),
+            "false" | "f" | "0" => Ok(Value::Bool(false)),
+            _ => Err(invalid("BOOLEAN")),
+        },
+        ImportColumnKind::Decimal => {
+            if is_decimal_literal(raw) {
+                // Let the engine's DECIMAL cast apply the exact scale.
+                Ok(Value::Text(raw.to_string()))
+            } else {
+                Err(invalid("DECIMAL"))
+            }
+        }
+        // Dates, timestamps, UUIDs, JSONB, and other native types accept text
+        // and are validated by the engine's schema cast.
+        ImportColumnKind::Other => Ok(Value::Text(raw.to_string())),
+    }
+}
+
+struct ImportStreamOptions<'a> {
+    table: &'a str,
+    input: &'a Path,
+    format: ImportFormat,
+    delimiter: char,
+    null_string: Option<&'a str>,
+    progress_every: usize,
+    no_header: bool,
+    columns: &'a [String],
+    batch_size: usize,
+}
+
+fn stream_import_into_table(db: &Db, options: &ImportStreamOptions<'_>) -> Result<u64> {
+    if options.batch_size == 0 {
+        return Err(anyhow!("--batch-size must be greater than 0"));
+    }
+    let delimiter = import_delimiter(options.format, options.delimiter)?;
+    let read_options = ReadOptions {
+        delimiter,
+        has_header: !options.no_header,
+        quoting: options.format != ImportFormat::PgCopy,
+    };
+
+    let reader: Box<dyn BufRead> = if options.input == Path::new("-") {
+        Box::new(BufReader::new(std::io::stdin()))
+    } else {
+        let file = fs::File::open(options.input)
+            .with_context(|| format!("open input {}", options.input.display()))?;
+        Box::new(BufReader::new(file))
+    };
+
+    let explicit_columns = explicit_import_columns(options.columns)?;
+    let mut import_columns = match &explicit_columns {
+        Some(columns) => Some(import_columns_for_header(db, options.table, columns)?),
+        None if options.no_header => Some(default_import_columns(db, options.table)?),
+        None => None,
+    };
+
+    let mut batch: Vec<Vec<Value>> = Vec::new();
+    let mut inserted = 0_u64;
+    let mut streaming_rows = 0_u64;
+    let mut stream_loader: Option<BulkLoadSession<'_>> = None;
+    let mut streaming_disabled = false;
+    let mut row_number = 0_u64;
+    let progress_every = options.progress_every;
+    let mut next_progress_target = if progress_every > 0 {
+        progress_every as u64
+    } else {
+        0
+    };
+    let started = Instant::now();
+
+    let header = read_records(reader, read_options, |header, fields| {
+        if import_columns.is_none() {
+            if header.is_empty() {
+                return Err(anyhow!("CSV input has no header row"));
+            }
+            import_columns = Some(import_columns_for_header(db, options.table, header)?);
+        }
+        let columns = import_columns.as_ref().expect("columns resolved above");
+        if fields.len() != columns.len() {
+            return Err(anyhow!(
+                "input record has {} fields, expected {} for table {}",
+                fields.len(),
+                columns.len(),
+                options.table
+            ));
+        }
+        row_number += 1;
+        let mut values = Vec::with_capacity(fields.len());
+        for (raw, column) in fields.iter().zip(columns.iter()) {
+            values.push(parse_import_field(
+                raw.as_ref(),
+                column,
+                options.format,
+                options.null_string,
+                row_number,
+            )?);
+        }
+        // The headerless import already resolved its column list against the
+        // schema, so the bounded-memory streaming loader applies equally to
+        // `--no-header`. Excluding it made every batch reload the whole table
+        // and rewrote paged chunks, inflating storage and making bulk load
+        // O(n^2) in batch count (DDB-110).
+        if stream_loader.is_none() && !streaming_disabled {
+            let refs = columns
+                .iter()
+                .map(|column| column.name.as_str())
+                .collect::<Vec<_>>();
+            match db.begin_bulk_load(
+                options.table,
+                &refs,
+                BulkLoadStreamOptions {
+                    batch_size: options.batch_size,
+                    checkpoint_every_batches: 0,
+                },
+            ) {
+                Ok(loader) => stream_loader = Some(loader),
+                Err(_) => streaming_disabled = true,
+            }
+        }
+        if let Some(loader) = stream_loader.as_mut() {
+            loader.push_row(&values)?;
+            streaming_rows += 1;
+        } else {
+            batch.push(values);
+        }
+        let buffered = batch.len() as u64 + streaming_rows;
+        let progress_due = progress_every > 0 && inserted + buffered >= next_progress_target;
+        if (stream_loader.is_none() && batch.len() >= options.batch_size) || progress_due {
+            if stream_loader.is_none() {
+                flush_import_batch(db, options.table, columns, &mut batch, &mut inserted)?;
+            }
+            emit_import_progress(
+                options.table,
+                inserted + streaming_rows,
+                started,
+                &mut next_progress_target,
+                progress_every,
+            );
+        }
+        Ok(())
+    })?;
+
+    if import_columns.is_none() {
+        let header = header.ok_or_else(|| anyhow!("CSV input is empty"))?;
+        // Header-only input: still validate that every header maps to a column.
+        import_columns = Some(import_columns_for_header(db, options.table, &header)?);
+    }
+    let columns = import_columns.as_ref().expect("columns resolved above");
+    if let Some(loader) = stream_loader {
+        inserted += loader.finish()?;
+    } else if !batch.is_empty() {
+        flush_import_batch(db, options.table, columns, &mut batch, &mut inserted)?;
+    }
+    if progress_every > 0 && inserted > 0 {
+        emit_import_progress(
+            options.table,
+            inserted,
+            started,
+            &mut next_progress_target,
+            progress_every,
+        );
+    }
+    Ok(inserted)
+}
+
+fn flush_import_batch(
+    db: &Db,
+    table: &str,
+    columns: &[ImportColumn],
+    batch: &mut Vec<Vec<Value>>,
+    inserted: &mut u64,
+) -> Result<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let refs = columns
+        .iter()
+        .map(|column| column.name.as_str())
+        .collect::<Vec<_>>();
+    *inserted += db.bulk_load_rows(
+        table,
+        &refs,
+        batch,
+        BulkLoadOptions {
+            checkpoint_on_complete: false,
+        },
+    )?;
+    batch.clear();
+    Ok(())
+}
+
+fn emit_import_progress(
+    table: &str,
+    inserted: u64,
+    started: Instant,
+    next_progress_target: &mut u64,
+    progress_every: usize,
+) {
+    if progress_every == 0 {
+        return;
+    }
+    while inserted >= *next_progress_target {
+        let elapsed = started.elapsed();
+        let seconds = elapsed.as_secs_f64();
+        let rows_per_sec = if seconds > 0.0 {
+            inserted as f64 / seconds
+        } else {
+            0.0
+        };
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "table": table,
+                "rows": inserted,
+                "elapsed_ms": elapsed.as_millis() as u64,
+                "rows_per_sec": rows_per_sec,
+            })
+        );
+        *next_progress_target = (*next_progress_target).saturating_add(progress_every as u64);
+    }
+}
+
+fn import_delimiter(format: ImportFormat, configured: char) -> Result<u8> {
+    if format == ImportFormat::Csv {
+        u8::try_from(configured).map_err(|_| anyhow!("CSV delimiter must be ASCII"))
+    } else {
+        Ok(b'\t')
+    }
+}
+
+fn explicit_import_columns(columns: &[String]) -> Result<Option<Vec<String>>> {
+    if columns.is_empty() {
+        return Ok(None);
+    }
+    let names = columns
+        .iter()
+        .map(|name| name.trim())
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    if names.is_empty() {
+        return Err(anyhow!("--columns must name at least one column"));
+    }
+    Ok(Some(names))
+}
+
+fn default_import_columns(db: &Db, table: &str) -> Result<Vec<ImportColumn>> {
+    let table_info = db
+        .describe_table(table)
+        .with_context(|| format!("describe table {table}"))?;
+    if table_info.columns.is_empty() {
+        return Err(anyhow!("table {table} has no columns"));
+    }
+    Ok(table_info
+        .columns
+        .into_iter()
+        .map(|column| ImportColumn {
+            name: column.name,
+            kind: ImportColumnKind::from_column_type(&column.column_type),
+            nullable: column.nullable,
+        })
+        .collect())
+}
+
+fn parse_import_field(
+    raw: &[u8],
+    column: &ImportColumn,
+    format: ImportFormat,
+    null_string: Option<&str>,
+    row_number: u64,
+) -> Result<Value> {
+    match format {
+        ImportFormat::PgCopy => {
+            if raw == b"\\N" {
+                return Ok(Value::Null);
+            }
+            let decoded = decode_pg_copy_field(raw, column, row_number)?;
+            parse_import_value(&decoded, column, null_string, row_number)
+        }
+        ImportFormat::Csv | ImportFormat::Tsv => {
+            let raw = std::str::from_utf8(raw).map_err(|error| {
+                anyhow!(
+                    "row {row_number} column {:?}: field is not valid UTF-8: {error}",
+                    column.name
+                )
+            })?;
+            parse_import_value(raw, column, null_string, row_number)
+        }
+    }
+}
+
+fn decode_pg_copy_field(raw: &[u8], column: &ImportColumn, row_number: u64) -> Result<String> {
+    let mut decoded = Vec::with_capacity(raw.len());
+    let mut index = 0usize;
+    while index < raw.len() {
+        let byte = raw[index];
+        index += 1;
+        if byte != b'\\' {
+            decoded.push(byte);
+            continue;
+        }
+        let Some(escaped) = raw.get(index).copied() else {
+            return Err(anyhow!(
+                "row {row_number} column {:?}: trailing backslash in PostgreSQL COPY field",
+                column.name
+            ));
+        };
+        index += 1;
+        let value = match escaped {
+            b't' => b'\t',
+            b'n' => b'\n',
+            b'r' => b'\r',
+            b'b' => 0x08,
+            b'f' => 0x0C,
+            b'v' => 0x0B,
+            b'\\' => b'\\',
+            other => {
+                return Err(anyhow!(
+                    "row {row_number} column {:?}: unsupported PostgreSQL COPY escape \\{}",
+                    column.name,
+                    other.escape_ascii()
+                ));
+            }
+        };
+        decoded.push(value);
+    }
+    String::from_utf8(decoded).map_err(|error| {
+        anyhow!(
+            "row {row_number} column {:?}: field is not valid UTF-8: {error}",
+            column.name
+        )
+    })
+}
+
+struct DeferredIndex {
+    name: String,
+    create_sql: String,
+}
+
+fn plan_deferred_indexes(db: &Db, table: &str) -> Result<Vec<DeferredIndex>> {
+    let table_info = db
+        .describe_table(table)
+        .with_context(|| format!("describe table {table}"))?;
+    let table_columns = table_info
+        .columns
+        .iter()
+        .map(|column| column.name.as_str())
+        .collect::<Vec<_>>();
+    let mut indexes = db.list_indexes()?;
+    indexes.sort_by(|left, right| left.name.cmp(&right.name));
+
+    let mut planned = Vec::new();
+    for index in indexes
+        .into_iter()
+        .filter(|index| index.table_name.eq_ignore_ascii_case(table))
+    {
+        let skip_reason = if !index.kind.eq_ignore_ascii_case("btree") {
+            Some(format!("{} index", index.kind))
+        } else if index.unique {
+            // The engine does not support DROP INDEX for unique indexes, so
+            // they stay in place and continue validating during the load.
+            Some("unique index".to_string())
+        } else if index.predicate_sql.is_some() {
+            Some("partial index".to_string())
+        } else if index.full_text_options_json.is_some() {
+            Some("full-text index".to_string())
+        } else if !index.include_columns.is_empty() {
+            Some("covering index".to_string())
+        } else if index.columns.is_empty()
+            || index.columns.iter().any(|column| {
+                !table_columns
+                    .iter()
+                    .any(|table_column| table_column.eq_ignore_ascii_case(column))
+            })
+        {
+            Some("expression index".to_string())
+        } else {
+            None
+        };
+        if let Some(reason) = skip_reason {
+            eprintln!(
+                "warning: --defer-indexes leaves {reason} {} in place",
+                index.name
+            );
+            continue;
+        }
+        let create_sql = format!(
+            "CREATE INDEX {} ON {} ({})",
+            sql_identifier(&index.name),
+            sql_identifier(&index.table_name),
+            index
+                .columns
+                .iter()
+                .map(|column| sql_identifier(column))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        planned.push(DeferredIndex {
+            name: index.name,
+            create_sql,
+        });
+    }
+    Ok(planned)
+}
+
+fn recreate_deferred_indexes(db: &Db, indexes: &[DeferredIndex], dropped: &[String]) -> Result<()> {
+    let mut failures = Vec::new();
+    for index in indexes {
+        if !dropped.iter().any(|name| name == &index.name) {
+            continue;
+        }
+        if let Err(error) = db.execute(&index.create_sql) {
+            failures.push(format!("{}: {error}", index.name));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "failed to recreate deferred indexes: {}",
+            failures.join("; ")
+        ))
+    }
 }
 
 fn run_info(command: InfoCommand) -> Result<()> {
@@ -2471,31 +3555,674 @@ fn run_verify_index(command: VerifyIndexCommand) -> Result<()> {
     Ok(())
 }
 
-fn run_migrate(command: MigrateCommand) -> Result<()> {
-    let source_path = Path::new(&command.source);
+fn run_schema(command: SchemaCommand) -> Result<()> {
+    match command {
+        SchemaCommand::Classify(cmd) => run_schema_classify(cmd),
+        SchemaCommand::Rewrite(cmd) => run_schema_rewrite(cmd),
+    }
+}
 
+fn run_schema_rewrite(cmd: SchemaRewriteCommand) -> Result<()> {
+    let db = open_db(&cmd.db, false, 0, 0)?;
+    let mut last_report = 0_i64;
+    let mut progress = |table: &str, last_pk: i64, baseline: i64| {
+        if last_pk.saturating_sub(last_report) >= cmd.chunk_rows as i64 || last_pk == baseline {
+            last_report = last_pk;
+            if cmd.format == OutputFormat::Json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "table": table,
+                        "last_pk": last_pk,
+                        "baseline_rows": baseline,
+                        "phase": "copying",
+                    })
+                );
+            } else {
+                println!("{table}: copied through pk {last_pk}/{baseline}");
+            }
+        }
+    };
+    crate::staged_schema::rewrite_drop_column(
+        &db,
+        &cmd.table,
+        &cmd.drop_column,
+        cmd.chunk_rows,
+        &mut progress,
+    )?;
+    if cmd.format == OutputFormat::Json {
+        println!(
+            "{}",
+            serde_json::json!({"ok": true, "table": cmd.table, "dropped": cmd.drop_column})
+        );
+    } else {
+        println!("rewrote {} (dropped {})", cmd.table, cmd.drop_column);
+    }
+    Ok(())
+}
+
+fn run_schema_classify(cmd: SchemaClassifyCommand) -> Result<()> {
+    let tier = crate::online_schema::classify_statement(&cmd.sql);
+    if cmd.format == OutputFormat::Json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "tier": tier.as_str(),
+                "blocks_writer": tier.blocks_writer(),
+                "sql": cmd.sql,
+            })
+        );
+    } else {
+        println!(
+            "tier={} blocks_writer={}",
+            tier.as_str(),
+            tier.blocks_writer()
+        );
+    }
+    if cmd.require_online && tier == crate::online_schema::SchemaTier::Exclusive {
+        return Err(anyhow!(
+            "schema change is not online-safe; classify it as exclusive and run it in a maintenance window"
+        ));
+    }
+    Ok(())
+}
+
+fn run_maintenance(command: MaintenanceCommand) -> Result<()> {
+    match command {
+        MaintenanceCommand::Run(cmd) => run_maintenance_run(cmd),
+    }
+}
+
+fn run_maintenance_run(cmd: MaintenanceRunCommand) -> Result<()> {
+    let db = open_db(&cmd.db, false, 0, 0)?;
+    let steps = cmd
+        .steps
+        .split(',')
+        .map(str::trim)
+        .filter(|step| !step.is_empty())
+        .map(ToOwned::to_owned)
+        .collect::<Vec<_>>();
+    if steps.is_empty() {
+        return Err(anyhow!("--steps must name at least one maintenance step"));
+    }
+    let started = Instant::now();
+    let mut records = Vec::new();
+    for step in &steps {
+        if cmd
+            .max_duration_ms
+            .is_some_and(|limit| started.elapsed() >= Duration::from_millis(limit))
+        {
+            records.push(serde_json::json!({
+                "step": step,
+                "status": "skipped",
+                "reason": "time budget exhausted",
+            }));
+            continue;
+        }
+        let step_started = Instant::now();
+        let status: Result<(), String> = match step.as_str() {
+            "analyze" => db
+                .execute("ANALYZE")
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
+            "integrity" => db
+                .execute("PRAGMA integrity_check")
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
+            "checkpoint" => db.checkpoint().map_err(|error| error.to_string()),
+            "rebuild-indexes" => db.rebuild_indexes().map_err(|error| error.to_string()),
+            "warm-indexes" => db
+                .warm_search_indexes()
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
+            other => Err(format!("unknown maintenance step `{other}`")),
+        };
+        let elapsed_ms = step_started.elapsed().as_millis();
+        match status {
+            Ok(()) => records.push(serde_json::json!({
+                "step": step,
+                "status": "ok",
+                "elapsed_ms": elapsed_ms,
+            })),
+            Err(error) => {
+                records.push(serde_json::json!({
+                    "step": step,
+                    "status": "failed",
+                    "elapsed_ms": elapsed_ms,
+                    "error": error,
+                }));
+                break;
+            }
+        }
+        if cmd.delay_ms > 0 {
+            thread::sleep(Duration::from_millis(cmd.delay_ms));
+        }
+        thread::yield_now();
+    }
+    if cmd.format == OutputFormat::Json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": records.iter().all(|record| record["status"] != "failed"),
+                "elapsed_ms": started.elapsed().as_millis(),
+                "steps": records,
+            })
+        );
+    } else {
+        for record in &records {
+            println!(
+                "{}: {} ({} ms)",
+                record["step"],
+                record["status"],
+                record["elapsed_ms"].as_u64().unwrap_or(0)
+            );
+        }
+    }
+    if records.iter().any(|record| record["status"] == "failed") {
+        return Err(anyhow!("maintenance step failed"));
+    }
+    Ok(())
+}
+
+fn run_quota(command: QuotaCommand) -> Result<()> {
+    let db = open_db(&command.db, false, 0, 0)?;
+    let usage = db.quota_usage()?;
+    if command.format == OutputFormat::Json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "max_database_bytes": usage.max_database_bytes,
+                "database_bytes": usage.database_bytes,
+                "wal_bytes": usage.wal_bytes,
+                "used_bytes": usage.used_bytes,
+                "usage_percent": usage.usage_percent,
+            })
+        );
+    } else {
+        println!(
+            "database={} wal={} used={} limit={} usage={}%",
+            usage.database_bytes,
+            usage.wal_bytes,
+            usage.used_bytes,
+            usage
+                .max_database_bytes
+                .map_or_else(|| "unlimited".to_string(), |value| value.to_string()),
+            usage.usage_percent
+        );
+    }
+    Ok(())
+}
+
+fn run_backup(command: BackupCommand) -> Result<()> {
+    match command {
+        BackupCommand::Create(cmd) => run_backup_create(cmd),
+        BackupCommand::Incremental(cmd) => run_backup_incremental(cmd),
+        BackupCommand::Restore(cmd) => run_backup_restore(cmd),
+        BackupCommand::Verify(cmd) => run_backup_verify(cmd),
+        BackupCommand::List(cmd) => run_backup_list(cmd),
+        BackupCommand::Retention(cmd) => run_backup_retention(cmd),
+    }
+}
+
+fn open_backup_source(db: &str, key_hex: Option<&str>) -> Result<Db> {
+    let mut config = DbConfig::default();
+    if let Some(key_hex) = key_hex {
+        config.encryption = Some(decentdb::DbEncryptionConfig::from_key_bytes(hex_to_bytes(
+            key_hex,
+        )?)?);
+    }
+    Db::open_or_create(db, config).map_err(Into::into)
+}
+
+fn run_backup_create(cmd: BackupCreateCommand) -> Result<()> {
+    let db = open_backup_source(&cmd.db, cmd.key_hex.as_deref())?;
+    let manifest = db.backup_create(
+        Path::new(&cmd.dir),
+        &decentdb::BackupCreateOptions {
+            replace: cmd.replace,
+            marker: None,
+        },
+    )?;
+    print_backup_manifest(&manifest, cmd.format)
+}
+
+fn run_backup_incremental(cmd: BackupIncrementalCommand) -> Result<()> {
+    let db = open_backup_source(&cmd.db, cmd.key_hex.as_deref())?;
+    let manifest = db.backup_incremental(
+        Path::new(&cmd.dir),
+        &decentdb::BackupCreateOptions {
+            replace: false,
+            marker: cmd.marker,
+        },
+    )?;
+    print_backup_manifest(&manifest, cmd.format)
+}
+
+fn run_backup_restore(cmd: BackupRestoreCommand) -> Result<()> {
+    let target = parse_backup_target(&cmd.to)?;
+    let mut config = DbConfig::default();
+    if let Some(key_hex) = cmd.key_hex.as_deref() {
+        config.encryption = Some(decentdb::DbEncryptionConfig::from_key_bytes(hex_to_bytes(
+            key_hex,
+        )?)?);
+    }
+    let report =
+        decentdb::restore_backup(Path::new(&cmd.dir), Path::new(&cmd.dest), &target, config)?;
+    if cmd.format == OutputFormat::Json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "destination": report.destination,
+                "base": report.base,
+                "increment": report.increment,
+                "wal_lsn": report.wal_lsn,
+                "marker": report.marker,
+                "verified": report.verified,
+            })
+        );
+    } else {
+        println!(
+            "restored {} from {} + {} at lsn {} (verified={})",
+            report.destination.display(),
+            report.base,
+            report.increment.as_deref().unwrap_or("<base>"),
+            report.wal_lsn,
+            report.verified
+        );
+    }
+    Ok(())
+}
+
+fn run_backup_verify(cmd: BackupVerifyCommand) -> Result<()> {
+    let manifest = decentdb::verify_backup(Path::new(&cmd.dir))?;
+    if cmd.format == OutputFormat::Json {
+        println!("{}", serde_json::to_string_pretty(&manifest)?);
+    } else {
+        println!(
+            "backup OK: {} base + {} incremental(s)",
+            manifest.base.name,
+            manifest.incrementals.len()
+        );
+    }
+    Ok(())
+}
+
+fn run_backup_list(cmd: BackupListCommand) -> Result<()> {
+    let manifest = decentdb::read_manifest(Path::new(&cmd.dir))?;
+    if cmd.format == OutputFormat::Json {
+        println!("{}", serde_json::to_string_pretty(&manifest)?);
+        return Ok(());
+    }
+    println!(
+        "base {} ({} bytes, checkpoint lsn {})",
+        manifest.base.name, manifest.base.bytes, manifest.base_checkpoint_lsn
+    );
+    for (index, increment) in manifest.incrementals.iter().enumerate() {
+        println!(
+            "{}: {} lsn={} bytes={} marker={}",
+            index + 1,
+            increment.file.name,
+            increment.wal_lsn,
+            increment.file.bytes,
+            increment.marker.as_deref().unwrap_or("-")
+        );
+    }
+    Ok(())
+}
+
+fn run_backup_retention(cmd: BackupRetentionCommand) -> Result<()> {
+    let manifest =
+        if cmd.db.is_some() || cmd.keep_snapshots.is_some() || cmd.keep_branches.is_some() {
+            let db = open_backup_source(
+                cmd.db.as_deref().ok_or_else(|| {
+                    anyhow!("--db is required with --keep-snapshots or --keep-branches")
+                })?,
+                None,
+            )?;
+            db.backup_retention_with_policy(
+                Path::new(&cmd.dir),
+                &decentdb::BackupRetentionOptions {
+                    keep_incrementals: cmd.keep,
+                    keep_snapshots: cmd.keep_snapshots,
+                    keep_branches: cmd.keep_branches,
+                    prune_sync_through: cmd.prune_sync_through,
+                },
+            )?
+        } else {
+            decentdb::backup_retention(Path::new(&cmd.dir), cmd.keep)?
+        };
+    print_backup_manifest(&manifest, cmd.format)
+}
+
+fn print_backup_manifest(manifest: &decentdb::BackupManifest, format: OutputFormat) -> Result<()> {
+    if format == OutputFormat::Json {
+        println!("{}", serde_json::to_string_pretty(manifest)?);
+    } else {
+        println!(
+            "backup {}: {} base + {} incremental(s), encrypted={}",
+            manifest.source_path,
+            manifest.base.name,
+            manifest.incrementals.len(),
+            manifest.encrypted
+        );
+    }
+    Ok(())
+}
+
+fn parse_backup_target(value: &str) -> Result<decentdb::BackupRestoreTarget> {
+    if value == "latest" {
+        return Ok(decentdb::BackupRestoreTarget::Latest);
+    }
+    if let Some(lsn) = value.strip_prefix("lsn:") {
+        return Ok(decentdb::BackupRestoreTarget::Lsn(lsn.parse()?));
+    }
+    if let Some(timestamp) = value.strip_prefix("timestamp:") {
+        return Ok(decentdb::BackupRestoreTarget::TimestampMicros(
+            timestamp.parse()?,
+        ));
+    }
+    if let Some(marker) = value.strip_prefix("marker:") {
+        return Ok(decentdb::BackupRestoreTarget::Marker(marker.to_string()));
+    }
+    Err(anyhow!(
+        "invalid --to `{value}`; use latest, lsn:<n>, timestamp:<micros>, or marker:<name>"
+    ))
+}
+
+fn run_compat(command: CompatCommand) -> Result<()> {
+    match command {
+        CompatCommand::Assess(cmd) => run_compat_assess(cmd),
+    }
+}
+
+fn run_compat_assess(cmd: CompatAssessCommand) -> Result<()> {
+    let report = crate::compat::assess(&cmd.schema, &cmd.sql)?;
+    match cmd.format {
+        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+        _ => {
+            println!(
+                "SQLite compatibility assessment: {} statement(s), {} info, {} warning(s), {} error(s)",
+                report.summary.statements,
+                report.summary.info,
+                report.summary.warnings,
+                report.summary.errors
+            );
+            for finding in &report.findings {
+                println!(
+                    "{}:{} [{}] {}: {}",
+                    finding.file,
+                    finding.statement,
+                    finding.severity.as_str(),
+                    finding.kind,
+                    finding.message
+                );
+                if !finding.hint.is_empty() {
+                    println!("  hint: {}", finding.hint);
+                }
+            }
+        }
+    }
+    let fail_on = match cmd.fail_on {
+        CompatFailOn::None => crate::compat::Severity::Info,
+        CompatFailOn::Warning => crate::compat::Severity::Warning,
+        CompatFailOn::Error => crate::compat::Severity::Error,
+    };
+    let code = if cmd.fail_on == CompatFailOn::None {
+        0
+    } else {
+        report.exit_code(fail_on, cmd.max_errors)
+    };
+    if code != 0 {
+        return Err(anyhow!(
+            "compatibility assessment exceeds configured threshold"
+        ));
+    }
+    Ok(())
+}
+
+fn run_migrate(command: MigrateCommand) -> Result<()> {
+    match command.command {
+        MigrateSubcommand::Create(cmd) => run_migrate_create(cmd),
+        MigrateSubcommand::Apply(cmd) => run_migrate_apply(cmd),
+        MigrateSubcommand::Revert(cmd) => run_migrate_revert(cmd),
+        MigrateSubcommand::Status(cmd) => run_migrate_status(cmd),
+        MigrateSubcommand::Verify(cmd) => run_migrate_verify(cmd),
+        MigrateSubcommand::Format(cmd) => run_migrate_format(cmd),
+    }
+}
+
+fn run_migrate_create(cmd: MigrateCreateCommand) -> Result<()> {
+    let path = decentdb::create_migration_file(
+        Path::new(&cmd.dir),
+        &cmd.name,
+        cmd.sql.as_deref().unwrap_or(""),
+        cmd.version,
+    )?;
+    println!("created {}", path.display());
+    Ok(())
+}
+
+fn run_migrate_apply(cmd: MigrateApplyCommand) -> Result<()> {
+    if cmd.promote && cmd.branch.is_none() {
+        return Err(anyhow!("--promote requires --branch for rehearsal"));
+    }
+    let db = open_db(&cmd.db, true, 0, 0)?;
+    db.ensure_migration_history()?;
+    if cmd.online {
+        let files = decentdb::load_migration_directory(Path::new(&cmd.dir))?;
+        for file in &files {
+            for statement in crate::compat::split_statements(&file.sql) {
+                let tier = crate::online_schema::classify_statement(&statement);
+                if tier == crate::online_schema::SchemaTier::Exclusive {
+                    return Err(anyhow!(
+                        "migration {} contains an exclusive schema change ({}); remove --online or schedule it in a maintenance window",
+                        file.version,
+                        statement.trim()
+                    ));
+                }
+                println!("migration {} tier={}", file.version, tier.as_str());
+            }
+        }
+    }
+    if let Some(branch) = cmd.branch.as_deref()
+        && !db.branch_list()?.iter().any(|info| info.name == branch)
+    {
+        db.branch_create(branch, Some("main"))?;
+    }
+    let options = decentdb::MigrationOptions {
+        dry_run: cmd.dry_run || cmd.plan,
+        plan: cmd.plan,
+        branch: cmd.branch.clone(),
+        force: false,
+    };
+    let report = db.apply_migrations(Path::new(&cmd.dir), &options)?;
+    if cmd.format == OutputFormat::Json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "dry_run": report.dry_run,
+                "branch": report.branch,
+                "applied": report.applied.iter().map(|item| item.version).collect::<Vec<_>>(),
+                "skipped": report.skipped.iter().map(|item| item.version).collect::<Vec<_>>(),
+                "statements": report.statements,
+            })
+        );
+    } else if report.dry_run {
+        println!(
+            "Migration plan ({} file(s), no changes applied):",
+            report.statements.len()
+        );
+        for statement in &report.statements {
+            println!("{statement}");
+        }
+    } else {
+        println!(
+            "applied {} migration(s), skipped {} already-applied migration(s)",
+            report.applied.len(),
+            report.skipped.len()
+        );
+        for migration in &report.applied {
+            println!("  {} {}", migration.version, migration.name);
+        }
+    }
+    if let Some(branch) = cmd.branch.as_deref() {
+        let validation = db.verify_branch_migrations(Path::new(&cmd.dir), branch)?;
+        for check in &validation.checks {
+            println!(
+                "branch validation {} {}: {}",
+                if check.ok { "OK" } else { "FAIL" },
+                check.name,
+                check.detail
+            );
+        }
+        if !validation.ok() {
+            return Err(anyhow!("branch rehearsal validation failed"));
+        }
+        let diff = db.branch_diff("main", branch)?;
+        println!(
+            "branch {}: {} table(s) changed, +{} ~{} -{}",
+            branch,
+            diff.changed_table_count,
+            diff.added_row_count,
+            diff.updated_row_count,
+            diff.deleted_row_count
+        );
+        if cmd.promote {
+            let promote_options = decentdb::MigrationOptions::default();
+            let promoted = db.apply_migrations(Path::new(&cmd.dir), &promote_options)?;
+            println!(
+                "promoted {} migration(s) from branch {} to main",
+                promoted.applied.len(),
+                branch
+            );
+        } else {
+            println!("rehearsal only; pass --promote after reviewing the diff to apply to main");
+        }
+    }
+    Ok(())
+}
+
+fn run_migrate_revert(cmd: MigrateRevertCommand) -> Result<()> {
+    let db = open_db(&cmd.db, false, 0, 0)?;
+    let options = decentdb::MigrationOptions {
+        dry_run: cmd.dry_run || cmd.plan,
+        plan: cmd.plan,
+        branch: cmd.branch.clone(),
+        force: cmd.force,
+    };
+    let report = db.revert_migration(Path::new(&cmd.dir), cmd.version, &options)?;
+    if cmd.format == OutputFormat::Json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "version": report.version,
+                "name": report.name,
+                "dry_run": report.dry_run,
+                "requires_force": report.requires_force,
+                "message": report.message,
+                "statements": report.statements,
+            })
+        );
+    } else {
+        println!(
+            "rollback plan for {} {}: {}",
+            report.version, report.name, report.message
+        );
+        for statement in &report.statements {
+            println!("{statement}");
+        }
+        if !report.dry_run {
+            println!("reverted {} {}", report.version, report.name);
+        }
+    }
+    Ok(())
+}
+
+fn run_migrate_status(cmd: MigrateStatusCommand) -> Result<()> {
+    let db = open_db(&cmd.db, false, 0, 0)?;
+    let entries = db.migration_status(Path::new(&cmd.dir))?;
+    if cmd.format == OutputFormat::Json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "migrations": entries.iter().map(|entry| serde_json::json!({
+                    "version": entry.version,
+                    "name": entry.name,
+                    "status": entry.status,
+                    "checksum": entry.checksum,
+                    "applied_at_micros": entry.applied_at_micros,
+                    "reverted_at_micros": entry.reverted_at_micros,
+                })).collect::<Vec<_>>(),
+            })
+        );
+    } else {
+        println!("version | name | status | checksum");
+        for entry in entries {
+            println!(
+                "{} | {} | {} | {}",
+                entry.version, entry.name, entry.status, entry.checksum
+            );
+        }
+    }
+    Ok(())
+}
+
+fn run_migrate_verify(cmd: MigrateVerifyCommand) -> Result<()> {
+    let db = open_db(&cmd.db, false, 0, 0)?;
+    let report = db.verify_migrations(Path::new(&cmd.dir))?;
+    if cmd.format == OutputFormat::Json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": report.ok(),
+                "checks": report.checks.iter().map(|check| serde_json::json!({
+                    "name": check.name,
+                    "ok": check.ok,
+                    "detail": check.detail,
+                })).collect::<Vec<_>>(),
+            })
+        );
+    } else {
+        for check in &report.checks {
+            println!(
+                "{} {}: {}",
+                if check.ok { "OK" } else { "FAIL" },
+                check.name,
+                check.detail
+            );
+        }
+    }
+    if !report.ok() {
+        return Err(anyhow!("migration verification failed"));
+    }
+    Ok(())
+}
+
+fn run_migrate_format(command: MigrateFormatCommand) -> Result<()> {
+    let source_path = Path::new(&command.source);
     if !source_path.exists() {
         return Err(anyhow!(
             "Source database file not found: {}",
             command.source
         ));
     }
-
     let header = Db::read_header_info(&command.source)?;
-
     if header.format_version == decentdb::DB_FORMAT_VERSION {
         return Err(anyhow!(
             "Source database is already in the current format version ({})",
             decentdb::DB_FORMAT_VERSION
         ));
     }
-
-    // Direct the user to the standalone migration tool.
     Err(anyhow!(
-        "Database is in legacy format version {}. To upgrade it to the current format version {}, please use the standalone migration tool:\n\n    decentdb-migrate --source {} --dest <new_path.ddb>\n",
+        "Database is in legacy format version {}. To upgrade it to the current format version {}, please use the standalone migration tool:\n\n    decentdb-migrate --source {} --dest {}\n",
         header.format_version,
         decentdb::DB_FORMAT_VERSION,
-        command.source
+        command.source,
+        command.dest
     ))
 }
 
@@ -5921,63 +7648,6 @@ fn parse_param(raw: &str) -> Result<Value> {
     }
 }
 
-fn parse_csv_file(path: &Path) -> Result<(Vec<String>, Vec<Vec<Value>>)> {
-    let input = fs::read_to_string(path)?;
-    let mut lines = input.lines();
-    let header = lines.next().ok_or_else(|| anyhow!("CSV input is empty"))?;
-    let columns = split_csv_line(header);
-    let rows = lines
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| {
-            split_csv_line(line)
-                .into_iter()
-                .map(|value| infer_value(&value))
-                .collect()
-        })
-        .collect::<Vec<Vec<Value>>>();
-    Ok((columns, rows))
-}
-
-fn split_csv_line(line: &str) -> Vec<String> {
-    let mut values = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-    let mut chars = line.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => {
-                if in_quotes && matches!(chars.peek(), Some('"')) {
-                    current.push('"');
-                    let _ = chars.next();
-                } else {
-                    in_quotes = !in_quotes;
-                }
-            }
-            ',' if !in_quotes => {
-                values.push(current.trim().to_string());
-                current.clear();
-            }
-            _ => current.push(ch),
-        }
-    }
-    values.push(current.trim().to_string());
-    values
-}
-
-fn infer_value(raw: &str) -> Value {
-    if raw.is_empty() {
-        Value::Null
-    } else if let Ok(value) = raw.parse::<i64>() {
-        Value::Int64(value)
-    } else if let Ok(value) = raw.parse::<f64>() {
-        Value::Float64(value)
-    } else if raw.eq_ignore_ascii_case("true") || raw.eq_ignore_ascii_case("false") {
-        Value::Bool(raw.eq_ignore_ascii_case("true"))
-    } else {
-        Value::Text(raw.to_string())
-    }
-}
-
 fn completion_script(shell: ShellKind) -> &'static str {
     match shell {
         ShellKind::Bash => {
@@ -6098,6 +7768,35 @@ fn run_tracing(command: TracingCommand) -> Result<()> {
 // Plan cache command
 // ----------------------------------------------------------------------
 
+#[allow(clippy::field_reassign_with_default)]
+fn run_observability(command: ObservabilityCommand) -> Result<()> {
+    match command {
+        ObservabilityCommand::Export(cmd) => {
+            let db = if cmd.enable_tracing {
+                let mut tracing = decentdb::RuntimeTracingConfig::default();
+                tracing.enabled = true;
+                tracing.slow_query.enabled = true;
+                tracing.slow_query.threshold_us = 1;
+                tracing.lock_wait.enabled = true;
+                tracing.lock_wait.threshold_us = 1;
+                tracing.sessions.enabled = true;
+                let config = DbConfig {
+                    tracing,
+                    ..DbConfig::default()
+                };
+                Db::open(&cmd.db, config)?
+            } else {
+                open_db(&cmd.db, false, 0, 0)?
+            };
+            if let Some(sql) = &cmd.sql {
+                db.execute_batch(sql)?;
+            }
+            crate::observability::export_otlp(&db, cmd.out.as_deref())?;
+        }
+    }
+    Ok(())
+}
+
 fn run_plan_cache(command: PlanCacheCommand) -> Result<()> {
     match command {
         PlanCacheCommand::Stats(cmd) => {
@@ -6204,5 +7903,33 @@ mod tests {
         assert_eq!(base64_encode(b"f"), "Zg==");
         assert_eq!(base64_encode(b"fo"), "Zm8=");
         assert_eq!(base64_encode(b"foo"), "Zm9v");
+    }
+
+    #[test]
+    fn pg_copy_decoder_handles_supported_escapes() {
+        let column = ImportColumn {
+            name: "note".to_string(),
+            kind: ImportColumnKind::Text,
+            nullable: true,
+        };
+        let decoded = decode_pg_copy_field(br"a\tb\nc\rd\be\ff\vg\\h", &column, 1).expect("decode");
+        assert_eq!(decoded, "a\tb\nc\rd\u{8}e\u{c}f\u{b}g\\h");
+
+        let error = decode_pg_copy_field(br"bad\qvalue", &column, 7).expect_err("escape error");
+        let message = error.to_string();
+        assert!(message.contains("row 7"));
+        assert!(message.contains("column \"note\""));
+        assert!(message.contains("unsupported PostgreSQL COPY escape \\q"));
+    }
+
+    #[test]
+    fn pg_copy_decoder_rejects_trailing_backslash() {
+        let column = ImportColumn {
+            name: "note".to_string(),
+            kind: ImportColumnKind::Text,
+            nullable: true,
+        };
+        let error = decode_pg_copy_field(br"value\", &column, 2).expect_err("escape error");
+        assert!(error.to_string().contains("trailing backslash"));
     }
 }

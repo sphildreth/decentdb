@@ -1357,4 +1357,107 @@ mod tests {
         assert!(db.branch_delete("review").unwrap());
         assert!(db.branch_lsn("review").unwrap().is_none());
     }
+    #[test]
+    fn branch_operations_support_foreign_key_check_unique_generated_schema() {
+        let dir = tempfile::TempDir::with_prefix("decentdb-branch-fk-test").unwrap();
+        let path = dir.path().join("branch-fk.ddb");
+        let db = Db::open_or_create(&path, DbConfig::default()).unwrap();
+        db.execute_batch(
+            "CREATE TABLE customers (id INT64 PRIMARY KEY, name TEXT NOT NULL);
+             CREATE TABLE products (
+                 id INT64 PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 category TEXT NOT NULL,
+                 price_cents INT64 NOT NULL CHECK (price_cents >= 0)
+             );
+             CREATE TABLE orders (
+                 id INT64 PRIMARY KEY,
+                 customer_id INT64 NOT NULL REFERENCES customers(id),
+                 order_date TIMESTAMP NOT NULL,
+                 status TEXT NOT NULL
+             );
+             CREATE TABLE order_items (
+                 id INT64 PRIMARY KEY,
+                 order_id INT64 NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+                 product_id INT64 NOT NULL REFERENCES products(id),
+                 qty INT64 NOT NULL,
+                 unit_price_cents INT64 NOT NULL,
+                 line_total_cents INT64 GENERATED ALWAYS AS (qty * unit_price_cents) STORED
+             );
+             CREATE TABLE reviews (
+                 id INT64 PRIMARY KEY,
+                 product_id INT64 NOT NULL REFERENCES products(id),
+                 customer_id INT64 NOT NULL REFERENCES customers(id),
+                 title TEXT NOT NULL,
+                 UNIQUE (product_id, customer_id)
+             );
+             INSERT INTO customers VALUES (1, 'Alice'), (2, 'Bob');
+             INSERT INTO products VALUES (10, 'Headphones', 'Audio', 19999), (11, 'Cable', 'Accessories', 999);
+             INSERT INTO orders VALUES (100, 1, '2026-01-01 00:00:00', 'completed');
+             INSERT INTO order_items (id, order_id, product_id, qty, unit_price_cents)
+                 VALUES (1000, 100, 10, 1, 19999);
+             INSERT INTO reviews VALUES (1, 10, 1, 'Great');",
+        )
+        .unwrap();
+        db.snapshot_create("base").unwrap();
+        db.branch_create("sandbox", Some("main")).unwrap();
+
+        db.execute_batch_on_branch(
+            "UPDATE products SET price_cents = price_cents + 1000 WHERE category = 'Audio'",
+            "sandbox",
+        )
+        .unwrap();
+
+        let branch_price = db
+            .execute_batch_on_branch("SELECT price_cents FROM products WHERE id = 10", "sandbox")
+            .unwrap();
+        assert_eq!(branch_price[0].rows()[0].values()[0], Value::Int64(20999));
+        let main_price = db
+            .execute("SELECT price_cents FROM products WHERE id = 10")
+            .unwrap();
+        assert_eq!(main_price.rows()[0].values()[0], Value::Int64(19999));
+
+        let diff = db.branch_diff("main", "sandbox").unwrap();
+        assert_eq!(diff.updated_row_count, 1);
+        assert!(diff.tables.iter().any(
+            |table| table.table == "products" && table.status == BranchTableDiffStatus::Changed
+        ));
+
+        db.checkpoint_wal().unwrap();
+        drop(db);
+
+        let db = Db::open_or_create(&path, DbConfig::default()).unwrap();
+        let branch_price_after_reopen = db
+            .execute_batch_on_branch("SELECT price_cents FROM products WHERE id = 10", "sandbox")
+            .unwrap();
+        assert_eq!(
+            branch_price_after_reopen[0].rows()[0].values()[0],
+            Value::Int64(20999)
+        );
+        let diff_after_reopen = db.branch_diff("main", "sandbox").unwrap();
+        assert_eq!(diff_after_reopen.updated_row_count, 1);
+
+        let restored = db.branch_restore("sandbox", "base", false).unwrap();
+        assert!(restored.new_head_id.is_some());
+        let restored_price = db
+            .execute_batch_on_branch("SELECT price_cents FROM products WHERE id = 10", "sandbox")
+            .unwrap();
+        assert_eq!(restored_price[0].rows()[0].values()[0], Value::Int64(19999));
+
+        db.execute_batch_on_branch(
+            "UPDATE products SET price_cents = price_cents + 1000 WHERE category = 'Audio'",
+            "sandbox",
+        )
+        .unwrap();
+        let merged = db.branch_merge("sandbox", "main", false).unwrap();
+        assert!(merged.clean);
+        assert_eq!(merged.applied_change_count, 1);
+        let main_price_after_merge = db
+            .execute("SELECT price_cents FROM products WHERE id = 10")
+            .unwrap();
+        assert_eq!(
+            main_price_after_merge.rows()[0].values()[0],
+            Value::Int64(20999)
+        );
+    }
 }

@@ -16,13 +16,22 @@ nav:
   - User Guide:
     - SQL Reference: user-guide/sql-reference.md
     - SQL Feature Matrix: user-guide/sql-feature-matrix.md
+    - SQL Capability Matrix: user-guide/sql-capability-matrix.md
+    - Application Migrations: user-guide/app-migrations.md
+    - Backup and Restore: user-guide/backup-restore.md
+    - Resource Governance: user-guide/resource-governance.md
+    - SQLite Compatibility: user-guide/sqlite-compat.md
+    - Binding Cursor/Batch Matrix: api/binding-capability-matrix.md
     - Data Types: user-guide/data-types.md
+    - JSONB: user-guide/jsonb.md
+    - Vector and Hybrid Search: user-guide/vector-search.md
     - Interactive SQL Shell: user-guide/repl.md
     - Branching, Diff, Restore, And Time Travel: user-guide/branching.md
     - Migrations: user-guide/migration.md
     - Transactions: user-guide/transactions.md
     - Write Concurrency: user-guide/write-concurrency.md
     - Local Data Security: user-guide/security.md
+    - TDE Key Management: user-guide/key-management.md
     - Lua Extensions: user-guide/lua-extensions.md
     - Local-first sync:
       - Overview: user-guide/sync/index.md
@@ -35,6 +44,8 @@ nav:
       - Operations: user-guide/sync/operations.md
       - Troubleshooting: user-guide/sync/troubleshooting.md
       - Examples: user-guide/sync/examples.md
+      - Changesets: user-guide/sync/changesets.md
+      - Relay: user-guide/sync/relay.md
     - Indexes: user-guide/indexes.md
     - Performance Tuning: user-guide/performance.md
     - Benchmarks: user-guide/benchmarks.md
@@ -54,6 +65,10 @@ nav:
     - DecentDB vs sled: user-guide/decentdb-vs-sled.md
     - Tools:
       - Doctor: user-guide/doctor.md
+      - Runtime Tracing: user-guide/runtime-tracing.md
+      - OpenTelemetry Export: development/observability-export.md
+      - Error Diagnostics: user-guide/error-diagnostics.md
+      - Web Console: user-guide/web-console.md
       - DBeaver Integration: user-guide/dbeaver.md
   - API Reference:
     - Rust API: api/rust-api.md
@@ -81,15 +96,18 @@ nav:
     - Project Management: development/project-management.md
     - Building from Source: development/building.md
     - Testing: development/testing.md
-    - Release process: development/releases.md
+    - Online-Safe Schema Changes: development/online-schema.md
+    - Releases and release process: development/releases.md
+    - Release Artifact Matrix: development/release-matrix.md
+    - ORM and Framework Certification: development/orm-certification.md
     - GitHub Releases: https://github.com/sphildreth/decentdb/releases
     - Import Tools: development/import-tools.md
     - SQLite Import Notes: development/sqlite-import-notes.md
     - Contributing: development/contributing.md
   - Design Documents:
-    - PRD: design/prd.md
-    - Specification: design/spec.md
-    - Road to RTM: design/road-to-rtm.md
+    - PRD (historical 2.x): design/prd.md
+    - Specification (historical 2.x): design/spec.md
+    - Road to RTM (retired): design/road-to-rtm.md
     - ADRs: design/adr.md
   - About:
     - License: about/license.md

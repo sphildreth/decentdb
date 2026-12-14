@@ -200,6 +200,12 @@ updates = {
             rf"\g<1>{version}\g<2>",
         ),
     ],
+    Path("crates/decentdb/tests/fixtures/sql_capabilities.json"): [
+        (
+            r'"engine_version": "[^"]+"',
+            f'"engine_version": "{version}"',
+        ),
+    ],
 }
 
 for path, replacements in updates.items():

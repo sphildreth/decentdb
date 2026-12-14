@@ -955,7 +955,7 @@ fn maybe_auto_checkpoint(wal: &WalHandle, pager: &PagerHandle) -> Result<()> {
         return Ok(());
     }
 
-    super::checkpoint::checkpoint(wal, pager, cfg.checkpoint_timeout_sec)
+    super::checkpoint::checkpoint(wal, pager, cfg.checkpoint_timeout_sec).map(|_| ())
 }
 
 fn append_page_delta_frame(output: &mut Vec<u8>, page_id: PageId, payload: &[u8]) -> Result<usize> {

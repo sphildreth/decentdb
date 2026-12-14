@@ -204,12 +204,16 @@ pub(super) fn parse_simple_row_id_projection_sql(
         return None;
     }
     let mut projection_columns = Vec::new();
-    for column in projection_sql.split(',') {
-        let column = column.trim();
-        if !is_simple_sql_identifier(column) {
-            return None;
+    if projection_sql == "*" {
+        projection_columns.push("*");
+    } else {
+        for column in projection_sql.split(',') {
+            let column = column.trim();
+            if !is_simple_sql_identifier(column) {
+                return None;
+            }
+            projection_columns.push(column);
         }
-        projection_columns.push(column);
     }
     let (left, right) = filter_sql.split_once('=')?;
     let left = left.trim();
@@ -1302,6 +1306,18 @@ pub(super) fn expand_sql_parameters_for_branch_log(sql: &str, params: &[Value]) 
 }
 
 pub(super) fn prepared_statement_sql(sql: &str) -> Result<String> {
+    // The overwhelmingly common shape is one statement with no separators or
+    // comment markers. Splitting such input yields exactly the trimmed text, so
+    // skip the full batch scanner (which dominated prepare cost on workloads
+    // that inline fresh literals per statement) (DDB-112).
+    if !sql.contains(';') && !sql.contains("--") && !sql.contains("/*") {
+        let trimmed = sql.trim();
+        if trimmed.is_empty() {
+            return Err(DbError::sql("expected exactly one SQL statement, got 0"));
+        }
+        reject_unsupported_collated_key_sql(trimmed)?;
+        return Ok(trimmed.to_string());
+    }
     let statements = split_sql_batch(sql)
         .into_iter()
         .map(|statement| statement.trim().to_string())

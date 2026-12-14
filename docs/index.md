@@ -4,8 +4,9 @@
 
 DecentDB is a Rust-native embedded relational database engine focused on
 durable ACID writes, fast reads, predictable correctness, and application
-integration. It is built around a single-process concurrency model with one
-writer and many concurrent readers under snapshot isolation.
+integration. It uses an embedded one-writer/many-reader model under snapshot
+isolation; local on-disk databases can additionally coordinate across native OS
+processes through WAL locks, reader slots, and a rebuildable `.coord` sidecar.
 
 DecentDB is not trying to be "SQLite with more features." Its strongest lane is
 embedded SQL for modern applications that need local durability, rich relational
@@ -79,21 +80,31 @@ queries, syncable offline data, and language bindings that feel native.
 
 ```bash
 cargo add decentdb
+# or pin the current release
+cargo add decentdb@3.1.0
 ```
 
 The engine is published as [`decentdb`](https://crates.io/crates/decentdb) with
-API documentation on [docs.rs](https://docs.rs/decentdb). The
-[Rust API reference](api/rust-api.md) covers database creation, queries,
-transactions, branching, security, and subscriptions.
+API documentation on [docs.rs](https://docs.rs/decentdb). Rust applications
+should use the published crate rather than a Git or path dependency. The latest
+published crate is **3.1.0**; this site tracks `main`, so features and on-disk
+format changes added after that tag require the next release. Building it
+requires a C/C++ toolchain and libclang; see
+[Installation](getting-started/installation.md#rust-crate) for platform
+commands. The [Rust API reference](api/rust-api.md) covers database creation,
+queries, transactions, branching, security, and subscriptions.
 
 ### Install the CLI
 
-Install the CLI from the latest release:
+Install the CLI from a release archive:
 
 1. Download the archive for your platform from
    [GitHub Releases](https://github.com/sphildreth/decentdb/releases).
 2. Extract the archive.
 3. Put `decentdb` or `decentdb.exe` on your `PATH`.
+
+Check the release page for the assets attached to a specific tag. If an archive
+is unavailable, [build from source](development/building.md) instead.
 
 Release archives are published for Linux x86_64/arm64, macOS, and Windows.
 Verify the CLI is available:
@@ -228,7 +239,7 @@ authoritative implementation.
 
 ## Current Constraints
 
-- DecentDB is an embedded, single-process database engine.
+- DecentDB is an embedded database engine, not a client/server database.
 - The concurrency model is one writer with many concurrent readers.
 - The built-in HTTP surfaces are local-first. `decentdb serve` can bind to a
   non-localhost host only with explicit bearer-token configuration, but it is
@@ -239,8 +250,10 @@ authoritative implementation.
 - DecentDB exposes a sandboxed Lua extension model. It does not support
   arbitrary native extension loading, SQLite-style `.load`, direct database
   handles inside extension code, or Lua execution in browser/WASM artifacts.
-- Some roadmap items, including vector search and full-text
-  ranking, are planned work rather than shipped features.
+- Native full-text/BM25, trigram, JSONB, and vector storage/distance/RRF are
+  shipped, with a flat exact vector payload index. Approximate nearest-neighbor
+  (ANN) vector indexes remain planned; the current vector index is exact
+  (recall 1.0).
 
 ## Releases And Packages
 

@@ -51,7 +51,7 @@ The following package trees live under `bindings/`:
 - `bindings/web/`: TypeScript + WASM/OPFS browser binding (`@decentdb/web`); a
   separate wasm protocol stack rather than a C ABI wrapper
 
-All in-tree bindings consume the C ABI's semantic value tags for `ENUM`,
+All C ABI-based bindings consume the C ABI's semantic value tags for `ENUM`,
 `IPADDR`, `CIDR`, `DATE`, `TIME`, `TIMESTAMPTZ`, `INTERVAL`, and `MACADDR`;
 language-specific result shapes are documented in `docs/api/bindings-matrix.md`.
 
@@ -63,8 +63,8 @@ not just package docs); keep it updated when a binding gains a surface.
 
 | Capability | Python | .NET | Go | Java | Node | Dart | Web (wasm) |
 |---|---|---|---|---|---|---|---|
-| Core C ABI: exec/query, prepared statements, transactions | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ (separate wasm protocol, not the C ABI) |
-| Write queue (queued writes, metrics) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — |
+| Core C ABI: exec/query, prepared statements, transactions | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — (separate wasm protocol, not the C ABI) |
+| Write queue (queued writes, metrics) | ✓ | ✓ | ✓ | — (open options accepted; no queued execution/metrics) | ✓ | ✓ | — |
 | Watch / change streams | ✓ | — | ✓ | — | — | — | — |
 | Branch, named snapshots, diff/restore | — | — | ✓ | — | — | ✓ | — (disabled by design; capability metadata reports `branchSnapshots=false`) |
 | Extension lifecycle JSON APIs | — | — | — | — | — | — | — |

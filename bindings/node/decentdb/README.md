@@ -75,7 +75,10 @@ Set `DECENTDB_NATIVE_LIB_PATH` to the built library if auto-detection does not f
 
 ## Tests and benchmark
 
+Install dependencies, then run the tests:
+
 ```bash
+npm ci
 DECENTDB_NATIVE_LIB_PATH=/absolute/path/to/target/debug/libdecentdb.so npm test
 DECENTDB_NATIVE_LIB_PATH=/absolute/path/to/target/debug/libdecentdb.so npm run benchmark:fetch -- --count 100000 --point-reads 5000 --fetchmany-batch 1024 --db-prefix node_native_bench_fetch
 ```

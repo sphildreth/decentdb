@@ -116,7 +116,7 @@ These are the first diagnostics expected for stable projection.
 | `ERR_SQL` | `branch.not_found` | None | No | Yes | `errors/branch-not-found` |
 | `ERR_CONSTRAINT` | `branch.merge_conflict` | None | No | Yes | `errors/branch-merge-conflict` |
 | `ERR_SQL` | `extension.untrusted_package` | None | No | Yes | `errors/extension-untrusted-package` |
-| `ERR_PANIC` | `internal.panic_captured` | `XX000` | No | No | `errors/internal-panic-captured` |
+| `ERR_PANIC` | `internal.panic_captured` | None | No | Yes | `errors/internal-panic-captured` |
 | `ERR_INTERNAL` | `internal.invariant` | `XX000` | No | Yes | `errors/internal-invariant` |
 
 Keep this list as the implementation expands.

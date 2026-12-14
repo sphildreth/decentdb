@@ -47,6 +47,13 @@ pub(crate) struct RowOverflowOptions {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TextSliceAt<'a> {
+    Text(&'a str),
+    NullOrNonText,
+    NeedsFallback,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FastInt64Decode {
     Hit(Option<i64>),
     Miss,
@@ -217,6 +224,51 @@ impl Row {
                 _ => Err(DbError::corruption(
                     "row field is not encoded as an INT64 value",
                 )),
+            };
+        }
+
+        Err(DbError::corruption("row field index exceeds field count"))
+    }
+
+    pub(crate) fn text_slice_at<'a>(
+        bytes: &'a [u8],
+        column_index: usize,
+    ) -> Result<TextSliceAt<'a>> {
+        let (field_count, mut offset) = decode_varint_u64(bytes)?;
+        let field_count = usize::try_from(field_count)
+            .map_err(|_| DbError::corruption("row field count exceeds usize"))?;
+        if column_index >= field_count {
+            return Err(DbError::corruption("row field index exceeds field count"));
+        }
+
+        for field_index in 0..field_count {
+            let tag = *bytes
+                .get(offset)
+                .ok_or_else(|| DbError::corruption("truncated row field tag"))?;
+            offset += 1;
+
+            let (payload_len, len_bytes) = decode_varint_u64(&bytes[offset..])?;
+            offset += len_bytes;
+            let payload_len = usize::try_from(payload_len)
+                .map_err(|_| DbError::corruption("field payload length exceeds usize"))?;
+            let payload_end = checked_payload_end(offset, payload_len)?;
+            let payload = bytes
+                .get(offset..payload_end)
+                .ok_or_else(|| DbError::corruption("truncated row field payload"))?;
+            offset = payload_end;
+
+            if field_index != column_index {
+                continue;
+            }
+
+            return match tag {
+                TAG_TEXT => {
+                    let text = std::str::from_utf8(payload)
+                        .map_err(|_| DbError::corruption("invalid UTF-8 text payload"))?;
+                    Ok(TextSliceAt::Text(text))
+                }
+                TAG_TEXT_OVERFLOW => Ok(TextSliceAt::NeedsFallback),
+                _ => Ok(TextSliceAt::NullOrNonText),
             };
         }
 
@@ -400,6 +452,155 @@ impl Row {
         Err(DbError::corruption("projected row field was not decoded"))
     }
 
+    /// Decodes only the columns at `projection_indexes` (which must be sorted
+    /// and unique) into a full-width row buffer, filling every other column
+    /// with `NULL`.
+    ///
+    /// Paged-table scans use this for column-projection pushdown: unreferenced
+    /// columns are skipped without allocating their `Value`s, while the buffer
+    /// keeps the column positions the evaluator expects. `values` is reused
+    /// across rows, so a scan of millions of rows performs no per-row `Vec`
+    /// allocation (DDB-113).
+    pub(crate) fn decode_projection_scatter_into<S: PageStore>(
+        bytes: &[u8],
+        store: Option<&S>,
+        projection_indexes: &[usize],
+        column_count: usize,
+        values: &mut Vec<Value>,
+    ) -> Result<()> {
+        values.clear();
+        values.resize(column_count, Value::Null);
+        if projection_indexes.is_empty() {
+            return Ok(());
+        }
+
+        let (field_count, mut offset) = decode_varint_u64(bytes)?;
+        let field_count = usize::try_from(field_count)
+            .map_err(|_| DbError::corruption("row field count exceeds usize"))?;
+        let mut projection_offset = 0usize;
+        let mut next_projection = projection_indexes[projection_offset];
+        for field_index in 0..field_count {
+            let tag = *bytes
+                .get(offset)
+                .ok_or_else(|| DbError::corruption("truncated row field tag"))?;
+            offset += 1;
+
+            let (payload_len, len_bytes) = decode_varint_u64(&bytes[offset..])?;
+            offset += len_bytes;
+            let payload_len = usize::try_from(payload_len)
+                .map_err(|_| DbError::corruption("field payload length exceeds usize"))?;
+            let payload_end = checked_payload_end(offset, payload_len)?;
+            let payload = bytes
+                .get(offset..payload_end)
+                .ok_or_else(|| DbError::corruption("truncated row field payload"))?;
+            offset = payload_end;
+
+            if field_index != next_projection {
+                continue;
+            }
+            let value = Self::decode_value_with_overflow(tag, payload, store)?;
+            if let Some(slot) = values.get_mut(field_index) {
+                *slot = value;
+            }
+            projection_offset += 1;
+            if projection_offset == projection_indexes.len() {
+                return Ok(());
+            }
+            next_projection = projection_indexes[projection_offset];
+        }
+        // Rows written before a column was added encode fewer fields; the
+        // missing columns stay `NULL`, matching their implicit default.
+        Ok(())
+    }
+
+    /// Builds the transient equality-key encoding for the columns at
+    /// `column_indexes` directly from stored row bytes.
+    ///
+    /// The bytes are identical to `Row::encode` over
+    /// `row.iter().map(equality_key_value)` for the same columns, so grouped
+    /// scans can probe a hash map without constructing `Value`s (DDB-113).
+    /// `column_indexes` must be strictly ascending.
+    ///
+    /// Returns `Ok(false)` when a selected field uses an overflow-chain tag,
+    /// which paged table chunks never contain; the caller then falls back to
+    /// value decoding.
+    pub(crate) fn encode_equality_key_from_row_into(
+        bytes: &[u8],
+        column_indexes: &[usize],
+        output: &mut Vec<u8>,
+    ) -> Result<bool> {
+        output.clear();
+        encode_varint_u64_into(
+            u64::try_from(column_indexes.len())
+                .map_err(|_| DbError::constraint("equality key field count exceeds u64"))?,
+            output,
+        );
+        if column_indexes.is_empty() {
+            return Ok(true);
+        }
+        let (field_count, mut offset) = decode_varint_u64(bytes)?;
+        let field_count = usize::try_from(field_count)
+            .map_err(|_| DbError::corruption("row field count exceeds usize"))?;
+        let mut column_offset = 0usize;
+        let mut next_column = column_indexes[column_offset];
+        for field_index in 0..field_count {
+            let tag_offset = offset;
+            let tag = *bytes
+                .get(offset)
+                .ok_or_else(|| DbError::corruption("truncated row field tag"))?;
+            offset += 1;
+            let (payload_len, len_bytes) = decode_varint_u64(&bytes[offset..])?;
+            offset += len_bytes;
+            let payload_len = usize::try_from(payload_len)
+                .map_err(|_| DbError::corruption("field payload length exceeds usize"))?;
+            let payload = bytes
+                .get(offset..checked_payload_end(offset, payload_len)?)
+                .ok_or_else(|| DbError::corruption("truncated row field payload"))?;
+            offset += payload_len;
+            if field_index != next_column {
+                continue;
+            }
+            match tag {
+                TAG_TIMESTAMP_TZ => {
+                    let (encoded, consumed) = decode_varint_u64(payload)?;
+                    if consumed != payload.len() {
+                        return Err(DbError::corruption(
+                            "TIMESTAMPTZ payload has trailing bytes",
+                        ));
+                    }
+                    Self::encode_value_into(
+                        &Value::TimestampMicros(zigzag_decode_u64(encoded)),
+                        output,
+                    )?;
+                }
+                TAG_DECIMAL => {
+                    let scale = *payload
+                        .first()
+                        .ok_or_else(|| DbError::corruption("DECIMAL payload missing scale"))?;
+                    let (encoded, consumed) = decode_varint_u64(&payload[1..])?;
+                    if consumed + 1 != payload.len() {
+                        return Err(DbError::corruption("DECIMAL payload has trailing bytes"));
+                    }
+                    let (scaled, scale) =
+                        crate::record::value::normalize_decimal(zigzag_decode_u64(encoded), scale);
+                    Self::encode_value_into(&Value::Decimal { scaled, scale }, output)?;
+                }
+                TAG_TEXT_OVERFLOW | TAG_BLOB_OVERFLOW => return Ok(false),
+                _ => {
+                    output.extend_from_slice(&bytes[tag_offset..offset]);
+                }
+            }
+            column_offset += 1;
+            if column_offset == column_indexes.len() {
+                return Ok(true);
+            }
+            next_column = column_indexes[column_offset];
+        }
+        Err(DbError::corruption(
+            "equality key column exceeds stored row field count",
+        ))
+    }
+
     pub(crate) fn encoded_prefix_matches(bytes: &[u8], prefix: &[Value]) -> Result<bool> {
         if prefix.is_empty() {
             return Ok(true);
@@ -488,172 +689,201 @@ impl Row {
         );
 
         for value in values {
-            match value {
-                Value::Null => {
-                    output.push(TAG_NULL);
-                    encode_varint_u64_into(0, output);
-                }
-                Value::Int64(value) => {
-                    let mut encoded = [0_u8; 10];
-                    let len = encode_varint_u64_fixed(zigzag_encode_i64(*value), &mut encoded);
-                    output.push(TAG_INT64);
-                    encode_varint_u64_into(len as u64, output);
-                    output.extend_from_slice(&encoded[..len]);
-                }
-                Value::Float64(value) => {
-                    output.push(TAG_FLOAT64);
-                    encode_varint_u64_into(8, output);
-                    output.extend_from_slice(&value.to_le_bytes());
-                }
-                Value::Bool(value) => {
-                    output.push(TAG_BOOL);
-                    encode_varint_u64_into(1, output);
-                    output.push(u8::from(*value));
-                }
-                Value::Text(text) if text.len() > options.inline_threshold => {
-                    let store = store.as_deref_mut().ok_or_else(|| {
-                        DbError::constraint("TEXT overflow requires a page store")
-                    })?;
-                    let pointer = write_overflow(store, text.as_bytes(), options.compression)?;
-                    let encoded = encode_overflow_pointer(pointer);
-                    output.push(TAG_TEXT_OVERFLOW);
-                    encode_varint_u64_into(encoded.len() as u64, output);
-                    output.extend_from_slice(&encoded);
-                }
-                Value::Text(text) => {
-                    output.push(TAG_TEXT);
-                    encode_varint_u64_into(
-                        u64::try_from(text.len())
-                            .map_err(|_| DbError::constraint("TEXT payload exceeds u64"))?,
-                        output,
-                    );
-                    output.extend_from_slice(text.as_bytes());
-                }
-                Value::Blob(blob) if blob.len() > options.inline_threshold => {
-                    let store = store.as_deref_mut().ok_or_else(|| {
-                        DbError::constraint("BLOB overflow requires a page store")
-                    })?;
-                    let pointer = write_overflow(store, blob, options.compression)?;
-                    let encoded = encode_overflow_pointer(pointer);
-                    output.push(TAG_BLOB_OVERFLOW);
-                    encode_varint_u64_into(encoded.len() as u64, output);
-                    output.extend_from_slice(&encoded);
-                }
-                Value::Blob(blob) => {
-                    output.push(TAG_BLOB);
-                    encode_varint_u64_into(
-                        u64::try_from(blob.len())
-                            .map_err(|_| DbError::constraint("BLOB payload exceeds u64"))?,
-                        output,
-                    );
-                    output.extend_from_slice(blob);
-                }
-                Value::Enum {
-                    enum_type_id,
-                    label_id,
-                } => {
-                    let mut payload = Vec::with_capacity(20);
-                    encode_varint_u64_into(*enum_type_id, &mut payload);
-                    encode_varint_u64_into(*label_id, &mut payload);
-                    output.push(TAG_ENUM);
-                    encode_varint_u64_into(payload.len() as u64, output);
-                    output.extend_from_slice(&payload);
-                }
-                Value::IpAddr { family, addr } => {
-                    output.push(TAG_IPADDR);
-                    encode_varint_u64_into(ip_addr_payload_len(*family)? as u64, output);
-                    encode_ip_addr_payload(*family, addr, output)?;
-                }
-                Value::Cidr {
-                    family,
-                    prefix_len,
-                    network,
-                } => {
-                    output.push(TAG_CIDR);
-                    encode_varint_u64_into(cidr_payload_len(*family)? as u64, output);
-                    encode_cidr_payload(*family, *prefix_len, network, output)?;
-                }
-                Value::MacAddr { len, bytes } => {
-                    output.push(TAG_MACADDR);
-                    encode_varint_u64_into(mac_addr_payload_len(*len)? as u64, output);
-                    encode_mac_addr_payload(*len, bytes, output)?;
-                }
-                Value::DateDays(value) => {
-                    let mut encoded = [0_u8; 10];
-                    let len =
-                        encode_varint_u64_fixed(zigzag_encode_i64(i64::from(*value)), &mut encoded);
-                    output.push(TAG_DATE);
-                    encode_varint_u64_into(len as u64, output);
-                    output.extend_from_slice(&encoded[..len]);
-                }
-                Value::TimeMicros(value) => {
-                    let mut encoded = [0_u8; 10];
-                    let len = encode_varint_u64_fixed(zigzag_encode_i64(*value), &mut encoded);
-                    output.push(TAG_TIME);
-                    encode_varint_u64_into(len as u64, output);
-                    output.extend_from_slice(&encoded[..len]);
-                }
-                Value::TimestampTzMicros(value) => {
-                    let mut encoded = [0_u8; 10];
-                    let len = encode_varint_u64_fixed(zigzag_encode_i64(*value), &mut encoded);
-                    output.push(TAG_TIMESTAMP_TZ);
-                    encode_varint_u64_into(len as u64, output);
-                    output.extend_from_slice(&encoded[..len]);
-                }
-                Value::Interval {
-                    months,
-                    days,
-                    micros,
-                } => {
-                    let mut payload = Vec::with_capacity(24);
-                    encode_varint_u64_into(zigzag_encode_i64(i64::from(*months)), &mut payload);
-                    encode_varint_u64_into(zigzag_encode_i64(i64::from(*days)), &mut payload);
-                    encode_varint_u64_into(zigzag_encode_i64(*micros), &mut payload);
-                    output.push(TAG_INTERVAL);
-                    encode_varint_u64_into(payload.len() as u64, output);
-                    output.extend_from_slice(&payload);
-                }
-                Value::Geometry(bytes) => {
-                    output.push(TAG_GEOMETRY);
-                    encode_varint_u64_into(
-                        u64::try_from(bytes.len())
-                            .map_err(|_| DbError::constraint("GEOMETRY payload exceeds u64"))?,
-                        output,
-                    );
-                    output.extend_from_slice(bytes);
-                }
-                Value::Geography(bytes) => {
-                    output.push(TAG_GEOGRAPHY);
-                    encode_varint_u64_into(
-                        u64::try_from(bytes.len())
-                            .map_err(|_| DbError::constraint("GEOGRAPHY payload exceeds u64"))?,
-                        output,
-                    );
-                    output.extend_from_slice(bytes);
-                }
-                Value::Decimal { scaled, scale } => {
-                    let mut encoded = [0_u8; 10];
-                    let len = encode_varint_u64_fixed(zigzag_encode_i64(*scaled), &mut encoded);
-                    output.push(TAG_DECIMAL);
-                    encode_varint_u64_into((len + 1) as u64, output);
-                    output.push(*scale);
-                    output.extend_from_slice(&encoded[..len]);
-                }
-                Value::Uuid(uuid) => {
-                    output.push(TAG_UUID);
-                    encode_varint_u64_into(16, output);
-                    output.extend_from_slice(uuid);
-                }
-                Value::TimestampMicros(value) => {
-                    let mut encoded = [0_u8; 10];
-                    let len = encode_varint_u64_fixed(zigzag_encode_i64(*value), &mut encoded);
-                    output.push(TAG_TIMESTAMP);
-                    encode_varint_u64_into(len as u64, output);
-                    output.extend_from_slice(&encoded[..len]);
-                }
+            Self::encode_value_into_with_overflow(value, output, store.as_deref_mut(), options)?;
+        }
+        Ok(())
+    }
+
+    /// Encodes one value with the row-field encoding.
+    ///
+    /// Shared by full-row encoding and by transient equality-key encoding so
+    /// both paths produce byte-identical keys (DDB-113).
+    fn encode_value_into_with_overflow<S: PageStore>(
+        value: &Value,
+        output: &mut Vec<u8>,
+        mut store: Option<&mut S>,
+        options: RowOverflowOptions,
+    ) -> Result<()> {
+        match value {
+            Value::Null => {
+                output.push(TAG_NULL);
+                encode_varint_u64_into(0, output);
+            }
+            Value::Int64(value) => {
+                let mut encoded = [0_u8; 10];
+                let len = encode_varint_u64_fixed(zigzag_encode_i64(*value), &mut encoded);
+                output.push(TAG_INT64);
+                encode_varint_u64_into(len as u64, output);
+                output.extend_from_slice(&encoded[..len]);
+            }
+            Value::Float64(value) => {
+                output.push(TAG_FLOAT64);
+                encode_varint_u64_into(8, output);
+                output.extend_from_slice(&value.to_le_bytes());
+            }
+            Value::Bool(value) => {
+                output.push(TAG_BOOL);
+                encode_varint_u64_into(1, output);
+                output.push(u8::from(*value));
+            }
+            Value::Text(text) if text.len() > options.inline_threshold => {
+                let store = store
+                    .as_deref_mut()
+                    .ok_or_else(|| DbError::constraint("TEXT overflow requires a page store"))?;
+                let pointer = write_overflow(store, text.as_bytes(), options.compression)?;
+                let encoded = encode_overflow_pointer(pointer);
+                output.push(TAG_TEXT_OVERFLOW);
+                encode_varint_u64_into(encoded.len() as u64, output);
+                output.extend_from_slice(&encoded);
+            }
+            Value::Text(text) => {
+                output.push(TAG_TEXT);
+                encode_varint_u64_into(
+                    u64::try_from(text.len())
+                        .map_err(|_| DbError::constraint("TEXT payload exceeds u64"))?,
+                    output,
+                );
+                output.extend_from_slice(text.as_bytes());
+            }
+            Value::Blob(blob) if blob.len() > options.inline_threshold => {
+                let store = store
+                    .take()
+                    .ok_or_else(|| DbError::constraint("BLOB overflow requires a page store"))?;
+                let pointer = write_overflow(store, blob, options.compression)?;
+                let encoded = encode_overflow_pointer(pointer);
+                output.push(TAG_BLOB_OVERFLOW);
+                encode_varint_u64_into(encoded.len() as u64, output);
+                output.extend_from_slice(&encoded);
+            }
+            Value::Blob(blob) => {
+                output.push(TAG_BLOB);
+                encode_varint_u64_into(
+                    u64::try_from(blob.len())
+                        .map_err(|_| DbError::constraint("BLOB payload exceeds u64"))?,
+                    output,
+                );
+                output.extend_from_slice(blob);
+            }
+            Value::Enum {
+                enum_type_id,
+                label_id,
+            } => {
+                let mut payload = Vec::with_capacity(20);
+                encode_varint_u64_into(*enum_type_id, &mut payload);
+                encode_varint_u64_into(*label_id, &mut payload);
+                output.push(TAG_ENUM);
+                encode_varint_u64_into(payload.len() as u64, output);
+                output.extend_from_slice(&payload);
+            }
+            Value::IpAddr { family, addr } => {
+                output.push(TAG_IPADDR);
+                encode_varint_u64_into(ip_addr_payload_len(*family)? as u64, output);
+                encode_ip_addr_payload(*family, addr, output)?;
+            }
+            Value::Cidr {
+                family,
+                prefix_len,
+                network,
+            } => {
+                output.push(TAG_CIDR);
+                encode_varint_u64_into(cidr_payload_len(*family)? as u64, output);
+                encode_cidr_payload(*family, *prefix_len, network, output)?;
+            }
+            Value::MacAddr { len, bytes } => {
+                output.push(TAG_MACADDR);
+                encode_varint_u64_into(mac_addr_payload_len(*len)? as u64, output);
+                encode_mac_addr_payload(*len, bytes, output)?;
+            }
+            Value::DateDays(value) => {
+                let mut encoded = [0_u8; 10];
+                let len =
+                    encode_varint_u64_fixed(zigzag_encode_i64(i64::from(*value)), &mut encoded);
+                output.push(TAG_DATE);
+                encode_varint_u64_into(len as u64, output);
+                output.extend_from_slice(&encoded[..len]);
+            }
+            Value::TimeMicros(value) => {
+                let mut encoded = [0_u8; 10];
+                let len = encode_varint_u64_fixed(zigzag_encode_i64(*value), &mut encoded);
+                output.push(TAG_TIME);
+                encode_varint_u64_into(len as u64, output);
+                output.extend_from_slice(&encoded[..len]);
+            }
+            Value::TimestampTzMicros(value) => {
+                let mut encoded = [0_u8; 10];
+                let len = encode_varint_u64_fixed(zigzag_encode_i64(*value), &mut encoded);
+                output.push(TAG_TIMESTAMP_TZ);
+                encode_varint_u64_into(len as u64, output);
+                output.extend_from_slice(&encoded[..len]);
+            }
+            Value::Interval {
+                months,
+                days,
+                micros,
+            } => {
+                let mut payload = Vec::with_capacity(24);
+                encode_varint_u64_into(zigzag_encode_i64(i64::from(*months)), &mut payload);
+                encode_varint_u64_into(zigzag_encode_i64(i64::from(*days)), &mut payload);
+                encode_varint_u64_into(zigzag_encode_i64(*micros), &mut payload);
+                output.push(TAG_INTERVAL);
+                encode_varint_u64_into(payload.len() as u64, output);
+                output.extend_from_slice(&payload);
+            }
+            Value::Geometry(bytes) => {
+                output.push(TAG_GEOMETRY);
+                encode_varint_u64_into(
+                    u64::try_from(bytes.len())
+                        .map_err(|_| DbError::constraint("GEOMETRY payload exceeds u64"))?,
+                    output,
+                );
+                output.extend_from_slice(bytes);
+            }
+            Value::Geography(bytes) => {
+                output.push(TAG_GEOGRAPHY);
+                encode_varint_u64_into(
+                    u64::try_from(bytes.len())
+                        .map_err(|_| DbError::constraint("GEOGRAPHY payload exceeds u64"))?,
+                    output,
+                );
+                output.extend_from_slice(bytes);
+            }
+            Value::Decimal { scaled, scale } => {
+                let mut encoded = [0_u8; 10];
+                let len = encode_varint_u64_fixed(zigzag_encode_i64(*scaled), &mut encoded);
+                output.push(TAG_DECIMAL);
+                encode_varint_u64_into((len + 1) as u64, output);
+                output.push(*scale);
+                output.extend_from_slice(&encoded[..len]);
+            }
+            Value::Uuid(uuid) => {
+                output.push(TAG_UUID);
+                encode_varint_u64_into(16, output);
+                output.extend_from_slice(uuid);
+            }
+            Value::TimestampMicros(value) => {
+                let mut encoded = [0_u8; 10];
+                let len = encode_varint_u64_fixed(zigzag_encode_i64(*value), &mut encoded);
+                output.push(TAG_TIMESTAMP);
+                encode_varint_u64_into(len as u64, output);
+                output.extend_from_slice(&encoded[..len]);
             }
         }
         Ok(())
+    }
+
+    /// Encodes one value into `output` using the same bytes `Row::encode`
+    /// would produce for a single-field row (no overflow chain is available,
+    /// so every payload is written inline).
+    pub(crate) fn encode_value_into(value: &Value, output: &mut Vec<u8>) -> Result<()> {
+        Self::encode_value_into_with_overflow::<crate::storage::page::InMemoryPageStore>(
+            value,
+            output,
+            None,
+            RowOverflowOptions {
+                inline_threshold: usize::MAX,
+                compression: crate::record::compression::CompressionMode::Auto,
+            },
+        )
     }
 
     pub(crate) fn decode_with_overflow<S: PageStore>(
@@ -1635,6 +1865,46 @@ mod tests {
         assert_eq!(scratch, expected_smaller);
     }
 
+    #[test]
+    fn per_value_encoding_matches_full_row_encoding() {
+        let values = vec![
+            Value::Null,
+            Value::Int64(-5),
+            Value::Float64(1.5),
+            Value::Bool(true),
+            Value::Text("hello".to_string()),
+            Value::Blob(vec![1, 2, 3]),
+            Value::Uuid([7; 16]),
+            Value::DateDays(-3),
+            Value::TimeMicros(42),
+            Value::TimestampMicros(99),
+            Value::TimestampTzMicros(-1),
+            Value::Decimal {
+                scaled: -123,
+                scale: 2,
+            },
+            Value::Enum {
+                enum_type_id: 3,
+                label_id: 9,
+            },
+            Value::Interval {
+                months: 1,
+                days: -2,
+                micros: 500,
+            },
+        ];
+        let expected = Row::new(values.clone()).encode().expect("full row encode");
+        let mut encoded = Vec::new();
+        crate::record::encode_varint_u64_into(
+            u64::try_from(values.len()).expect("field count"),
+            &mut encoded,
+        );
+        for value in &values {
+            Row::encode_value_into(value, &mut encoded).expect("single value encode");
+        }
+        assert_eq!(encoded, expected);
+    }
+
     fn rows_equal(left: &[Value], right: &[Value]) -> bool {
         left.len() == right.len()
             && left
@@ -1648,5 +1918,38 @@ mod tests {
             (Value::Float64(left), Value::Float64(right)) => left.to_bits() == right.to_bits(),
             _ => left == right,
         }
+    }
+
+    #[test]
+    fn text_slice_at_reads_inline_null_non_text_and_flags_overflow() {
+        let mut store = crate::storage::page::InMemoryPageStore::new(4096);
+        let inline = Row::new(vec![
+            Value::Int64(42),
+            Value::Text("Dark Shadow Rising".to_string()),
+            Value::Null,
+        ])
+        .encode()
+        .expect("encode inline row");
+        assert_eq!(
+            Row::text_slice_at(&inline, 0).expect("non-text slice"),
+            super::TextSliceAt::NullOrNonText
+        );
+        assert_eq!(
+            Row::text_slice_at(&inline, 1).expect("text slice"),
+            super::TextSliceAt::Text("Dark Shadow Rising")
+        );
+        assert_eq!(
+            Row::text_slice_at(&inline, 2).expect("null slice"),
+            super::TextSliceAt::NullOrNonText
+        );
+
+        let long_text = "Shadow ".repeat(200);
+        let overflow_bytes = Row::new(vec![Value::Int64(1), Value::Text(long_text)])
+            .encode_with_overflow(Some(&mut store), RowOverflowOptions::default())
+            .expect("encode overflow row");
+        assert_eq!(
+            Row::text_slice_at(&overflow_bytes, 1).expect("overflow flag"),
+            super::TextSliceAt::NeedsFallback
+        );
     }
 }

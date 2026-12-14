@@ -17,6 +17,7 @@ C++ wrapper library.
 | Rust ABI implementation | `crates/decentdb/src/c_api.rs` |
 | C smoke test | `tests/bindings/c/smoke.c` |
 | C memory churn test | `tests/bindings/c/memory_churn.c` |
+| C row-view/early-close test | `tests/bindings/c/row_view_smoke.c` |
 | Local compile script | `tests/bindings/c/run.sh` |
 
 ## Build And Link
@@ -537,7 +538,10 @@ check(ddb_stmt_free(&stmt), "free stmt");
 ```
 
 Borrowed row-view pointers are valid until the next DecentDB call that mutates
-or advances the same statement.
+or advances the same statement. Early close is always allowed; callers do not
+need to drain a cursor before `ddb_stmt_free`. See the
+[Binding Cursor and Batch Capability Matrix](binding-capability-matrix.md) for
+row-view lifetime rules and the per-language streaming/fallback matrix.
 
 The ABI also includes specialized fast paths for common binding workloads:
 
@@ -545,6 +549,36 @@ The ABI also includes specialized fast paths for common binding workloads:
 - `ddb_stmt_bind_int64_step_i64_text_f64`
 - `ddb_stmt_fetch_row_views`
 - `ddb_stmt_fetch_rows_i64_text_f64`
+
+## Backup and Restore
+
+Additive JSON helpers expose the backup workflow:
+
+```c
+char *json = NULL;
+check(ddb_db_backup_create_json(db, "backups", 0, &json), "backup create");
+ddb_string_free(&json);
+
+check(ddb_db_backup_incremental_json(db, "backups", "before-upgrade", &json),
+      "backup incremental");
+ddb_string_free(&json);
+
+check(ddb_db_backup_verify_json(db, "backups", &json), "backup verify");
+ddb_string_free(&json);
+
+char *restore_json = NULL;
+check(ddb_backup_restore_json("backups", "restored.ddb", "latest", NULL,
+                              &restore_json),
+      "backup restore");
+ddb_string_free(&restore_json);
+```
+
+`ddb_db_quota_json` returns `max_database_bytes`, `database_bytes`, `wal_bytes`,
+`used_bytes`, and `usage_percent` for the logical page quota.
+
+Targets are `latest`, `lsn:<n>`, `timestamp:<micros>`, or `marker:<name>`.
+`key_hex` may be `NULL` for unencrypted backups. The functions are additive to
+ABI v7; see [Backup and Point-in-Time Restore](../user-guide/backup-restore.md).
 
 ## Transactions
 

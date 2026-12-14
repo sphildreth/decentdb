@@ -161,8 +161,8 @@ db, err := sql.Open("decentdb", "file:/tmp/app.ddb?mode=open")
 ## Version introspection
 
 ```go
-abi := decentdb.AbiVersion()       // e.g. 4
-ver := decentdb.EngineVersion()    // e.g. "2.0.0"
+abi := decentdb.AbiVersion()       // e.g. 7
+ver := decentdb.EngineVersion()    // e.g. "3.1.0"
 ```
 
 ## Direct API access
@@ -294,3 +294,20 @@ The DecentDB engine supports one writer and multiple concurrent readers per proc
 Go's `database/sql` manages its own connection pool, and each `*sql.DB` is safe for
 concurrent use. The `OpenDirect()` `*DB` type is **not** safe for concurrent use —
 create one per goroutine if needed.
+
+## Windows cgo
+
+Windows Go cgo uses MinGW-w64, so build the GNU-target native DLL rather than
+the MSVC artifact:
+
+```powershell
+rustup target add x86_64-pc-windows-gnu
+cargo build --release -p decentdb --target x86_64-pc-windows-gnu
+$env:CGO_ENABLED="1"
+$env:CC="gcc"
+$env:CGO_LDFLAGS="-LC:/path/to/target/x86_64-pc-windows-gnu/release"
+```
+
+Requires MinGW-w64 `gcc` and `libclang` (MSYS2 UCRT64 is sufficient). The
+dependency-platform Windows lane builds and tests both Go modules with this
+toolchain.

@@ -29,6 +29,13 @@ decentdb exec --db app.ddb --sql "SELECT plan FROM users WHERE id = 1"
 The branch write is isolated from `main`. Use `decentdb repl --branch <name>` for
 interactive branch-scoped sessions.
 
+Branch materialization reconstructs the branch from an ordered SQL dump, so
+schemas with foreign keys, `CHECK`/`UNIQUE` constraints, and `STORED`/`VIRTUAL`
+generated columns are supported. Referenced tables are created before their
+dependents; foreign keys that would close a dependency cycle are added with
+`ALTER TABLE ... ADD ...` after all tables exist. Generated columns are omitted
+from dump inserts and recomputed by the engine.
+
 ## Logs And Commit Markers
 
 Branch writes create branch heads. Commit markers let tools and humans label a

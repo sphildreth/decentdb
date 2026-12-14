@@ -31,6 +31,22 @@ pub(super) enum BoolAgg {
     Or,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum BivariateAgg {
+    Corr,
+    CovarSamp,
+    CovarPop,
+    RegrCount,
+    RegrSlope,
+    RegrIntercept,
+    RegrR2,
+    RegrAvgX,
+    RegrAvgY,
+    RegrSxx,
+    RegrSyy,
+    RegrSxy,
+}
+
 pub(super) struct AggregateEvalContext<'a> {
     pub(super) runtime: &'a EngineRuntime,
     pub(super) dataset: &'a Dataset,
@@ -233,6 +249,160 @@ pub(super) fn aggregate_variance(
         VarianceAgg::StddevSamp | VarianceAgg::StddevPop => Value::Float64(variance.sqrt()),
         VarianceAgg::VarSamp | VarianceAgg::VarPop => Value::Float64(variance),
     })
+}
+
+/// PostgreSQL-compatible bivariate aggregates.
+///
+/// Rows contribute only when both `y` and `x` are non-NULL. The accumulator is
+/// a numerically stable single-pass Welford/Chan update, so large offsets do
+/// not cause catastrophic cancellation.
+pub(super) fn aggregate_bivariate(
+    ctx: &AggregateEvalContext<'_>,
+    row_indexes: &[usize],
+    y_expr: &Expr,
+    x_expr: &Expr,
+    kind: BivariateAgg,
+    distinct: bool,
+) -> Result<Value> {
+    let mut pairs: Vec<(f64, f64)> = Vec::with_capacity(row_indexes.len());
+    for row_index in row_indexes {
+        let row = ctx
+            .dataset
+            .rows
+            .get(*row_index)
+            .map(Vec::as_slice)
+            .ok_or_else(|| DbError::internal("group row index is invalid"))?;
+        let y = value_to_numeric_f64(ctx.eval_row(row, y_expr)?, "bivariate aggregate")?;
+        let x = value_to_numeric_f64(ctx.eval_row(row, x_expr)?, "bivariate aggregate")?;
+        if let (Some(y), Some(x)) = (y, x) {
+            pairs.push((y, x));
+        }
+    }
+
+    if distinct {
+        pairs.sort_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal));
+        pairs.dedup_by(|left, right| left == right);
+    }
+
+    let mut count: u64 = 0;
+    let mut mean_x = 0.0_f64;
+    let mut mean_y = 0.0_f64;
+    let mut m2_x = 0.0_f64;
+    let mut m2_y = 0.0_f64;
+    let mut co_moment = 0.0_f64;
+    for (y, x) in &pairs {
+        count += 1;
+        let n = count as f64;
+        let delta_x = x - mean_x;
+        mean_x += delta_x / n;
+        let delta_y = y - mean_y;
+        mean_y += delta_y / n;
+        m2_x += delta_x * (x - mean_x);
+        m2_y += delta_y * (y - mean_y);
+        co_moment += delta_x * (y - mean_y);
+    }
+
+    let n = count as f64;
+    let slope = || -> Option<f64> {
+        if count < 1 || m2_x <= 0.0 || !m2_x.is_finite() {
+            None
+        } else {
+            Some(co_moment / m2_x)
+        }
+    };
+
+    Ok(match kind {
+        BivariateAgg::RegrCount => Value::Int64(count as i64),
+        _ if count == 0 => Value::Null,
+        BivariateAgg::CovarPop => Value::Float64(co_moment / n),
+        BivariateAgg::CovarSamp => {
+            if count < 2 {
+                Value::Null
+            } else {
+                Value::Float64(co_moment / (n - 1.0))
+            }
+        }
+        BivariateAgg::Corr => {
+            if count < 2 || m2_x <= 0.0 || m2_y <= 0.0 {
+                Value::Null
+            } else {
+                Value::Float64(co_moment / (m2_x * m2_y).sqrt())
+            }
+        }
+        BivariateAgg::RegrSlope => match slope() {
+            Some(value) => Value::Float64(value),
+            None => Value::Null,
+        },
+        BivariateAgg::RegrIntercept => match slope() {
+            Some(value) if count >= 1 => Value::Float64(mean_y - value * mean_x),
+            _ => Value::Null,
+        },
+        BivariateAgg::RegrR2 => {
+            if count < 2 || m2_x <= 0.0 {
+                Value::Null
+            } else if m2_y <= 0.0 {
+                Value::Float64(1.0)
+            } else {
+                Value::Float64((co_moment * co_moment) / (m2_x * m2_y))
+            }
+        }
+        BivariateAgg::RegrAvgX => Value::Float64(mean_x),
+        BivariateAgg::RegrAvgY => Value::Float64(mean_y),
+        BivariateAgg::RegrSxx => Value::Float64(m2_x),
+        BivariateAgg::RegrSyy => Value::Float64(m2_y),
+        BivariateAgg::RegrSxy => Value::Float64(co_moment),
+    })
+}
+
+/// Ordered-set `MODE() WITHIN GROUP (ORDER BY expr)`.
+///
+/// NULL values are ignored. Ties resolve to the first value in ascending sort
+/// order, which matches PostgreSQL's `mode()` implementation.
+pub(super) fn aggregate_mode(
+    ctx: &AggregateEvalContext<'_>,
+    row_indexes: &[usize],
+    order_expr: &Expr,
+    descending: bool,
+) -> Result<Value> {
+    let mut values = Vec::with_capacity(row_indexes.len());
+    for row_index in row_indexes {
+        let row = ctx
+            .dataset
+            .rows
+            .get(*row_index)
+            .map(Vec::as_slice)
+            .ok_or_else(|| DbError::internal("group row index is invalid"))?;
+        let value = ctx.eval_row(row, order_expr)?;
+        if !matches!(value, Value::Null) {
+            values.push(value);
+        }
+    }
+    if values.is_empty() {
+        return Ok(Value::Null);
+    }
+    values.sort_by(|left, right| compare_values(left, right).unwrap_or(std::cmp::Ordering::Equal));
+    if descending {
+        values.reverse();
+    }
+    let mut best_index = 0_usize;
+    let mut best_count = 0_usize;
+    let mut index = 0_usize;
+    while index < values.len() {
+        let mut end = index + 1;
+        while end < values.len()
+            && compare_values(&values[index], &values[end]).unwrap_or(std::cmp::Ordering::Equal)
+                == std::cmp::Ordering::Equal
+        {
+            end += 1;
+        }
+        let run = end - index;
+        if run > best_count {
+            best_count = run;
+            best_index = index;
+        }
+        index = end;
+    }
+    Ok(values[best_index].clone())
 }
 
 pub(super) fn aggregate_bool(
@@ -1344,13 +1514,17 @@ pub(super) fn eval_function(
         "gen_random_uuid" => eval_gen_random_uuid(values),
         "uuid_parse" => eval_uuid_parse(values),
         "uuid_to_string" => eval_uuid_to_string(values),
-        "json_array" | "pg_catalog.json_array" => eval_json_array(values),
-        "json_array_length" => eval_json_array_length(values),
-        "json_extract" => eval_json_extract(values),
-        "json_object" | "pg_catalog.json_object" => eval_json_object(values),
-        "json_type" | "pg_catalog.json_type" => eval_json_type(values),
-        "json_valid" | "pg_catalog.json_valid" => eval_json_valid(values),
+        "json_array" | "jsonb_array" | "pg_catalog.json_array" => eval_json_array(values),
+        "json_array_length" | "jsonb_array_length" => eval_json_array_length(values),
+        "json_extract" | "jsonb_extract" => eval_json_extract(values),
+        "json_object" | "jsonb_object" | "pg_catalog.json_object" => eval_json_object(values),
+        "json_type" | "jsonb_type" | "pg_catalog.json_type" => eval_json_type(values),
+        "json_valid" | "jsonb_valid" | "pg_catalog.json_valid" => eval_json_valid(values),
         "json" | "jsonb" | "pg_catalog.json" | "pg_catalog.jsonb" => eval_json_cast(values),
+        "vector_l2" | "l2_distance" => eval_vector_distance(values, "l2"),
+        "vector_cosine" | "cosine_distance" => eval_vector_distance(values, "cosine"),
+        "vector_dot" | "dot_product" => eval_vector_distance(values, "dot"),
+        "rrf" | "reciprocal_rank_fusion" => eval_rrf(values),
         "st_point" | "st_makepoint" => eval_spatial_point_constructor(&values, false, false),
         "st_pointz" => eval_spatial_point_constructor(&values, false, true),
         "st_pointm" => eval_spatial_point_m_constructor(&values, false),
@@ -2400,6 +2574,10 @@ pub(super) fn eval_regexp_replace(
 }
 
 pub(super) fn next_random_u64() -> u64 {
+    #[cfg(feature = "test-internals")]
+    if let Some(value) = crate::testing::deterministic_u64() {
+        return value;
+    }
     let mut observed = RANDOM_STATE.load(Ordering::Relaxed);
     loop {
         let current = if observed == 0 {
@@ -2980,6 +3158,14 @@ pub(super) fn eval_uuid_to_string(values: Vec<Value>) -> Result<Value> {
 }
 
 pub(super) fn current_utc_datetime() -> DateTime<Utc> {
+    #[cfg(feature = "test-internals")]
+    if let Some(micros) = crate::testing::deterministic_now_micros() {
+        let seconds = micros.div_euclid(1_000_000);
+        let nanos = micros.rem_euclid(1_000_000) as u32 * 1_000;
+        if let Some(datetime) = DateTime::from_timestamp(seconds, nanos) {
+            return datetime;
+        }
+    }
     Utc::now()
 }
 
@@ -3216,6 +3402,65 @@ pub(super) fn parse_uuid_text(value: &str) -> Result<[u8; 16]> {
     Ok(uuid)
 }
 
+pub(super) fn eval_rrf(values: Vec<Value>) -> Result<Value> {
+    if values.len() < 2 {
+        return Err(DbError::sql("RRF expects at least one rank and a k value"));
+    }
+    if values.iter().any(|value| matches!(value, Value::Null)) {
+        return Ok(Value::Null);
+    }
+    let mut numbers = Vec::with_capacity(values.len());
+    for value in &values {
+        match value {
+            Value::Int64(value) => numbers.push(*value as f64),
+            Value::Float64(value) if value.is_finite() => numbers.push(*value),
+            other => {
+                return Err(DbError::sql(format!(
+                    "RRF expects numeric ranks and k, got {other:?}"
+                )));
+            }
+        }
+    }
+    let k = numbers.pop().unwrap_or(60.0);
+    if k < 0.0 {
+        return Err(DbError::sql("RRF k must be non-negative"));
+    }
+    let score = numbers
+        .iter()
+        .map(|rank| if *rank < 0.0 { 0.0 } else { 1.0 / (k + rank) })
+        .sum::<f64>();
+    Ok(Value::Float64(score))
+}
+
+pub(super) fn eval_vector_distance(values: Vec<Value>, metric: &str) -> Result<Value> {
+    if values.len() != 2 {
+        return Err(DbError::sql(format!(
+            "VECTOR distance expects 2 arguments, got {}",
+            values.len()
+        )));
+    }
+    if values.iter().any(|value| matches!(value, Value::Null)) {
+        return Ok(Value::Null);
+    }
+    let (Value::Blob(left), Value::Blob(right)) = (&values[0], &values[1]) else {
+        return Err(DbError::sql(
+            "VECTOR distance expects BLOB/VECTOR arguments",
+        ));
+    };
+    if left.len() != right.len() || left.len() % 4 != 0 {
+        return Err(DbError::sql("VECTOR distance dimension mismatch"));
+    }
+    let dim =
+        u32::try_from(left.len() / 4).map_err(|_| DbError::sql("VECTOR dimension exceeds u32"))?;
+    let distance = match metric {
+        "l2" => crate::record::vector::l2(left, right, dim)?,
+        "cosine" => crate::record::vector::cosine(left, right, dim)?,
+        "dot" => crate::record::vector::dot(left, right, dim)?,
+        _ => return Err(DbError::internal("unknown vector metric")),
+    };
+    Ok(Value::Float64(distance))
+}
+
 pub(super) fn eval_json_binary_operator(
     left: &Value,
     right: &Value,
@@ -3245,9 +3490,10 @@ pub(super) fn json_operator_target(left: &Value, right: &Value) -> Result<Option
     let json = match left {
         Value::Null => return Ok(None),
         Value::Text(value) => parse_json(value)?,
+        Value::Blob(value) => crate::record::jsonb::decode_internal(value)?,
         other => {
             return Err(DbError::sql(format!(
-                "JSON operators expect text JSON input, got {other:?}"
+                "JSON operators expect text JSON or JSONB input, got {other:?}"
             )));
         }
     };
@@ -3319,8 +3565,11 @@ pub(super) fn json_table_input(function_name: &str, value: &Value) -> Result<Opt
     match value {
         Value::Null => Ok(None),
         Value::Text(value) => parse_json(value).map(Some),
+        Value::Blob(value) => crate::record::jsonb::canonical_text(value)
+            .and_then(|text| parse_json(&text))
+            .map(Some),
         other => Err(DbError::sql(format!(
-            "{function_name} expects text JSON input, got {other:?}"
+            "{function_name} expects text JSON or JSONB input, got {other:?}"
         ))),
     }
 }
@@ -3953,8 +4202,9 @@ pub(super) fn eval_json_valid(values: Vec<Value>) -> Result<Value> {
     match &values[0] {
         Value::Null => Ok(Value::Null),
         Value::Text(value) => Ok(Value::Bool(parse_json(value).is_ok())),
+        Value::Blob(value) => Ok(Value::Bool(crate::record::jsonb::decode(value).is_ok())),
         other => Err(DbError::sql(format!(
-            "json_valid expects text input, got {other:?}"
+            "json_valid expects text JSON or JSONB input, got {other:?}"
         ))),
     }
 }
@@ -4449,9 +4699,10 @@ pub(super) fn json_target_value(values: &[Value]) -> Result<Option<JsonValue>> {
     let json = match values.first() {
         Some(Value::Null) | None => return Ok(None),
         Some(Value::Text(value)) => parse_json(value)?,
+        Some(Value::Blob(value)) => crate::record::jsonb::decode_internal(value)?,
         Some(other) => {
             return Err(DbError::sql(format!(
-                "JSON functions expect text input, got {other:?}"
+                "JSON functions expect text JSON or JSONB input, got {other:?}"
             )));
         }
     };
@@ -4601,6 +4852,10 @@ pub(super) fn cast_value(value: Value, target_type: crate::catalog::ColumnType) 
         },
         crate::catalog::ColumnType::Text => match value {
             Value::Text(value) => Ok(Value::Text(value)),
+            Value::Blob(value) => match crate::record::jsonb::canonical_text(&value) {
+                Ok(text) => Ok(Value::Text(text)),
+                Err(_) => Ok(Value::Text(value_to_text(&Value::Blob(value))?)),
+            },
             other => Ok(Value::Text(value_to_text(&other)?)),
         },
         crate::catalog::ColumnType::Bool => match value {
@@ -4631,6 +4886,27 @@ pub(super) fn cast_value(value: Value, target_type: crate::catalog::ColumnType) 
             other => Err(DbError::sql(format!(
                 "cannot cast {other:?} to GEOGRAPHY; use ST_GeogFromWKB or ST_GeogFromText"
             ))),
+        },
+        crate::catalog::ColumnType::Vector(dim) => match value {
+            Value::Blob(value) => {
+                if dim != 0 {
+                    crate::record::vector::validate(&value, dim)?;
+                }
+                Ok(Value::Blob(value))
+            }
+            Value::Text(value) => Ok(Value::Blob(crate::record::vector::parse_text(&value, dim)?)),
+            other => Err(DbError::sql(format!("cannot cast {other:?} to VECTOR"))),
+        },
+        crate::catalog::ColumnType::Jsonb => match value {
+            Value::Blob(value) => {
+                let decoded = crate::record::jsonb::decode(&value)?;
+                Ok(Value::Blob(crate::record::jsonb::encode(&decoded)))
+            }
+            Value::Text(value) => Ok(Value::Blob(crate::record::jsonb::parse_text(&value)?)),
+            other => {
+                let text = value_to_text(&other)?;
+                Ok(Value::Blob(crate::record::jsonb::parse_text(&text)?))
+            }
         },
         crate::catalog::ColumnType::Decimal => match value {
             Value::Decimal { scaled, scale } => Ok(Value::Decimal { scaled, scale }),
@@ -4823,6 +5099,85 @@ pub(super) fn truthy(value: &Value) -> Option<bool> {
     }
 }
 
+/// Coerces a text literal to the typed value on the other side of a
+/// comparison. Generic execution receives raw literals (for example a TEXT
+/// timestamp bound) while table columns carry native TIMESTAMP/DATE/TIME
+/// values; without this, indexed and generic plans disagree on the same SQL.
+pub(super) fn coerce_comparison_pair<'a>(
+    left: &'a Value,
+    right: &'a Value,
+) -> (Cow<'a, Value>, Cow<'a, Value>) {
+    // Borrowing the common (no-coercion) case avoids two Value clones per
+    // comparison, which dominated ORDER BY ... LIMIT top-K heap comparisons and
+    // every equality/range predicate (DDB-81).
+    match (left, right) {
+        (Value::TimestampMicros(_), Value::Text(text)) => {
+            if let Ok(value) = parse_datetime_text("timestamp comparison", text) {
+                return (
+                    Cow::Borrowed(left),
+                    Cow::Owned(Value::TimestampMicros(value.timestamp_micros())),
+                );
+            }
+        }
+        (Value::Text(text), Value::TimestampMicros(_)) => {
+            if let Ok(value) = parse_datetime_text("timestamp comparison", text) {
+                return (
+                    Cow::Owned(Value::TimestampMicros(value.timestamp_micros())),
+                    Cow::Borrowed(right),
+                );
+            }
+        }
+        (Value::TimestampTzMicros(_), Value::Text(text)) => {
+            if let Ok(value) = parse_timestamp_tz_micros(text) {
+                return (
+                    Cow::Borrowed(left),
+                    Cow::Owned(Value::TimestampTzMicros(value)),
+                );
+            }
+        }
+        (Value::Text(text), Value::TimestampTzMicros(_)) => {
+            if let Ok(value) = parse_timestamp_tz_micros(text) {
+                return (
+                    Cow::Owned(Value::TimestampTzMicros(value)),
+                    Cow::Borrowed(right),
+                );
+            }
+        }
+        (Value::DateDays(_), Value::Text(text)) => {
+            if let Ok(value) = parse_date_days(text) {
+                return (Cow::Borrowed(left), Cow::Owned(Value::DateDays(value)));
+            }
+        }
+        (Value::Text(text), Value::DateDays(_)) => {
+            if let Ok(value) = parse_date_days(text) {
+                return (Cow::Owned(Value::DateDays(value)), Cow::Borrowed(right));
+            }
+        }
+        (Value::TimeMicros(_), Value::Text(text)) => {
+            if let Ok(value) = parse_time_micros(text) {
+                return (Cow::Borrowed(left), Cow::Owned(Value::TimeMicros(value)));
+            }
+        }
+        (Value::Text(text), Value::TimeMicros(_)) => {
+            if let Ok(value) = parse_time_micros(text) {
+                return (Cow::Owned(Value::TimeMicros(value)), Cow::Borrowed(right));
+            }
+        }
+        (Value::Uuid(_), Value::Text(text)) => {
+            if let Ok(value) = parse_uuid_text(text) {
+                return (Cow::Borrowed(left), Cow::Owned(Value::Uuid(value)));
+            }
+        }
+        (Value::Text(text), Value::Uuid(_)) => {
+            if let Ok(value) = parse_uuid_text(text) {
+                return (Cow::Owned(Value::Uuid(value)), Cow::Borrowed(right));
+            }
+        }
+        _ => {}
+    }
+    (Cow::Borrowed(left), Cow::Borrowed(right))
+}
+
 pub(super) fn eval_binary(op: &BinaryOp, left: Value, right: Value) -> Result<Value> {
     match op {
         BinaryOp::And => Ok(match (truthy(&left), truthy(&right)) {
@@ -4856,16 +5211,23 @@ pub(super) fn eval_binary(op: &BinaryOp, left: Value, right: Value) -> Result<Va
         BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
             arithmetic(op, left, right)
         }
-        BinaryOp::IsDistinctFrom => Ok(Value::Bool(
-            compare_values(&left, &right)? != std::cmp::Ordering::Equal,
-        )),
-        BinaryOp::IsNotDistinctFrom => Ok(Value::Bool(
-            compare_values(&left, &right)? == std::cmp::Ordering::Equal,
-        )),
+        BinaryOp::IsDistinctFrom => {
+            let (left, right) = coerce_comparison_pair(&left, &right);
+            Ok(Value::Bool(
+                compare_values(&left, &right)? != std::cmp::Ordering::Equal,
+            ))
+        }
+        BinaryOp::IsNotDistinctFrom => {
+            let (left, right) = coerce_comparison_pair(&left, &right);
+            Ok(Value::Bool(
+                compare_values(&left, &right)? == std::cmp::Ordering::Equal,
+            ))
+        }
         _ => {
             if matches!(left, Value::Null) || matches!(right, Value::Null) {
                 return Ok(Value::Null);
             }
+            let (left, right) = coerce_comparison_pair(&left, &right);
             let ordering = compare_values(&left, &right)?;
             Ok(Value::Bool(match op {
                 BinaryOp::Eq => ordering == std::cmp::Ordering::Equal,
@@ -4890,6 +5252,9 @@ pub(super) fn compare_values_with_runtime_collation(
     right: &Value,
     collation: Option<Collation>,
 ) -> Result<std::cmp::Ordering> {
+    let (coerced_left, coerced_right) = coerce_comparison_pair(left, right);
+    let left = coerced_left.as_ref();
+    let right = coerced_right.as_ref();
     match (&collation, left, right) {
         (Some(Collation::Extension(name)), Value::Text(left), Value::Text(right)) => {
             let Some(runtime) = runtime else {

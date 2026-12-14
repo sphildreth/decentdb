@@ -102,23 +102,26 @@ class TestCursorExecutemany:
         conn.close()
 
     def test_executemany_generic_typed_batch_for_wide_rows(self, tmp_path):
-        """Unlisted int/text/float row shapes use the generic typed batch path."""
+        """Unlisted wide row shapes use the schema-agnostic native batch path."""
         db_path = str(tmp_path / "executemany_generic_typed.ddb")
 
         conn = decentdb.connect(db_path)
         cur = conn.cursor()
         native_batch = cur._native_execute_batch_typed_collected
-        if native_batch is None:
+        native_generic = cur._native_executemany_generic
+        if native_generic is None:
             conn.close()
-            pytest.skip("fastdecode typed batch extension is not built")
+            pytest.skip("fastdecode generic batch extension is not built")
 
-        seen_signatures = []
+        generic_calls = []
 
-        def wrapped_native_batch(stmt_addr, first_row, rows_iterable, signature):
-            seen_signatures.append(signature)
-            return native_batch(stmt_addr, first_row, rows_iterable, signature)
+        def wrapped_generic(stmt_addr, first_row, rows_iterable, expected, cursor):
+            generic_calls.append(expected)
+            return native_generic(
+                stmt_addr, first_row, rows_iterable, expected, cursor
+            )
 
-        cur._native_execute_batch_typed_collected = wrapped_native_batch
+        cur._native_executemany_generic = wrapped_generic
         cur.execute(
             """
             CREATE TABLE movies (
@@ -163,32 +166,51 @@ class TestCursorExecutemany:
         )
         conn.commit()
 
-        assert seen_signatures == ["itttiiittfit"]
+        assert generic_calls == [12]
         assert cur.rowcount == len(rows)
+
+        # The schema-specialized typed batch remains available for callers that
+        # know their signature; keep that C path covered as well. The INSERT
+        # statement is still active here (the count query comes after).
+        extra = []
+        if native_batch is not None:
+            extra = [
+                (10 + i, f"title {i}", "overview", "2024-01-01", 1, 2, 3,
+                 "Released", "PG", 7.5, 4, "Series")
+                for i in range(2)
+            ]
+            cur._native_execute_batch_typed_collected(
+                cur._stmt.value,
+                extra[0],
+                iter(extra[1:]),
+                "itttiiittfit",
+            )
+            conn.commit()
         cur.execute("SELECT COUNT(*) FROM movies")
-        assert cur.fetchone() == (len(rows),)
+        assert cur.fetchone() == (len(rows) + len(extra),)
 
         conn.close()
 
     def test_executemany_generic_typed_batch_allows_nullable_rows(self, tmp_path):
-        """Generic typed batching keeps batching non-null rows around NULL rows."""
+        """Schema-agnostic batching keeps NULL-containing rows on the native path."""
         db_path = str(tmp_path / "executemany_generic_typed_nullable.ddb")
 
         conn = decentdb.connect(db_path)
         cur = conn.cursor()
-        native_batch = cur._native_execute_batch_typed_collected
-        if native_batch is None:
+        native_generic = cur._native_executemany_generic
+        if native_generic is None:
             conn.close()
-            pytest.skip("fastdecode typed batch extension is not built")
+            pytest.skip("fastdecode generic batch extension is not built")
 
-        batch_sizes = []
+        generic_calls = []
 
-        def wrapped_native_batch(stmt_addr, first_row, rows_iterable, signature):
-            rows = list(rows_iterable)
-            batch_sizes.append((signature, 1 + len(rows)))
-            return native_batch(stmt_addr, first_row, rows, signature)
+        def wrapped_generic(stmt_addr, first_row, rows_iterable, expected, cursor):
+            generic_calls.append(expected)
+            return native_generic(
+                stmt_addr, first_row, rows_iterable, expected, cursor
+            )
 
-        cur._native_execute_batch_typed_collected = wrapped_native_batch
+        cur._native_executemany_generic = wrapped_generic
         cur.execute("CREATE TABLE nullable_rows (id INT64, name TEXT, score FLOAT64, note TEXT)")
 
         rows = [
@@ -201,7 +223,7 @@ class TestCursorExecutemany:
         cur.executemany("INSERT INTO nullable_rows VALUES (?, ?, ?, ?)", rows)
         conn.commit()
 
-        assert batch_sizes == [("itft", 2), ("itft", 1)]
+        assert generic_calls == [4]
         assert cur.rowcount == len(rows)
         cur.execute("SELECT id, note FROM nullable_rows ORDER BY id")
         assert cur.fetchall() == [
@@ -805,3 +827,33 @@ class TestDBAPI2Constructors:
         b2 = decentdb.Binary("hello".encode("utf-8"))
         assert isinstance(b2, bytes)
         assert b2 == b"hello"
+
+
+class TestExecutemanyGeneratorAndBatching:
+    """Regression coverage for generator inputs and multi-chunk batching."""
+
+    def test_executemany_generator_fresh_tuples_with_nulls(self, tmp_path):
+        db_path = str(tmp_path / "gen_batch.ddb")
+        conn = decentdb.connect(db_path)
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, score FLOAT)")
+        cur.execute("BEGIN")
+        cur.executemany(
+            "INSERT INTO t VALUES (?, ?, ?)",
+            ((i, f"name_{i}", i * 1.5 if i % 2 else None) for i in range(5000)),
+        )
+        conn.commit()
+
+        cur.execute("SELECT COUNT(*), SUM(id) FROM t")
+        cnt, total_id = cur.fetchone()
+        assert cnt == 5000
+        assert total_id == 5000 * 4999 // 2
+
+        point_sql = "SELECT id, name, score FROM t WHERE id = ?"
+        cur.execute(point_sql, (0,))
+        assert cur.fetchone() == (0, "name_0", None)
+        cur.execute(point_sql, (4999,))
+        assert cur.fetchone() == (4999, "name_4999", 4999 * 1.5)
+        cur.execute(point_sql, (999999,))
+        assert cur.fetchone() is None
+        conn.close()

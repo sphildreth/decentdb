@@ -1,7 +1,13 @@
 mod commands;
+mod compat;
+mod csv_stream;
+mod observability;
+mod online_schema;
 mod output;
+mod rekey;
 mod repl;
 mod serve;
+mod staged_schema;
 
 use clap::Parser;
 

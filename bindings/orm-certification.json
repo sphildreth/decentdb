@@ -1,0 +1,51 @@
+{
+  "schema": 1,
+  "frameworks": [
+    {
+      "language": "Python",
+      "framework": "SQLAlchemy",
+      "tier": "certified",
+      "suite": "bindings/python/tests/test_sqlalchemy.py",
+      "supporting": [
+        "bindings/python/tests/test_relationships.py",
+        "bindings/python/tests/test_types_sqlalchemy.py"
+      ],
+      "ci": "python-regressions",
+      "covers": ["connect", "schema", "CRUD", "transactions", "prepared statements", "relationships", "type mapping"],
+      "known_gaps": ["No Alembic migration certification in this suite."]
+    },
+    {
+      "language": "Node.js",
+      "framework": "Knex",
+      "tier": "certified",
+      "suite": "bindings/node/knex-decentdb/test/knex.test.js",
+      "supporting": ["bindings/node/knex-decentdb/test/positionBindings.test.js"],
+      "ci": "node-knex-tests",
+      "covers": ["connect", "query builder", "CRUD", "transactions", "prepared/positional bindings"],
+      "known_gaps": ["Knex migration/seed certification is not part of the smoke suite."]
+    },
+    {
+      "language": ".NET",
+      "framework": "EF Core",
+      "tier": "certified",
+      "suite": "bindings/dotnet/tests/DecentDB.EntityFrameworkCore.Tests",
+      "supporting": [],
+      "ci": "dotnet-stack",
+      "covers": ["connect", "model/schema", "CRUD", "transactions", "compiled queries", "conformance subset"],
+      "known_gaps": ["Full EF Core conformance beyond the checked-in subset is not certified."]
+    },
+    {
+      "language": "Go",
+      "framework": "database/sql",
+      "tier": "certified",
+      "suite": "bindings/go/decentdb-go/driver_test.go",
+      "supporting": [
+        "bindings/go/decentdb-go/driver_v2_test.go",
+        "bindings/go/decentdb-go/driver_status_test.go"
+      ],
+      "ci": "go-tests",
+      "covers": ["connect", "CRUD", "transactions", "prepared statements", "status/error mapping"],
+      "known_gaps": ["Windows cgo linkage is tracked by DDB-57.", "Bun is an example/smoke, not a certified ORM."]
+    }
+  ]
+}

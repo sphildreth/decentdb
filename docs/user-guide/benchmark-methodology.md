@@ -159,11 +159,11 @@ sweep point:
 
 | Metric | Native balanced (p95) | Python 500-op mean | Explanation |
 | --- | --- | --- | --- |
-| Point read | 0.00058 ms | 12.18 µs | Python binding/FFI crossing and row materialization dominate the native 0.85 µs engine path. |
-| Range scan (50 rows) | 0.00632 ms | 20.43 µs | Same FFI/materialization overhead; the Python range workload performs multiple cursor operations. |
-| Join | 0.00090 ms | 179.07 µs | The Python workload joins larger application tables and materializes full rows; the native metric is a prepared point join. |
-| Aggregate | 0.4632 ms | 101.82 µs | **Not comparable.** Native runs `COUNT(*)/SUM` for 10,000 distinct users; Python workload A groups a time range by status. |
-| Insert / commit | 4.15M rows/s; 0.98 ms commit p95 | Python harness has update/delete metrics, not a native-style insert loop | Different workload shapes; do not convert between them. |
+| Point read | 0.001112 ms | 22.04 µs | Python binding/FFI crossing and row materialization dominate the native ~1.1 µs engine path. |
+| Range scan (50 rows) | 0.010786 ms | 34.57 µs | Same FFI/materialization overhead; the Python range workload performs multiple cursor operations. |
+| Join | 0.001276 ms | 273.11 µs | The Python workload joins larger application tables and materializes full rows; the native metric is a prepared point join. |
+| Aggregate | 0.9765 ms | 172.30 µs | **Not comparable.** Native runs `COUNT(*)/SUM` for 10,000 distinct users; Python workload A groups a time range by status. |
+| Insert / commit | 2.143M rows/s; 4.32 ms commit p95 | Python harness has update/delete metrics, not a native-style insert loop | Different workload shapes; do not convert between them. |
 
 The Python snapshot is in `docs/assets/benchmarks/python-embedded-compare/`.
 The native summary is `data/bench_summary.json`.
@@ -179,7 +179,7 @@ column names reappear in production executor sources.
 
 ```bash
 # Native summary (5 runs per engine/profile)
-cargo bench -p decentdb --bench embedded_compare
+cargo bench -p decentdb-benches --bench embedded_compare
 
 # Optional Python harness
 cd benchmarks/python_embedded_compare

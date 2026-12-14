@@ -16,6 +16,23 @@ pub(crate) fn build_runtime_index(
     let source = runtime.table_row_source(&index.table_name).ok_or_else(|| {
         DbError::corruption(format!("table data for {} is missing", index.table_name))
     })?;
+    // Pre-parse expression and partial-predicate SQL once for the whole build
+    // instead of re-parsing it (and re-building a one-row dataset) per row.
+    // This is the dominant cost of expression and partial index builds
+    // (DDB-114).
+    let prepared_eval = PreparedIndexKeyEval::new(index, table)?;
+    let compute_key =
+        |runtime: &EngineRuntime, values: &[Value]| -> Result<Option<RuntimeBtreeKey>> {
+            match prepared_eval.as_ref() {
+                Some(evaluator) => {
+                    if !evaluator.row_satisfies(runtime, values)? {
+                        return Ok(None);
+                    }
+                    evaluator.key(runtime, values)
+                }
+                None => compute_index_key(runtime, index, table, values),
+            }
+        };
 
     match index.kind {
         IndexKind::Btree => {
@@ -26,7 +43,7 @@ pub(crate) fn build_runtime_index(
                 let mut keys = UniqueInt64Keys::new();
                 for row in source.rows() {
                     let row = row?;
-                    let Some(key) = compute_index_key(runtime, index, table, row.values())? else {
+                    let Some(key) = compute_key(runtime, row.values())? else {
                         continue;
                     };
                     let RuntimeBtreeKey::Int64(key) = key else {
@@ -55,7 +72,7 @@ pub(crate) fn build_runtime_index(
                 let mut keys = BTreeMap::<[u8; 16], i64>::new();
                 for row in source.rows() {
                     let row = row?;
-                    let Some(key) = compute_index_key(runtime, index, table, row.values())? else {
+                    let Some(key) = compute_key(runtime, row.values())? else {
                         continue;
                     };
                     let RuntimeBtreeKey::Uuid(key) = key else {
@@ -84,7 +101,7 @@ pub(crate) fn build_runtime_index(
                 let mut keys = BTreeMap::<RuntimeEncodedKey, i64>::new();
                 for row in source.rows() {
                     let row = row?;
-                    let Some(key) = compute_index_key(runtime, index, table, row.values())? else {
+                    let Some(key) = compute_key(runtime, row.values())? else {
                         continue;
                     };
                     let RuntimeBtreeKey::Encoded(key) = key else {
@@ -113,7 +130,7 @@ pub(crate) fn build_runtime_index(
                 let mut keys = NonUniqueInt64Keys::new();
                 for row in source.rows() {
                     let row = row?;
-                    let Some(key) = compute_index_key(runtime, index, table, row.values())? else {
+                    let Some(key) = compute_key(runtime, row.values())? else {
                         continue;
                     };
                     let RuntimeBtreeKey::Int64(key) = key else {
@@ -137,7 +154,7 @@ pub(crate) fn build_runtime_index(
                 let mut keys = BTreeMap::<[u8; 16], Vec<i64>>::new();
                 for row in source.rows() {
                     let row = row?;
-                    let Some(key) = compute_index_key(runtime, index, table, row.values())? else {
+                    let Some(key) = compute_key(runtime, row.values())? else {
                         continue;
                     };
                     let RuntimeBtreeKey::Uuid(key) = key else {
@@ -177,6 +194,54 @@ pub(crate) fn build_runtime_index(
                     None
                 };
                 let has_virtual_generated = !generated_columns_are_stored(table);
+                if let TableRowSource::Paged(manifest) = source
+                    && predicate_expr.is_none()
+                    && covering.is_none()
+                    && !has_virtual_generated
+                    && let Some(position) = single_column_position
+                    && table
+                        .columns
+                        .get(position)
+                        .is_some_and(|column| column.column_type == ColumnType::Text)
+                {
+                    manifest.visit_row_bytes(|row_id, row_bytes| {
+                        let key = match crate::record::row::Row::text_slice_at(row_bytes, position)?
+                        {
+                            crate::record::row::TextSliceAt::Text(text) => {
+                                crate::record::key::encode_runtime_index_key_text(text)
+                            }
+                            crate::record::row::TextSliceAt::NullOrNonText => {
+                                let projected = Row::decode_projection_sorted_unique_with_overflow::<
+                                    page::InMemoryPageStore,
+                                >(
+                                    row_bytes, None, &[position]
+                                )?;
+                                encode_runtime_index_key(&projected[0])?
+                            }
+                            crate::record::row::TextSliceAt::NeedsFallback => {
+                                let decoded = Row::decode(row_bytes)?;
+                                let val = decoded.values().get(position).unwrap_or(&Value::Null);
+                                encode_runtime_index_key(val)?
+                            }
+                        };
+                        match keys.entry(key) {
+                            std::collections::btree_map::Entry::Vacant(entry) => {
+                                entry.insert(RuntimeEncodedRowIds::one(row_id));
+                            }
+                            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                                entry.get_mut().push(row_id);
+                            }
+                        }
+                        Ok(())
+                    })?;
+                    return Ok(RuntimeIndex::Btree {
+                        keys: RuntimeBtreeKeys::NonUniqueEncoded(
+                            Arc::new(RuntimeEncodedPostings::new(keys)),
+                            BTreeSet::new(),
+                        ),
+                        covering,
+                    });
+                }
                 for row in source.rows() {
                     let row = row?;
                     let values = row.values();
@@ -224,8 +289,7 @@ pub(crate) fn build_runtime_index(
                         }
                         RuntimeEncodedKey::from_vec(Row::new(key_values).encode()?)
                     } else {
-                        let Some(encoded) = compute_index_key(runtime, index, table, values)?
-                        else {
+                        let Some(encoded) = compute_key(runtime, values)? else {
                             continue;
                         };
                         let RuntimeBtreeKey::Encoded(encoded) = encoded else {
@@ -468,6 +532,36 @@ impl EngineRuntime {
             Ok(None)
         }
     }
+    /// Rebuilds runtime indexes whose tombstone sets have grown large.
+    ///
+    /// `RuntimeBtreeKeys` keeps deleted row ids in a separate set so a delete
+    /// never has to copy-on-write the key map itself. An explicit write
+    /// transaction then clones the runtime index (for reader isolation), which
+    /// copies that set. Purging it at commit keeps the per-statement clone
+    /// bounded instead of growing with every delete in the table's lifetime
+    /// (DDB-124).
+    pub(crate) fn compact_runtime_index_tombstones(&mut self) -> Result<()> {
+        const TOMBSTONE_COMPACTION_THRESHOLD: usize = 32;
+        let names = self
+            .catalog
+            .indexes
+            .values()
+            .filter(|index| self.tables.contains_key(&index.table_name))
+            .filter(|index| {
+                self.index(&index.name).is_some_and(|runtime| {
+                    runtime.deleted_row_id_count() > TOMBSTONE_COMPACTION_THRESHOLD
+                })
+            })
+            .map(|index| index.name.clone())
+            .collect::<Vec<_>>();
+        for name in names {
+            if let Some(index) = self.index_mut(&name) {
+                index.purge_deleted_row_ids();
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn rebuild_indexes(&mut self, page_size: u32) -> Result<()> {
         let indexes = self.catalog.indexes.values().cloned().collect::<Vec<_>>();
         let mut rebuilt: BTreeMap<String, Arc<RuntimeIndex>> = BTreeMap::new();
@@ -505,13 +599,17 @@ impl EngineRuntime {
         self.catalog
             .index(name)
             .ok_or_else(|| DbError::sql(format!("unknown index {name}")))?;
-        let existing = self.index(name).map_or(0, runtime_index_entry_count);
+        let existing_count = self.index(name).map_or(0, runtime_index_entry_count);
+        let existing_signature = self.index(name).map_or(0, RuntimeIndex::content_signature);
         let mut rebuilt = self.clone();
         rebuilt.rebuild_index(name, page_size)?;
-        let actual = rebuilt.index(name).map_or(0, runtime_index_entry_count);
-        if existing != actual {
+        let actual_count = rebuilt.index(name).map_or(0, runtime_index_entry_count);
+        let actual_signature = rebuilt
+            .index(name)
+            .map_or(0, RuntimeIndex::content_signature);
+        if existing_count != actual_count || existing_signature != actual_signature {
             return Err(DbError::corruption(format!(
-                "index {name} verification failed: expected {existing} entries, rebuilt {actual}"
+                "index {name} verification failed: expected {existing_count} entries/signature {existing_signature:016x}, rebuilt {actual_count}/{actual_signature:016x}"
             )));
         }
         Ok(())
@@ -542,9 +640,11 @@ impl EngineRuntime {
             return;
         }
         let mut changed = false;
+        let mut statistics_removed = false;
         {
             let catalog = self.catalog_mut();
             for name in index_names {
+                statistics_removed |= catalog.index_stats.remove(name).is_some();
                 if let Some(index) = catalog.indexes.get_mut(name)
                     && index.fresh
                 {
@@ -553,8 +653,17 @@ impl EngineRuntime {
                 }
             }
         }
-        if changed {
+        for name in index_names {
+            self.pending_index_stats.remove(name);
+        }
+        if changed || statistics_removed {
             self.manifest_template = None;
+        }
+        if changed {
+            // A stale index must never be served from a native on-disk tree.
+            for name in index_names {
+                self.catalog_mut().native_index_roots.remove(name);
+            }
         }
         let indexes = self.indexes_mut();
         let mut any_removed = false;
@@ -567,6 +676,39 @@ impl EngineRuntime {
             self.index_state_epoch = self.index_state_epoch.wrapping_add(1);
         }
     }
+    #[must_use]
+    pub(crate) fn has_native_index_root(&self, index_name: &str) -> bool {
+        self.catalog.native_index_roots.contains_key(index_name)
+    }
+
+    pub(crate) fn record_native_index_delta(
+        &mut self,
+        index_name: &str,
+        key: &RuntimeBtreeKey,
+        row_id: i64,
+        insert: bool,
+    ) -> Result<()> {
+        if !self.catalog.native_index_roots.contains_key(index_name) {
+            return Ok(());
+        }
+        let index_key = runtime_btree_key_bytes(key)?;
+        // The incrementally updated native tree no longer matches the catalog
+        // statistics captured by the last snapshot build (DDB-123).
+        if self.catalog_mut().index_stats.remove(index_name).is_some() {
+            self.manifest_template = None;
+        }
+        self.pending_index_stats.remove(index_name);
+        self.native_index_deltas
+            .entry(index_name.to_string())
+            .or_default()
+            .push(crate::exec::NativeIndexDelta {
+                index_key,
+                row_id,
+                insert,
+            });
+        Ok(())
+    }
+
     pub(super) fn prepare_insert_index_updates(
         &mut self,
         table_name: &str,
@@ -595,6 +737,21 @@ impl EngineRuntime {
         let mut updates = Vec::new();
 
         for index in indexes {
+            if index.kind == IndexKind::Btree
+                && !self.indexes.contains_key(&index.name)
+                && self.has_native_index_root(&index.name)
+            {
+                // Native on-disk B+Tree: compute the entry key directly and
+                // queue the delta; no runtime key container is materialized.
+                if let Some(key) = compute_index_key(self, &index, &table, &row.values)? {
+                    updates.push(PendingIndexInsert::NativeBtree {
+                        name: index.name.clone(),
+                        key,
+                        row_id: row.row_id,
+                    });
+                }
+                continue;
+            }
             if !self.indexes.contains_key(&index.name) {
                 self.rebuild_index(&index.name, page_size)?;
             }
@@ -626,13 +783,16 @@ impl EngineRuntime {
                     if !row_satisfies_index_predicate(self, &index, &table, &row.values)? {
                         continue;
                     }
-                    let text = compute_index_values(self, &index, &table, &row.values)?
+                    let Some(text) = compute_index_values(self, &index, &table, &row.values)?
                         .into_iter()
                         .next()
-                        .ok_or_else(|| {
-                            DbError::constraint("trigram index requires a single text expression")
-                        })?;
+                    else {
+                        continue;
+                    };
                     let Value::Text(text) = text else {
+                        if matches!(text, Value::Null) {
+                            continue;
+                        }
                         return Err(DbError::constraint(
                             "trigram index requires a single text expression",
                         ));
@@ -711,30 +871,37 @@ impl EngineRuntime {
     ) -> Result<()> {
         for update in updates {
             match update {
+                PendingIndexInsert::NativeBtree { name, key, row_id } => {
+                    self.record_native_index_delta(&name, &key, row_id, true)?;
+                }
                 PendingIndexInsert::Btree {
                     name,
                     key,
                     row_id,
                     covering_values,
-                } => match self.index_mut(&name) {
-                    Some(RuntimeIndex::Btree { keys, covering }) => {
-                        keys.insert_row_id(key, row_id)?;
-                        if let (Some(covering), Some(values)) = (covering.as_mut(), covering_values)
-                        {
-                            covering.insert_row_values(row_id, values);
+                } => {
+                    self.record_native_index_delta(&name, &key, row_id, true)?;
+                    match self.index_mut(&name) {
+                        Some(RuntimeIndex::Btree { keys, covering }) => {
+                            keys.insert_row_id(key, row_id)?;
+                            if let (Some(covering), Some(values)) =
+                                (covering.as_mut(), covering_values)
+                            {
+                                covering.insert_row_values(row_id, values);
+                            }
+                        }
+                        Some(_) => {
+                            return Err(DbError::internal(format!(
+                                "runtime index {name} is not a BTREE index"
+                            )));
+                        }
+                        None => {
+                            return Err(DbError::internal(format!(
+                                "runtime index {name} is missing"
+                            )));
                         }
                     }
-                    Some(_) => {
-                        return Err(DbError::internal(format!(
-                            "runtime index {name} is not a BTREE index"
-                        )));
-                    }
-                    None => {
-                        return Err(DbError::internal(format!(
-                            "runtime index {name} is missing"
-                        )));
-                    }
-                },
+                }
                 PendingIndexInsert::Trigram { name, row_id, text } => match self.index_mut(&name) {
                     Some(RuntimeIndex::Trigram { index }) => {
                         index.queue_insert(row_id, &text);
@@ -819,5 +986,19 @@ impl EngineRuntime {
             None => map_get_ci(&self.catalog.indexes, object)
                 .or_else(|| map_get_ci(&self.temp_indexes, object)),
         }
+    }
+}
+
+/// Encodes a runtime key into the memcomparable byte form used by native
+/// on-disk secondary B+Trees.
+pub(crate) fn runtime_btree_key_bytes(key: &RuntimeBtreeKey) -> Result<Vec<u8>> {
+    match key {
+        RuntimeBtreeKey::Int64(value) => {
+            Ok(encode_runtime_index_key(&Value::Int64(*value))?.to_vec())
+        }
+        RuntimeBtreeKey::Uuid(value) => {
+            Ok(encode_runtime_index_key(&Value::Uuid(*value))?.to_vec())
+        }
+        RuntimeBtreeKey::Encoded(key) => Ok(key.to_vec()),
     }
 }

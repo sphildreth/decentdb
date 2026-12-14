@@ -1,10 +1,19 @@
 # DecentDB SPEC (Engineering Specification)
-**Date:** 2026-01-27  
-**Status:** Draft (v0.1)
 
-> Note: This repo is past the initial milestone. This document describes the
-> current Rust-native 2.x implementation baseline and still preserves some
-> phased roadmap context from the original planning document.
+**Date:** 2026-01-27
+
+**Status:** Historical 2.x baseline
+
+> This document is retained for historical context and for the section anchors
+> referenced by older ADRs. It describes the Rust-native 2.x implementation
+> baseline and preserves phased roadmap context from the original planning
+> document; it is **not** the current 3.x feature contract.
+>
+> Current SQL behavior lives in the [user guide](../user-guide/sql-reference.md),
+> public surfaces in the [API reference](../api/rust-api.md), validation
+> expectations in `design/TESTING_STRATEGY.md`, and accepted design decisions in
+> `design/adr/`. Planned work and acceptance criteria live in
+> [Hamstik DDB](https://hamstik.com/t/sph/projects/DDB).
 
 ## 1. Overview
 This document defines the baseline engineering design for DecentDB:
@@ -234,9 +243,8 @@ Dedicated API for high-throughput data loading with deferred durability.
 See ADR-0017 for detailed design.
 
 **Configuration:**
-- `batch_size`: Rows per batch (default: 10000)
-- `sync_interval`: Batches between fsync (default: 10)
-- `disable_indexes`: Skip index updates during load (default: true, rebuild after)
+- `checkpoint_on_complete`: Checkpoint after the load (default: true).
+  Batch/sync/index flags were removed; indexes update incrementally.
 - `checkpoint_on_complete`: Checkpoint after load finishes (default: true)
 
 ### 4.5 Crash recovery
@@ -304,7 +312,8 @@ Alternative:
     - unqualified columns in `DO UPDATE` expressions bind to target table
 - Aggregate functions: `COUNT(*)`, `COUNT(col)`, `SUM(col)`, `AVG(col)`, `MIN(col)`, `MAX(col)`, `TOTAL(col)`, `GROUP_CONCAT(col, sep)`, `STRING_AGG(col, sep)` with `GROUP BY` and `HAVING`
   - `DISTINCT` aggregate modifier: `COUNT(DISTINCT col)`, `SUM(DISTINCT col)`, `AVG(DISTINCT col)`
-- Scalar functions: `COALESCE`, `NULLIF`, `LENGTH`, `LOWER`, `UPPER`, `TRIM`, `LTRIM`, `RTRIM`, `REPLACE`, `SUBSTR`/`SUBSTRING`, `INSTR`, `LEFT`, `RIGHT`, `LPAD`, `RPAD`, `REPEAT`, `REVERSE`, `CHR`/`CHAR`, `HEX`, `ABS`, `ROUND`, `CEIL`/`CEILING`, `FLOOR`, `SIGN`, `SQRT`, `POWER`/`POW`, `MOD`, `LN`, `LOG`/`LOG10`, `EXP`, `RANDOM`, `PRINTF`, `GEN_RANDOM_UUID`, `UUID_PARSE`, `UUID_TO_STRING`, `JSON_EXTRACT`, `JSON_ARRAY_LENGTH`, `JSON_TYPE`, `JSON_VALID`, `JSON_OBJECT`, `JSON_ARRAY`, `->` (JSON field access returning JSON), `->>` (JSON field access returning text)
+- Scalar functions: `COALESCE`, `NULLIF`, `LENGTH`, `LOWER`, `UPPER`, `TRIM`, `LTRIM`, `RTRIM`, `REPLACE`, `SUBSTR`/`SUBSTRING`, `INSTR`, `LEFT`, `RIGHT`, `LPAD`, `RPAD`, `REPEAT`, `REVERSE`, `CHR`/`CHAR`, `HEX`, `ABS`, `ROUND`, `CEIL`/`CEILING`, `FLOOR`, `SIGN`, `SQRT`, `POWER`/`POW`, `MOD`, `LN`, `LOG`/`LOG10`, `EXP`, `RANDOM`, `GEN_RANDOM_UUID`, `UUID_PARSE`, `UUID_TO_STRING`, `JSON_EXTRACT`, `JSON_ARRAY_LENGTH`, `JSON_TYPE`, `JSON_VALID`, `JSON_OBJECT`, `JSON_ARRAY`, `->` (JSON field access returning JSON), `->>` (JSON field access returning text)
+  - `PRINTF` is **not implemented**; calls return `unsupported scalar function printf`.
 - Date/time functions: `NOW`, `CURRENT_TIMESTAMP`, `CURRENT_DATE`, `CURRENT_TIME`, `DATE()`, `DATETIME()`, `STRFTIME()`, `EXTRACT()`
 - Window functions: `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`
 - Expression forms: searched/simple `CASE`, `CAST(expr AS type)` (narrow matrix)

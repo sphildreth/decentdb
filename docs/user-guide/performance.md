@@ -345,7 +345,8 @@ Limit result sets:
 SELECT * FROM logs ORDER BY created_at DESC LIMIT 100;
 ```
 
-Avoid sorting large datasets without an index. External merge sort can spill to
+Avoid sorting large datasets without an index. Sorting is in-memory and bounded
+by `max_temp_rows` (no external spill); it errors rather than spilling to
 disk. Prefer an index that matches the `ORDER BY`, filter before sorting, and
 apply `LIMIT` when the application only needs the first page.
 
@@ -369,15 +370,17 @@ policy each time.
 decentdb bulk-load --db=my.ddb --table=users --input=users.csv
 ```
 
+Bulk load/import now streams the CSV and inserts bounded batches; only the
+current batch is held in memory. `--progress-every` emits JSON progress.
+
 Bulk load options:
 
-- `--disableIndexes` skips index updates during load. Rebuild indexes after the
-  import.
-- `--batchSize=10000` controls rows per batch.
-- `--syncInterval=10` is accepted by the bulk-load API and must be greater than
-  zero.
 - `--noCheckpoint` skips the post-load checkpoint; use it only when you have a
   later checkpoint plan.
+
+`BulkLoadOptions` currently exposes only `checkpoint_on_complete`; the loader
+updates indexes incrementally and commits once per call. Batch/sync/index flags
+are not part of the API or CLI.
 
 For normal application writes:
 
@@ -474,7 +477,7 @@ should set `plan_cache_max_bytes` to `low_memory_budget / N_workers`.
 Native validation commands:
 
 ```bash
-cargo bench -p decentdb --bench plan_cache
+cargo bench -p decentdb-benches --bench plan_cache
 cd benchmarks/rust-baseline
 cargo run --release --bin rust-baseline -- --plan-cache-benchmark --out-dir ../../.tmp/rust-baseline-plan-cache
 ```
@@ -502,6 +505,32 @@ Deferred table materialization preserves valid index state for supported
 single-table statements while avoiding full row materialization. Scalar integer
 aggregate fast paths can scan encoded/persisted payload columns directly for
 common aggregations when safe.
+
+## Measured Default-Profile Status
+
+The accepted embedded-compare lane (100,000-row prepared transaction, five
+runs, `wal_sync_full`, Linux/AMD Ryzen 9 3900X) measured:
+
+| Profile | Insert rows/sec | Checkpointed size |
+|---|---:|---:|
+| balanced/default mapping | 2,143,474 | 4.04 MB |
+| low_memory | 2,134,883 | 4.04 MB |
+| tuned_durable | 2,663,463 | 4.46 MB |
+| SQLite WAL + `synchronous=FULL` | 2,042,948 | 2.39 MB |
+
+All DecentDB profiles exceed the 1,779,000 rows/sec target, so the former
+insert-throughput gap is closed on this lane. Auto-commit commit p95 remains
+about 4.3 ms and is dominated by durable WAL sync, which is reported separately
+from the transaction-body insert loop.
+
+Cold open on a checkpointed 100k-row fixture is sub-millisecond for the durable
+default because tables materialize lazily; the tuned profile retains resident
+rows and trades a ~10 ms cold open for a smaller checkpointed file.
+
+DecentDB's file is about 69% larger than SQLite on this fixture. Page/key/layout
+compression is deliberately deferred: it would require a format-version bump,
+an ADR 0131 migration parser, and crash/recovery coverage. See ADR 0225 for the
+full measurement and decision.
 
 ## Compaction
 
@@ -541,3 +570,21 @@ Long-running readers can keep old WAL versions alive and delay truncation.
    checkpoints can advance.
 9. **No checkpoint plan**: disabling auto-checkpointing requires manual
    checkpoints at controlled boundaries.
+
+## Verified behavior
+
+Current behavior is checked by the engine test/benchmark lanes:
+
+- Ordered `LIMIT` queries use the bounded ordered-projection or index-order
+  paths; the indexed-seek tests cover planning and execution.
+- Sorting is in-memory and bounded by `max_temp_rows`; there is no external
+  merge/spill path.
+- `bulk-load` exposes `--noCheckpoint` only; batch/sync/index flags are not
+  advertised because the loader commits and rebuilds indexes once.
+- Run `cargo test -p decentdb --test sql_indexed_seek_large_table_perf_tests` and
+  `cargo bench -p decentdb-benches --bench release_metrics` for the current
+  local evidence.
+
+The historical 3.0.0 audit that identified the remaining performance gaps is
+the basis for DDB-81/82/84/86/89; treat older throughput claims as targets, not
+current guarantees.

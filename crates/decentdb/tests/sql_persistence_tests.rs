@@ -87,7 +87,6 @@ fn bulk_load_large() {
         .collect();
     let opts = BulkLoadOptions {
         checkpoint_on_complete: true,
-        ..Default::default()
     };
     db.bulk_load_rows("t", cols, &data, opts).unwrap();
     let r = db.execute("SELECT COUNT(*) FROM t").unwrap();
@@ -105,7 +104,6 @@ fn bulk_load_no_checkpoint() {
     let data: Vec<Vec<Value>> = (0..10).map(|i| vec![Value::Int64(i)]).collect();
     let opts = BulkLoadOptions {
         checkpoint_on_complete: false,
-        ..Default::default()
     };
     db.bulk_load_rows("t", cols, &data, opts).unwrap();
     let r = db.execute("SELECT COUNT(*) FROM t").unwrap();
@@ -1075,4 +1073,91 @@ fn reopen_preserves_internal_next_row_id_for_rowid_tables() {
 
     drop(reopened);
     cleanup_db(&path);
+}
+
+#[test]
+fn empty_table_delete_checkpoint_reopen_insert_regression() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("empty_delete.ddb");
+
+    {
+        let db = Db::open_or_create(&path, DbConfig::default()).unwrap();
+        db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, year INT64, a TEXT, b TEXT)")
+            .unwrap();
+        // Deleting every (zero) row from an empty table must leave a valid
+        // persisted payload that accepts later writes after a checkpoint and
+        // reopen. Regression for DDB-92.
+        db.execute("DELETE FROM t").unwrap();
+        db.checkpoint().unwrap();
+    }
+    {
+        let db = Db::open(&path, DbConfig::default()).unwrap();
+        db.execute("INSERT INTO t VALUES (1372866, 1998, NULL, NULL)")
+            .expect("insert after empty-table delete + checkpoint + reopen");
+        let r = db.execute("SELECT COUNT(*) FROM t").unwrap();
+        assert_eq!(rows(&r)[0][0], Value::Int64(1));
+        db.execute("UPDATE t SET a = 'x'").unwrap();
+        db.execute("DELETE FROM t").unwrap();
+        db.checkpoint().unwrap();
+    }
+    {
+        let db = Db::open(&path, DbConfig::default()).unwrap();
+        db.execute("INSERT INTO t VALUES (2, 1999, 'y', NULL)")
+            .expect("insert after delete-all + checkpoint + reopen");
+        assert_eq!(
+            rows(&db.execute("SELECT COUNT(*) FROM t").unwrap())[0][0],
+            Value::Int64(1)
+        );
+    }
+}
+
+#[test]
+fn delete_all_rows_from_multi_chunk_paged_table_checkpoint_reopen_insert() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("delete_all_paged.ddb");
+
+    {
+        let db = Db::open_or_create(&path, DbConfig::default()).unwrap();
+        db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, payload TEXT)")
+            .unwrap();
+        // Enough encoded rows to span several paged-table chunks so checkpoint
+        // compaction has more than one chunk to merge (DDB-92).
+        let payload = "x".repeat(192);
+        let mut txn = db.transaction().unwrap();
+        let stmt = txn.prepare("INSERT INTO t VALUES ($1, $2)").unwrap();
+        for id in 0_i64..4000 {
+            stmt.execute_in(&mut txn, &[Value::Int64(id), Value::Text(payload.clone())])
+                .unwrap();
+        }
+        txn.commit().unwrap();
+        db.checkpoint().unwrap();
+
+        db.execute("DELETE FROM t").unwrap();
+        db.checkpoint().unwrap();
+        assert_eq!(
+            rows(&db.execute("SELECT COUNT(*) FROM t").unwrap())[0][0],
+            Value::Int64(0)
+        );
+    }
+    {
+        let db = Db::open(&path, DbConfig::default()).unwrap();
+        db.execute("INSERT INTO t VALUES (9001, 'after-delete')")
+            .expect("insert after delete-all + checkpoint + reopen");
+        assert_eq!(
+            rows(&db.execute("SELECT COUNT(*) FROM t").unwrap())[0][0],
+            Value::Int64(1)
+        );
+        db.checkpoint().unwrap();
+    }
+    {
+        let db = Db::open(&path, DbConfig::default()).unwrap();
+        db.execute("INSERT INTO t VALUES (9002, 'again')")
+            .expect("insert after second reopen");
+        let rejected = db.execute("INSERT INTO t VALUES (9002, 'duplicate')");
+        assert!(rejected.is_err(), "primary key must still be enforced");
+        assert_eq!(
+            rows(&db.execute("SELECT COUNT(*) FROM t").unwrap())[0][0],
+            Value::Int64(2)
+        );
+    }
 }

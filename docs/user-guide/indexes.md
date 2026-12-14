@@ -116,7 +116,6 @@ WITH (
     language = 'simple',
     stopwords = 'none',
     stemming = 'none',
-    case_folded = true,
     diacritics = 'preserve',
     prefix = '2,3'
 );
@@ -155,6 +154,42 @@ matching `prefix` policy. Multiple non-`OR` terms are an implicit AND.
   predicate in the same query block.
 - `ALTER INDEX index_name VERIFY` validates the derived runtime index, and
   `ALTER INDEX index_name REBUILD` rebuilds it from base table rows.
+
+### Runtime index lifecycle
+
+Full-text and trigram indexes are derived runtime structures. They are built
+from base-table rows when first needed — at handle open, when a deferred table is
+materialized, or when a query first references that specific search index — and
+updated incrementally by INSERT/UPDATE/DELETE. A cold handle lazily materializes
+only the search indexes that queries actually use; unrelated indexes stay
+unloaded, and the queried table can remain deferred. They are not a separate
+persisted file, so each connection owns its own copy.
+
+Applications can request a deterministic warm-up instead of issuing
+`ALTER INDEX ... REBUILD` per index:
+
+```rust
+let report = db.warm_search_indexes()?;
+// report.rebuilt, report.already_loaded, report.elapsed_micros
+```
+
+`Db::warm_search_indexes` rebuilds only missing or stale full-text/trigram
+runtime indexes and leaves fresh ones alone. It is safe to call after opening a
+handle, after a bulk load, or after a checkpoint. Call it once per handle that
+performs search; handles opened later warm independently.
+
+Index state is queryable through `sys_indexes`:
+
+```sql
+SELECT index_name, table_name, kind, state, fresh, entry_count, memory_estimate_bytes
+FROM sys_indexes
+WHERE kind IN ('fulltext', 'trigram');
+```
+
+`state` is `loaded`, `stale`, or `missing`; `entry_count` is the number of
+indexed rows and `memory_estimate_bytes` is an estimate (not an allocator
+measurement). A write that cannot update an index incrementally marks it
+stale, and it is rebuilt on next access or by the next warm-up call.
 
 ## Spatial Indexes
 

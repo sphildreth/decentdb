@@ -4,7 +4,7 @@ This document helps developers decide between **DecentDB** and **libSQL** for
 embedded and local-first SQL workloads. Both are embedded relational databases,
 but they start from different compatibility goals.
 
-> **Versions compared:** DecentDB 2.15.0 workspace behavior vs public libSQL
+> **Versions compared:** DecentDB 3.0.0 workspace behavior vs public libSQL
 > and Turso documentation as of 2026-06-28.
 >
 > **Scope note:** This page compares DecentDB with **libSQL**, the
@@ -51,7 +51,7 @@ The short version:
 | **Default durability posture** | WAL + fsync-on-commit by default; relaxed sync is explicit at open time | SQLite-derived durability behavior; configurable through SQLite-style settings and client/service surfaces |
 | **Concurrency model** | One writer, many readers; local native cross-process WAL coordination when supported | SQLite-derived single-writer model with Turso/libSQL extensions depending on deployment |
 | **SQL direction** | Practical Postgres-like application SQL subset | SQLite SQL compatibility first |
-| **Vector search** | Future roadmap item | Native vector search is a libSQL/Turso feature |
+| **Vector search** | `VECTOR(dim)`, L2/cosine/dot, RRF, hybrid CTEs, flat exact payload index; ANN future work | Native vector/ANN search is a libSQL/Turso feature |
 | **Local-first sync** | Built-in sync journal, scopes, conflicts, relay/dev transport, SQL/CLI inspection | Turso Embedded Replicas and newer Turso Sync surfaces; cloud-centered options |
 | **Branches / snapshots** | Local named snapshots, branches, diff, guarded restore, constrained merge | Turso Cloud has branching; local libSQL files use SQLite-style backup/copy patterns |
 | **Security model** | TDE, row policies, projection masks, audit context | SQLite-compatible local behavior plus Turso Cloud auth/token/encryption features when using the service |
@@ -236,16 +236,21 @@ libSQL is part of the Turso ecosystem. That matters when you want:
 DecentDB is a local embedded database project with local sync tooling. It does
 not currently offer a managed cloud database service.
 
-### 4. You need native vector search now
+### 4. You need approximate nearest-neighbor search now
 
-libSQL/Turso includes native vector search as a current feature. DecentDB has
-full-text and trigram substring search today, while vector search and hybrid
-ranking are future roadmap items.
+libSQL/Turso includes native vector search as a current feature. DecentDB ships
+`VECTOR(dim)` storage, L2/cosine/dot distances, RRF, hybrid FTS/vector CTE
+queries, and a flat exact payload index, but not an ANN index yet. Use DecentDB
+for exact vector search on modest corpora; use libSQL/Turso when you need a
+mature ANN path today.
 
 ```sql
--- DecentDB today: keyword and substring search.
+-- DecentDB today: exact vector search plus keyword/substring search.
+CREATE TABLE docs (id INT64 PRIMARY KEY, body TEXT, embedding VECTOR(768));
 CREATE INDEX idx_docs_body_fts ON docs USING fulltext(body);
 CREATE INDEX idx_docs_title_trgm ON docs USING trigram(title);
+SELECT id, vector_cosine(embedding, CAST($1 AS VECTOR(768))) AS distance
+FROM docs ORDER BY distance LIMIT 10;
 ```
 
 If the primary use case is local RAG, embeddings, or vector similarity search,
@@ -318,7 +323,7 @@ Cloud and embedded replicas.
 | Existing SQLite app, file, or tooling | **libSQL** |
 | Need production-ready SQLite fork behavior | **libSQL** |
 | Need Turso Cloud / embedded replicas | **libSQL / Turso** |
-| Need native vector search today | **libSQL / Turso** |
+| Need an ANN vector index today | **libSQL / Turso** |
 | Need SQLite virtual tables, `rowid`, `ATTACH`, or broad PRAGMA behavior | **libSQL** |
 | New app can choose a DecentDB-native model | **DecentDB** |
 | Need durable local commits by default | **DecentDB** |

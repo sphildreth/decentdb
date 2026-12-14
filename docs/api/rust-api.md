@@ -4,16 +4,31 @@ The native Rust API lives in the `decentdb` crate, published on
 [crates.io](https://crates.io/crates/decentdb) with API documentation on
 [docs.rs](https://docs.rs/decentdb).
 
+!!! note "Version scope"
+    This page tracks the repository's `main` branch. The latest published
+    crate is **3.1.0** ([docs.rs](https://docs.rs/decentdb/3.1.0/decentdb/));
+    sections that were previously marked **Unreleased** are part of 3.1.0.
+
 ## Installation
 
 ```bash
 cargo add decentdb
-# or pin the first published release
-cargo add decentdb@3.0.0
+# or pin the current release
+cargo add decentdb@3.1.0
 ```
 
-Rust 1.100.1 or newer is required. The default `lua-extensions` feature builds
-vendored Lua 5.4. Disable it when extensions are not needed:
+Rust 1.100.1 or newer is required. Rust applications should depend on the
+published crate rather than a Git or path dependency.
+
+Building the crate compiles the bundled PostgreSQL parser and, with default
+features, vendored Lua 5.4, so a C/C++ toolchain and libclang are required:
+
+- Debian/Ubuntu: `sudo apt install build-essential clang libclang-dev`
+- macOS: install the Xcode Command Line Tools
+- Windows: install Visual Studio Build Tools plus LLVM
+
+The default `lua-extensions` feature builds vendored Lua 5.4. Disable it when
+extensions are not needed (the parser still requires a native toolchain):
 
 ```bash
 cargo add decentdb --no-default-features
@@ -59,6 +74,47 @@ assert_eq!(result.rows().len(), 1);
 ```
 
 `Db::execute_batch` and `Db::execute_batch_with_params` accept semicolon-delimited batches.
+
+## Statement cancellation and deadlines
+
+!!! note "Availability"
+    Statement cancellation is available in the published 3.1.0 crate.
+
+`CancellationToken` is cloneable and may be signalled from another thread while a
+statement runs. Long scans, joins, sorts, aggregates, and subqueries check the
+active token cooperatively and return `DbError::Canceled` instead of running to
+completion.
+
+```rust
+use std::time::Duration;
+use decentdb::{CancellationToken, Db, DbConfig};
+
+let db = Db::open(":memory:", DbConfig::default())?;
+let token = CancellationToken::with_deadline(Duration::from_secs(5));
+let result = db.execute_cancellable("SELECT * FROM large_table", &token);
+// Err(DbError::Canceled { .. }) when the deadline passes.
+# Ok::<(), decentdb::DbError>(())
+```
+
+A token can also be cancelled explicitly:
+
+```rust
+let token = CancellationToken::new();
+let from_other_thread = token.clone();
+std::thread::spawn(move || from_other_thread.cancel());
+let _ = db.execute_cancellable("SELECT * FROM large_table", &token);
+```
+
+Available forms are `Db::execute_cancellable`,
+`Db::execute_with_params_cancellable`, `Db::execute_batch_cancellable`, and
+`PreparedStatement::execute_cancellable`. Tokens are cheap `Arc` clones; the
+lifetime is caller-managed and a token may be reused after
+`CancellationToken::reset`. Cancellation is cooperative and never leaves a
+partial transaction committed: the normal statement savepoint rolls the
+statement back before `DbError::Canceled` is returned.
+
+The C ABI does not yet expose a statement-cancellation handle; embedders that
+need it should use the Rust API or serialize statements through the write queue.
 
 ## Local data security
 
@@ -246,11 +302,58 @@ inference.
 Maintenance helpers:
 
 - `Db::checkpoint()`
+- `Db::begin_bulk_load(...)` / `BulkLoadSession::push_row` / `BulkLoadSession::finish`
+  for bounded-memory streaming ingestion (available in 3.1.0). Each
+  batch is committed as paged chunks; see the example below. The target table
+  must be empty and have no secondary indexes, foreign keys, CHECK constraints,
+  triggers, or generated columns.
 - `Db::bulk_load_rows(...)`
 - `Db::rebuild_index(name)`
 - `Db::rebuild_indexes()`
 - `Db::save_as(path)`
 - `decentdb::evict_shared_wal(path)`
+
+## Backup and restore
+
+!!! note "Availability"
+    The Rust backup/restore methods are available in the published 3.1.0 crate.
+
+Backup and point-in-time restore are available without the CLI:
+
+- `Db::backup_create(dir, &BackupCreateOptions)` writes a checkpointed base
+  backup plus manifest.
+- `Db::backup_incremental(dir, &BackupCreateOptions)` captures the current WAL
+  as the next restore point.
+- `Db::backup_verify(dir)` verifies manifest hashes and base metadata.
+- `Db::backup_restore(dir, dest, &BackupRestoreTarget, config)` restores to a
+  new path by marker, LSN, or timestamp.
+- `Db::backup_retention_with_policy(dir, &BackupRetentionOptions)` prunes old
+  increments, snapshots, branches, and sync-journal history.
+
+See [Backup and Restore](../user-guide/backup-restore.md) for the on-disk
+layout, restore targets, and retention semantics.
+
+## Sync and changesets
+
+Local-first sync is exposed through `Db::sync_*` methods. Common entry points
+are `sync_init_replica`, `sync_set_enabled`, `sync_status`,
+`sync_create_changeset`, `sync_apply_changeset`, `sync_inspect_changeset`,
+`sync_invert_changeset`, and the peer, scope, shape, and relay helpers. See
+[Local-first sync](../user-guide/sync/index.md) for the protocol and
+operational model.
+
+## Resource governance and diagnostics
+
+- `Db::quota_usage()` reports logical database/WAL bytes and quota percentage
+  (available in 3.1.0).
+- `Db::plan_cache_summary()` and `Db::flush_plan_cache()` inspect and reset the
+  per-handle plan cache.
+- `DbError::diagnostic()` returns the structured, redacted diagnostic payload
+  suitable for logs and support handoff.
+
+See [Resource Governance](../user-guide/resource-governance.md),
+[Performance Tuning](../user-guide/performance.md), and
+[Error Diagnostics](../user-guide/error-diagnostics.md).
 
 ## Results
 
@@ -291,3 +394,32 @@ All fallible operations return `decentdb::Result<T>`, which aliases `std::result
 
 - [C/C++ ABI](c-cpp.md) documents the stable `include/decentdb.h` surface for
   C callers and C++ callers that want to consume DecentDB through C linkage.
+
+### Streaming bulk ingestion
+
+!!! note "Availability"
+    `begin_bulk_load` and `BulkLoadStreamOptions` are available in the published
+    3.1.0 crate.
+
+```rust
+use decentdb::{BulkLoadStreamOptions, Db, DbConfig, Value};
+
+let db = Db::open_or_create("import.ddb", DbConfig::default())?;
+db.execute("CREATE TABLE events(id INT64 PRIMARY KEY, payload TEXT)")?;
+let mut loader = db.begin_bulk_load(
+    "events",
+    &["id", "payload"],
+    BulkLoadStreamOptions { batch_size: 10_000, checkpoint_every_batches: 10 },
+)?;
+for id in 1..=1_000_000i64 {
+    loader.push_row(&[Value::Int64(id), Value::Text(format!("event-{id}"))])?;
+}
+let inserted = loader.finish()?;
+# Ok::<(), decentdb::DbError>(())
+```
+
+`push_row` buffers at most `batch_size` rows; each full batch commits one
+transaction and appends new paged chunks without loading earlier chunks. Peak
+memory therefore follows the batch size, not the table size. `finish` flushes
+the final batch, checkpoints when requested, and returns the committed row
+count. Every batch is covered by the normal WAL/crash-recovery path.

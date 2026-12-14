@@ -15,7 +15,9 @@ Build the shared library from the repository root:
 cargo build -p decentdb
 ```
 
-The Dart package loads the built shared library from `DECENTDB_NATIVE_LIB` or an explicit `libraryPath`:
+The Dart package loads the shared library from an explicit `libraryPath` or
+from the platform default library name. The repository tests, benchmarks, and
+examples use `DECENTDB_NATIVE_LIB` to point at a local build:
 
 - Linux: `target/debug/libdecentdb.so`
 - macOS: `target/debug/libdecentdb.dylib`
@@ -26,6 +28,7 @@ platform-native archives that contain just the FFI library:
 
 - `decentdb-dart-native-<tag>-Linux-x64.tar.gz`
 - `decentdb-dart-native-<tag>-Linux-arm64.tar.gz`
+- `decentdb-dart-native-<tag>-macOS-x64.tar.gz`
 - `decentdb-dart-native-<tag>-macOS-arm64.tar.gz`
 - `decentdb-dart-native-<tag>-Windows-x64.zip`
 
@@ -38,6 +41,9 @@ bundle it directly.
 `decentdb_flutter` is the first-class mobile package. It keeps the SQL/database
 API in the pure Dart `decentdb` package and adds mobile packaging, path,
 key-provider, sidecar, lifecycle, and diagnostics helpers.
+
+Windows x64 desktop tests run in the dependency-platform Windows lane with
+Dart 3.14.2 and `DECENTDB_NATIVE_LIB` pointing at the built `decentdb.dll`.
 
 Initial mobile support tiers:
 

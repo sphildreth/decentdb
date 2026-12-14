@@ -2,7 +2,7 @@
 
 This document helps developers decide between **DecentDB** and **DuckDB** for embedded database workloads. Both are embeddable, but they target fundamentally different use cases.
 
-> **Versions compared:** DecentDB 2.15.0 workspace behavior vs DuckDB 1.4.x.
+> **Versions compared:** DecentDB 3.0.0 workspace behavior vs DuckDB 1.4.x.
 >
 > **See also:** [SQL Feature Matrix](sql-feature-matrix.md) for a per-feature support grid, and [SQL Reference](sql-reference.md) for DecentDB's full SQL surface.
 
@@ -31,7 +31,7 @@ Choosing between them is less about feature checklists and more about what your 
 | **License** | MIT or Apache-2.0 | MIT |
 | **Binary size** | ~2-3 MB | ~15-20 MB |
 | **Platform support** | Tier 1 Rust platforms | Windows, macOS, Linux, WASM |
-| **File format stability** | Stable from 2.0.0 | Stable, backward compatible |
+| **File format stability** | Versioned with migrations; current format 16 | Stable, backward compatible |
 
 ## When DecentDB Is the Better Fit
 
@@ -309,25 +309,27 @@ SELECT QUANTILE_DISC(amount, 0.5) FROM orders;
 SELECT MEDIAN(amount) FROM orders;
 ```
 
-### 7. You need window frame clauses
+### 7. You need `RANGE` frames with numeric offset bounds
 
-DuckDB supports `ROWS BETWEEN` and `RANGE BETWEEN` frame specifications. DecentDB does not currently support frame clauses.
+DuckDB supports full `ROWS` and `RANGE` window frames. DecentDB supports `ROWS`
+frames and `RANGE` frames whose bounds are `CURRENT ROW` or `UNBOUNDED`;
+numeric `RANGE` offset bounds are rejected with an explicit error.
 
 ```sql
--- DuckDB: rolling 7-day average
-SELECT date, amount,
+-- DuckDB: time-based rolling window using a numeric RANGE offset
+SELECT day, amount,
   AVG(amount) OVER (
-    ORDER BY date
-    ROWS BETWEEN 6 PRECEDING AND CURRENT ROW
+    ORDER BY day
+    RANGE BETWEEN 6 PRECEDING AND CURRENT ROW
   ) AS rolling_7d_avg
 FROM daily_sales;
 
--- DuckDB: cumulative sum with frame
-SELECT date, amount,
-  SUM(amount) OVER (
-    ORDER BY date
-    ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-  ) AS running_total
+-- DecentDB: use a ROWS frame (row-count based) or compute time windows in SQL
+SELECT day, amount,
+  AVG(amount) OVER (
+    ORDER BY day
+    ROWS BETWEEN 6 PRECEDING AND CURRENT ROW
+  ) AS rolling_7d_avg
 FROM daily_sales;
 ```
 
@@ -489,7 +491,7 @@ INSERT INTO users (name, email) VALUES ('Alice', 'alice@example.com') RETURNING 
 | Query Parquet/CSV/JSON/S3 directly in SQL | **DuckDB** |
 | Parallel query execution across cores | **DuckDB** |
 | Rich analytics: quantiles, regression, skewness | **DuckDB** |
-| Window frame clauses (`ROWS BETWEEN`) | **DuckDB** |
+| `RANGE` frames with numeric offset bounds | **DuckDB** |
 | Extensions (spatial, httpfs, Iceberg, etc.) | **DuckDB** |
 | Integration with Pandas/Arrow/Polars | **DuckDB** |
 | Complex types: LIST, STRUCT, MAP, ENUM | **DuckDB** |

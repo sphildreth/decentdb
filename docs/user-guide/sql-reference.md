@@ -39,8 +39,10 @@ Constraints:
 
 `SERIAL`, `BIGSERIAL`, and `SMALLSERIAL` declarations use native auto-assignment
 when the declared column is the single integer primary key. Other serial
-declarations are rejected. JSON/JSONB declarations store validated JSON text;
-BYTEA accepts PostgreSQL hex input such as `'\x0001ff'`.
+declarations are rejected. JSON declarations store validated JSON text; JSONB
+declarations store canonical binary JSONB (BLOB-backed, overflow-aware);
+`VECTOR(dim)` stores fixed-dimension f32 values (`dim` 1–4096). BYTEA accepts
+PostgreSQL hex input such as `'\x0001ff'`.
 
 ### CREATE TEMP TABLE / CREATE TEMP VIEW
 
@@ -129,8 +131,10 @@ Notes:
 - Partial/filtered indexes are supported for BTREE indexes with arbitrary predicates (including multi-column and `UNIQUE`). Partial trigram indexes are not supported.
 - Full-text indexes are supported for one or more plain `TEXT` columns and are
   queried with `fulltext_match('index_name', query)` plus optional
-  `bm25('index_name')` ranking. Full-text indexes do not support `UNIQUE`,
-  predicates, expressions, or `INCLUDE` columns.
+  `bm25('index_name')` ranking. Predicates work on the base table, through
+  aliases, in joins, and in aggregate-only queries such as
+  `SELECT COUNT(*) FROM docs WHERE fulltext_match(...)`. Full-text indexes do
+  not support `UNIQUE`, predicates, expressions, or `INCLUDE` columns.
 - Spatial indexes are supported for a single `GEOMETRY` or `GEOGRAPHY` column and accelerate `ST_DWithin`, `ST_Intersects`, `ST_Contains`, `ST_Within`, `ST_Equals`, and nearest-neighbor `<->` planning.
 - Covering indexes (`INCLUDE (...)`) are supported for BTREE key-column indexes and store additional non-key columns in index metadata for compatibility.
 - Expression indexes are currently limited to **a single** deterministic expression:
@@ -222,7 +226,7 @@ ALTER TABLE users ALTER COLUMN age TYPE TEXT;
 ```
 
 **Notes:**
-- Supported `ALTER TABLE` operations in 0.x: `ADD COLUMN`, `DROP COLUMN`, `RENAME TO`, `RENAME COLUMN`, `ALTER COLUMN TYPE`, `ADD CONSTRAINT`, `DROP CONSTRAINT`
+- Supported `ALTER TABLE` operations: `ADD COLUMN`, `DROP COLUMN`, `RENAME TO`, `RENAME COLUMN`, `ALTER COLUMN TYPE`, `ADD CONSTRAINT`, `DROP CONSTRAINT`
 - `ALTER TABLE` operations are currently rejected for tables that define `CHECK` constraints
 - `ALTER TABLE` operations are currently rejected for tables that define expression indexes
 - `RENAME COLUMN` is rejected when dependent views exist
@@ -288,12 +292,12 @@ EXECUTE FUNCTION decentdb_exec_sql('INSERT INTO audit(tag) VALUES (''I'')');
 ```
 
 **Notes:**
-- v0 trigger support is intentionally narrow:
+- Trigger support is intentionally narrow:
   - timing: `AFTER` (tables) and `INSTEAD OF` (views)
   - events: `INSERT`, `UPDATE`, `DELETE`
   - scope: `FOR EACH ROW` only
 - Trigger action SQL must be exactly one DML statement (`INSERT`, `UPDATE`, or `DELETE`) and cannot use parameters.
-- Trigger actions do not support `NEW`/`OLD` row references in 0.x.
+- Trigger actions do not support `NEW`/`OLD` row references.
 - View DML without a matching `INSTEAD OF` trigger remains read-only.
 
 ## Data Manipulation Language (DML)
@@ -385,6 +389,11 @@ Supports:
 - Scalar subqueries: a parenthesized `SELECT` that returns a single value, usable anywhere an expression is expected
 - Range predicates: `BETWEEN`, `NOT BETWEEN`
 - Existence predicates: `EXISTS (SELECT ...)`
+- Membership predicates: `col IN (SELECT ...)` / `col NOT IN (SELECT ...)`.
+  Uncorrelated subqueries are materialized once per statement and answered
+  from a hash set, so they scale with outer rows rather than re-running the
+  subquery per row. `EXPLAIN` shows `MaterializedSubqueryFilter`. Correlated
+  subqueries still evaluate with the outer row as before.
 - String concatenation: `lhs || rhs`
 
 NULL handling follows SQL three-valued logic:
@@ -402,6 +411,19 @@ independent of `ASC`/`DESC` and is preserved in views and SQL dumps.
 SELECT name, score FROM players ORDER BY score DESC NULLS LAST;
 SELECT name, score FROM players ORDER BY score ASC NULLS FIRST;
 ```
+
+A bare integer in `ORDER BY` is a 1-based ordinal reference to the select list,
+matching PostgreSQL: `ORDER BY 1` sorts by the first output expression. An
+out-of-range ordinal is rejected with `ORDER BY position N is not in select
+list`. The same ordinal rule applies to `GROUP BY` (see Aggregate Functions).
+
+When a single-column B-tree index covers the leading `ORDER BY` key, a query
+with `LIMIT` can be satisfied by walking that index instead of sorting the full
+input; `EXPLAIN` renders this as `IndexOrderScan`. Range predicates on an
+indexed column (for example `order_date >= '2026-01-01'` or `BETWEEN`) can use
+an `IndexRangeScan` instead of a full table scan. Index-order scans honor
+`ASC`/`DESC` and explicit `NULLS FIRST`/`NULLS LAST`; when the requested NULL
+placement cannot be produced by the index, the planner keeps an explicit sort.
 
 ```sql
 SELECT * FROM users WHERE age > 18 AND name LIKE '%son%';
@@ -465,7 +487,7 @@ Supported scalar functions:
 - `REPEAT(str, n)` — repeat string `n` times
 - `REVERSE(str)` — reverse a string
 - `CHR(n)` / `CHAR(n)` — returns the character for ASCII code point `n`
-- `HEX(val)` — returns uppercase hexadecimal encoding of an integer, text, or blob
+- `HEX(val)` — returns uppercase hexadecimal encoding of text, a BLOB, or a UUID
 
 **Math:**
 - `ABS`
@@ -491,10 +513,29 @@ Supported scalar functions:
 - `JSON_EXTRACT(json, path)` — extracts a value using JSONPath (`$`, `$[N]`, `$.key`)
 - `JSON_TYPE(json)` — returns the type as a string (`null`, `boolean`, `integer`, `real`, `text`, `array`, `object`)
 - `JSON_VALID(json)` — returns 1 if valid JSON, 0 otherwise
+- `JSONB_VALID`, `JSONB_EXTRACT`, `JSONB_TYPE`, `JSONB_ARRAY_LENGTH`,
+  `JSONB_OBJECT`, `JSONB_ARRAY` — JSONB aliases that accept binary JSONB or
+  text JSON. `CAST(text AS JSONB)` validates/canonicalizes;
+  `CAST(jsonb AS TEXT)` returns canonical text.
 - `JSON_OBJECT(key1, val1, ...)` — creates a JSON object from key-value pairs
 - `JSON_ARRAY(val1, val2, ...)` — creates a JSON array from arguments
 - `json -> key` — JSON field access (returns JSON text). Works with text keys on objects and integer indexes on arrays.
 - `json ->> key` — JSON field access (returns text). Extracts the value as plain text.
+
+**VECTOR:**
+
+- `VECTOR(dim)` — fixed-dimension `f32` vector, `dim` 1–4096, stored in the
+  BLOB/overflow path. `CAST('[1,2,3]' AS VECTOR(3))` validates dimensions and
+  finite values; dumps render the same cast.
+- `VECTOR_L2(a, b)` / `l2_distance(a, b)` — Euclidean distance.
+- `VECTOR_COSINE(a, b)` / `cosine_distance(a, b)` — cosine distance.
+- `VECTOR_DOT(a, b)` / `dot_product(a, b)` — dot product.
+- `RRF(rank1, ..., rankN, k)` / `reciprocal_rank_fusion(...)` — reciprocal rank
+  fusion score `sum(1/(k+rank))`.
+- `CREATE INDEX ... USING vector (column)` — durable exact payload index;
+  `sys.vector_indexes` reports dimension and metric. ANN is not enabled.
+- `ORDER BY vector_l2(column, query) LIMIT k` reports `VectorSearch` in
+  `EXPLAIN`; result ordering is exact.
 
 **Date/Time:**
 - `NOW()` / `CURRENT_TIMESTAMP` — current date and time as a native TIMESTAMP value
@@ -516,11 +557,14 @@ Supported scalar functions:
 - `CAST(value AS TIMESTAMP)` — convert an ISO 8601 string or int64 microseconds to a native TIMESTAMP
 
 **Other:**
-- `PRINTF(format, args...)` — formatted string output (SQLite-compatible)
+- `PRINTF(format, args...)` — **not implemented**; calling it returns
+  `unsupported scalar function printf`. Use `||` and the string functions above.
 - `fulltext_match(index_name, query)` — boolean predicate over a full-text
-  index; supported in `WHERE` query blocks.
+  index. It resolves the indexed table through aliases, joins (including outer
+  joins), subqueries, and aggregate-only query blocks; the query text may be a
+  prepared parameter.
 - `bm25(index_name)` — FLOAT64 ranking score for rows matched by
-  `fulltext_match` in the same query block.
+  `fulltext_match` in the same query block, including joined query blocks.
 - `current_database()` / `current_schema()` — return `main`
 - `database()` / `schema()` — compatibility aliases returning `main`
 - `version()` — returns the DecentDB engine version string
@@ -552,7 +596,7 @@ SELECT RANDOM();  -- Random float in [0, 1)
 SELECT 17 % 5;  -- Modulo operator, returns 2
 SELECT INSTR('hello world', 'world');  -- Returns 7
 SELECT CHR(65);  -- Returns 'A'
-SELECT HEX(255);  -- Returns 'FF'
+SELECT HEX('ABC');  -- Returns '414243'
 SELECT GEN_RANDOM_UUID();
 SELECT UUID_TO_STRING(id) FROM users;
 SELECT CAST('550e8400-e29b-41d4-a716-446655440000' AS UUID);
@@ -570,6 +614,11 @@ SELECT JSON_TYPE('{"a":1}');  -- Returns 'object'
 SELECT JSON_VALID('not json');  -- Returns 0
 SELECT JSON_OBJECT('name', 'Alice', 'age', 30);
 SELECT JSON_ARRAY(1, 'two', 3.0);
+
+-- JSONB and vectors
+SELECT JSONB_EXTRACT(CAST('{"a":{"b":2}}' AS JSONB), '$.a.b');  -- 2
+SELECT VECTOR_L2(CAST('[1,2,3]' AS VECTOR(3)), CAST('[1,2,4]' AS VECTOR(3)));  -- 1
+SELECT RRF(1, 2, 60);
 SELECT '{"a":1}' -> 'a';  -- Returns '1' (JSON text)
 SELECT '{"a":"hello"}' ->> 'a';  -- Returns 'hello' (text)
 SELECT '[10,20,30]' -> 1;  -- Returns '20' (JSON text, 0-indexed)
@@ -584,7 +633,6 @@ SELECT NEXT_DAY('2024-03-15', 'Monday');
 SELECT MAKE_DATE(2024, 3, 15);
 SELECT TO_TIMESTAMP(1710505800);
 SELECT AGE('2024-03-15', '2024-03-14');
-SELECT PRINTF('Hello %s, you are %d', name, age) FROM users;
 SELECT ST_DWithin(geog, ST_GeogPoint(-97.7431, 30.2672), 5000) FROM places;
 SELECT ST_Area(ST_GeomFromText('POLYGON((0 0,10 0,10 10,0 10,0 0))'));
 ```
@@ -689,6 +737,14 @@ SELECT AVG(DISTINCT score) FROM results;
 SELECT ARRAY_AGG(DISTINCT category ORDER BY category) FROM products;
 ```
 
+`GROUP BY` accepts column references, aliases, arbitrary expressions, and
+1-based select-list ordinals. A bare integer is an ordinal reference, matching
+PostgreSQL: `SELECT category, SUM(amount) FROM orders GROUP BY 1` groups by
+`category`. Qualified references such as `GROUP BY p.category` resolve to the
+same expression as unqualified references. An out-of-range ordinal is rejected
+with `GROUP BY position N is not in select list` rather than being treated as a
+constant.
+
 `SUM` and `AVG` preserve DECIMAL/NUMERIC inputs as exact decimal values, including
 DISTINCT and window forms. Results use checked intermediates and the existing
 signed 64-bit coefficient/scale limits. Decimal averages calculate to the larger
@@ -709,11 +765,18 @@ Supported window functions:
 - `FIRST_VALUE(expr) OVER (...)` — first value in the partition
 - `LAST_VALUE(expr) OVER (...)` — last value in the partition
 - `NTH_VALUE(expr, n) OVER (...)` — nth value in the partition (1-based)
+- `NTILE(n) OVER (...)` — distribute rows into `n` buckets
+- `PERCENT_RANK() OVER (...)` — relative rank as a fraction
+- `CUME_DIST() OVER (...)` — cumulative distribution
 
 All functions support:
 
 - `PARTITION BY` (optional) — divides rows into groups
-- `ORDER BY` inside `OVER (...)` (required) — determines row ordering within partitions
+- `ORDER BY` inside `OVER (...)` — determines row ordering within partitions;
+  ranking/analytic functions require it, while aggregate windows may omit it
+- `ROWS` frame clauses (`BETWEEN ... PRECEDING/FOLLOWING ...`) and `RANGE`
+  frames with `CURRENT ROW` or `UNBOUNDED` bounds. `RANGE` with numeric offset
+  bounds is rejected with an explicit error.
 
 ```sql
 -- ROW_NUMBER: sequential numbering
@@ -744,11 +807,19 @@ SELECT name,
 FROM scores ORDER BY dept, id;
 ```
 
+`EXPLAIN` renders a `Window(functions=..., estRows=..., estCost=...)` operator above
+the input scan/join, listing each window expression and its partition/order
+specification.
+
 Current limits:
 
 - Window expressions are supported only in `SELECT` projection items.
 - `ORDER BY` in the outer query cannot reference window function aliases directly; use base column ordering instead.
-- Frame clauses (`ROWS BETWEEN ...`, `RANGE BETWEEN ...`) are not supported.
+- `ROWS BETWEEN ...` frames are supported, including running sums and rolling
+  averages. `RANGE` frames without offset bounds are supported; `RANGE` frames
+  with numeric offset bounds are rejected with an explicit error.
+- An unsupported function in `OVER (...)` fails with
+  `unsupported window function NAME in OVER (...) clause`.
 
 ### Transactions
 
@@ -774,6 +845,8 @@ EXPLAIN SELECT * FROM users WHERE id = 1;
 ```
 
 Produces a text-based query execution plan. `EXPLAIN` currently supports `SELECT` queries.
+It appends an `Execution: planner (...)` line noting that planning does not run the
+query; use `EXPLAIN ANALYZE` to see the dispatcher path.
 
 ### Explain Analyze
 
@@ -781,8 +854,25 @@ Produces a text-based query execution plan. `EXPLAIN` currently supports `SELECT
 EXPLAIN ANALYZE SELECT * FROM users WHERE id = 1;
 ```
 
-Executes the query and produces the execution plan annotated with actual row counts
-and execution time. The parenthesized form `EXPLAIN (ANALYZE) ...` is also supported.
+Executes the query through the same read dispatcher as normal execution and
+annotates the plan with the selected path, actual result row count, and elapsed
+time:
+
+```text
+Execution Path: fast-path simple_count
+Actual Rows: 1
+Actual Time: 0.042 ms
+```
+
+`Execution Path` is a diagnostic implementation detail and may change between
+releases; it is not a stable compatibility contract. It names the specialized
+fast path that handled the statement, or `generic` variants such as
+`generic (fast paths disabled)` and `generic (full-text index scan)`.
+Queries that can be served from a persisted secondary-index snapshot report
+`fast-path persisted_secondary_index_snapshot`; `EXPLAIN ANALYZE` itself never
+forces runtime-index materialization, and a query that needs one in-memory
+index builds only that index.
+The parenthesized form `EXPLAIN (ANALYZE) ...` is also supported.
 `EXPLAIN ANALYZE` currently supports `SELECT` queries only.
 
 ### PRAGMA Compatibility
@@ -868,13 +958,27 @@ SELECT table_schema, table_name, table_type FROM information_schema.tables;
 SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'users';
 ```
 
+- `sys.quota` with `max_database_bytes`, `database_bytes`, `wal_bytes`,
+  `used_bytes`, and `usage_percent` for the current handle.
+
+```sql
+SELECT * FROM sys.quota;
+```
+
+- `sys.vector_indexes` with `index_name`, `table_name`, `column_name`,
+  `dimension`, and `metric` (`exact`) for vector payload indexes.
+- `sys.staged_rewrites` with `table_name`, `column_name`, `shadow_name`,
+  `last_pk`, `baseline_rows`, and `phase` for in-progress/resumable staged
+  schema rewrites.
+
 These are virtual read-only views, not mutable catalog tables.
 
 ### Table-Valued Functions
 
 Table-valued functions appear in the `FROM` clause and return a set of rows. See `design/adr/0111-table-valued-functions.md`.
 
-**`json_each(json)`** — iterates top-level key/value pairs of a JSON object or array.
+**`json_each(json)` / `jsonb_each(json)`** — iterates top-level key/value pairs
+of a JSON object or array. The `jsonb_` form also accepts binary JSONB.
 
 Returns columns: `key` (TEXT), `value` (TEXT), `type` (TEXT).
 
@@ -888,7 +992,8 @@ SELECT key, value, type FROM json_each('[10, 20, 30]');
 -- Returns: 0|10|number, 1|20|number, 2|30|number
 ```
 
-**`json_tree(json)`** — recursively walks a nested JSON structure.
+**`json_tree(json)` / `jsonb_tree(json)`** — recursively walks a nested JSON
+structure. The `jsonb_` form also accepts binary JSONB.
 
 Returns columns: `key` (TEXT), `value` (TEXT), `type` (TEXT), `path` (TEXT).
 
@@ -948,6 +1053,12 @@ Columns defined with `GENERATED ALWAYS AS (expr)` support both storage modes:
 - `VIRTUAL` computes on read and is not persisted as a materialized value.
 
 See `design/adr/0108-generated-columns-stored.md` for the original STORED design baseline.
+
+Generated expressions are re-evaluated from their normalized SQL form after a
+reopen, so literal types are preserved: a float literal such as `1.0` stays
+`FLOAT64` and `(price_cents - 100) * 1.0 / price_cents` performs floating-point
+division. Integer division keeps SQL integer semantics (`5 / 2 = 2`), and
+division by zero yields `NULL`.
 
 ```sql
 CREATE TABLE products (
@@ -1059,8 +1170,6 @@ decentdb exec --db=my.ddb --sql="SELECT * FROM users WHERE id = \$1" --params=in
 ## Unsupported Features
 
 Not currently supported:
-- Window frame clauses (`ROWS BETWEEN ...`, `RANGE BETWEEN ...`)
-- Additional window functions (`NTILE`, `PERCENT_RANK`, `CUME_DIST`)
 - Stored procedures
 - Distributed transactions
 

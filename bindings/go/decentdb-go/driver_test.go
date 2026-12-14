@@ -1360,3 +1360,13 @@ func TestExplicitCloseDetachesFinalizer(t *testing.T) {
 		t.Fatalf("expected close hook to run once, got %d", got)
 	}
 }
+
+func TestSplitDSNWindowsDriveAndQuery(t *testing.T) {
+	path, query := splitDSN(`file:C:\tmp\demo.ddb?write_queue_enabled=true`)
+	if path != `C:\tmp\demo.ddb` {
+		t.Fatalf("unexpected path %q", path)
+	}
+	if query != "write_queue_enabled=true" {
+		t.Fatalf("unexpected query %q", query)
+	}
+}
