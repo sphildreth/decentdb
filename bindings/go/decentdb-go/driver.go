@@ -882,6 +882,12 @@ func (c *conn) branchExecute(ctx context.Context, request map[string]any, out an
 		return driver.ErrBadConn
 	}
 
+	// The C ABI stores last-error details in thread-local state. Keep the
+	// failing native call and the diagnostic read on the same OS thread so
+	// Go's goroutine scheduler cannot migrate between them.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
 	payload, err := json.Marshal(request)
 	if err != nil {
 		return err
