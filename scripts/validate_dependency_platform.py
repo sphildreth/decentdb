@@ -73,7 +73,8 @@ def main() -> None:
         gnu_release = ROOT / "target" / "x86_64-pc-windows-gnu" / "release"
         mingw = r"C:\msys64\ucrt64\bin"
         ENV["PATH"] = f"{mingw}{os.pathsep}{gnu_release}{os.pathsep}{ENV['PATH']}"
-        ENV["LIBCLANG_PATH"] = mingw
+        # Keep the LLVM libclang selected by the workflow; bindgen only needs
+        # a host libclang and the MSYS2 UCRT64 copy is not accepted on this image.
         ENV["CGO_ENABLED"] = "1"
         ENV["CC"] = "gcc"
         ENV["CGO_LDFLAGS"] = f"-L{gnu_release}"
