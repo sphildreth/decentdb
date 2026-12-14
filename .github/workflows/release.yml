@@ -205,7 +205,7 @@ jobs:
       - name: Python Binding Test Suite
         run: |
           cd bindings/python
-          pip install -e . pytest psutil
+          pip install -e '.[test]'
           python -m pytest -v tests/
           cd ../..
 
