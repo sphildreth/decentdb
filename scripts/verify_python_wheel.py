@@ -41,6 +41,15 @@ def _smoke_sql(db_path: Path) -> None:
         assert len(memoryview(columns["id"])) == 2
         assert len(memoryview(columns["score"])) == 2
 
+        if decentdb._fastdecode_native is not None:
+            conn.execute(
+                "CREATE TABLE arrow_copy (id INTEGER, name TEXT, score FLOAT64)"
+            )
+            source = conn.cursor()
+            source.execute("SELECT id, name, score FROM t ORDER BY id")
+            copied = conn.insert_arrow("arrow_copy", source)
+            assert copied == 2, copied
+
 
 def _smoke_sqlalchemy(db_path: Path) -> None:
     from sqlalchemy import create_engine, text
