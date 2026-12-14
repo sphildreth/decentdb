@@ -16,11 +16,18 @@ def main() -> None:
         "_fastdecode",
         sources=[str(package / "_fastdecode.c")],
         include_dirs=[str(root / "include")],
+        # Link the DLL import library, not the staticlib. Linking the
+        # staticlib gives the extension a private engine copy, so its
+        # ddb_last_error_message thread-local diverges from the DLL loaded by
+        # decentdb.native and error messages come back empty.
+        extra_objects=(
+            [str(root / "target" / "release" / "decentdb.dll.lib")]
+            if windows
+            else []
+        ),
         libraries=(
-            [
-                "decentdb", "ws2_32", "synchronization", "ntdll",
-                "advapi32", "userenv", "bcrypt", "ole32", "shell32",
-            ]
+            ["ws2_32", "synchronization", "ntdll", "advapi32", "userenv",
+             "bcrypt", "ole32", "shell32"]
             if windows
             else []
         ),
