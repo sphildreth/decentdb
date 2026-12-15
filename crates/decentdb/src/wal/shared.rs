@@ -157,6 +157,19 @@ fn build_handle_from_file(
     process_coordinator: Option<ProcessCoordinator>,
     file: Arc<dyn crate::vfs::VfsFile>,
 ) -> Result<WalHandle> {
+    // Hold the cross-process writer lock across header reconciliation, WAL
+    // recovery, and recovered-WAL publication so a concurrent opener cannot
+    // observe a mid-commit/mid-checkpoint WAL or publish a stale `wal_end_lsn`
+    // over a newer commit.
+    let _open_writer_guard = process_coordinator
+        .as_ref()
+        .map(|coordinator| coordinator.lock_writer())
+        .transpose()?;
+    if _open_writer_guard.is_some() {
+        let on_disk_header = pager.header_from_disk()?;
+        pager.refresh_from_disk(on_disk_header)?;
+    }
+
     let backend_kind = WalIndexBackendKind::for_runtime(
         config.wal_index_hot_set_pages,
         process_coordinator.is_some(),
@@ -186,6 +199,7 @@ fn build_handle_from_file(
             coordinator.publish_recovered_wal(end_lsn, pager.header_snapshot()?.last_checkpoint_lsn)
         })
         .transpose()?;
+    drop(_open_writer_guard);
     let (observed_coord_wal_generation, observed_coord_checkpoint_generation) =
         if let Some(snapshot) = published_coordination {
             (snapshot.wal_generation, snapshot.checkpoint_generation)

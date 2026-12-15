@@ -6340,6 +6340,7 @@ impl Db {
                 .map_err(|_| DbError::internal("SQL transaction lock poisoned"))?;
             match &mut *txn {
                 SqlTxnSlot::Shared(state) => {
+                    state.has_read = true;
                     let snapshot_lsn = state.snapshot_lsn();
                     self.validate_prepared_schema_cookie(
                         prepared,
