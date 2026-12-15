@@ -119,10 +119,16 @@ local WAL index is synchronized with the coordination sidecar's current
   matches the existing `begin_process_writer_batch` pattern in `write_queue.rs`
   and eliminates read-modify-write races across processes for autocommit writes.
 - **Explicit SQL transactions (`BEGIN` ... `COMMIT`):**
-  - When coordination is active, acquire the cross-process writer lock before
-    the transaction snapshot and hold it through `COMMIT`/`ROLLBACK`, bounded
-    by `process_coordination_timeout_ms`. This serializes cross-process write
-    transactions and prevents a foreign writer from advancing the snapshot.
+  - A read-only `BEGIN` takes only a snapshot reader and does not acquire the
+    cross-process writer lock. Writers in other processes therefore remain
+    concurrent with long-running read transactions.
+  - On the first persistent write of a transaction, acquire the cross-process
+    writer lock, bounded by `process_coordination_timeout_ms`, and hold it
+    through `COMMIT`/`ROLLBACK`. A write-first transaction refreshes its
+    snapshot to the latest committed state under that lock. A transaction
+    that already read its snapshot must fail with a retryable conflict/busy
+    error if WAL advanced after that read, rather than overwrite the other
+    commit.
   - On `COMMIT` of a persistent-mutating explicit transaction, the engine must
     still verify freshness under the cross-process writer lock via
     `commit_pages_if_latest`.
@@ -142,12 +148,11 @@ local WAL index is synchronized with the coordination sidecar's current
 
 ### 4. Coordination Publication Monotonicity Guard
 
-`ProcessCoordinator::publish_commit(wal_end_lsn)` must verify that within the
-same `checkpoint_generation`, the new `wal_end_lsn` is strictly greater than or
-equal to the current header's `wal_end_lsn` (and `> 0` for non-empty commits).
-A regression in `wal_end_lsn` within the same checkpoint generation is an
-engine invariant violation and must return an internal error instead of
-corrupting the coordination header.
+`ProcessCoordinator::publish_commit(wal_end_lsn)` must reject a
+`wal_end_lsn` lower than the current header unconditionally (and reject `0` for
+non-empty commits). Only `publish_checkpoint` may reset the header's WAL end;
+a commit that regresses it is an engine invariant violation and must return an
+internal error instead of corrupting the coordination header.
 
 ### 5. Compatibility
 

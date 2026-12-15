@@ -206,7 +206,7 @@ pub(crate) fn commit_pages(
         should_demote_cold_versions =
             wal.inner.wal_index_hot_set_pages != 0 || index.has_dirty_since_demote();
     }
-    wal.publish_process_commit(offset, latest_snapshot)?;
+    wal.publish_process_commit(offset)?;
     drop(writer_state);
     if should_demote_cold_versions {
         // The commit is already durable, locally visible, and process-
@@ -315,7 +315,7 @@ pub(crate) fn commit_pages_if_latest(
         should_demote_cold_versions =
             wal.inner.wal_index_hot_set_pages != 0 || index.has_dirty_since_demote();
     }
-    wal.publish_process_commit(offset, latest)?;
+    wal.publish_process_commit(offset)?;
     drop(writer_state);
     if should_demote_cold_versions {
         let _ = demote_cold_versions(wal);

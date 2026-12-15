@@ -377,7 +377,9 @@ pub struct DbConfig {
     /// committed paged tables can be dropped and reloaded on demand. Set this
     /// to `true` for hot-read workloads that bulk load data and then run many
     /// reads on the same handle, accepting higher process memory in exchange
-    /// for avoiding repeated row-source reloads.
+    /// for avoiding repeated row-source reloads. Write-hot decoded manifests
+    /// are also cached separately to keep single-row DML cheap at the default
+    /// setting.
     pub retain_paged_row_sources_after_commit: bool,
 
     /// If non-zero, `Db::open` will run a synchronous checkpoint when the
@@ -499,6 +501,7 @@ impl DbConfig {
     pub fn balanced() -> Self {
         Self {
             cache_size_mb: 16,
+            retain_paged_row_sources_after_commit: false,
             ..Self::default()
         }
     }
@@ -509,6 +512,7 @@ impl DbConfig {
     pub fn low_memory() -> Self {
         Self {
             cache_size_mb: 4,
+            retain_paged_row_sources_after_commit: false,
             ..Self::default()
         }
     }
@@ -712,6 +716,7 @@ mod tests {
         assert_eq!(low_memory.cache_size_mb, 4);
         assert_eq!(low_memory.wal_sync_mode, WalSyncMode::Full);
         assert!(low_memory.paged_row_storage);
+        assert!(!low_memory.retain_paged_row_sources_after_commit);
 
         let tuned = DbConfig::tuned_durable();
         assert_eq!(tuned.cache_size_mb, 64);

@@ -770,11 +770,7 @@ impl ProcessCoordinator {
         Ok(header)
     }
 
-    pub(crate) fn publish_commit(
-        &self,
-        wal_end_lsn: u64,
-        local_wal_end_before_commit: u64,
-    ) -> Result<CoordinationHeaderSnapshot> {
+    pub(crate) fn publish_commit(&self, wal_end_lsn: u64) -> Result<CoordinationHeaderSnapshot> {
         // The caller holds the process writer lock. That lock is already the
         // cross-process serialization point for committed WAL publication, so
         // taking the metadata byte lock again only adds a syscall to every
@@ -786,7 +782,7 @@ impl ProcessCoordinator {
                 "cannot publish an empty WAL end position for a commit",
             ));
         }
-        if wal_end_lsn < header.wal_end_lsn && header.wal_end_lsn == local_wal_end_before_commit {
+        if wal_end_lsn < header.wal_end_lsn {
             return Err(DbError::internal(format!(
                 "WAL commit publication regressed from {} to {wal_end_lsn}",
                 header.wal_end_lsn
@@ -3229,6 +3225,31 @@ mod tests {
         let recovered = recovered.snapshot().expect("recovered snapshot");
         assert_eq!(recovered.database_id, database_header.database_id);
         assert_eq!(recovered.wal_end_lsn, 512);
+    }
+
+    #[test]
+    fn publish_commit_rejects_wal_end_regression_and_preserves_header() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let db_path = temp.path().join("commit-regression.ddb");
+        let vfs = VfsHandle::for_path(&db_path);
+        let database_header = DatabaseHeader::new(4096);
+        let coordinator = open_test_coordinator(&vfs, &db_path, &database_header, 2_000);
+        let published = coordinator
+            .publish_commit(28_616)
+            .expect("publish current WAL end");
+        assert_eq!(published.wal_end_lsn, 28_616);
+
+        let error = coordinator
+            .publish_commit(3_208)
+            .expect_err("a stale writer must not regress the committed WAL end");
+        assert!(
+            error.to_string().contains("regressed"),
+            "unexpected error: {error}"
+        );
+        let header = coordinator
+            .snapshot()
+            .expect("read coordination header after rejection");
+        assert_eq!(header.wal_end_lsn, 28_616);
     }
 
     #[test]

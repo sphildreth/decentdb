@@ -597,6 +597,10 @@ impl Clone for RuntimeEncodedPostings {
 }
 
 impl RuntimeEncodedPostings {
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     pub(crate) fn new(entries: BTreeMap<RuntimeEncodedKey, RuntimeEncodedRowIds>) -> Self {
         let shrinkable_postings = entries
             .values()
@@ -955,6 +959,17 @@ impl RuntimeBtreeKeys {
             );
         }
         freed
+    }
+
+    pub(crate) fn key_count(&self) -> usize {
+        match self {
+            Self::UniqueEncoded(keys, _) => keys.len(),
+            Self::NonUniqueEncoded(keys, _) => keys.len(),
+            Self::UniqueInt64(keys, _) => keys.len(),
+            Self::NonUniqueInt64(keys, _) => keys.len(),
+            Self::UniqueUuid(keys, _) => keys.len(),
+            Self::NonUniqueUuid(keys, _) => keys.len(),
+        }
     }
 
     pub(crate) fn shrink_to_fit_if_unique(&mut self) -> usize {

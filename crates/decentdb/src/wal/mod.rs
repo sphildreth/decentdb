@@ -633,13 +633,9 @@ impl WalHandle {
         }
     }
 
-    pub(crate) fn publish_process_commit(
-        &self,
-        wal_end_lsn: u64,
-        local_wal_end_before_commit: u64,
-    ) -> Result<()> {
+    pub(crate) fn publish_process_commit(&self, wal_end_lsn: u64) -> Result<()> {
         if let Some(coordinator) = &self.inner.process_coordinator {
-            let snapshot = coordinator.publish_commit(wal_end_lsn, local_wal_end_before_commit)?;
+            let snapshot = coordinator.publish_commit(wal_end_lsn)?;
             self.record_observed_coordination_snapshot(&snapshot);
         }
         Ok(())
@@ -695,16 +691,24 @@ impl WalHandle {
                 let header = pager.header_from_disk()?;
                 pager.refresh_from_disk(header)?;
             }
-            let mut sidecar = self
-                .inner
-                .index_sidecar
-                .as_ref()
-                .map(|sidecar| {
-                    sidecar
-                        .lock()
-                        .map_err(|_| DbError::internal("wal index sidecar lock poisoned"))
-                })
-                .transpose()?;
+            // An active reader may still need older versions that were
+            // spilled to the on-disk index sidecar. Only a full replacement
+            // (performed with no active readers) may clear and rebuild that
+            // shared cache. Reader-safe merges build a temporary in-memory
+            // index and leave the sidecar untouched.
+            let mut sidecar = if has_active_readers {
+                None
+            } else {
+                self.inner
+                    .index_sidecar
+                    .as_ref()
+                    .map(|sidecar| {
+                        sidecar
+                            .lock()
+                            .map_err(|_| DbError::internal("wal index sidecar lock poisoned"))
+                    })
+                    .transpose()?
+            };
             if let Some(sidecar) = sidecar.as_mut() {
                 sidecar.clear()?;
             }

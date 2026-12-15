@@ -1122,6 +1122,8 @@ struct SqlTxnState {
     runtime: EngineRuntime,
     snapshot_reader: ReaderGuard,
     process_writer: Option<crate::wal::coordination::ProcessWriterGuard>,
+    engine_detached: bool,
+    has_read: bool,
     base_lsn: u64,
     base_checkpoint_epoch: u64,
     persistent_changed: bool,
@@ -1997,6 +1999,7 @@ impl Db {
             runtime,
             snapshot_reader,
             process_writer: _process_writer,
+            engine_detached,
             base_lsn,
             base_checkpoint_epoch,
             persistent_changed,
@@ -2010,11 +2013,15 @@ impl Db {
             self.install_temp_runtime(runtime)?;
             return Ok(base_lsn);
         }
-        self.persist_runtime_if_latest(
+        let result = self.persist_runtime_if_latest(
             runtime,
             Some((base_lsn, base_checkpoint_epoch)),
             indexes_maybe_stale,
-        )
+        );
+        if result.is_err() && engine_detached {
+            self.restore_detached_sql_txn_engine()?;
+        }
+        result
     }
 
     /// Rolls back the current explicit SQL transaction.
@@ -2026,9 +2033,19 @@ impl Db {
             .map_err(|_| DbError::internal("SQL transaction lock poisoned"))?;
         match *txn {
             SqlTxnSlot::Shared(_) => {
-                *txn = SqlTxnSlot::None;
+                let state = match std::mem::replace(&mut *txn, SqlTxnSlot::None) {
+                    SqlTxnSlot::Shared(state) => state,
+                    _ => unreachable!("shared transaction slot changed"),
+                };
+                let detached = state.engine_detached;
+                drop(state);
+                let restore_result = if detached {
+                    self.restore_detached_sql_txn_engine()
+                } else {
+                    Ok(())
+                };
                 self.inner.sql_txn_active.store(false, Ordering::Release);
-                Ok(())
+                restore_result
             }
             SqlTxnSlot::Exclusive => Err(self.exclusive_sql_txn_error()),
             SqlTxnSlot::None => Err(DbError::transaction(
@@ -3809,6 +3826,7 @@ impl Db {
         request: &SimpleRowIdRangeDeleteSql,
         state: &mut SqlTxnState,
     ) -> Result<Option<QueryResult>> {
+        self.ensure_shared_sql_txn_writer(state)?;
         if state.indexes_maybe_stale {
             state
                 .runtime
@@ -5233,6 +5251,7 @@ impl Db {
                 .map_err(|_| DbError::internal("SQL transaction lock poisoned"))?;
             match &mut *txn {
                 SqlTxnSlot::Shared(state) => {
+                    state.has_read = true;
                     let snapshot_lsn = state.snapshot_lsn();
                     return self.execute_read_in_runtime_state(
                         statement,
@@ -6052,6 +6071,11 @@ impl Db {
                         state.runtime.catalog.schema_cookie,
                         state.runtime.temp_schema_cookie,
                     )?;
+                    if prepared.read_only {
+                        state.has_read = true;
+                    } else {
+                        self.ensure_shared_sql_txn_writer(state)?;
+                    }
                     let mut total_affected = 0_u64;
                     if !prepared.read_only
                         && matches!(prepared.statement.as_ref(), SqlStatement::Insert(_))
@@ -7548,6 +7572,19 @@ impl Db {
                 .rebuild_stale_indexes(self.inner.config.page_size)?;
         }
         let reactive_pending = self.take_reactive_pending_commit(&mut state.runtime);
+        let written_paged_tables = if self.should_redefer_paged_row_sources_after_write() {
+            state
+                .runtime
+                .tables
+                .iter()
+                .filter(|(_, row_source)| {
+                    matches!(row_source, crate::exec::TableRowSource::Paged(_))
+                })
+                .map(|(name, _)| name.clone())
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         self.begin_write()?;
         if let Err(error) = state.runtime.persist_to_db(self) {
             let _ = self.rollback();
@@ -7572,6 +7609,9 @@ impl Db {
         }
         self.sync_temp_state_from_runtime(&state.runtime)?;
         if self.should_redefer_paged_row_sources_after_write() {
+            state
+                .runtime
+                .remember_written_paged_manifests(&written_paged_tables);
             let freed_bytes = state.runtime.redefer_all_persisted_paged_tables();
             self.release_freed_heap_after_paged_row_source_drop(freed_bytes);
         }
@@ -7604,6 +7644,18 @@ impl Db {
         }
         let compacted_bytes = runtime.compact_dirty_resident_storage_after_transaction_commit();
         let reactive_pending = self.take_reactive_pending_commit(&mut runtime);
+        let written_paged_tables = if self.should_redefer_paged_row_sources_after_write() {
+            runtime
+                .tables
+                .iter()
+                .filter(|(_, row_source)| {
+                    matches!(row_source, crate::exec::TableRowSource::Paged(_))
+                })
+                .map(|(name, _)| name.clone())
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         self.begin_write()?;
         if let Err(error) = runtime.persist_to_db(self) {
             let _ = self.rollback();
@@ -7634,6 +7686,7 @@ impl Db {
             .map_err(|_| DbError::internal("engine runtime lock poisoned"))?;
         *guard = runtime;
         if self.should_redefer_paged_row_sources_after_write() {
+            guard.remember_written_paged_manifests(&written_paged_tables);
             let freed_bytes = guard.redefer_all_persisted_paged_tables();
             self.release_freed_heap_after_paged_row_source_drop(freed_bytes);
         }
@@ -9704,6 +9757,7 @@ impl Db {
                     &table_refs,
                     snapshot_lsn,
                 )?;
+                runtime.release_shared_write_caches();
                 if let Some(prepared_insert) = runtime.prepare_simple_insert(insert)? {
                     let result = runtime.execute_prepared_simple_insert(
                         &prepared_insert,
@@ -9729,6 +9783,7 @@ impl Db {
                     &[update.table_name.as_str()],
                     snapshot_lsn,
                 )?;
+                runtime.release_shared_write_caches();
                 if let Some(prepared_update) = runtime.prepare_simple_update(update)? {
                     let result = runtime.execute_prepared_simple_update(
                         &prepared_update,
@@ -9749,6 +9804,7 @@ impl Db {
                         &child_index_targets,
                         snapshot_lsn,
                     )?;
+                    runtime.release_shared_write_caches();
                     if runtime.can_reuse_prepared_simple_delete(&prepared_delete) {
                         let result = runtime.execute_prepared_simple_delete(
                             &prepared_delete,
@@ -9982,10 +10038,6 @@ impl Db {
     }
 
     fn build_sql_txn_state(&self) -> Result<SqlTxnState> {
-        // Serialize the whole transaction when coordination is active. The
-        // writer guard is reentrant, so the commit path can keep using its
-        // existing OCC and freshness checks.
-        let process_writer = self.begin_autocommit_process_write_scope()?;
         let (snapshot_reader, current_lsn, current_epoch) = self.begin_sql_snapshot()?;
 
         let mut runtime = self
@@ -9999,7 +10051,9 @@ impl Db {
         Ok(SqlTxnState {
             runtime,
             snapshot_reader,
-            process_writer,
+            process_writer: None,
+            engine_detached: false,
+            has_read: false,
             base_lsn: current_lsn,
             base_checkpoint_epoch: current_epoch,
             persistent_changed: false,
@@ -10007,6 +10061,72 @@ impl Db {
             prepared_insert_runtime_cache: HashMap::new(),
             savepoints: Vec::new(),
         })
+    }
+
+    fn detach_shared_sql_txn_engine(&self, state: &mut SqlTxnState) -> Result<()> {
+        if state.engine_detached {
+            return Ok(());
+        }
+        let placeholder =
+            EngineRuntime::from_config(state.runtime.catalog.schema_cookie, &self.inner.config);
+        let mut guard = self
+            .inner
+            .engine
+            .write()
+            .map_err(|_| DbError::internal("engine runtime lock poisoned"))?;
+        *guard = placeholder;
+        drop(guard);
+        state.engine_detached = true;
+        Ok(())
+    }
+
+    fn restore_detached_sql_txn_engine(&self) -> Result<()> {
+        let mut restored =
+            EngineRuntime::from_config(self.current_schema_cookie()?, &self.inner.config);
+        self.restore_runtime_from_storage(&mut restored)?;
+        let mut guard = self
+            .inner
+            .engine
+            .write()
+            .map_err(|_| DbError::internal("engine runtime lock poisoned"))?;
+        *guard = restored;
+        Ok(())
+    }
+
+    fn ensure_shared_sql_txn_writer(&self, state: &mut SqlTxnState) -> Result<()> {
+        if state.engine_detached {
+            return Ok(());
+        }
+        let writer = self.begin_autocommit_process_write_scope()?;
+        let latest = self.inner.wal.latest_snapshot();
+        if latest != state.base_lsn {
+            if state.has_read || !state.savepoints.is_empty() {
+                return Err(DbError::transaction(
+                    "transaction conflict: WAL advanced after this transaction read its snapshot; retry",
+                ));
+            }
+            // Write-first transaction: move the snapshot forward while the
+            // cross-process writer lock is held, then rebuild the runtime from
+            // that snapshot. No read has observed the old snapshot.
+            let (snapshot_reader, current_lsn, current_epoch) = self.begin_sql_snapshot()?;
+            let mut runtime = self.engine_snapshot()?;
+            self.configure_runtime_sync_capture(&mut runtime)?;
+            state.runtime = runtime;
+            state.snapshot_reader = snapshot_reader;
+            state.base_lsn = current_lsn;
+            state.base_checkpoint_epoch = current_epoch;
+            state.persistent_changed = false;
+            state.indexes_maybe_stale = false;
+            state.prepared_insert_runtime_cache.clear();
+        }
+        // The transaction runtime is a shallow Arc clone of the engine
+        // runtime. Make its large row/index containers uniquely owned before
+        // the first mutation so COW does not clone a million-row table or
+        // index on every statement.
+        self.detach_shared_sql_txn_engine(state)?;
+        // `None` means coordination is inactive; there is no guard to retain.
+        state.process_writer = writer;
+        Ok(())
     }
 
     fn execute_prepared_in_state(
@@ -10025,6 +10145,11 @@ impl Db {
             state.runtime.catalog.schema_cookie,
             state.runtime.temp_schema_cookie,
         )?;
+        if prepared.read_only {
+            state.has_read = true;
+        } else {
+            self.ensure_shared_sql_txn_writer(state)?;
+        }
         if prepared.read_only {
             if let Some(result) = self.try_execute_prepared_inspection_query(prepared, params)? {
                 return Ok(result);
@@ -10360,6 +10485,11 @@ impl Db {
         params: &[Value],
         state: &mut SqlTxnState,
     ) -> Result<QueryResult> {
+        if statement_is_read_only(statement) {
+            state.has_read = true;
+        } else {
+            self.ensure_shared_sql_txn_writer(state)?;
+        }
         let snapshot_lsn = state.snapshot_lsn();
         self.execute_write_in_runtime_state(
             statement,

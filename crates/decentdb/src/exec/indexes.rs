@@ -521,10 +521,15 @@ impl EngineRuntime {
         state: PersistedTableState,
         chunk_payloads: &[TablePageManifestChunk],
     ) -> Result<Option<PageId>> {
-        let needs_locator_cache = self.should_cache_deferred_paged_row_locators(table_name);
+        let needs_locator_cache =
+            self.should_cache_deferred_paged_row_locators(table_name) && state.row_count <= 4096;
         if needs_locator_cache {
             self.cache_deferred_paged_row_locators(table_name, state, chunk_payloads)?;
         } else {
+            // Building locators scans every chunk and row. That is cheaper
+            // than materializing the table when the manifest fits the cache,
+            // but it must not become an O(N) tax on every single-row write to
+            // a large table. Deferred reads can still materialize on demand.
             self.deferred_paged_row_locator_caches_mut()
                 .remove(table_name);
         }

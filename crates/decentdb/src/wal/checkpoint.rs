@@ -298,9 +298,11 @@ pub(crate) fn checkpoint(
     let truncate_outcome = writer::finish_truncate_to_header(pending_truncate, final_sync_result);
 
     let mut final_publish_error = None;
-    if truncate_outcome.final_sync_succeeded
-        && let Err(error) = wal.publish_process_checkpoint(safe_lsn, wal.latest_snapshot())
-    {
+    // The first publication above records the pre-truncation WAL end. After
+    // truncation (successful or reconciled after an error) publish the local
+    // end again so a later commit cannot be rejected as a WAL-end regression.
+    // The main database pages were already made durable before truncation.
+    if let Err(error) = wal.publish_process_checkpoint(safe_lsn, wal.latest_snapshot()) {
         final_publish_error = Some(error);
     }
 

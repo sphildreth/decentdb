@@ -1,4 +1,4 @@
-use decentdb::{Db, DbConfig, ProcessCoordinationMode};
+use decentdb::{Db, DbConfig, ProcessCoordinationMode, Value};
 use tempfile::TempDir;
 
 const WORKER_DB: &str = "DDB_MP_WORKER_DB";
@@ -176,4 +176,192 @@ fn active_reader_does_not_allow_overwriting_another_process_commit() {
             .any(|row| row.values()[0] == decentdb::Value::Int64(1))
     );
     assert_eq!(rows.len(), if outcome == "ok" { 2 } else { 1 });
+}
+
+const TXN_READ_READY: &str = "DDB_MP_TXN_READ_READY";
+const TXN_READ_GO: &str = "DDB_MP_TXN_READ_GO";
+const TXN_READ_RESULT: &str = "DDB_MP_TXN_READ_RESULT";
+const TXN_WRITE_AFTER_READ: &str = "DDB_MP_TXN_WRITE_AFTER_READ";
+
+fn short_wait_config() -> DbConfig {
+    DbConfig {
+        process_coordination: ProcessCoordinationMode::Required,
+        process_coordination_timeout_ms: 2_000,
+        ..DbConfig::default()
+    }
+}
+
+#[test]
+fn multiprocess_read_only_transaction_worker_entry() {
+    let Ok(ready) = std::env::var(TXN_READ_READY) else {
+        return;
+    };
+    let path = std::env::var(WORKER_DB).unwrap();
+    let go = std::env::var(TXN_READ_GO).unwrap();
+    let result_path = std::env::var(TXN_READ_RESULT).unwrap();
+    let db = Db::open_or_create(&path, short_wait_config()).unwrap();
+    let write_after_read = std::env::var(TXN_WRITE_AFTER_READ).is_ok();
+    db.begin_transaction().unwrap();
+    let before = db.execute("SELECT COUNT(*) FROM ledger").unwrap().rows()[0].values()[0].clone();
+    std::fs::write(&ready, b"ready").unwrap();
+    while !std::path::Path::new(&go).exists() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    if write_after_read {
+        let outcome = match db.execute("INSERT INTO ledger(id, cents) VALUES (900, 1)") {
+            Ok(_) => "ok".to_string(),
+            Err(error) => error.to_string(),
+        };
+        std::fs::write(&result_path, outcome).unwrap();
+        let _ = db.rollback_transaction();
+        return;
+    }
+    let after = db.execute("SELECT COUNT(*) FROM ledger").unwrap().rows()[0].values()[0].clone();
+    std::fs::write(&result_path, format!("{before:?}|{after:?}")).unwrap();
+    db.commit_transaction().unwrap();
+}
+
+fn run_read_transaction_case(write_after_read: bool) -> (String, Vec<i64>) {
+    use std::process::Command;
+    use std::thread;
+    use std::time::Duration;
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("read-txn.ddb");
+    let setup = Db::open_or_create(&path, short_wait_config()).unwrap();
+    setup
+        .execute("CREATE TABLE ledger(id INTEGER PRIMARY KEY, cents INTEGER NOT NULL)")
+        .unwrap();
+    setup
+        .execute("INSERT INTO ledger(id, cents) VALUES (1, 1)")
+        .unwrap();
+    drop(setup);
+
+    let ready = dir.path().join("ready");
+    let go = dir.path().join("go");
+    let result = dir.path().join("result");
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "multiprocess_read_only_transaction_worker_entry",
+            "--nocapture",
+        ])
+        .env(WORKER_DB, &path)
+        .env(TXN_READ_READY, &ready)
+        .env(TXN_READ_GO, &go)
+        .env(TXN_READ_RESULT, &result);
+    if write_after_read {
+        command.env(TXN_WRITE_AFTER_READ, "1");
+    }
+    let mut child = command.spawn().unwrap();
+    while !ready.exists() {
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let writer = Db::open_or_create(&path, short_wait_config()).unwrap();
+    writer
+        .execute("INSERT INTO ledger(id, cents) VALUES (2, 2)")
+        .unwrap();
+    writer.begin_transaction().unwrap();
+    writer
+        .execute("INSERT INTO ledger(id, cents) VALUES (3, 3)")
+        .unwrap();
+    writer.commit_transaction().unwrap();
+    std::fs::write(&go, b"go").unwrap();
+    assert!(child.wait().unwrap().success());
+    let outcome = std::fs::read_to_string(&result).unwrap();
+    let db = Db::open_or_create(&path, short_wait_config()).unwrap();
+    let final_ids = db
+        .execute("SELECT id FROM ledger ORDER BY id")
+        .unwrap()
+        .rows()
+        .iter()
+        .map(|row| match row.values()[0] {
+            decentdb::Value::Int64(id) => id,
+            ref other => panic!("unexpected id value: {other:?}"),
+        })
+        .collect();
+    (outcome, final_ids)
+}
+
+#[test]
+fn read_only_explicit_transaction_does_not_block_other_process_writers() {
+    let (outcome, final_ids) = run_read_transaction_case(false);
+    assert_eq!(outcome, "Int64(1)|Int64(1)");
+    assert_eq!(final_ids, vec![1, 2, 3]);
+}
+
+#[test]
+fn read_then_write_explicit_transaction_fails_with_conflict() {
+    let (outcome, final_ids) = run_read_transaction_case(true);
+    assert!(
+        outcome.to_ascii_lowercase().contains("conflict")
+            || outcome.to_ascii_lowercase().contains("busy"),
+        "{outcome}"
+    );
+    assert_eq!(final_ids, vec![1, 2, 3]);
+}
+
+#[test]
+fn reader_safe_refresh_preserves_spilled_versions_for_active_snapshot() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("spilled-reader.ddb");
+    let config = DbConfig {
+        process_coordination: ProcessCoordinationMode::Required,
+        process_coordination_timeout_ms: 2_000,
+        paged_row_storage: false,
+        wal_index_hot_set_pages: 1,
+        ..DbConfig::default()
+    };
+    let setup = Db::open_or_create(&path, config.clone()).unwrap();
+    setup
+        .execute("CREATE TABLE page_versions(id INTEGER PRIMARY KEY, val TEXT NOT NULL)")
+        .unwrap();
+    setup
+        .execute("CREATE TABLE side(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    setup
+        .execute("INSERT INTO page_versions VALUES (1, 'v1')")
+        .unwrap();
+    drop(setup);
+
+    let reader = Db::open_or_create(&path, config.clone()).unwrap();
+    let writer = Db::open_or_create(&path, config.clone()).unwrap();
+    reader.begin_transaction().unwrap();
+    let before = reader
+        .execute("SELECT val FROM page_versions WHERE id=1")
+        .unwrap()
+        .rows()[0]
+        .values()[0]
+        .clone();
+    assert_eq!(before, Value::Text("v1".into()));
+
+    writer
+        .execute("UPDATE page_versions SET val='v2' WHERE id=1")
+        .unwrap();
+    writer
+        .execute("UPDATE page_versions SET val='v3' WHERE id=1")
+        .unwrap();
+
+    // The write-first upgrade triggers a reader-safe coordination refresh
+    // and then rejects the stale read-then-write snapshot.
+    let conflict = reader.execute("INSERT INTO side VALUES (1)");
+    assert!(conflict.is_err(), "read-then-write must conflict");
+    let after = reader
+        .execute("SELECT val FROM page_versions WHERE id=1")
+        .unwrap()
+        .rows()[0]
+        .values()[0]
+        .clone();
+    assert_eq!(after, Value::Text("v1".into()));
+    reader.rollback_transaction().unwrap();
+
+    let fresh = writer
+        .execute("SELECT val FROM page_versions WHERE id=1")
+        .unwrap()
+        .rows()[0]
+        .values()[0]
+        .clone();
+    assert_eq!(fresh, Value::Text("v3".into()));
 }
