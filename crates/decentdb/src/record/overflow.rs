@@ -17,6 +17,7 @@ type ChainPages = Vec<(PageId, Arc<[u8]>)>;
 pub(crate) const OVERFLOW_HEADER_SIZE: usize = 8;
 const FLAG_COMPRESSED: u8 = 0x01;
 const FLAG_TABLE_PAGED_MANIFEST: u8 = 0x02;
+const FLAG_TABLE_PAGE_BTREE: u8 = 0x04;
 
 /// Cached page IDs for an overflow chain.  Used by
 /// [`rewrite_overflow_cached`] to skip the chain walk and compare pages
@@ -50,6 +51,24 @@ impl OverflowPointer {
             self.flags |= FLAG_TABLE_PAGED_MANIFEST;
         } else {
             self.flags &= !FLAG_TABLE_PAGED_MANIFEST;
+        }
+        self
+    }
+
+    /// True when the pointer's head page is a clustered table B+tree root.
+    /// The row count and checksum live in the persisted table state exactly as
+    /// they do for a paged manifest.
+    #[must_use]
+    pub(crate) fn is_table_page_btree(self) -> bool {
+        self.flags & FLAG_TABLE_PAGE_BTREE != 0
+    }
+
+    #[must_use]
+    pub(crate) fn with_table_page_btree(mut self, page_btree: bool) -> Self {
+        if page_btree {
+            self.flags |= FLAG_TABLE_PAGE_BTREE;
+        } else {
+            self.flags &= !FLAG_TABLE_PAGE_BTREE;
         }
         self
     }
@@ -1268,6 +1287,25 @@ fn write_chain_pages<S: PageStore>(
 
 #[cfg(test)]
 mod tests {
+    use super::OverflowPointer;
+
+    #[test]
+    fn table_page_btree_flag_round_trips_independently() {
+        let pointer = OverflowPointer {
+            head_page_id: 42,
+            logical_len: 0,
+            flags: 0,
+        }
+        .with_table_paged_manifest(true)
+        .with_table_page_btree(true);
+        assert!(pointer.is_table_paged_manifest());
+        assert!(pointer.is_table_page_btree());
+        let cleared = pointer.with_table_page_btree(false);
+        assert!(cleared.is_table_paged_manifest());
+        assert!(!cleared.is_table_page_btree());
+        assert_eq!(cleared.head_page_id, 42);
+    }
+
     use crate::record::compression::CompressionMode;
     use crate::storage::checksum::crc32c_parts;
     use crate::storage::page::{InMemoryPageStore, PageStore};

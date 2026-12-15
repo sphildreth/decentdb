@@ -540,6 +540,36 @@ impl EngineRuntime {
             Ok(None)
         }
     }
+    pub(crate) fn refresh_paged_lookup_cache_and_incremental_pk_index(
+        &mut self,
+        db: &crate::db::Db,
+        table_name: &str,
+        state: PersistedTableState,
+        chunk_payloads: &[TablePageManifestChunk],
+        previous_chunks: &[TablePageManifestChunk],
+        previous_root: Option<PageId>,
+    ) -> Result<Option<PageId>> {
+        let needs_locator_cache =
+            self.should_cache_deferred_paged_row_locators(table_name) && state.row_count <= 4096;
+        if needs_locator_cache {
+            self.cache_deferred_paged_row_locators(table_name, state, chunk_payloads)?;
+        } else {
+            self.deferred_paged_row_locator_caches_mut()
+                .remove(table_name);
+        }
+
+        if !db.config().persistent_pk_index {
+            return Ok(None);
+        }
+        let mut store = DbTxnPageStore { db };
+        crate::exec::pk_locator_index::update_paged_row_locator_index(
+            &mut store,
+            Some(previous_chunks),
+            chunk_payloads,
+            previous_root,
+        )
+    }
+
     /// Rebuilds runtime indexes whose tombstone sets have grown large.
     ///
     /// `RuntimeBtreeKeys` keeps deleted row ids in a separate set so a delete

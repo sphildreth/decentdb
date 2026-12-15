@@ -2,6 +2,7 @@
 
 This directory contains the historical and active ADRs for DecentDB.
 
+- **0239-page-native-clustered-tables-and-redo-wal.md**: Proposed clustered table B+trees with page-native rows, logical row redo in the WAL, v16-to-v17 migration, and retirement of chunk payload rewrites; requires format bump and migration parser.
 - **0238-order-preserving-composite-index-keys.md**: Accepted opt-in order-preserving composite index key encoding with optional backward-compatible catalog marker/roots; no format bump or migration parser; legacy index fallback.
 - **0237-cross-process-writer-serialization-and-mandatory-wal-refresh.md**: Accepted amendment to ADR 0177/0178 enforcing explicit coordination refresh outcomes, a hard no-stale-offset WAL append invariant under the process writer lock, cross-process write serialization across autocommit/explicit transactions, and monotonic `publish_commit` LSN guards.
 - **0232-tde-key-rotation.md**: Accepted staged/resumable TDE key rotation, plaintext/encrypted migration, key-store recipes, redaction, and no page-format change.

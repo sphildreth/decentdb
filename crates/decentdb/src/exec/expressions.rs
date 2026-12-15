@@ -6282,7 +6282,7 @@ pub(super) fn compare_numeric_text_values(
     }
 }
 
-pub(super) fn like_match(
+pub(crate) fn like_match(
     input: &str,
     pattern: &str,
     case_insensitive: bool,

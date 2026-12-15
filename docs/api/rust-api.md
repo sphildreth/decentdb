@@ -6,7 +6,7 @@ The native Rust API lives in the `decentdb` crate, published on
 
 !!! note "Version scope"
     This page tracks the repository's `main` branch. The latest published
-    crate is **3.1.0** ([docs.rs](https://docs.rs/decentdb/3.1.0/decentdb/));
+    crate is **3.1.1** ([docs.rs](https://docs.rs/decentdb/3.1.1/decentdb/));
     sections that were previously marked **Unreleased** are part of 3.1.0.
 
 ## Installation
@@ -14,7 +14,7 @@ The native Rust API lives in the `decentdb` crate, published on
 ```bash
 cargo add decentdb
 # or pin the current release
-cargo add decentdb@3.1.0
+cargo add decentdb@3.1.1
 ```
 
 Rust 1.100.1 or newer is required. Rust applications should depend on the

@@ -8,7 +8,8 @@ pub(crate) mod rebuild;
 mod rebuild_tests;
 pub(crate) mod trigram;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use crate::error::Result;
 use crate::search::rebuild::{Freshness, RebuildState};
@@ -37,6 +38,12 @@ pub(crate) struct TrigramIndex {
     postings: BTreeMap<u32, Vec<u64>>,
     pending: BTreeMap<u32, Vec<PendingOp>>,
     deleted_postings: BTreeMap<u32, BTreeSet<u64>>,
+    /// Original non-null values for rows in this runtime index. They let an
+    /// id-only query verify a LIKE pattern without fetching base-table rows.
+    /// Persisted snapshots do not carry this cache yet, so a loaded snapshot
+    /// always reports incomplete text.
+    texts: HashMap<u64, Arc<str>>,
+    texts_complete: bool,
     rebuild_state: RebuildState,
     postings_threshold: usize,
 }
@@ -44,6 +51,7 @@ pub(crate) struct TrigramIndex {
 #[derive(Debug, Default)]
 pub(crate) struct TrigramIndexBuilder {
     postings: BTreeMap<u32, Vec<u64>>,
+    texts: HashMap<u64, Arc<str>>,
 }
 
 impl TrigramIndexBuilder {
@@ -52,6 +60,7 @@ impl TrigramIndexBuilder {
     }
 
     pub(crate) fn insert(&mut self, row_id: u64, text: &str) {
+        self.texts.insert(row_id, Arc::from(text));
         for token in unique_tokens(text) {
             self.postings.entry(token).or_default().push(row_id);
         }
@@ -68,6 +77,8 @@ impl TrigramIndexBuilder {
                 index.postings.insert(token, row_ids);
             }
         }
+        index.texts = self.texts;
+        index.texts_complete = true;
         index.rebuild_state.mark_rebuilt();
         Ok(())
     }
@@ -79,12 +90,15 @@ impl TrigramIndex {
             postings: BTreeMap::new(),
             pending: BTreeMap::new(),
             deleted_postings: BTreeMap::new(),
+            texts: HashMap::new(),
+            texts_complete: false,
             rebuild_state: RebuildState::default(),
             postings_threshold,
         }
     }
 
     pub(crate) fn queue_insert(&mut self, row_id: u64, text: &str) {
+        self.texts.insert(row_id, Arc::from(text));
         for token in unique_tokens(text) {
             if let Some(deleted) = self.deleted_postings.get_mut(&token) {
                 deleted.remove(&row_id);
@@ -100,6 +114,7 @@ impl TrigramIndex {
     }
 
     pub(crate) fn queue_delete(&mut self, row_id: u64, text: &str) {
+        self.texts.remove(&row_id);
         for token in unique_tokens(text) {
             self.deleted_postings
                 .entry(token)
@@ -119,6 +134,7 @@ impl TrigramIndex {
     {
         let mut grouped = BTreeMap::<u32, Vec<u64>>::new();
         for (row_id, text) in deletions {
+            self.texts.remove(&row_id);
             for token in unique_tokens(text.as_ref()) {
                 grouped.entry(token).or_default().push(row_id);
                 self.deleted_postings
@@ -153,7 +169,21 @@ impl TrigramIndex {
     pub(crate) fn mark_recovered_from_loss(&mut self) {
         self.pending.clear();
         self.deleted_postings.clear();
+        self.texts.clear();
+        self.texts_complete = false;
         self.rebuild_state.mark_stale();
+    }
+
+    /// Returns the original indexed text for `row_id`, when this runtime index
+    /// has a complete text cache.
+    #[must_use]
+    pub(crate) fn text_for_row(&self, row_id: u64) -> Option<&str> {
+        self.texts.get(&row_id).map(Arc::as_ref)
+    }
+
+    #[must_use]
+    pub(crate) fn has_complete_texts(&self) -> bool {
+        self.texts_complete
     }
 
     pub(crate) fn ensure_fresh<F>(&mut self, rebuild: F) -> Result<()>

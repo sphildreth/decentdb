@@ -24,6 +24,7 @@ mod runtime_unit_tests;
 pub(crate) mod cte;
 mod decimal;
 mod expressions;
+mod pk_locator_index;
 mod type_of;
 
 pub(crate) mod codec;
@@ -2175,6 +2176,8 @@ pub(crate) struct EngineRuntime {
     pub(crate) tracing: Option<Arc<crate::tracing::RuntimeTraceState>>,
     fts_eval_context: Arc<Mutex<FtsEvalContext>>,
     in_subquery_cache: Arc<Mutex<InSubqueryCache>>,
+    projected_text_column_cache: Arc<Mutex<ProjectedTextColumnCache>>,
+    projected_json_path_cache: Arc<Mutex<ProjectedJsonPathCache>>,
 }
 
 /// One incremental change to a native secondary B+Tree.
@@ -2193,6 +2196,39 @@ struct FtsEvalContext {
 #[derive(Debug, Default)]
 struct InSubqueryCache {
     entries: HashMap<usize, Arc<InSubqueryResult>>,
+}
+
+/// Cached decoded text for one column of one paged table. The manifest Arc is
+/// kept with the entry so a replaced row source invalidates it by identity.
+#[derive(Debug)]
+struct CachedTextColumn {
+    manifest: Arc<TablePageManifest>,
+    schema_cookie: u32,
+    column_index: usize,
+    row_ids: Vec<i64>,
+    values: Vec<Option<Arc<str>>>,
+}
+
+#[derive(Debug, Default)]
+struct ProjectedTextColumnCache {
+    entries: BTreeMap<String, Arc<CachedTextColumn>>,
+}
+
+/// Cached extracted JSON path values for one table column. Only numeric and
+/// null values are cached because the simple count fast path uses numeric
+/// equality.
+#[derive(Debug)]
+struct CachedJsonPathColumn {
+    manifest: Arc<TablePageManifest>,
+    schema_cookie: u32,
+    column_index: usize,
+    path: String,
+    values: Vec<Value>,
+}
+
+#[derive(Debug, Default)]
+struct ProjectedJsonPathCache {
+    entries: BTreeMap<String, Arc<CachedJsonPathColumn>>,
 }
 
 #[derive(Debug)]
@@ -2528,6 +2564,8 @@ impl Clone for EngineRuntime {
             tracing: self.tracing.as_ref().map(Arc::clone),
             fts_eval_context: Arc::clone(&self.fts_eval_context),
             in_subquery_cache: Arc::clone(&self.in_subquery_cache),
+            projected_text_column_cache: Arc::clone(&self.projected_text_column_cache),
+            projected_json_path_cache: Arc::clone(&self.projected_json_path_cache),
         }
     }
 }
@@ -2673,6 +2711,8 @@ impl EngineRuntime {
             tracing: None,
             fts_eval_context: Arc::new(Mutex::new(FtsEvalContext::default())),
             in_subquery_cache: Arc::new(Mutex::new(InSubqueryCache::default())),
+            projected_text_column_cache: Arc::new(Mutex::new(ProjectedTextColumnCache::default())),
+            projected_json_path_cache: Arc::new(Mutex::new(ProjectedJsonPathCache::default())),
         }
     }
 
@@ -3161,29 +3201,49 @@ impl EngineRuntime {
                 };
                 if let Some(manifest) = row_source.paged_manifest() {
                     self.overflow_chain_caches.remove(&canonical_table_name);
-                    if !db.config().persistent_pk_index
-                        && let Some((new_state, persisted_chunks)) =
-                            try_append_only_paged_table_from_manifest(
-                                &mut store,
-                                previous_state,
-                                manifest,
-                            )?
+                    if let Some((new_state, persisted_chunks)) =
+                        try_append_only_paged_table_from_manifest(
+                            &mut store,
+                            previous_state,
+                            manifest,
+                        )?
                     {
                         self.persisted_tables_mut()
                             .insert(canonical_table_name.clone(), new_state);
-                        let pk_index_root = self
-                            .refresh_paged_lookup_cache_and_pk_index_from_chunks(
+                        let incremental_pk_safe =
+                            delta.updated_rows.is_empty() && delta.deleted_rows.is_empty();
+                        let pk_index_root =
+                            if db.config().persistent_pk_index && incremental_pk_safe {
+                                self.refresh_paged_lookup_cache_and_incremental_pk_index(
+                                    db,
+                                    &canonical_table_name,
+                                    new_state,
+                                    &persisted_chunks,
+                                    manifest.chunks.as_slice(),
+                                    previous_state.pk_index_root,
+                                )?
+                            } else {
+                                self.refresh_paged_lookup_cache_and_pk_index_from_chunks(
+                                    db,
+                                    &canonical_table_name,
+                                    new_state,
+                                    &persisted_chunks,
+                                )?
+                            };
+                        if db.config().persistent_pk_index && incremental_pk_safe {
+                            install_table_pk_index_root(
+                                self,
+                                &canonical_table_name,
+                                pk_index_root,
+                            )?;
+                        } else {
+                            replace_table_pk_index_root(
+                                self,
                                 db,
                                 &canonical_table_name,
-                                new_state,
-                                &persisted_chunks,
+                                pk_index_root,
                             )?;
-                        replace_table_pk_index_root(
-                            self,
-                            db,
-                            &canonical_table_name,
-                            pk_index_root,
-                        )?;
+                        }
                         let persisted_manifest =
                             table_page_manifest_with_persisted_chunks(manifest, &persisted_chunks);
                         self.replace_table_row_source(
@@ -3244,6 +3304,18 @@ impl EngineRuntime {
                             &data.rows[existing_count..],
                             db.config().page_size,
                         )?;
+                        let previous_chunk_count = if db.config().persistent_pk_index
+                            && previous_state.pk_index_root.is_some()
+                            && data.row_count() > 4096
+                        {
+                            Some(
+                                read_cached_paged_table_manifest(&store, previous_state)?
+                                    .chunks
+                                    .len(),
+                            )
+                        } else {
+                            None
+                        };
                         let new_state = if !appended_chunks.is_empty() {
                             append_paged_table_chunks(
                                 &mut store,
@@ -3257,18 +3329,51 @@ impl EngineRuntime {
                         };
                         self.persisted_tables_mut()
                             .insert(canonical_table_name.clone(), new_state);
-                        let pk_index_root = self.refresh_paged_lookup_cache_and_pk_index(
-                            db,
-                            &store,
-                            &canonical_table_name,
-                            new_state,
-                        )?;
-                        replace_table_pk_index_root(
-                            self,
-                            db,
-                            &canonical_table_name,
-                            pk_index_root,
-                        )?;
+                        let (pk_index_root, incremental) = if let Some(first_chunk_index) =
+                            previous_chunk_count
+                            && !appended_chunks.is_empty()
+                        {
+                            self.deferred_paged_row_locator_caches_mut()
+                                .remove(&canonical_table_name);
+                            let previous_root = previous_state.pk_index_root.ok_or_else(|| {
+                                DbError::internal(
+                                    "persistent PK locator root disappeared during append",
+                                )
+                            })?;
+                            (
+                                pk_locator_index::append_chunks_to_paged_row_locator_index(
+                                    &mut store,
+                                    previous_root,
+                                    first_chunk_index,
+                                    &appended_chunks,
+                                )?,
+                                true,
+                            )
+                        } else {
+                            (
+                                self.refresh_paged_lookup_cache_and_pk_index(
+                                    db,
+                                    &store,
+                                    &canonical_table_name,
+                                    new_state,
+                                )?,
+                                false,
+                            )
+                        };
+                        if incremental {
+                            install_table_pk_index_root(
+                                self,
+                                &canonical_table_name,
+                                pk_index_root,
+                            )?;
+                        } else {
+                            replace_table_pk_index_root(
+                                self,
+                                db,
+                                &canonical_table_name,
+                                pk_index_root,
+                            )?;
+                        }
                         self.cache_payload_remove(&canonical_table_name);
                         continue;
                     }
@@ -4021,6 +4126,7 @@ impl EngineRuntime {
                             &temp_dir,
                             index_build::INDEX_BUILD_RUN_BUDGET_BYTES,
                         )?;
+                    let built_empty = built.is_none();
                     if let Some(root) = built {
                         self.catalog_mut()
                             .native_index_roots
@@ -4031,6 +4137,12 @@ impl EngineRuntime {
                     {
                         catalog_index.fresh = false;
                         self.pending_index_stats.remove(&index.name);
+                    }
+                    // An empty build has no native root. Keep the runtime
+                    // index (when the table is loaded) so inserts that follow
+                    // an index created on an empty table remain indexed.
+                    if built_empty {
+                        continue;
                     }
                     self.indexes_mut().remove(&index.name);
                     continue;
@@ -5288,7 +5400,19 @@ impl EngineRuntime {
                 // aggregate fast paths do not carry those bindings, so route
                 // every query that mentions fulltext_match/bm25 through the
                 // general evaluator.
+                if let Some(result) =
+                    self.try_execute_trigram_row_id_projection_query(query, params)?
+                {
+                    record_execution_path("fast-path trigram-row-id-projection");
+                    return Ok(result);
+                }
                 if query_select_contains_fulltext_function(query) {
+                    if let Some(result) =
+                        self.try_execute_fulltext_row_id_projection_query(query, params)?
+                    {
+                        record_execution_path("fast-path fulltext-row-id-projection");
+                        return Ok(result);
+                    }
                     record_execution_path("generic (full-text index scan)");
                     return self
                         .evaluate_query(query, params, &BTreeMap::new())
@@ -5365,6 +5489,10 @@ impl EngineRuntime {
                 dispatch_fast_path!(
                     "indexed_join_grouped_count",
                     self.try_execute_indexed_join_grouped_count_query(query, params)?
+                );
+                dispatch_fast_path!(
+                    "hash_join_grouped_aggregate",
+                    self.try_execute_hash_join_grouped_aggregate_query(query, params)?
                 );
                 dispatch_fast_path!(
                     "three_table_join_grouped_aggregate",
@@ -9404,6 +9532,23 @@ fn build_persistent_pk_index_root_from_chunk_payloads(
     tree.replace_entries(entries)?;
     let (_store, root_page_id) = tree.into_parts();
     Ok(root_page_id)
+}
+
+fn install_table_pk_index_root(
+    runtime: &mut EngineRuntime,
+    table_name: &str,
+    new_pk_index_root: Option<PageId>,
+) -> Result<()> {
+    let table = runtime
+        .catalog_mut()
+        .tables
+        .get_mut(table_name)
+        .ok_or_else(|| DbError::internal(format!("table schema for {table_name} is missing")))?;
+    table.pk_index_root = new_pk_index_root;
+    if let Some(state) = runtime.persisted_tables_mut().get_mut(table_name) {
+        state.pk_index_root = new_pk_index_root;
+    }
+    Ok(())
 }
 
 fn replace_table_pk_index_root(
@@ -13540,7 +13685,12 @@ fn read_row_from_table_payload_by_id(payload: &[u8], row_id: i64) -> Result<Opti
 }
 
 type PagedChunkRowBounds = Option<(i64, i64)>;
-type CachedPagedChunkBounds = Arc<Vec<PagedChunkRowBounds>>;
+#[derive(Debug)]
+struct CachedPagedChunkBounds {
+    per_chunk: Vec<PagedChunkRowBounds>,
+    non_empty: Vec<(i64, i64, usize)>,
+    total_row_count: usize,
+}
 
 fn scan_table_payload_row_id_bounds_and_lookup(
     payload: &[u8],
@@ -13639,7 +13789,7 @@ struct PagedChunkBoundsCacheKey {
 #[derive(Debug, Default)]
 struct PagedChunkBoundsCache {
     order: VecDeque<PagedChunkBoundsCacheKey>,
-    entries: HashMap<PagedChunkBoundsCacheKey, CachedPagedChunkBounds>,
+    entries: HashMap<PagedChunkBoundsCacheKey, Arc<CachedPagedChunkBounds>>,
 }
 
 const PAGED_CHUNK_BOUNDS_CACHE_MAX_ENTRIES: usize = 64;
@@ -13654,7 +13804,7 @@ fn paged_chunk_bounds_cache_key(state: PersistedTableState) -> PagedChunkBoundsC
     }
 }
 
-fn cached_paged_chunk_bounds(state: PersistedTableState) -> Option<CachedPagedChunkBounds> {
+fn cached_paged_chunk_bounds(state: PersistedTableState) -> Option<Arc<CachedPagedChunkBounds>> {
     PAGED_CHUNK_BOUNDS_CACHE
         .get_or_init(|| Mutex::new(PagedChunkBoundsCache::default()))
         .lock()
@@ -13664,7 +13814,7 @@ fn cached_paged_chunk_bounds(state: PersistedTableState) -> Option<CachedPagedCh
         .map(Arc::clone)
 }
 
-fn cache_paged_chunk_bounds(state: PersistedTableState, bounds: CachedPagedChunkBounds) {
+fn cache_paged_chunk_bounds(state: PersistedTableState, bounds: Arc<CachedPagedChunkBounds>) {
     let Ok(mut cache) = PAGED_CHUNK_BOUNDS_CACHE
         .get_or_init(|| Mutex::new(PagedChunkBoundsCache::default()))
         .lock()
@@ -13702,18 +13852,22 @@ fn read_deferred_row_by_id_from_paged_table_manifest<S: PageStore>(
     }
 
     if let Some(bounds) = cached_paged_chunk_bounds(state)
-        && bounds.len() == manifest.chunks.len()
+        && bounds.per_chunk.len() == manifest.chunks.len()
+        && (state.row_count == 0 || bounds.total_row_count == state.row_count)
     {
-        for (chunk, chunk_bounds) in manifest.chunks.iter().zip(bounds.iter()) {
-            let Some((min_id, max_id)) = *chunk_bounds else {
-                continue;
-            };
-            if row_id < min_id || row_id > max_id {
-                continue;
-            }
-            if let Some(row) = read_deferred_row_by_id_from_paged_chunk(store, chunk, row_id)? {
-                return Ok(Some(row));
-            }
+        let position = bounds
+            .non_empty
+            .partition_point(|(_, max_id, _)| *max_id < row_id);
+        if let Some((min_id, max_id, chunk_index)) = bounds.non_empty.get(position)
+            && row_id >= *min_id
+            && row_id <= *max_id
+            && let Some(row) = read_deferred_row_by_id_from_paged_chunk(
+                store,
+                &manifest.chunks[*chunk_index],
+                row_id,
+            )?
+        {
+            return Ok(Some(row));
         }
         return Ok(None);
     }
@@ -13751,7 +13905,22 @@ fn read_deferred_row_by_id_from_paged_table_manifest<S: PageStore>(
         }
         bounds.push(chunk_bounds);
     }
-    cache_paged_chunk_bounds(state, Arc::new(bounds));
+    let mut non_empty = bounds
+        .iter()
+        .enumerate()
+        .filter_map(|(chunk_index, chunk_bounds)| {
+            chunk_bounds.map(|(min_id, max_id)| (min_id, max_id, chunk_index))
+        })
+        .collect::<Vec<_>>();
+    non_empty.sort_unstable_by_key(|(min_id, _, _)| *min_id);
+    cache_paged_chunk_bounds(
+        state,
+        Arc::new(CachedPagedChunkBounds {
+            per_chunk: bounds,
+            non_empty,
+            total_row_count,
+        }),
+    );
     Ok(None)
 }
 
@@ -13860,6 +14029,16 @@ pub(crate) fn read_deferred_stored_row_by_id<S: PageStore>(
         }
         result
     };
+    if state.pointer.is_table_page_btree() {
+        let view =
+            crate::btree::table::TableBtreeView::new(store, Some(state.pointer.head_page_id));
+        return finish(view.get_row(row_id).map(|row| {
+            row.map(|row| StoredRow {
+                row_id,
+                values: row.values,
+            })
+        }));
+    }
     let locator = if use_persistent_pk_index {
         if let Some(pk_index_root) = table_schema.pk_index_root {
             btree_find_exact(
@@ -14913,6 +15092,7 @@ pub(crate) struct SimpleTrigramLookup<'a> {
     column_name: &'a str,
     pattern_expr: &'a Expr,
     has_additional_filter: bool,
+    case_insensitive: bool,
 }
 
 #[derive(Clone, Copy, Debug)]

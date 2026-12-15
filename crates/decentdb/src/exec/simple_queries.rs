@@ -2774,6 +2774,7 @@ pub(crate) fn simple_trigram_lookup(filter: &Expr) -> Option<SimpleTrigramLookup
             pattern,
             escape,
             negated,
+            case_insensitive,
             ..
         } if !negated && escape.is_none() => match (&**expr, &**pattern) {
             (Expr::Column { table, column }, pattern @ (Expr::Literal(_) | Expr::Parameter(_))) => {
@@ -2782,6 +2783,7 @@ pub(crate) fn simple_trigram_lookup(filter: &Expr) -> Option<SimpleTrigramLookup
                     column_name: column.as_str(),
                     pattern_expr: pattern,
                     has_additional_filter: false,
+                    case_insensitive: *case_insensitive,
                 })
             }
             _ => None,
@@ -3359,15 +3361,19 @@ impl EngineRuntime {
             let table = self
                 .table_schema(plan.table_name)
                 .ok_or_else(|| DbError::sql(format!("unknown table {}", plan.table_name)))?;
-            dml::matching_row_ids(
-                self,
-                plan.table_name,
-                plan.table_ref,
-                table,
-                Some(filter),
-                params,
-            )?
-            .len()
+            if let Some(count) = self.try_simple_count_json_filter(&plan, table, filter, params)? {
+                count
+            } else {
+                dml::matching_row_ids(
+                    self,
+                    plan.table_name,
+                    plan.table_ref,
+                    table,
+                    Some(filter),
+                    params,
+                )?
+                .len()
+            }
         } else {
             self.visible_table_row_source(plan.table_name).map_or_else(
                 || {
@@ -8522,6 +8528,820 @@ impl EngineRuntime {
         Ok(order_values)
     }
 
+    /// Projects only the row-id alias from an exact trigram LIKE filter.
+    ///
+    /// The runtime trigram index keeps the original indexed text, so candidate
+    /// rows can be verified without fetching the base table. This is limited to
+    /// complete, fresh runtime indexes and id-only ordered projections; every
+    /// other shape keeps the existing row-verifying path.
+    #[allow(clippy::too_many_arguments)]
+    fn try_simple_trigram_row_id_projection(
+        &self,
+        select: &Select,
+        query: &Query,
+        table_schema: &TableSchema,
+        table_name: &str,
+        alias: &Option<String>,
+        projection_plan: &SimpleExpressionProjectionPlan<'_>,
+        params: &[Value],
+        limit: Option<usize>,
+        offset: usize,
+    ) -> Result<Option<QueryResult>> {
+        if select.distinct || self.security_rules_active()? {
+            return Ok(None);
+        }
+        if query.order_by.len() != 1
+            || query.order_by[0].collation.is_some()
+            || projection_plan.sources.is_empty()
+        {
+            return Ok(None);
+        }
+        let Some(row_id_column) = row_id_alias_column_name(table_schema) else {
+            return Ok(None);
+        };
+        let Some(row_id_index) = schema_column_index(table_schema, row_id_column) else {
+            return Ok(None);
+        };
+        if table_schema.columns[row_id_index].column_type != ColumnType::Int64
+            || !projection_plan.sources.iter().all(|source| {
+                matches!(
+                    source,
+                    SimpleExpressionProjectionSource::Column(index) if *index == row_id_index
+                )
+            })
+        {
+            return Ok(None);
+        }
+        let Expr::Column {
+            table: order_table,
+            column: order_column,
+        } = &query.order_by[0].expr
+        else {
+            return Ok(None);
+        };
+        let binding_name = alias.as_deref().unwrap_or(table_name);
+        if !identifiers_equal(order_column, row_id_column)
+            || order_table.as_deref().is_some_and(|qualifier| {
+                !identifiers_equal(qualifier, table_name)
+                    && !identifiers_equal(qualifier, binding_name)
+            })
+        {
+            return Ok(None);
+        }
+        let Some(filter) = select.filter.as_ref() else {
+            return Ok(None);
+        };
+        let Some(lookup) = simple_trigram_lookup(filter) else {
+            return Ok(None);
+        };
+        if lookup.has_additional_filter {
+            return Ok(None);
+        }
+        let Some(index_schema) = self.trigram_index_for_filter(table_name, alias, filter) else {
+            return Ok(None);
+        };
+        let Some(RuntimeIndex::Trigram { index }) = self.index(&index_schema.name) else {
+            return Ok(None);
+        };
+        if !index.has_complete_texts() || !index.planner_may_use_index() {
+            return Ok(None);
+        }
+        let pattern = self.eval_expr(
+            lookup.pattern_expr,
+            &Dataset::empty(),
+            &[],
+            params,
+            &BTreeMap::new(),
+            None,
+        )?;
+        let Value::Text(pattern) = pattern else {
+            return Ok(None);
+        };
+        let crate::search::TrigramQueryResult::Candidates(candidates) =
+            index.query_candidates(&pattern, false)?
+        else {
+            return Ok(None);
+        };
+        let mut row_ids = Vec::with_capacity(candidates.len());
+        for row_id in candidates {
+            let Some(text) = index.text_for_row(row_id) else {
+                return Ok(None);
+            };
+            if crate::exec::expressions::like_match(text, &pattern, lookup.case_insensitive, None) {
+                let Ok(row_id) = i64::try_from(row_id) else {
+                    return Ok(None);
+                };
+                row_ids.push(row_id);
+            }
+        }
+        row_ids.sort_unstable();
+        if query.order_by[0].descending {
+            row_ids.reverse();
+        }
+        let take = limit.unwrap_or(usize::MAX);
+        let mut rows = Vec::new();
+        for row_id in row_ids.into_iter().skip(offset).take(take) {
+            rows.push(QueryRow::new(vec![
+                Value::Int64(row_id);
+                projection_plan.sources.len()
+            ]));
+        }
+        Ok(Some(QueryResult::with_rows(
+            projection_plan.column_names.clone(),
+            rows,
+        )))
+    }
+
+    /// Resolves an id-only, ordered trigram LIKE query before the general
+    /// dispatch. The trigram fast path is used even when the base table is
+    /// deferred, as long as the runtime index carries its text cache.
+    pub(crate) fn try_execute_trigram_row_id_projection_query(
+        &self,
+        query: &Query,
+        params: &[Value],
+    ) -> Result<Option<QueryResult>> {
+        if !query.ctes.is_empty() || query.recursive {
+            return Ok(None);
+        }
+        let QueryBody::Select(select) = &query.body else {
+            return Ok(None);
+        };
+        if select.distinct
+            || !select.group_by.is_empty()
+            || select.having.is_some()
+            || !select.distinct_on.is_empty()
+            || select.from.len() != 1
+        {
+            return Ok(None);
+        }
+        let Some(filter) = select.filter.as_ref() else {
+            return Ok(None);
+        };
+        if simple_trigram_lookup(filter).is_none_or(|lookup| lookup.has_additional_filter) {
+            return Ok(None);
+        }
+        let FromItem::Table { name, alias } = &select.from[0] else {
+            return Ok(None);
+        };
+        if self
+            .visible_view(name, NameResolutionScope::Session)
+            .is_some()
+            || self.visible_table_is_temporary(name)
+        {
+            return Ok(None);
+        }
+        let Some(table_schema) = self.table_schema(name) else {
+            return Ok(None);
+        };
+        if !generated_columns_are_stored(table_schema) {
+            return Ok(None);
+        }
+        let binding_name = alias.as_deref().unwrap_or(name);
+        let Some(projection_plan) =
+            simple_expression_projection_plan(table_schema, name, binding_name, &select.projection)
+        else {
+            return Ok(None);
+        };
+        let limit = query
+            .limit
+            .as_ref()
+            .map(|expr| self.eval_constant_i64(expr, params, &BTreeMap::new()))
+            .transpose()?
+            .map(|value| usize::try_from(value.max(0)).unwrap_or(usize::MAX));
+        let offset = query
+            .offset
+            .as_ref()
+            .map(|expr| self.eval_constant_i64(expr, params, &BTreeMap::new()))
+            .transpose()?
+            .map(|value| usize::try_from(value.max(0)).unwrap_or(usize::MAX))
+            .unwrap_or(0);
+        self.try_simple_trigram_row_id_projection(
+            select,
+            query,
+            table_schema,
+            name,
+            alias,
+            &projection_plan,
+            params,
+            limit,
+            offset,
+        )
+    }
+
+    /// Extracts the column, path and comparison constant from a simple JSON
+    /// numeric-equality filter.
+    fn simple_json_numeric_equality_filter<'a>(
+        filter: &'a Expr,
+    ) -> Option<(&'a Expr, &'a Expr, &'a Expr)> {
+        let Expr::Binary {
+            left,
+            op: BinaryOp::Eq,
+            right,
+        } = filter
+        else {
+            return None;
+        };
+        let parse_function = |expr: &'a Expr| -> Option<(&'a Expr, &'a Expr)> {
+            let Expr::Function { name, args } = expr else {
+                return None;
+            };
+            if !(name.eq_ignore_ascii_case("json_extract")
+                || name.eq_ignore_ascii_case("jsonb_extract"))
+                || args.len() != 2
+            {
+                return None;
+            }
+            let path_is_constant = matches!(&args[1], Expr::Literal(_) | Expr::Parameter(_));
+            if !path_is_constant {
+                return None;
+            }
+            Some((&args[0], &args[1]))
+        };
+        let constant_on_right = matches!(&**right, Expr::Literal(_) | Expr::Parameter(_));
+        if let Some((column, path)) = parse_function(left)
+            && constant_on_right
+        {
+            return Some((column, path, right));
+        }
+        if let Some((column, path)) = parse_function(right)
+            && matches!(&**left, Expr::Literal(_) | Expr::Parameter(_))
+        {
+            return Some((column, path, left));
+        }
+        None
+    }
+
+    /// Caches extracted numeric JSON path values for a paged table.
+    fn cached_json_path_column(
+        &self,
+        table_name: &str,
+        row_source: VisibleTableRowSource<'_>,
+        column_index: usize,
+        path: &str,
+    ) -> Result<Option<Arc<CachedJsonPathColumn>>> {
+        let VisibleTableRowSource::Base(TableRowSource::Paged(manifest)) = row_source else {
+            return Ok(None);
+        };
+        if row_source.row_count() > 2_000_000 {
+            return Ok(None);
+        }
+        let schema_cookie = self.catalog.schema_cookie;
+        {
+            let cache = self
+                .projected_json_path_cache
+                .lock()
+                .map_err(|_| DbError::internal("projected JSON-path cache lock poisoned"))?;
+            if let Some(entry) = cache.entries.get(table_name)
+                && Arc::ptr_eq(&entry.manifest, manifest)
+                && entry.schema_cookie == schema_cookie
+                && entry.column_index == column_index
+                && entry.path == path
+            {
+                return Ok(Some(Arc::clone(entry)));
+            }
+        }
+
+        let simple_key =
+            crate::json::parse_json_path(path)
+                .ok()
+                .and_then(|segments| match segments.as_slice() {
+                    [crate::json::JsonPathSegment::Key(key)] => Some(key.clone()),
+                    _ => None,
+                });
+        let mut values = Vec::with_capacity(row_source.row_count());
+        let mut supported = true;
+        row_source.visit_projected_rows(&[column_index], |_row_id, projected| {
+            let Some(value) = projected.into_iter().next() else {
+                supported = false;
+                return Ok(false);
+            };
+            let extracted = match value {
+                Value::Null => Value::Null,
+                Value::Text(text) => {
+                    if let Some(key) = simple_key.as_deref() {
+                        if let Some(integer) =
+                            crate::json::try_extract_json_root_key_int(&text, key)
+                        {
+                            Value::Int64(integer)
+                        } else {
+                            match crate::json::extract_json_root_key(&text, key)? {
+                                Some(json) => crate::exec::expressions::json_value_to_value(json)?,
+                                None => Value::Null,
+                            }
+                        }
+                    } else {
+                        crate::exec::expressions::eval_json_extract(vec![
+                            Value::Text(text),
+                            Value::Text(path.to_string()),
+                        ])?
+                    }
+                }
+                Value::Blob(bytes) => crate::exec::expressions::eval_json_extract(vec![
+                    Value::Blob(bytes),
+                    Value::Text(path.to_string()),
+                ])?,
+                _ => {
+                    supported = false;
+                    return Ok(false);
+                }
+            };
+            match extracted {
+                Value::Null | Value::Int64(_) | Value::Float64(_) => values.push(extracted),
+                _ => {
+                    supported = false;
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })?;
+        if !supported {
+            return Ok(None);
+        }
+        let entry = Arc::new(CachedJsonPathColumn {
+            manifest: Arc::clone(manifest),
+            schema_cookie,
+            column_index,
+            path: path.to_string(),
+            values,
+        });
+        let mut cache = self
+            .projected_json_path_cache
+            .lock()
+            .map_err(|_| DbError::internal("projected JSON-path cache lock poisoned"))?;
+        cache
+            .entries
+            .insert(table_name.to_string(), Arc::clone(&entry));
+        Ok(Some(entry))
+    }
+
+    /// Counts rows matching a simple numeric JSON-equality filter without
+    /// re-parsing JSON on every execution.
+    fn try_simple_count_json_filter(
+        &self,
+        plan: &SimpleCountQueryPlan<'_>,
+        table_schema: &TableSchema,
+        filter: &Expr,
+        params: &[Value],
+    ) -> Result<Option<usize>> {
+        if self.security_rules_active()? {
+            return Ok(None);
+        }
+        let Some((column, path_expr, constant_expr)) =
+            Self::simple_json_numeric_equality_filter(filter)
+        else {
+            return Ok(None);
+        };
+        let Expr::Column {
+            table: column_table,
+            column: column_name,
+        } = column
+        else {
+            return Ok(None);
+        };
+        if column_table.as_deref().is_some_and(|qualifier| {
+            !identifiers_equal(qualifier, plan.table_name)
+                && !identifiers_equal(qualifier, plan.table_ref)
+        }) {
+            return Ok(None);
+        }
+        let Some(column_index) = schema_column_index(table_schema, column_name) else {
+            return Ok(None);
+        };
+        let path = self.eval_expr(
+            path_expr,
+            &Dataset::empty(),
+            &[],
+            params,
+            &BTreeMap::new(),
+            None,
+        )?;
+        let Value::Text(path) = path else {
+            return Ok(None);
+        };
+        let constant = self.eval_expr(
+            constant_expr,
+            &Dataset::empty(),
+            &[],
+            params,
+            &BTreeMap::new(),
+            None,
+        )?;
+        if !matches!(constant, Value::Int64(_) | Value::Float64(_)) {
+            return Ok(None);
+        }
+        let Some(row_source) = self.visible_table_row_source(plan.table_name) else {
+            return Ok(None);
+        };
+        let Some(cached) =
+            self.cached_json_path_column(plan.table_name, row_source, column_index, &path)?
+        else {
+            return Ok(None);
+        };
+        let mut count = 0usize;
+        for value in &cached.values {
+            if crate::exec::expressions::values_equal(value, &constant)? {
+                count = count.saturating_add(1);
+            }
+        }
+        Ok(Some(count))
+    }
+
+    /// Returns the cached decoded text column for a paged table, building it
+    /// from the current manifest when absent. The manifest Arc is the cache
+    /// version: replacing the row source invalidates the entry by identity.
+    fn cached_text_column_for_row_source(
+        &self,
+        table_name: &str,
+        row_source: VisibleTableRowSource<'_>,
+        column_index: usize,
+    ) -> Result<Option<Arc<CachedTextColumn>>> {
+        let VisibleTableRowSource::Base(TableRowSource::Paged(manifest)) = row_source else {
+            return Ok(None);
+        };
+        if row_source.row_count() > 2_000_000 {
+            return Ok(None);
+        }
+        let schema_cookie = self.catalog.schema_cookie;
+        {
+            let cache = self
+                .projected_text_column_cache
+                .lock()
+                .map_err(|_| DbError::internal("projected text-column cache lock poisoned"))?;
+            if let Some(entry) = cache.entries.get(table_name)
+                && Arc::ptr_eq(&entry.manifest, manifest)
+                && entry.schema_cookie == schema_cookie
+                && entry.column_index == column_index
+            {
+                return Ok(Some(Arc::clone(entry)));
+            }
+        }
+
+        let mut row_ids = Vec::with_capacity(row_source.row_count());
+        let mut values = Vec::with_capacity(row_source.row_count());
+        let mut text_bytes = 0usize;
+        let mut supported = true;
+        row_source.visit_projected_rows(&[column_index], |row_id, projected| {
+            let Some(value) = projected.into_iter().next() else {
+                supported = false;
+                return Ok(false);
+            };
+            match value {
+                Value::Null => values.push(None),
+                Value::Text(text) => {
+                    text_bytes = text_bytes.saturating_add(text.len());
+                    if text_bytes > 128 * 1024 * 1024 {
+                        supported = false;
+                        return Ok(false);
+                    }
+                    values.push(Some(Arc::from(text)));
+                }
+                _ => {
+                    supported = false;
+                    return Ok(false);
+                }
+            }
+            row_ids.push(row_id);
+            Ok(true)
+        })?;
+        if !supported {
+            return Ok(None);
+        }
+        let entry = Arc::new(CachedTextColumn {
+            manifest: Arc::clone(manifest),
+            schema_cookie,
+            column_index,
+            row_ids,
+            values,
+        });
+        let mut cache = self
+            .projected_text_column_cache
+            .lock()
+            .map_err(|_| DbError::internal("projected text-column cache lock poisoned"))?;
+        cache
+            .entries
+            .insert(table_name.to_string(), Arc::clone(&entry));
+        Ok(Some(entry))
+    }
+
+    /// Evaluates an exact LIKE on an id-only ordered projection using the
+    /// decoded text-column cache when no trigram index covers the predicate.
+    #[allow(clippy::too_many_arguments)]
+    fn try_simple_cached_like_row_id_projection(
+        &self,
+        select: &Select,
+        query: &Query,
+        table_schema: &TableSchema,
+        table_name: &str,
+        alias: &Option<String>,
+        projection_plan: &SimpleExpressionProjectionPlan<'_>,
+        params: &[Value],
+        limit: Option<usize>,
+        offset: usize,
+        row_source: VisibleTableRowSource<'_>,
+    ) -> Result<Option<QueryResult>> {
+        if select.distinct
+            || !select.group_by.is_empty()
+            || select.having.is_some()
+            || !select.distinct_on.is_empty()
+            || self.security_rules_active()?
+        {
+            return Ok(None);
+        }
+        if query.order_by.len() != 1
+            || query.order_by[0].collation.is_some()
+            || projection_plan.sources.is_empty()
+        {
+            return Ok(None);
+        }
+        let Some(row_id_column) = row_id_alias_column_name(table_schema) else {
+            return Ok(None);
+        };
+        let Some(row_id_index) = schema_column_index(table_schema, row_id_column) else {
+            return Ok(None);
+        };
+        if table_schema.columns[row_id_index].column_type != ColumnType::Int64
+            || !projection_plan.sources.iter().all(|source| {
+                matches!(
+                    source,
+                    SimpleExpressionProjectionSource::Column(index) if *index == row_id_index
+                )
+            })
+        {
+            return Ok(None);
+        }
+        let Expr::Column {
+            table: order_table,
+            column: order_column,
+        } = &query.order_by[0].expr
+        else {
+            return Ok(None);
+        };
+        let binding_name = alias.as_deref().unwrap_or(table_name);
+        if !identifiers_equal(order_column, row_id_column)
+            || order_table.as_deref().is_some_and(|qualifier| {
+                !identifiers_equal(qualifier, table_name)
+                    && !identifiers_equal(qualifier, binding_name)
+            })
+        {
+            return Ok(None);
+        }
+        let Some(filter) = select.filter.as_ref() else {
+            return Ok(None);
+        };
+        let Some(lookup) = simple_trigram_lookup(filter) else {
+            return Ok(None);
+        };
+        if lookup.has_additional_filter
+            || self
+                .trigram_index_for_filter(table_name, alias, filter)
+                .is_some()
+        {
+            return Ok(None);
+        }
+        if lookup.table_qualifier.is_some_and(|qualifier| {
+            !identifiers_equal(qualifier, table_name) && !identifiers_equal(qualifier, binding_name)
+        }) {
+            return Ok(None);
+        }
+        let Some(column_index) = schema_column_index(table_schema, lookup.column_name) else {
+            return Ok(None);
+        };
+        let pattern = self.eval_expr(
+            lookup.pattern_expr,
+            &Dataset::empty(),
+            &[],
+            params,
+            &BTreeMap::new(),
+            None,
+        )?;
+        let Value::Text(pattern) = pattern else {
+            return Ok(None);
+        };
+        let Some(cached) =
+            self.cached_text_column_for_row_source(table_name, row_source, column_index)?
+        else {
+            return Ok(None);
+        };
+        let mut row_ids = Vec::new();
+        for (&row_id, text) in cached.row_ids.iter().zip(&cached.values) {
+            let Some(text) = text.as_deref() else {
+                continue;
+            };
+            if crate::exec::expressions::like_match(text, &pattern, lookup.case_insensitive, None) {
+                row_ids.push(row_id);
+            }
+        }
+        row_ids.sort_unstable();
+        if query.order_by[0].descending {
+            row_ids.reverse();
+        }
+        let take = limit.unwrap_or(usize::MAX);
+        let mut rows = Vec::new();
+        for row_id in row_ids.into_iter().skip(offset).take(take) {
+            rows.push(QueryRow::new(vec![
+                Value::Int64(row_id);
+                projection_plan.sources.len()
+            ]));
+        }
+        Ok(Some(QueryResult::with_rows(
+            projection_plan.column_names.clone(),
+            rows,
+        )))
+    }
+
+    /// Resolves an id-only, ordered full-text query before the generic
+    /// full-text routing point. This keeps simple index-only match queries out
+    /// of the row-scanning evaluator while leaving every other full-text shape
+    /// on the generic path.
+    pub(crate) fn try_execute_fulltext_row_id_projection_query(
+        &self,
+        query: &Query,
+        params: &[Value],
+    ) -> Result<Option<QueryResult>> {
+        if !query.ctes.is_empty() || query.recursive {
+            return Ok(None);
+        }
+        let QueryBody::Select(select) = &query.body else {
+            return Ok(None);
+        };
+        if !select.group_by.is_empty()
+            || select.having.is_some()
+            || select.distinct
+            || !select.distinct_on.is_empty()
+            || select.from.len() != 1
+        {
+            return Ok(None);
+        }
+        let FromItem::Table { name, alias } = &select.from[0] else {
+            return Ok(None);
+        };
+        if self
+            .visible_view(name, NameResolutionScope::Session)
+            .is_some()
+            || self.visible_table_is_temporary(name)
+        {
+            return Ok(None);
+        }
+        let Some(table_schema) = self.table_schema(name) else {
+            return Ok(None);
+        };
+        if !generated_columns_are_stored(table_schema) {
+            return Ok(None);
+        }
+        let binding_name = alias.as_deref().unwrap_or(name);
+        let Some(projection_plan) =
+            simple_expression_projection_plan(table_schema, name, binding_name, &select.projection)
+        else {
+            return Ok(None);
+        };
+        let limit = query
+            .limit
+            .as_ref()
+            .map(|expr| self.eval_constant_i64(expr, params, &BTreeMap::new()))
+            .transpose()?
+            .map(|value| usize::try_from(value.max(0)).unwrap_or(usize::MAX));
+        let offset = query
+            .offset
+            .as_ref()
+            .map(|expr| self.eval_constant_i64(expr, params, &BTreeMap::new()))
+            .transpose()?
+            .map(|value| usize::try_from(value.max(0)).unwrap_or(usize::MAX))
+            .unwrap_or(0);
+        self.try_simple_fulltext_row_id_projection(
+            select,
+            query,
+            table_schema,
+            name,
+            binding_name,
+            &projection_plan,
+            params,
+            limit,
+            offset,
+        )
+    }
+
+    /// Projects only the row-id alias from an exact `fulltext_match` filter.
+    ///
+    /// The base table does not need to be materialized when the query returns
+    /// nothing but the row id: the full-text index already identifies the
+    /// matching documents. The result is validated against the declared id
+    /// alias and the requested id order. Any wider projection, extra predicate,
+    /// or security rule falls back to the general executor.
+    #[allow(clippy::too_many_arguments)]
+    fn try_simple_fulltext_row_id_projection(
+        &self,
+        select: &Select,
+        query: &Query,
+        table_schema: &TableSchema,
+        table_name: &str,
+        binding_name: &str,
+        projection_plan: &SimpleExpressionProjectionPlan<'_>,
+        params: &[Value],
+        limit: Option<usize>,
+        offset: usize,
+    ) -> Result<Option<QueryResult>> {
+        if select.distinct || self.security_rules_active()? {
+            return Ok(None);
+        }
+        if projection_plan.sources.is_empty()
+            || query.order_by.len() != 1
+            || query.order_by[0].collation.is_some()
+        {
+            return Ok(None);
+        }
+        let Some(row_id_column) = row_id_alias_column_name(table_schema) else {
+            return Ok(None);
+        };
+        let Some(row_id_index) = schema_column_index(table_schema, row_id_column) else {
+            return Ok(None);
+        };
+        if table_schema.columns[row_id_index].column_type != ColumnType::Int64
+            || !projection_plan.sources.iter().all(|source| {
+                matches!(
+                    source,
+                    SimpleExpressionProjectionSource::Column(index) if *index == row_id_index
+                )
+            })
+        {
+            return Ok(None);
+        }
+        let Expr::Column {
+            table: order_table,
+            column: order_column,
+        } = &query.order_by[0].expr
+        else {
+            return Ok(None);
+        };
+        if !identifiers_equal(order_column, row_id_column)
+            || order_table.as_deref().is_some_and(|qualifier| {
+                !identifiers_equal(qualifier, table_name)
+                    && !identifiers_equal(qualifier, binding_name)
+            })
+        {
+            return Ok(None);
+        }
+        let Some(lookup) = exact_fulltext_lookup(select.filter.as_ref()) else {
+            return Ok(None);
+        };
+        if expr_has_column_ref(lookup.index_name_expr) || expr_has_column_ref(lookup.query_expr) {
+            return Ok(None);
+        }
+        let index_value = self.eval_expr(
+            lookup.index_name_expr,
+            &Dataset::empty(),
+            &[],
+            params,
+            &BTreeMap::new(),
+            None,
+        )?;
+        let query_value = self.eval_expr(
+            lookup.query_expr,
+            &Dataset::empty(),
+            &[],
+            params,
+            &BTreeMap::new(),
+            None,
+        )?;
+        let (Value::Text(index_name), Value::Text(query_text)) = (index_value, query_value) else {
+            return Ok(None);
+        };
+        let Some(index_schema) = self.catalog.index(&index_name) else {
+            return Ok(None);
+        };
+        if !identifiers_equal(&index_schema.table_name, table_name)
+            || index_schema.kind != IndexKind::FullText
+            || !index_schema.fresh
+        {
+            return Ok(None);
+        }
+        let Some(RuntimeIndex::FullText { index }) = self.index(&index_schema.name) else {
+            return Ok(None);
+        };
+        let mut row_ids = index
+            .matching_row_ids(&query_text)
+            .map_err(|error| DbError::sql(error.message))?;
+        if query.order_by[0].descending {
+            row_ids.reverse();
+        }
+        let take = limit.unwrap_or(usize::MAX);
+        let mut rows = Vec::new();
+        for row_id in row_ids.into_iter().skip(offset).take(take) {
+            let Ok(row_id) = i64::try_from(row_id) else {
+                return Err(DbError::corruption(
+                    "fulltext index contains a row id outside the signed range",
+                ));
+            };
+            rows.push(QueryRow::new(vec![
+                Value::Int64(row_id);
+                projection_plan.sources.len()
+            ]));
+        }
+        Ok(Some(QueryResult::with_rows(
+            projection_plan.column_names.clone(),
+            rows,
+        )))
+    }
+
     pub(crate) fn try_execute_simple_expression_projection_query(
         &self,
         query: &Query,
@@ -8628,9 +9448,49 @@ impl EngineRuntime {
             .transpose()?
             .map(|value| usize::try_from(value.max(0)).unwrap_or(usize::MAX))
             .unwrap_or(0);
+        if let Some(result) = self.try_simple_fulltext_row_id_projection(
+            select,
+            query,
+            table_schema,
+            name,
+            binding_name,
+            &projection_plan,
+            params,
+            limit,
+            offset,
+        )? {
+            return Ok(Some(result));
+        }
+        if let Some(result) = self.try_simple_trigram_row_id_projection(
+            select,
+            query,
+            table_schema,
+            name,
+            alias,
+            &projection_plan,
+            params,
+            limit,
+            offset,
+        )? {
+            return Ok(Some(result));
+        }
         let Some(row_source) = self.visible_table_row_source(name) else {
             return Ok(None);
         };
+        if let Some(result) = self.try_simple_cached_like_row_id_projection(
+            select,
+            query,
+            table_schema,
+            name,
+            alias,
+            &projection_plan,
+            params,
+            limit,
+            offset,
+            row_source,
+        )? {
+            return Ok(Some(result));
+        }
         if let Some(row_ids) = select
             .filter
             .as_ref()
@@ -9141,6 +10001,36 @@ impl EngineRuntime {
         limit: Option<usize>,
         offset: usize,
     ) -> Result<QueryResult> {
+        if matches!(
+            row_source,
+            VisibleTableRowSource::Base(TableRowSource::Paged(_))
+        ) {
+            let narrower_projection = Self::simple_expression_required_column_indexes(
+                table_schema,
+                projection,
+                projection_plan,
+                filter,
+                order_by,
+            )
+            .is_some_and(|columns| columns.len() < table_schema.columns.len());
+            if narrower_projection {
+                let row_ids = row_source.row_ids_window(0, row_source.row_count(), false);
+                return self.simple_expression_projection_result_from_row_ids(
+                    row_source,
+                    table_schema,
+                    binding_name,
+                    projection,
+                    projection_plan,
+                    filter,
+                    distinct,
+                    order_by,
+                    params,
+                    limit,
+                    offset,
+                    &row_ids,
+                );
+            }
+        }
         let dataset = Dataset::with_rows(
             table_bindings_with_hidden_row_id(table_schema, binding_name),
             Vec::new(),
@@ -12711,6 +13601,9 @@ impl EngineRuntime {
         snapshot_lsn: u64,
         use_persistent_pk_index: bool,
     ) -> Result<Option<QueryResult>> {
+        if let Some(result) = self.try_execute_trigram_row_id_projection_query(query, params)? {
+            return Ok(Some(result));
+        }
         if let Some(result) = self.try_execute_persisted_index_point_lookup(
             query,
             params,
@@ -13235,6 +14128,45 @@ impl EngineRuntime {
             .and_then(|table| self.deferred_paged_row_locator_caches.get(&table.name))
             .map(|cache| cache.as_ref());
         if let Some((filter_column, descending)) = row_id_order {
+            // A persisted table is scanned in physical order already. When the
+            // requested order is the primary key and that key is the row id,
+            // validate the order during one sequential scan instead of doing a
+            // per-row lookup by id for every row. The latter is catastrophic on
+            // a legacy payload because each lookup walks the encoded payload.
+            // If validation fails, the existing indexed/sorted paths below
+            // still provide the correct answer.
+            if limit.is_none()
+                && offset == 0
+                && query.order_by[0].collation.is_none()
+                && let Some(order_column_index) = schema_column_index(table_schema, filter_column)
+            {
+                let mut rows = Vec::with_capacity(state.row_count);
+                let mut previous_row_id = None;
+                let mut ordered = true;
+                visit_persisted_table_rows_until(&store, state, |row_id, values| {
+                    if previous_row_id.is_some_and(|previous| row_id <= previous)
+                        || !matches!(
+                            values.get(order_column_index),
+                            Some(Value::Int64(order_value)) if *order_value == row_id
+                        )
+                    {
+                        ordered = false;
+                        return Ok(true);
+                    }
+                    previous_row_id = Some(row_id);
+                    rows.push(project_simple_projection_values(
+                        values,
+                        &projection_indexes,
+                    ));
+                    Ok(false)
+                })?;
+                if ordered {
+                    if descending {
+                        rows.reverse();
+                    }
+                    return Ok(Some(QueryResult::with_rows(column_names, rows)));
+                }
+            }
             if limit != Some(0)
                 && use_persistent_pk_index
                 && let Some(result) = try_persistent_pk_ordered_projection_result(
