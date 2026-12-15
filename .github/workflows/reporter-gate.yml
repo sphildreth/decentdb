@@ -1,0 +1,42 @@
+name: Reporter SQLite Gate
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "benchmarks/python_sqlite_compare/**"
+      - "crates/decentdb/**"
+      - "bindings/python/**"
+      - "scripts/do-pre-commit-checks.py"
+
+concurrency:
+  group: reporter-gate-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  reporter-gate:
+    name: Reporter SQLite comparison gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build engine
+        run: cargo build --release -p decentdb
+      - name: Install test dependency
+        run: python -m pip install --upgrade numpy
+      - name: Run 1M reporter comparison
+        env:
+          PYTHONPATH: ${{ github.workspace }}/bindings/python
+          DECENTDB_NATIVE_LIB: ${{ github.workspace }}/target/release/libdecentdb.so
+        run: >-
+          python benchmarks/python_sqlite_compare/compare_databases.py
+          --profile standard --rows 1000000 --repeats 9
+          --output benchmarks/python_sqlite_compare/results
+      - name: Enforce approved scorecard
+        run: >-
+          python benchmarks/python_sqlite_compare/gate.py
+          benchmarks/python_sqlite_compare/results/standard-*/results.json
