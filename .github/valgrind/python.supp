@@ -154,3 +154,25 @@
    fun:deflateInit*
    ...
 }
+
+# glibc leaves loader metadata allocated when Python dlopen()s extension
+# modules (the interpreter never dlcloses them). These are glibc bookkeeping
+# allocations from _dl_map_object_deps and resize_scopes, not binding leaks.
+{
+   python_dlopen_map_object_deps
+   Memcheck:Leak
+   match-leak-kinds: definite
+   fun:malloc
+   ...
+   fun:*_dl_map_object_deps*
+   ...
+}
+{
+   python_dlopen_resize_scopes
+   Memcheck:Leak
+   match-leak-kinds: definite
+   fun:malloc
+   ...
+   fun:*resize_scopes*
+   ...
+}

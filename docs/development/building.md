@@ -35,7 +35,7 @@ The cleanup removed 112 generated files and reduced tracked content from
 | Node/web | Node 24.23.0, npm 12.2.3, TypeScript 7.0.2, Playwright 1.65.2 | `packageManager` pins npm 12.2.3 |
 | .NET | .NET SDK 10.0.404, EF Core 10.0.13, Dapper 2.1.100, xUnit v3 4.0.4 | EF Core 11 requires `net11.0`; intentionally held |
 | Java | Java 25, Gradle 9.9.3, JUnit 6.1.3 | JDBC/DBeaver bytecode remains Java 17/21 |
-| Go | Go 1.27.4, `modernc.org/sqlite` 1.64.0 | Modules are tidy |
+| Go | Go 1.27.5, `modernc.org/sqlite` 1.64.0 | Modules are tidy |
 | Dart/Flutter | Flutter 3.50.2, Dart 3.14.2, `sqlite3` 3.9.3, `material_ui` 1.12.0 | Package minimum remains Flutter 3.47.7/Dart 3.13.5 |
 | Python | Python 3.15, SQLAlchemy 2.1.10, rich 15.0.0, pytest 9.2.0 | Consumer minimum remains Python 3.12 |
 | WebAssembly | wasm-bindgen 0.2.130 | CLI and crate must stay exactly aligned |
@@ -44,7 +44,7 @@ The cleanup removed 112 generated files and reduced tracked content from
 
 The stable dependency refresh uses Rust 1.100.1+, Node 24.23.0 LTS with npm
 12.2.3, .NET 10 LTS (SDK selected by `global.json`), Java 25 LTS with Gradle
-9.9.3, Go 1.27.4, Python 3.15, and Flutter 3.50.2 / Dart 3.14.2. Android
+9.9.3, Go 1.27.5, Python 3.15, and Flutter 3.50.2 / Dart 3.14.2. Android
 builds use API 36 and NDK r30 LTS (30.0.16248370). Python
 consumers require 3.12+; JDBC and DBeaver bytecode still target Java 17 and 21.
 The web build requires wasm-bindgen CLI 0.2.130, matching the Rust crate exactly.

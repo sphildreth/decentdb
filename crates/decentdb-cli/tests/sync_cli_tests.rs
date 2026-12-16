@@ -224,6 +224,10 @@ fn spawn_sync_serve_scoped_with_policy(
 ) -> (ChildGuard, String) {
     let ready_file = db.with_extension("ready");
     let mut command = Command::new(bin());
+    command.env(
+        "LLVM_PROFILE_FILE",
+        db.with_file_name("sync-serve-child-%p.profraw"),
+    );
     command.args([
         "sync",
         "serve",
@@ -259,6 +263,10 @@ fn spawn_sync_serve_scoped_with_policy(
 fn spawn_sync_relay_serve(db: &Path, max_requests: usize) -> (ChildGuard, String) {
     let ready_file = db.with_extension("relay-ready");
     let child = Command::new(bin())
+        .env(
+            "LLVM_PROFILE_FILE",
+            db.with_file_name("sync-relay-child-%p.profraw"),
+        )
         .args([
             "relay",
             "serve",

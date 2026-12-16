@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Refreshed the Go toolchain to 1.27.5 in the release, dependency-platform
+  validation, and memory-safety workflows. The Go binding module minimum
+  remains Go 1.27.2.
+- Hardened the Memory Safety Nightly workflow: the sanitizer and Miri steps
+  pin `RUSTUP_TOOLCHAIN=nightly` because `rust-toolchain.toml` pins stable
+  1.100.1, and the Python Memcheck probe now installs only the `sqlalchemy`
+  extra plus pytest and psutil so NumPy/Rich extension allocations no longer
+  drown out the engine leak oracle.
+- Extended the Valgrind suppression files with narrow exceptions: glibc loader
+  bookkeeping that stays allocated when CPython `dlopen()`s extension modules
+  (`python.supp`), and process-lifetime paged manifest cache and persisted row
+  count cache allocations (`rust.supp`). All other definite and possible leaks
+  still fail the probes.
+
+### Fixed
+
+- Coverage runs no longer risk shared profile files: tests that spawn CLI
+  child processes (backup kill/resume, `serve`, `sync serve`/`relay serve`,
+  and the streaming bulk-load crash child) now give each child its own
+  `LLVM_PROFILE_FILE` target.
+- Engine unit tests that assert fast-path-specific execution paths now skip
+  themselves under `DDB_DISABLE_FAST_PATHS=1`, matching the documented
+  differential-testing convention.
+
 ## [3.1.0] - 2026-12-13
 
 This minor release publishes the Python driver to PyPI, promotes the

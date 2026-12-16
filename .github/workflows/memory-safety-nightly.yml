@@ -36,12 +36,14 @@ jobs:
 
       - name: Build with ${{ matrix.sanitizer }} sanitizer
         env:
+          RUSTUP_TOOLCHAIN: nightly
           RUSTFLAGS: "-Zsanitizer=${{ matrix.sanitizer }}"
           RUSTDOCFLAGS: "-Zsanitizer=${{ matrix.sanitizer }}"
         run: cargo build --locked -p decentdb --target x86_64-unknown-linux-gnu
 
       - name: Run tests with ${{ matrix.sanitizer }} sanitizer
         env:
+          RUSTUP_TOOLCHAIN: nightly
           RUSTFLAGS: "-Zsanitizer=${{ matrix.sanitizer }}"
           RUSTDOCFLAGS: "-Zsanitizer=${{ matrix.sanitizer }}"
           DECENTDB_SANITIZER: "${{ matrix.sanitizer }}"
@@ -65,6 +67,8 @@ jobs:
           components: miri
 
       - name: Setup Miri
+        env:
+          RUSTUP_TOOLCHAIN: nightly
         run: cargo miri setup
 
       - name: Run Miri smoke binary
@@ -73,6 +77,8 @@ jobs:
         # relevant to UB checking here. Run a tiny release-profile binary
         # instead so Miri interprets a smaller optimized program focused on a
         # minimal pager/snapshot/transaction path within the 30-minute budget.
+        env:
+          RUSTUP_TOOLCHAIN: nightly
         run: cargo miri run -p decentdb --release --bin miri_smoke
 
   fast-path-differential:
@@ -319,9 +325,12 @@ jobs:
           sudo apt-get install -y valgrind
 
       - name: Install Python dependencies
+        # Keep optional NumPy/Rich out of this probe: importing NumPy pulls in
+        # unrelated CPython extension state whose loader/Python allocations
+        # drown out the engine leak oracle. SQLAlchemy is required by conftest.
         run: |
           python -m pip install --upgrade pip
-          pip install -e 'bindings/python[test]'
+          pip install -e 'bindings/python[sqlalchemy]' pytest psutil
 
       - name: Build native library
         run: cargo build --locked -p decentdb --quiet
@@ -494,7 +503,7 @@ jobs:
         if: matrix.binding == 'go'
         uses: actions/setup-go@v7.0.0
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
 
       - name: Set up Java
         if: matrix.binding == 'java'

@@ -143,6 +143,10 @@ fn killed_backup_and_restore_leave_recoverable_state() {
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_decentdb"))
         .args(["backup", "create", "--db", &db_arg, "--dir", &backup_arg])
+        .env(
+            "LLVM_PROFILE_FILE",
+            dir.join("killed-backup-create-%p.profraw"),
+        )
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -175,6 +179,10 @@ fn killed_backup_and_restore_leave_recoverable_state() {
             "--dest",
             &restored_arg,
         ])
+        .env(
+            "LLVM_PROFILE_FILE",
+            dir.join("killed-backup-restore-%p.profraw"),
+        )
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -325,6 +333,10 @@ fn staged_schema_rewrite_resumes_after_kill() {
             "--chunk-rows",
             "10",
         ])
+        .env(
+            "LLVM_PROFILE_FILE",
+            dir.join("killed-schema-rewrite-%p.profraw"),
+        )
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()

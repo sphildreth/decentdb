@@ -60,6 +60,9 @@ fn ddb125_seed_ordered(db: &Db) {
 
 #[test]
 fn ordered_limit_topk_matches_generic_for_ties_nulls_offset_and_empty_ranges() {
+    if std::env::var_os("DDB_DISABLE_FAST_PATHS").is_some() {
+        return;
+    }
     let tempdir = TempDir::new().expect("tempdir");
     let fast_path = tempdir.path().join("ddb125-fast.ddb");
     let generic_path = tempdir.path().join("ddb125-generic.ddb");
@@ -140,6 +143,9 @@ fn ddb125_seed_grouped(db: &Db) {
 
 #[test]
 fn three_table_grouped_aggregate_matches_generic() {
+    if std::env::var_os("DDB_DISABLE_FAST_PATHS").is_some() {
+        return;
+    }
     let tempdir = TempDir::new().expect("tempdir");
     let fast_path = tempdir.path().join("ddb125-group-fast.ddb");
     let generic_path = tempdir.path().join("ddb125-group-generic.ddb");
@@ -231,6 +237,9 @@ fn in_place_autocommit_upsert_insert_update_noop_and_constraint_rollback() {
 
 #[test]
 fn recursive_cte_integer_series_fast_path_in_deferred_mode() {
+    if std::env::var_os("DDB_DISABLE_FAST_PATHS").is_some() {
+        return;
+    }
     let tempdir = TempDir::new().expect("tempdir");
     let fast = Db::create(tempdir.path().join("rcte-fast.ddb"), ddb125_base_config())
         .expect("create fast");

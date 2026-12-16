@@ -153,14 +153,21 @@ has been built first.
 `.github/workflows/memory-safety-nightly.yml` runs Rust address/leak sanitizers,
 Miri, fuzzing, C/Python Memcheck probes, and binding lifecycle tests. Reproduce
 the C and Python probe commands from that workflow after building the debug
-native library.
+native library. The sanitizer and Miri steps set `RUSTUP_TOOLCHAIN=nightly`
+because `rust-toolchain.toml` pins stable 1.100.1 while `-Zsanitizer` and Miri
+require a nightly compiler.
 
 Both Memcheck jobs load `.github/valgrind/rust.supp`. Its exceptions cover only
-possible leaks at the known Rust bootstrap thread-state and static coordination
-registry allocation sites. Those process-lifetime allocations can be reached
-through interior pointers; reader reservations and file descriptors still close
-normally, while registry capacity is retained for reuse. The Python probe also
-loads `.github/valgrind/python.supp` for interpreter allocations.
+possible leaks at the known Rust process-lifetime allocation sites: bootstrap
+thread state, the static coordination registry, the paged manifest cache, and
+the persisted row count cache. Those allocations can be reached through
+interior pointers; reader reservations and file descriptors still close
+normally, while registry and cache capacity is retained for reuse. The Python
+probe also loads `.github/valgrind/python.supp` for interpreter allocations and
+for the glibc loader bookkeeping that stays allocated when CPython `dlopen()`s
+extension modules. The probe installs only the `sqlalchemy` extra plus pytest
+and psutil: importing NumPy or Rich pulls in unrelated CPython extension state
+whose loader/Python allocations drown out the engine leak oracle.
 
 Keep `--errors-for-leak-kinds=definite,possible` and `--error-exitcode=1` enabled.
 When changing suppressions, compare reports from short and long connection
