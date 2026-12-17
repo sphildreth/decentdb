@@ -1,11 +1,13 @@
 # DecentDB vs SQLite bench_complex.py - Option 2 mission status
 
-**Current state (2026-12-17).** ADR 0240, 0241 and 0242 are accepted and
-committed locally as `f6f60af`. Tag `v3.1.1` (`3ebcc0b`) has been merged into
-this branch. The active target is the five binding-dominated metrics: movie tag
-search, movie watchlist, showdown upsert, keyset pagination, and substring LIKE
-(mandatory). The 13 durable-write/checkpoint/COW losses are handed off to
-DDB-147/ADR 0239 and are not part of this branch's loop.
+**Current state (2026-12-17).** The Option 2 follow-up is implemented and
+validated: all five target metrics beat SQLite on 3-run frozen-benchmark
+medians, reproduced in two final blocks and against a contemporaneous
+`cd7b73c` control; full paranoid pre-commit passed 55/55 with zero skips. ADR
+0243 records the final surfaces. Implementation remains uncommitted; no push.
+See "Post-merge completion" at the end. The sections below preserve the
+chronology from branch reconciliation through the post-merge baseline; the 13
+durable-write/checkpoint/COW losses remain handed off to DDB-147/ADR 0239.
 
 ## Post-merge baseline (tag v3.1.1)
 
@@ -222,3 +224,98 @@ branch.
   unchanged final code before this follow-up.
 
 Full iteration history and all code changes are in `.tmp/perf-iterate/ledger.md`; durable copies are tracked under `design/perf/`.
+
+# Post-merge completion (Option 2 mission, 2026-12-17)
+
+## Outcome
+
+All five target metrics beat SQLite on the median of a 3-run block with the
+frozen command. This was reproduced in two consecutive final 3-run blocks and
+against a contemporaneous post-merge control.
+
+- Post-merge baseline: the recorded post-merge block at `cd7b73c` had target
+  ratios 1.553 / 1.862 / 1.267 / 1.225 / 1.010 and 44 wins / 21 losses / 40
+  ties. The contemporaneous control below is a fresh same-session rerun of the
+  same commit.
+- Control baseline: exported `cd7b73c` into `.tmp/control-baseline` with
+  `git archive` (read-only; no git writes), built that tree's native library
+  and Python extension, and ran the frozen command with the control tree's
+  `bindings/python` selected through `PYTHONPATH`. 3 runs, equivalence
+  `movie=ok` and `showdown=ok` on every run.
+- Final current state: the working tree at the time of this report, frozen
+  command, 3 runs, `movie=ok` and `showdown=ok` on every run.
+
+| metric | control DDB | control SQLite | control ratio | final DDB | final SQLite | final ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| movie.movie_tag_search_s | 436.151 us | 254.780 us | 1.733 | 239.781 us | 243.061 us | 0.980 |
+| movie.movie_watchlist_s | 177.231 us | 100.010 us | 1.772 | 81.080 us | 91.330 us | 0.888 |
+| showdown.showdown_upsert_s | 219.031 us | 138.520 us | 1.504 | 128.250 us | 136.221 us | 0.911 |
+| showdown.showdown_keyset_pagination_s | 67.341 us | 51.411 us | 1.276 | 49.510 us | 57.101 us | 0.955 |
+| showdown.showdown_substring_like_s | 3.605021 ms | 3.980073 ms | 0.896 | 1.244913 ms | 3.720842 ms | 0.327 |
+
+- Counts: control **46 wins / 19 losses / 40 equality ties**; final current
+  **51 / 14 / 40**; the preceding final block (`.tmp/perf-iterate/post-textcache-substring-*`)
+  **52 / 13 / 40** and also won all five target metrics. The recorded
+  post-merge baseline was **44 / 21 / 40**.
+- DecentDB absolute target-time reductions versus the control: tag 45.0%,
+  watchlist 54.3%, upsert 41.4%, keyset 26.5%, substring 65.5%.
+- The control's target results: tag loss 1.733, watchlist loss 1.772, upsert
+  loss 1.504, keyset loss 1.276, substring win 0.896. The final block flips all
+  five to wins.
+
+## Delivered implementation
+
+ADR 0243 (accepted, implementation complete) records the final surfaces:
+
+- Targeted engine fast paths for tag root selection/leaf projection and the
+  filtered inner-parent plus left-join aggregate (watchlist).
+- Prepared-statement plan caches for those two paths. Tag entries own the
+  analyzed plan, order-by plan, natural-order decision, and root index name.
+  Watchlist entries also own resolved parameter-dependent filter/limit/offset
+  values and validate exact parameter equality. Both validate the prepared
+  query pointer and runtime index-state epoch. They are plan caches, not result
+  caches; row data is read live.
+- Sorted three-table leaf top-K for small finite limits.
+- Paged row-id range iteration for keyset-style range projections.
+- Cached decoded text-column projection for contains-LIKE queries whose
+  projection needs only the row-id alias and the filter column, plus runtime
+  trigram text-cache projection for trigram-indexed tables.
+- Additive C ABI combined fetch functions for generic and compact row views,
+  zero-parameter and parameterized:
+  `ddb_stmt_reset_step_fetch_row_views`,
+  `ddb_stmt_rebind_values_fetch_row_views`,
+  `ddb_stmt_reset_step_fetch_compact_row_views`,
+  `ddb_stmt_rebind_values_fetch_compact_row_views`.
+  The compact cell contract and function declarations are in
+  `include/decentdb.h`.
+- Python native fast-repeat state/dispatch improvements, direct compact
+  decoders, statement-cache recycle, early literal simple DML, and the light
+  literal-upsert prepare path.
+
+The benchmark's substring query has a fulltext index, not a trigram index, so
+its measured gain comes from the cached decoded text-column projection. The
+runtime trigram text-cache projection is implemented and tested separately.
+
+## Validation
+
+- Full Rust tests: 1839 passed, 1 ignored (plus all integration targets and 17
+  doctests).
+- Python tests: 327 passed.
+- `cargo fmt --check` and `cargo lint`: passed.
+- Pre-commit: `PASSED, 55/55 checks, zero skips (paranoid; final run after refreshing the Go/Dart vendored headers)`.
+- New target tests cover Db-level prepared tag/watchlist plan caches across
+  parameter and row changes, paged range scans with tombstones, cached
+  contains-LIKE reuse and invalidation, runtime trigram projection parity, the
+  compact C ABI, and Python fast-repeat cursor metadata.
+- The first paranoid run passed 54/55 checks and failed only the vendored C ABI
+  header check; after refreshing the Go/Dart headers, the check itself passed.
+  The final paranoid rerun result is recorded above.
+
+## Repository state
+
+The implementation is uncommitted and has not been pushed. The control tree and
+benchmark artifacts live under `.tmp/` and are not committed. The ADR is
+`design/adr/0243-targeted-engine-fast-paths-remaining-adr-0242-metrics.md`;
+the mission work item is DDB-148; its final completion comment carries the
+same per-metric table and validation evidence and remains in_progress for
+review/commit.
