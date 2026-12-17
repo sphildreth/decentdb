@@ -647,7 +647,7 @@ impl TablePageManifest {
         let Some(entry) = self.rows.entry_by_row_id(row_id)? else {
             return Ok(None);
         };
-        self.projected_values_at_entry(entry, projection_indexes)
+        self.projected_values_for_entry(entry, projection_indexes)
     }
 
     fn row_bytes_for_entry<'a>(
@@ -743,7 +743,7 @@ impl TablePageManifest {
         self.row_at_entry(entry)
     }
 
-    fn projected_values_at_entry(
+    fn projected_values_for_entry(
         &self,
         entry: TablePageEntry,
         projection_indexes: &[usize],
@@ -760,6 +760,31 @@ impl TablePageManifest {
             projection_indexes,
         )
         .map(Some)
+    }
+
+    /// Visits visible rows in manifest order, decoding only the projected
+    /// columns. This avoids a row-id directory lookup per row for cache builds
+    /// and projected scans.
+    pub(crate) fn visit_projected_rows<F>(
+        &self,
+        projection_indexes: &[usize],
+        mut visitor: F,
+    ) -> Result<()>
+    where
+        F: FnMut(i64, Vec<Value>) -> Result<bool>,
+    {
+        for position in 0..self.rows.len() {
+            let Some(entry) = self.rows.entry_at(position)? else {
+                continue;
+            };
+            let Some(values) = self.projected_values_for_entry(entry, projection_indexes)? else {
+                continue;
+            };
+            if !visitor(entry.row_id, values)? {
+                break;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn full_query_row_by_id(&self, row_id: i64) -> Result<Option<QueryRow>> {

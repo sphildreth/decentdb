@@ -105,8 +105,9 @@ pub(super) fn compute_index_key_with_predicate(
         if index.unique && values.iter().any(|value| matches!(value, Value::Null)) {
             return Ok(None);
         }
+        let encoded = encode_composite_index_key_for_index(index, &values)?;
         return Ok(Some(RuntimeBtreeKey::Encoded(RuntimeEncodedKey::from_vec(
-            Row::new(values).encode()?,
+            encoded,
         ))));
     }
     let values = compute_index_values(runtime, index, table, row_values)?;
@@ -116,7 +117,7 @@ pub(super) fn compute_index_key_with_predicate(
     let key = if values.len() == 1 {
         encode_runtime_index_key(&values[0])?
     } else {
-        RuntimeEncodedKey::from_vec(Row::new(values).encode()?)
+        RuntimeEncodedKey::from_vec(encode_composite_index_key_for_index(index, &values)?)
     };
     Ok(Some(RuntimeBtreeKey::Encoded(key)))
 }
@@ -360,7 +361,7 @@ impl<'a> PreparedIndexKeyEval<'a> {
                 return Ok(None);
             }
             return Ok(Some(RuntimeBtreeKey::Encoded(RuntimeEncodedKey::from_vec(
-                Row::new(values).encode()?,
+                encode_composite_index_key_for_index(self.index, &values)?,
             ))));
         }
 
@@ -394,7 +395,7 @@ impl<'a> PreparedIndexKeyEval<'a> {
         let key = if values.len() == 1 {
             encode_runtime_index_key(&values[0])?
         } else {
-            RuntimeEncodedKey::from_vec(Row::new(values).encode()?)
+            RuntimeEncodedKey::from_vec(encode_composite_index_key_for_index(self.index, &values)?)
         };
         Ok(Some(RuntimeBtreeKey::Encoded(key)))
     }

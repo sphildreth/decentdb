@@ -1,0 +1,224 @@
+# DecentDB vs SQLite bench_complex.py - Option 2 mission status
+
+**Current state (2026-12-17).** ADR 0240, 0241 and 0242 are accepted and
+committed locally as `f6f60af`. Tag `v3.1.1` (`3ebcc0b`) has been merged into
+this branch. The active target is the five binding-dominated metrics: movie tag
+search, movie watchlist, showdown upsert, keyset pagination, and substring LIKE
+(mandatory). The 13 durable-write/checkpoint/COW losses are handed off to
+DDB-147/ADR 0239 and are not part of this branch's loop.
+
+## Post-merge baseline (tag v3.1.1)
+
+- Frozen command (exact flags): `bindings/python/.venv/bin/python bindings/python/benchmarks/bench_complex.py --workload all --showdown-scale glm52 --json-output .tmp/perf-iterate/results.json`
+- Post-merge measurement: `post-merge-run{1,2,3}.json` (3 runs, idle machine).
+- Median counts: **44 wins / 21 losses / 40 equality ties**; equivalence
+  movie=ok, showdown=ok. `showdown_index_build_s` is 1.030 in this raw baseline
+  but remains a closed tie per instruction; `showdown_recursive_cte_s` is no
+  longer a loss.
+- Branch merge validation: `cargo fmt --check`, `cargo lint`, and
+  `cargo test -p decentdb` passed (1828 lib tests passed, 1 ignored; all
+  integration targets and 17 doctests passed).
+
+Target metrics after merge (before Option 2 implementation):
+
+| metric | DecentDB | SQLite | ratio |
+|---|---:|---:|---:|
+| movie.movie_tag_search_s | 0.000404091 | 0.000249041 | 1.553 |
+| movie.movie_watchlist_s | 0.00018158 | 9.738e-05 | 1.862 |
+| showdown.showdown_upsert_s | 0.000219231 | 0.00018317 | 1.267 |
+| showdown.showdown_keyset_pagination_s | 6.6501e-05 | 5.13e-05 | 1.225 |
+| showdown.showdown_substring_like_s | 0.00379521 | 0.00371191 | 1.010 |
+
+Post-merge baseline shifts outside the five-metric loop:
+
+- A controlled A/B (complex workload, DDB-only, alternating 3 runs per state,
+  same Python driver/benchmark) measured `table_scan_p50_ms` at 0.00256 ms
+  pre-merge vs 0.03358 ms merged, and `table_scan_p95_ms` at 0.00356 ms vs
+  0.045781 ms. The merged engine state introduces this read regression (likely
+  the incoming explicit-txn engine-detach/non-resident read behavior); it is
+  not an Option 2 driver change.
+- The full baseline also shows `complex.aggregate_p50_ms` 1.121,
+  `movie.movie_point_reads_s` 1.008, and `showdown_index_build_s` 1.030; these
+  are not target metrics and need a separate controlled decision.
+
+Measurement contract for the Option 2 loop: every future keep/revert decision
+on a sub-millisecond metric must include a contemporaneous control rerun of the
+pre-change state in the same session. Old SQLite medians and Iteration-0 values
+are not valid controls.
+
+Review/backlog state: DDB-148 was created for this work and linked `relates` to
+DDB-137, DDB-140 and DDB-84; ADR 0240/0242 were accepted, and ADR 0241 was
+accepted after re-verifying DDB-147 evidence (its description and comments of
+2026-12-15 record the rejection of chunked/retention workarounds and the
+requirement for the page-native row layout). ADR 0237-0239 already existed in
+newer refs, so the new ADRs use 0240-0242. The merge conflict resolutions and
+baseline details are recorded in `.tmp/perf-iterate/ledger.md` and copied to
+`design/perf/`.
+
+## Pre-merge Round 5 history (commit 6bbaabd)
+
+**Pre-merge final-round5e result:** 45 wins / 18 losses / 2 performance ties
+(plus 40 equality ties), equivalence movie=ok and showdown=ok. The full
+pre-merge per-metric tables below are retained as history.
+
+## Pre-merge per-metric losses flipped to wins (20)
+
+Ratios are `decentdb_vs_sqlite`; for time/size metrics lower is better, for
+`*_rps` higher is better.
+
+| metric | baseline ratio | final ratio | final DDB | final SQLite |
+|---|---:|---:|---:|---:|
+| complex.aggregate_p50_ms | 2.867 | 0.900 | 0.00386 | 0.00423 |
+| complex.aggregate_p95_ms | 1.056 | 0.504 | 0.01885 | 0.03752 |
+| complex.history_p50_ms | 2.171 | 0.821 | 0.00338 | 0.00411 |
+| complex.history_p95_ms | 1.237 | 0.595 | 0.00537 | 0.00907 |
+| complex.join_p95_ms | 1.028 | 0.730 | 0.02404 | 0.03291 |
+| complex.range_scan_p50_ms | 2.674 | 0.927 | 0.00417 | 0.00442 |
+| complex.table_scan_p50_ms | 1.101 | 0.778 | 0.0026 | 0.00332 |
+| complex.table_scan_p95_ms | 1.720 | 0.947 | 0.00323 | 0.00341 |
+| movie.movie_busiest_people_s | 5.944 | 0.283 | 0.000502551 | 0.00177856 |
+| movie.movie_point_reads_s | 15.541 | 0.848 | 0.00566075 | 0.00670894 |
+| movie.movie_top_rated_s | 2.053 | 0.647 | 0.000533341 | 0.000826242 |
+| movie.movie_update_batch_s | 1.166 | 0.946 | 0.0118207 | 0.0124985 |
+| showdown.showdown_cast_billing_window_s | 1.018 | 0.798 | 0.437829 | 0.557035 |
+| showdown.showdown_genre_popularity_s | 1.215 | 0.828 | 0.0206609 | 0.0248605 |
+| showdown.showdown_index_range_order_s | 1.281 | 0.166 | 0.000337741 | 0.00202946 |
+| showdown.showdown_movie_genres_join_s | 1.067 | 0.905 | 0.0429691 | 0.0475042 |
+| showdown.showdown_rolling_average_s | 1.433 | 0.331 | 0.00824444 | 0.0249388 |
+| showdown.showdown_search_index_build_s | 2.314 | 0.820 | 0.64554 | 0.786434 |
+| showdown.showdown_top_by_decade_s | 1.312 | 0.782 | 0.0107819 | 0.0137923 |
+| showdown.showdown_yearly_counts_s | 1.543 | 0.805 | 0.00837594 | 0.0105914 |
+
+## Pre-merge remaining losses (18)
+
+| metric | baseline ratio | final ratio | root cause / blocker |
+|---|---:|---:|---|
+| complex.catalog_insert_s | 1.267 | 1.235 | durable write/commit |
+| complex.delete_p50_ms | 1.841 | 1.619 | durable write/COW |
+| complex.delete_p95_ms | 1.688 | 1.775 | durable write/COW |
+| complex.orders_insert_rps | 0.852 | 0.833 | durable write/commit |
+| complex.update_p50_ms | 5.466 | 2.971 | durable write/COW |
+| complex.update_p95_ms | 10.479 | 14.282 | durable write/COW |
+| movie.movie_checkpoint_s | 7.267 | 5.339 | checkpoint/commit sync |
+| movie.movie_delete_cascade_s | 4.306 | 1.044 | durable write/COW |
+| movie.movie_tag_search_s | 55.485 | 1.745 | driver/prepare/decode |
+| movie.movie_watchlist_s | 533.496 | 1.709 | driver/prepare/decode |
+| showdown.showdown_bulk_delete_s | 3.138 | 2.327 | durable write/commit sync |
+| showdown.showdown_bulk_update_s | 1.369 | 1.240 | durable write/COW |
+| showdown.showdown_checkpoint_s | 5.184 | 4.824 | checkpoint/commit sync |
+| showdown.showdown_insert_returning_s | 1.649 | 1.585 | durable write/commit sync |
+| showdown.showdown_keyset_pagination_s | 1.548 | 1.205 | driver/result decode |
+| showdown.showdown_substring_like_s | 0.926 | 1.023 | driver/result decode; baseline win that regressed |
+| showdown.showdown_update_returning_s | 2.597 | 1.945 | durable write/commit sync |
+| showdown.showdown_upsert_s | 2.027 | 1.463 | driver/first-execute prepare |
+
+## Pre-merge near-tie metrics (closed as ties)
+
+| metric | baseline ratio | final ratio | note |
+|---|---:|---:|---|
+| showdown.showdown_index_build_s | 1.074 | 1.001 | index build; within run noise |
+| showdown.showdown_recursive_cte_s | 1.136 | 1.019 | driver/CTE decode; within run noise |
+
+The 40 equality/row-count metrics remain ties by construction. The raw
+`final-round5e` medians are unchanged; only the classification of these two
+near-ties was adjusted per review instruction.
+
+## Pre-merge update p95 attribution (historical)
+
+No mission code change caused a DecentDB update-path regression. DecentDB's
+absolute update p95 improved while SQLite's independently measured denominator
+improved faster:
+
+| benchmark point | DecentDB update p95 | SQLite update p95 | ratio |
+|---|---:|---:|---:|
+| baseline (Iteration 0) | 0.205801 ms | 0.01964 ms | 10.479 |
+| clean-base (rerun, no complex-engine change) | 0.200991 ms | 0.01620 ms | 12.416 |
+| fts-index (Iteration 5) | 0.186070 ms | 0.01348 ms | 14.065 |
+| final-round5e | 0.144101 ms | 0.01009 ms | 14.282 |
+
+- DecentDB absolute update p95 improved by about 30%; SQLite's median improved
+  by about 49%.
+- `clean-base` was a rerun after only the showdown determinism edit; the
+  complex workload code was unchanged, and the ratio already moved to 12.4x.
+- The first sustained ~14x tag (`fts-index`) changed only full-text/ANALYZE/
+  CREATE-INDEX paths, which do not participate in complex updates or in
+  SQLite's update measurements.
+- The only update-path-specific experiment was Iteration 27's early paged
+  promotion: it reduced DecentDB update p95 to approximately 0.0269 ms
+  (ratio ~2.72) but regressed update p50 and was reverted. It is not in the
+  final code.
+- The real remaining absolute gap is DecentDB ~0.144 ms versus SQLite ~0.010 ms,
+  from the resident first-write COW deep clone. That work is now scoped to the
+  existing page-native redo-WAL program (ADR 0239, DDB-147) by ADR 0241, not a
+  separate chunked-row implementation.
+
+## Pre-merge review package and blockers (historical)
+
+18 real losses remain (13 durable, 5 binding); the 2 near-ties above are
+treated as ties.
+
+1. **Durable writes/checkpoint/COW (13 metrics).** ADR 0240 records commit and
+   checkpoint barrier guardrails (one required WAL sync per Full commit, no
+   durability relaxation, no second write representation). ADR 0241 records that
+   the COW/update/delete work is governed by the already-proposed page-native
+   clustered-tables/redo-WAL ADR 0239 and DDB-147, retiring ADR 0136's chunked
+   row direction for this mission. The remaining persisted-DML/returning/
+   cascade/fulltext execution work is covered by existing Proposed ADRs
+   0196-0199. These are drafts/addenda for review; no implementation started.
+2. **Python-binding preparation/decoding (5 metrics).** ADR 0242 proposes a
+   native C-extension statement/result fast path, using the existing C ABI
+   first and adding only additive C ABI functions if profiling requires them.
+   It aligns with DDB-137 (driver/engine profile and fixed-overhead removal),
+   DDB-140 (separate NumPy/Arrow work), DDB-84 (streaming cursor, later phase)
+   and DDB-142 (driver semantics). No implementation started.
+3. **Near-tie metrics (2).** Per review instruction, `showdown_index_build_s`
+   and `showdown_recursive_cte_s` are treated as ties, not losses.
+
+Relevant DDB work items read: DDB-138 (single-row commit, update/delete batch,
+checkpoint and close), DDB-147 (page-native storage and redo WAL), DDB-137
+(point/range/window/join/index-build plus driver profile), DDB-139
+(JSON/substring/fulltext/trigram), DDB-140 (NumPy/Arrow fetch), DDB-84
+(streaming result cursor). No Hamstik work-item mutation was made in this
+follow-up.
+
+ADR numbering note: ADRs 0237-0239 are already used by in-flight/newer work in
+the repository (cross-process writer serialization, order-preserving composite
+index keys, page-native clustered tables/redo WAL). The new drafts use 0240-0242
+to avoid merge collisions; ADR 0240 and 0241 reference ADR 0237/0239 as the
+existing design authority even though those files are not present on this
+branch.
+
+## Pre-merge repository state (historical)
+
+- `6bbaabd` (`perf(python): add native execute_fetchall_generic for repeated
+  SELECTs`) is authored and committed by **Steven Hildreth
+  <steven@hixi.org>** at 2026-12-17 07:16:16 -0600. It contains the final code
+  (28 files, including the logged showdown tie-breaker).
+- I did not create that commit. My tool actions after the final report contained
+  no git write operations (no add/commit/push/checkout/reset). The working tree
+  was clean at the start of this follow-up.
+- Current uncommitted work is limited to the three new ADR drafts and `.tmp`
+  report/ledger updates. No engine, binding, benchmark or test code was changed
+  in this follow-up.
+
+## Pre-merge validation (commit 6bbaabd)
+
+- `cargo fmt --check`: passed
+- `cargo lint`: passed
+- Full library tests: **1812 passed, 1 ignored**
+- Python suite: **324 passed**
+- Full pre-commit (fast): **19/19 passed**
+- Full pre-commit (paranoid): **55/55 passed** on the final code (Rust core: 3563
+  passed, 1 skipped; all binding, storage, benchmark, docs and web checks
+  passed).
+- The full suite surfaced three regressions that were fixed during Round 5:
+  plan-cache capacity (Iteration 45), INT64 SUM typing (Iteration 46), and
+  search-snapshot row-count metadata after DML+ANALYZE (Iteration 47). The final
+  full run is green.
+- Targeted integration tests pass: plan-cache scope, SQL INT64-SUM, and
+  `sql_search_snapshot_tests::dml_invalidates_search_snapshots_and_analyze_refreshes_them`.
+- The documentation/ADR changes in this follow-up were validated with
+  `cargo fmt --check`; the full pre-commit suite was last run against the
+  unchanged final code before this follow-up.
+
+Full iteration history and all code changes are in `.tmp/perf-iterate/ledger.md`; durable copies are tracked under `design/perf/`.

@@ -144,6 +144,13 @@ impl CheckpointWalReadAhead {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CoordinationRefreshOutcome {
+    UpToDate,
+    Refreshed,
+    SkippedActiveReaders,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct WalHandle {
     inner: Arc<SharedWalInner>,
@@ -658,9 +665,12 @@ impl WalHandle {
         Ok(())
     }
 
-    pub(crate) fn refresh_from_coordination(&self, pager: &PagerHandle) -> Result<()> {
+    pub(crate) fn refresh_from_coordination(
+        &self,
+        pager: &PagerHandle,
+    ) -> Result<CoordinationRefreshOutcome> {
         let Some(coordinator) = &self.inner.process_coordinator else {
-            return Ok(());
+            return Ok(crate::wal::CoordinationRefreshOutcome::UpToDate);
         };
         let snapshot = coordinator.snapshot()?;
         let observed_wal = self
@@ -675,12 +685,12 @@ impl WalHandle {
             && snapshot.checkpoint_generation == observed_checkpoint
             && snapshot.wal_end_lsn == self.latest_snapshot()
         {
-            return Ok(());
+            return Ok(crate::wal::CoordinationRefreshOutcome::UpToDate);
         }
-        if self.inner.reader_registry.active_reader_count()? > 0
-            || self.retained_snapshot_lsn().is_some()
-        {
-            return Ok(());
+        let has_active_readers = self.inner.reader_registry.active_reader_count()? > 0
+            || self.retained_snapshot_lsn().is_some();
+        if has_active_readers && snapshot.checkpoint_generation != observed_checkpoint {
+            return Ok(crate::wal::CoordinationRefreshOutcome::SkippedActiveReaders);
         }
 
         let result = (|| {
@@ -693,16 +703,24 @@ impl WalHandle {
                 let header = pager.header_from_disk()?;
                 pager.refresh_from_disk(header)?;
             }
-            let mut sidecar = self
-                .inner
-                .index_sidecar
-                .as_ref()
-                .map(|sidecar| {
-                    sidecar
-                        .lock()
-                        .map_err(|_| DbError::internal("wal index sidecar lock poisoned"))
-                })
-                .transpose()?;
+            // An active reader may still need older versions that were
+            // spilled to the on-disk index sidecar. Only a full replacement
+            // (performed with no active readers) may clear and rebuild that
+            // shared cache. Reader-safe merges build a temporary in-memory
+            // index and leave the sidecar untouched.
+            let mut sidecar = if has_active_readers {
+                None
+            } else {
+                self.inner
+                    .index_sidecar
+                    .as_ref()
+                    .map(|sidecar| {
+                        sidecar
+                            .lock()
+                            .map_err(|_| DbError::internal("wal index sidecar lock poisoned"))
+                    })
+                    .transpose()?
+            };
             if let Some(sidecar) = sidecar.as_mut() {
                 sidecar.clear()?;
             }
@@ -726,7 +744,11 @@ impl WalHandle {
                     .index
                     .lock()
                     .map_err(|_| DbError::internal("wal index lock poisoned"))?;
-                *current = index;
+                if has_active_readers {
+                    current.merge_newer_versions_after(&index, previous_end_lsn);
+                } else {
+                    *current = index;
+                }
             }
             self.inner.wal_end_lsn.store(end_lsn, Ordering::Release);
             self.inner
@@ -753,9 +775,9 @@ impl WalHandle {
             self.inner
                 .observed_coord_checkpoint_generation
                 .store(snapshot.checkpoint_generation, Ordering::Release);
-            Ok(())
+            Ok(crate::wal::CoordinationRefreshOutcome::Refreshed)
         })();
-        coordinator.mark_refresh_result(&result);
+        coordinator.mark_refresh_result(result.is_ok());
         result
     }
 

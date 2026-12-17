@@ -129,6 +129,12 @@ pub(crate) fn encode_runtime_payload(runtime: &EngineRuntime) -> Result<Vec<u8>>
     encode_generated_columns_section(&mut output, &runtime.catalog.tables)?;
     encode_spatial_columns_section(&mut output, &runtime.catalog.tables)?;
     encode_enum_columns_section(&mut output, &runtime.catalog.tables)?;
+    encode_composite_index_key_section(
+        &mut output,
+        &runtime.catalog.indexes,
+        &runtime.catalog.index_roots,
+        &runtime.catalog.native_index_roots,
+    )?;
     Ok(output)
 }
 
@@ -251,6 +257,7 @@ pub(crate) fn decode_runtime_payload(bytes: &[u8]) -> Result<EngineRuntime> {
                 predicate_sql,
                 full_text: None,
                 fresh,
+                composite_key_v2: false,
             },
         );
     }
@@ -301,6 +308,9 @@ pub(crate) fn decode_runtime_payload(bytes: &[u8]) -> Result<EngineRuntime> {
     }
     if cursor.offset < cursor.bytes.len() {
         decode_pk_index_roots_section(&mut cursor, runtime.catalog_mut())?;
+    }
+    if cursor.offset < cursor.bytes.len() {
+        decode_composite_index_key_section(&mut cursor, runtime.catalog_mut())?;
     }
     Ok(runtime)
 }
@@ -430,9 +440,16 @@ pub(crate) fn encode_manifest_payload_with_offsets(
     encode_pk_index_roots_section(
         &mut output,
         &runtime.catalog.tables,
+        &runtime.catalog.indexes,
         &runtime.catalog.index_roots,
         &runtime.catalog.native_index_roots,
         Some(&mut table_pk_index_root_offsets),
+    )?;
+    encode_composite_index_key_section(
+        &mut output,
+        &runtime.catalog.indexes,
+        &runtime.catalog.index_roots,
+        &runtime.catalog.native_index_roots,
     )?;
     Ok(ManifestEncoding {
         bytes: output,
@@ -576,6 +593,7 @@ pub(crate) fn decode_manifest_payload<S: PageStore>(
                 predicate_sql,
                 full_text: None,
                 fresh,
+                composite_key_v2: false,
             },
         );
     }
@@ -650,6 +668,9 @@ pub(crate) fn decode_manifest_payload<S: PageStore>(
     }
     if cursor.offset < cursor.bytes.len() {
         decode_pk_index_roots_section(&mut cursor, runtime.catalog_mut())?;
+    }
+    if cursor.offset < cursor.bytes.len() {
+        decode_composite_index_key_section(&mut cursor, runtime.catalog_mut())?;
     }
     // Planner-only estimates for paged tables whose manifest predates
     // `ANALYZE` statistics. Derive from plain chunks (no tombstones/overlays)
@@ -1259,18 +1280,105 @@ pub(crate) fn encode_schemas_section(
 pub(crate) const PERSISTED_INDEX_ROOT_PREFIX: &str = "__decentdb_index__:";
 pub(crate) const NATIVE_INDEX_ROOT_PREFIX: &str = "__decentdb_native__:";
 
+pub(crate) fn encode_composite_index_key_section(
+    output: &mut Vec<u8>,
+    indexes: &BTreeMap<String, IndexSchema>,
+    index_roots: &BTreeMap<String, crate::storage::page::PageId>,
+    native_index_roots: &BTreeMap<String, crate::storage::page::PageId>,
+) -> Result<()> {
+    let entries = indexes
+        .iter()
+        .filter(|(_, index)| index.composite_key_v2)
+        .collect::<Vec<_>>();
+    output.extend_from_slice(COMPOSITE_INDEX_KEY_SECTION_MAGIC);
+    output.push(1);
+    encode_u32(
+        output,
+        u32::try_from(entries.len())
+            .map_err(|_| DbError::constraint("composite index key entry count exceeds u32"))?,
+    );
+    for (name, _) in entries {
+        encode_string(output, name)?;
+        encode_u32(output, native_index_roots.get(name).copied().unwrap_or(0));
+        encode_u32(output, index_roots.get(name).copied().unwrap_or(0));
+    }
+    Ok(())
+}
+
+pub(crate) fn decode_composite_index_key_section(
+    cursor: &mut Cursor<'_>,
+    catalog: &mut crate::catalog::CatalogState,
+) -> Result<()> {
+    let section_is_present = cursor
+        .bytes
+        .get(cursor.offset..cursor.offset + COMPOSITE_INDEX_KEY_SECTION_MAGIC.len())
+        .is_some_and(|magic| magic == COMPOSITE_INDEX_KEY_SECTION_MAGIC);
+    if !section_is_present {
+        return Ok(());
+    }
+    cursor.offset += COMPOSITE_INDEX_KEY_SECTION_MAGIC.len();
+    let version = cursor.read_u8()?;
+    if version != 1 {
+        return Err(DbError::corruption(format!(
+            "unknown composite index key section version {version}"
+        )));
+    }
+    let entry_count = cursor.read_u32()?;
+    for _ in 0..entry_count {
+        let index_name = cursor.read_string()?;
+        let native_root = cursor.read_u32()?;
+        let chunk_root = cursor.read_u32()?;
+        let index = catalog.indexes.get_mut(&index_name).ok_or_else(|| {
+            DbError::corruption(format!(
+                "composite index key metadata referenced unknown index {index_name}"
+            ))
+        })?;
+        index.composite_key_v2 = true;
+        if native_root != 0 {
+            catalog
+                .native_index_roots
+                .insert(index_name.clone(), native_root);
+        }
+        if chunk_root != 0 {
+            catalog.index_roots.insert(index_name.clone(), chunk_root);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn encode_pk_index_roots_section(
     output: &mut Vec<u8>,
     tables: &BTreeMap<String, TableSchema>,
+    indexes: &BTreeMap<String, IndexSchema>,
     index_roots: &BTreeMap<String, crate::storage::page::PageId>,
     native_index_roots: &BTreeMap<String, crate::storage::page::PageId>,
     mut offsets: Option<&mut BTreeMap<String, usize>>,
 ) -> Result<()> {
+    // Order-preserving composite indexes carry their roots exclusively in the
+    // newer optional section. Older readers stop decoding after the PK roots
+    // section, so they see no root for those indexes and rebuild/fall back from
+    // the table data instead of misinterpreting the new key order.
+    let legacy_index_roots = index_roots
+        .iter()
+        .filter(|(name, _)| {
+            !indexes
+                .get(*name)
+                .is_some_and(|index| index.composite_key_v2)
+        })
+        .collect::<Vec<_>>();
+    let legacy_native_roots = native_index_roots
+        .iter()
+        .filter(|(name, _)| {
+            !indexes
+                .get(*name)
+                .is_some_and(|index| index.composite_key_v2)
+        })
+        .collect::<Vec<_>>();
     output.extend_from_slice(PK_INDEX_ROOTS_SECTION_MAGIC);
     output.push(1);
     encode_u32(
         output,
-        u32::try_from(tables.len() + index_roots.len() + native_index_roots.len())
+        u32::try_from(tables.len() + legacy_index_roots.len() + legacy_native_roots.len())
             .map_err(|_| DbError::constraint("pk index root entry count exceeds u32"))?,
     );
     for table in tables.values() {
@@ -1280,14 +1388,14 @@ pub(crate) fn encode_pk_index_roots_section(
         }
         encode_u32(output, table.pk_index_root.unwrap_or(0));
     }
-    for (index_name, root) in index_roots {
+    for (index_name, root) in legacy_index_roots {
         encode_string(
             output,
             &format!("{PERSISTED_INDEX_ROOT_PREFIX}{index_name}"),
         )?;
         encode_u32(output, *root);
     }
-    for (index_name, root) in native_index_roots {
+    for (index_name, root) in legacy_native_roots {
         encode_string(output, &format!("{NATIVE_INDEX_ROOT_PREFIX}{index_name}"))?;
         encode_u32(output, *root);
     }
@@ -2010,5 +2118,103 @@ impl EngineRuntime {
             5 => None,
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod composite_key_compatibility_tests {
+    use std::collections::BTreeMap;
+
+    use super::{
+        Cursor, decode_composite_index_key_section, decode_pk_index_roots_section,
+        encode_composite_index_key_section, encode_pk_index_roots_section,
+    };
+    use crate::catalog::{CatalogState, IndexColumn, IndexKind, IndexSchema};
+
+    fn index(name: &str, composite_key_v2: bool) -> IndexSchema {
+        IndexSchema {
+            name: name.to_string(),
+            table_name: "t".to_string(),
+            kind: IndexKind::Btree,
+            unique: false,
+            columns: vec![
+                IndexColumn {
+                    column_name: Some("a".to_string()),
+                    expression_sql: None,
+                },
+                IndexColumn {
+                    column_name: Some("b".to_string()),
+                    expression_sql: None,
+                },
+            ],
+            include_columns: Vec::new(),
+            predicate_sql: None,
+            full_text: None,
+            composite_key_v2,
+            fresh: true,
+        }
+    }
+
+    #[test]
+    fn old_reader_sees_no_root_for_order_preserving_indexes() {
+        let mut indexes = BTreeMap::new();
+        indexes.insert("ix_new".to_string(), index("ix_new", true));
+        indexes.insert("ix_old".to_string(), index("ix_old", false));
+        let mut roots = BTreeMap::new();
+        roots.insert("ix_new".to_string(), 42_u32);
+        roots.insert("ix_old".to_string(), 44_u32);
+        let mut native_roots = BTreeMap::new();
+        native_roots.insert("ix_new".to_string(), 43_u32);
+
+        let mut payload = Vec::new();
+        encode_pk_index_roots_section(
+            &mut payload,
+            &BTreeMap::new(),
+            &indexes,
+            &roots,
+            &native_roots,
+            None,
+        )
+        .expect("encode legacy pk roots");
+
+        let mut old_catalog = CatalogState::empty(1);
+        old_catalog
+            .indexes
+            .insert("ix_new".to_string(), index("ix_new", false));
+        old_catalog
+            .indexes
+            .insert("ix_old".to_string(), index("ix_old", false));
+        let mut old_cursor = Cursor::new(&payload);
+        decode_pk_index_roots_section(&mut old_cursor, &mut old_catalog).expect("old-style decode");
+        assert!(
+            !old_catalog.index_roots.contains_key("ix_new"),
+            "old readers must not see the new index root"
+        );
+        assert!(
+            !old_catalog.native_index_roots.contains_key("ix_new"),
+            "old readers must not see the new native root"
+        );
+        assert_eq!(old_catalog.index_roots.get("ix_old"), Some(&44));
+        assert!(!old_catalog.indexes["ix_new"].composite_key_v2);
+
+        encode_composite_index_key_section(&mut payload, &indexes, &roots, &native_roots)
+            .expect("append optional section");
+        let mut new_catalog = CatalogState::empty(1);
+        new_catalog
+            .indexes
+            .insert("ix_new".to_string(), index("ix_new", false));
+        new_catalog
+            .indexes
+            .insert("ix_old".to_string(), index("ix_old", false));
+        let mut new_cursor = Cursor::new(&payload);
+        decode_pk_index_roots_section(&mut new_cursor, &mut new_catalog)
+            .expect("new-style legacy roots decode");
+        decode_composite_index_key_section(&mut new_cursor, &mut new_catalog)
+            .expect("new-style optional section decode");
+        assert!(new_catalog.indexes["ix_new"].composite_key_v2);
+        assert_eq!(new_catalog.index_roots.get("ix_new"), Some(&42));
+        assert_eq!(new_catalog.native_index_roots.get("ix_new"), Some(&43));
+        assert!(!new_catalog.indexes["ix_old"].composite_key_v2);
+        assert_eq!(new_catalog.index_roots.get("ix_old"), Some(&44));
     }
 }

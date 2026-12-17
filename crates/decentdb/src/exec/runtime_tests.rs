@@ -400,6 +400,7 @@ mod tests {
             include_columns: Vec::new(),
             predicate_sql: None,
             full_text: None,
+            composite_key_v2: false,
             fresh: true,
         };
         runtime
@@ -418,6 +419,7 @@ mod tests {
             include_columns: Vec::new(),
             predicate_sql: None,
             full_text: None,
+            composite_key_v2: false,
             fresh: true,
         };
         runtime
@@ -1592,6 +1594,7 @@ mod tests {
             include_columns: vec![],
             predicate_sql: None,
             full_text: None,
+            composite_key_v2: false,
             fresh: true,
         };
         let idx_b = IndexSchema {
@@ -1606,6 +1609,7 @@ mod tests {
             include_columns: vec![],
             predicate_sql: None,
             full_text: None,
+            composite_key_v2: false,
             fresh: true,
         };
         runtime

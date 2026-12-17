@@ -287,7 +287,10 @@ pub(crate) fn build_runtime_index(
                         if index.unique && key_values.iter().any(|v| matches!(v, Value::Null)) {
                             continue;
                         }
-                        RuntimeEncodedKey::from_vec(Row::new(key_values).encode()?)
+                        RuntimeEncodedKey::from_vec(encode_composite_index_key_for_index(
+                            index,
+                            &key_values,
+                        )?)
                     } else {
                         let Some(encoded) = compute_key(runtime, values)? else {
                             continue;
@@ -518,10 +521,15 @@ impl EngineRuntime {
         state: PersistedTableState,
         chunk_payloads: &[TablePageManifestChunk],
     ) -> Result<Option<PageId>> {
-        let needs_locator_cache = self.should_cache_deferred_paged_row_locators(table_name);
+        let needs_locator_cache =
+            self.should_cache_deferred_paged_row_locators(table_name) && state.row_count <= 4096;
         if needs_locator_cache {
             self.cache_deferred_paged_row_locators(table_name, state, chunk_payloads)?;
         } else {
+            // Building locators scans every chunk and row. That is cheaper
+            // than materializing the table when the manifest fits the cache,
+            // but it must not become an O(N) tax on every single-row write to
+            // a large table. Deferred reads can still materialize on demand.
             self.deferred_paged_row_locator_caches_mut()
                 .remove(table_name);
         }
@@ -532,6 +540,36 @@ impl EngineRuntime {
             Ok(None)
         }
     }
+    pub(crate) fn refresh_paged_lookup_cache_and_incremental_pk_index(
+        &mut self,
+        db: &crate::db::Db,
+        table_name: &str,
+        state: PersistedTableState,
+        chunk_payloads: &[TablePageManifestChunk],
+        previous_chunks: &[TablePageManifestChunk],
+        previous_root: Option<PageId>,
+    ) -> Result<Option<PageId>> {
+        let needs_locator_cache =
+            self.should_cache_deferred_paged_row_locators(table_name) && state.row_count <= 4096;
+        if needs_locator_cache {
+            self.cache_deferred_paged_row_locators(table_name, state, chunk_payloads)?;
+        } else {
+            self.deferred_paged_row_locator_caches_mut()
+                .remove(table_name);
+        }
+
+        if !db.config().persistent_pk_index {
+            return Ok(None);
+        }
+        let mut store = DbTxnPageStore { db };
+        crate::exec::pk_locator_index::update_paged_row_locator_index(
+            &mut store,
+            Some(previous_chunks),
+            chunk_payloads,
+            previous_root,
+        )
+    }
+
     /// Rebuilds runtime indexes whose tombstone sets have grown large.
     ///
     /// `RuntimeBtreeKeys` keeps deleted row ids in a separate set so a delete

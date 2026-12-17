@@ -1569,6 +1569,7 @@ mod tests {
                 include_columns: vec![],
                 predicate_sql: None,
                 full_text: None,
+                composite_key_v2: false,
                 fresh: true,
             },
         );
@@ -1725,6 +1726,7 @@ mod tests {
                 include_columns: vec![],
                 predicate_sql: None,
                 full_text: None,
+                composite_key_v2: false,
                 fresh: true,
             },
         );
@@ -1888,6 +1890,7 @@ mod tests {
                 include_columns: vec![],
                 predicate_sql: None,
                 full_text: None,
+                composite_key_v2: false,
                 fresh: true,
             },
         );

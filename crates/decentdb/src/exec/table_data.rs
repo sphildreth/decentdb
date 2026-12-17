@@ -251,6 +251,26 @@ impl TableData {
             .map(|row| project_simple_projection_value_vec(&row.values, projection_indexes)))
     }
 
+    pub(crate) fn visit_projected_rows<F>(
+        &self,
+        projection_indexes: &[usize],
+        mut visitor: F,
+    ) -> Result<()>
+    where
+        F: FnMut(i64, Vec<Value>) -> Result<bool>,
+    {
+        for row in self.rows.iter() {
+            if self.tombstoned_row_ids.contains(&row.row_id) {
+                continue;
+            }
+            let values = project_simple_projection_value_vec(&row.values, projection_indexes);
+            if !visitor(row.row_id, values)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn projected_query_row_by_id(
         &self,
         row_id: i64,
@@ -721,6 +741,20 @@ impl<'a> VisibleTableRowSource<'a> {
         Ok(Some(values))
     }
 
+    pub(crate) fn visit_projected_rows<F>(
+        &self,
+        projection_indexes: &[usize],
+        visitor: F,
+    ) -> Result<()>
+    where
+        F: FnMut(i64, Vec<Value>) -> Result<bool>,
+    {
+        match self {
+            Self::Temp(data) => data.visit_projected_rows(projection_indexes, visitor),
+            Self::Base(source) => source.visit_projected_rows(projection_indexes, visitor),
+        }
+    }
+
     pub(crate) fn projected_query_row_by_id(
         &self,
         row_id: i64,
@@ -798,7 +832,7 @@ impl<'a> VisibleTableRowSource<'a> {
         Ok(())
     }
 
-    pub(crate) fn visit_projected_rows<F>(
+    pub(crate) fn visit_projected_rows_padded<F>(
         &self,
         column_count: usize,
         projection_indexes: &[usize],
@@ -812,7 +846,7 @@ impl<'a> VisibleTableRowSource<'a> {
         })
     }
 
-    /// Same as [`visit_projected_rows`], but also yields the row id so callers
+    /// Same as [`visit_projected_rows_padded`], but also yields the row id so callers
     /// can lazily fetch additional projected columns only for rows they retain.
     pub(crate) fn visit_projected_rows_with_ids<F>(
         &self,
@@ -930,6 +964,20 @@ impl TableRowSource {
         match self {
             Self::Resident(data) => data.row_ids_in_range(low, high),
             Self::Paged(manifest) => manifest.row_ids_in_range(low, high),
+        }
+    }
+
+    pub(crate) fn visit_projected_rows<F>(
+        &self,
+        projection_indexes: &[usize],
+        visitor: F,
+    ) -> Result<()>
+    where
+        F: FnMut(i64, Vec<Value>) -> Result<bool>,
+    {
+        match self {
+            Self::Resident(data) => data.visit_projected_rows(projection_indexes, visitor),
+            Self::Paged(manifest) => manifest.visit_projected_rows(projection_indexes, visitor),
         }
     }
 

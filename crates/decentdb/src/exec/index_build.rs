@@ -38,14 +38,6 @@ pub(crate) fn build_native_secondary_btree_from_persisted_state<S: PageStore>(
             index.name, index.table_name
         ))
     })?;
-    let state = runtime
-        .persisted_table_state(&index.table_name)
-        .ok_or_else(|| {
-            DbError::internal(format!(
-                "index {} cannot be built externally: table {} has no persisted state",
-                index.name, index.table_name
-            ))
-        })?;
     let Some(evaluator) = PreparedIndexKeyEval::new(index, table)? else {
         return Ok((
             None,
@@ -59,42 +51,68 @@ pub(crate) fn build_native_secondary_btree_from_persisted_state<S: PageStore>(
     let mut runs = RunFiles::new(temp_dir, &index.name);
     let mut buffer: Vec<(Vec<u8>, i64)> = Vec::new();
     let mut buffer_bytes = 0usize;
-    visit_persisted_table_rows_projected(
-        &*store,
-        state,
-        table.columns.len(),
-        &projection,
-        |row_id, values| {
-            if !evaluator.row_satisfies(runtime, values)? {
-                return Ok(());
+    let mut process_row = |row_id: i64, values: &[Value]| -> Result<()> {
+        if !evaluator.row_satisfies(runtime, values)? {
+            return Ok(());
+        }
+        let Some(key) = evaluator.key(runtime, values)? else {
+            return Ok(());
+        };
+        let encoded = snapshot_key_bytes(key)?;
+        buffer_bytes = buffer_bytes
+            .saturating_add(encoded.len())
+            .saturating_add(INDEX_BUILD_ENTRY_OVERHEAD_BYTES);
+        buffer.push((encoded, row_id));
+        if buffer_bytes >= run_budget_bytes {
+            runs.spill(&mut buffer)?;
+            buffer_bytes = 0;
+        }
+        Ok(())
+    };
+    if let Some(source) = runtime.table_row_source(&index.table_name) {
+        source.visit_projected_rows(&projection, |row_id, values| {
+            let mut full = vec![Value::Null; table.columns.len()];
+            for (&column_index, value) in projection.iter().zip(values) {
+                if let Some(slot) = full.get_mut(column_index) {
+                    *slot = value;
+                }
             }
-            let Some(key) = evaluator.key(runtime, values)? else {
-                return Ok(());
-            };
-            let encoded = snapshot_key_bytes(&key)?;
-            buffer_bytes = buffer_bytes
-                .saturating_add(encoded.len())
-                .saturating_add(INDEX_BUILD_ENTRY_OVERHEAD_BYTES);
-            buffer.push((encoded, row_id));
-            if buffer_bytes >= run_budget_bytes {
-                runs.spill(&mut buffer)?;
-                buffer_bytes = 0;
-            }
-            Ok(())
-        },
-    )?;
+            process_row(row_id, &full)?;
+            Ok(true)
+        })?;
+    } else {
+        let state = runtime
+            .persisted_table_state(&index.table_name)
+            .ok_or_else(|| {
+                DbError::internal(format!(
+                    "index {} cannot be built externally: table {} has no persisted state",
+                    index.name, index.table_name
+                ))
+            })?;
+        visit_persisted_table_rows_projected(
+            &*store,
+            state,
+            table.columns.len(),
+            &projection,
+            |row_id, values| process_row(row_id, values),
+        )?;
+    }
     let mut tree = crate::btree::secondary::SecondaryBtree::new(store);
-    let mut previous_key: Option<Vec<u8>> = None;
     let mut entry_count = 0_i64;
     let mut distinct_key_count = 0_i64;
+    let mut previous_key = Vec::new();
+    let mut have_previous_key = false;
     let mut checked = |index: &IndexSchema, entry: Result<(Vec<u8>, i64)>| -> Result<Vec<u8>> {
         let (key, row_id) = entry?;
         entry_count = entry_count.saturating_add(1);
-        let repeated_key = previous_key.as_deref() == Some(key.as_slice());
-        if !repeated_key {
+        let new_distinct = !have_previous_key || previous_key.as_slice() != key.as_slice();
+        if new_distinct {
             distinct_key_count = distinct_key_count.saturating_add(1);
+            previous_key.clear();
+            previous_key.extend_from_slice(&key);
+            have_previous_key = true;
         }
-        if index.unique && repeated_key {
+        if index.unique && !new_distinct {
             return Err(DbError::corruption(format!(
                 "unique index {} contains duplicate keys",
                 index.name
@@ -106,7 +124,6 @@ pub(crate) fn build_native_secondary_btree_from_persisted_state<S: PageStore>(
             ));
         }
         let entry_key = crate::btree::secondary::secondary_entry_key(&key, row_id);
-        previous_key = Some(key);
         Ok(entry_key)
     };
     if runs.is_empty() {
@@ -134,15 +151,16 @@ pub(crate) fn build_native_secondary_btree_from_persisted_state<S: PageStore>(
 }
 
 /// Encodes a runtime key into the byte form stored in snapshot chunks.
-fn snapshot_key_bytes(key: &RuntimeBtreeKey) -> Result<Vec<u8>> {
+/// Consumes the key so an encoded key can reuse its inline buffer.
+fn snapshot_key_bytes(key: RuntimeBtreeKey) -> Result<Vec<u8>> {
     match key {
         RuntimeBtreeKey::Int64(value) => {
-            Ok(encode_runtime_index_key(&Value::Int64(*value))?.to_vec())
+            Ok(encode_runtime_index_key(&Value::Int64(value))?.into_vec())
         }
         RuntimeBtreeKey::Uuid(value) => {
-            Ok(encode_runtime_index_key(&Value::Uuid(*value))?.to_vec())
+            Ok(encode_runtime_index_key(&Value::Uuid(value))?.into_vec())
         }
-        RuntimeBtreeKey::Encoded(key) => Ok(key.to_vec()),
+        RuntimeBtreeKey::Encoded(key) => Ok(key.into_vec()),
     }
 }
 

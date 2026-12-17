@@ -5,7 +5,6 @@ use crate::catalog::{
 };
 use crate::error::{DbError, Result};
 use crate::record::key::RuntimeEncodedKey;
-use crate::record::row::Row;
 use crate::record::value::Value;
 use crate::spatial::types::{CoordinateDimensions, SpatialGeometry, SpatialKind, SpatialValue};
 use crate::sql::ast::ConflictTarget;
@@ -13,7 +12,8 @@ use crate::sql::parser::parse_expression_sql;
 
 use super::{
     EngineRuntime, RuntimeBtreeKey, RuntimeIndex, StoredRow, TableRowRef, compare_values,
-    generated_columns_are_stored, row_satisfies_index_predicate, table_row_dataset,
+    encode_composite_index_key_for_index, generated_columns_are_stored,
+    row_satisfies_index_predicate, table_row_dataset,
 };
 
 impl EngineRuntime {
@@ -704,8 +704,12 @@ fn parent_exists_via_single_or_composite_index(
     let matched_row_ids = if child_values.len() == 1 {
         keys.row_ids_for_value(child_values[0])?
     } else {
+        let values = child_values
+            .iter()
+            .map(|value| (*value).clone())
+            .collect::<Vec<_>>();
         keys.row_ids_for_key(&RuntimeBtreeKey::Encoded(RuntimeEncodedKey::from_vec(
-            Row::new(child_values.iter().map(|value| (*value).clone()).collect()).encode()?,
+            encode_composite_index_key_for_index(index, &values)?,
         )))
     };
     if matched_row_ids.is_empty() {
@@ -804,6 +808,7 @@ mod tests {
                 include_columns: vec![],
                 predicate_sql: None,
                 full_text: None,
+                composite_key_v2: false,
                 fresh: false,
             },
         );
@@ -948,6 +953,7 @@ mod tests {
                 include_columns: vec![],
                 predicate_sql: None,
                 full_text: None,
+                composite_key_v2: false,
                 fresh: true,
             },
         );

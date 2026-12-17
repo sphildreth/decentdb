@@ -597,6 +597,10 @@ impl Clone for RuntimeEncodedPostings {
 }
 
 impl RuntimeEncodedPostings {
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     pub(crate) fn new(entries: BTreeMap<RuntimeEncodedKey, RuntimeEncodedRowIds>) -> Self {
         let shrinkable_postings = entries
             .values()
@@ -957,6 +961,17 @@ impl RuntimeBtreeKeys {
         freed
     }
 
+    pub(crate) fn key_count(&self) -> usize {
+        match self {
+            Self::UniqueEncoded(keys, _) => keys.len(),
+            Self::NonUniqueEncoded(keys, _) => keys.len(),
+            Self::UniqueInt64(keys, _) => keys.len(),
+            Self::NonUniqueInt64(keys, _) => keys.len(),
+            Self::UniqueUuid(keys, _) => keys.len(),
+            Self::NonUniqueUuid(keys, _) => keys.len(),
+        }
+    }
+
     pub(crate) fn shrink_to_fit_if_unique(&mut self) -> usize {
         match self {
             Self::UniqueEncoded(_, _)
@@ -1178,16 +1193,21 @@ impl RuntimeBtreeKeys {
         values
     }
 
-    pub(super) fn row_ids_for_encoded_key_prefix(&self, prefix: &[Value]) -> Result<Vec<i64>> {
+    pub(super) fn row_ids_for_encoded_key_prefix(
+        &self,
+        prefix: &[Value],
+        composite_key_v2: bool,
+    ) -> Result<Vec<i64>> {
         if prefix.is_empty() {
             return Ok(Vec::new());
         }
-        self.row_ids_for_encoded_key_prefixes(std::slice::from_ref(&prefix))
+        self.row_ids_for_encoded_key_prefixes(std::slice::from_ref(&prefix), composite_key_v2)
     }
 
     pub(super) fn row_ids_for_encoded_key_prefixes(
         &self,
         prefixes: &[&[Value]],
+        composite_key_v2: bool,
     ) -> Result<Vec<i64>> {
         if prefixes.is_empty() || prefixes.iter().any(|prefix| prefix.is_empty()) {
             return Ok(Vec::new());
@@ -1197,7 +1217,12 @@ impl RuntimeBtreeKeys {
             |encoded_key: &[u8], entry_row_ids: &[i64]| -> Result<()> {
                 let mut matched = false;
                 for prefix in prefixes {
-                    if Row::encoded_prefix_matches(encoded_key, prefix)? {
+                    let matches = if composite_key_v2 {
+                        crate::record::key::composite_index_key_matches_prefix(encoded_key, prefix)?
+                    } else {
+                        Row::encoded_prefix_matches(encoded_key, prefix)?
+                    };
+                    if matches {
                         matched = true;
                         break;
                     }
@@ -1244,6 +1269,71 @@ impl RuntimeBtreeKeys {
         }
 
         Ok(row_ids)
+    }
+
+    /// Streams `(encoded_key, row_id)` pairs within the supplied byte range
+    /// for encoded-key indexes, in ascending encoded-key order (or descending
+    /// when `descending` is true). Typed INT64/UUID index maps do not use
+    /// encoded keys and yield nothing.
+    pub(crate) fn for_each_encoded_key_range<F>(
+        &self,
+        lower: std::ops::Bound<&[u8]>,
+        upper: std::ops::Bound<&[u8]>,
+        descending: bool,
+        mut visit: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&[u8], i64) -> Result<bool>,
+    {
+        match self {
+            Self::UniqueEncoded(entries, deleted) => {
+                if descending {
+                    for (key, row_id) in entries
+                        .range::<[u8], _>((lower, upper))
+                        .rev()
+                        .map(|(key, row_id)| (key, *row_id))
+                        .filter(|(_, row_id)| !deleted.contains(row_id))
+                    {
+                        if visit(key.as_slice(), row_id)? {
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    for (key, row_id) in entries
+                        .range::<[u8], _>((lower, upper))
+                        .filter(|(_, row_id)| !deleted.contains(row_id))
+                    {
+                        if visit(key.as_slice(), *row_id)? {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            Self::NonUniqueEncoded(postings, deleted) => {
+                if descending {
+                    for (key, row_ids) in postings.entries.range::<[u8], _>((lower, upper)).rev() {
+                        for row_id in row_ids.iter().rev() {
+                            if !deleted.contains(row_id) && visit(key.as_slice(), *row_id)? {
+                                return Ok(());
+                            }
+                        }
+                    }
+                } else {
+                    for (key, row_ids) in postings.entries.range::<[u8], _>((lower, upper)) {
+                        for row_id in row_ids.iter() {
+                            if !deleted.contains(row_id) && visit(key.as_slice(), *row_id)? {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+            Self::UniqueInt64(_, _)
+            | Self::NonUniqueInt64(_, _)
+            | Self::UniqueUuid(_, _)
+            | Self::NonUniqueUuid(_, _) => {}
+        }
+        Ok(())
     }
 
     pub(crate) fn row_ids_for_value_set(&self, value: &Value) -> Result<RuntimeRowIdSet<'_>> {

@@ -1,6 +1,8 @@
 //! Schema-agnostic executor fast paths.
 
 use super::*;
+use std::collections::HashMap;
+
 fn is_column_free_constant(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(_) | Expr::Parameter(_) => true,
@@ -366,6 +368,13 @@ impl EngineRuntime {
         let group_column_indexes =
             indexed_join_group_column_indexes(&select.group_by, parent_binding, parent_schema)
                 .ok_or_else(|| DbError::internal("group column indexes mismatch"))?;
+        if !group_by_determines_parent_row(
+            &group_column_indexes,
+            parent_schema,
+            self.catalog.as_ref(),
+        ) {
+            return Ok(None);
+        }
 
         let num_group_cols = select.group_by.len();
         if select.projection.len() <= num_group_cols {
@@ -782,6 +791,13 @@ impl EngineRuntime {
             ),
             _ => return Ok(None),
         };
+        if !group_by_determines_parent_row(
+            &group_column_indexes,
+            parent_schema,
+            self.catalog.as_ref(),
+        ) {
+            return Ok(None);
+        }
 
         let parent_binding = TableBindingRef {
             name: parent_name,
@@ -1264,6 +1280,13 @@ impl EngineRuntime {
             ),
             _ => return Ok(None),
         };
+        if !group_by_determines_parent_row(
+            &group_column_indexes,
+            parent_schema,
+            self.catalog.as_ref(),
+        ) {
+            return Ok(None);
+        }
 
         let projection_count = select.projection.len();
         let SelectItem::Expr {
@@ -3099,6 +3122,57 @@ impl EngineRuntime {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum HashGroupedAggregateKind {
+    CountRows,
+    Sum { value_position: usize },
+}
+
+struct HashJoinGroupedAggregatePlan<'a> {
+    group_table: &'a str,
+    parent_projection: Vec<usize>,
+    parent_join_position: usize,
+    parent_group_position: usize,
+    child_table: &'a str,
+    child_projection: Vec<usize>,
+    child_join_position: usize,
+    aggregates: Vec<HashGroupedAggregateKind>,
+    column_names: Vec<String>,
+    order_by: Option<Vec<SimpleOrderByPlan>>,
+    limit: Option<usize>,
+    offset: usize,
+}
+
+enum HashGroupedAccumulator {
+    CountRows(i64),
+    Sum(crate::exec::expressions::NumericAggregateState),
+}
+
+struct HashGroupedState {
+    group_value: Value,
+    matched_rows: usize,
+    accumulators: Vec<HashGroupedAccumulator>,
+}
+
+impl HashGroupedState {
+    fn new(group_value: Value, kinds: &[HashGroupedAggregateKind]) -> Self {
+        let accumulators = kinds
+            .iter()
+            .map(|kind| match kind {
+                HashGroupedAggregateKind::CountRows => HashGroupedAccumulator::CountRows(0),
+                HashGroupedAggregateKind::Sum { .. } => HashGroupedAccumulator::Sum(
+                    crate::exec::expressions::NumericAggregateState::default(),
+                ),
+            })
+            .collect();
+        Self {
+            group_value,
+            matched_rows: 0,
+            accumulators,
+        }
+    }
+}
+
 /// Projection slot for the three-table grouped aggregate fast path.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ThreeTableGroupedProjection {
@@ -3156,6 +3230,436 @@ fn three_table_grouped_column_index(
 }
 
 impl EngineRuntime {
+    pub(crate) fn try_execute_hash_join_grouped_aggregate_query(
+        &self,
+        query: &Query,
+        params: &[Value],
+    ) -> Result<Option<QueryResult>> {
+        let Some(plan) = self.analyze_hash_join_grouped_aggregate_query(query, params)? else {
+            return Ok(None);
+        };
+        let Some(group_source) = self.visible_table_row_source(plan.group_table) else {
+            return Ok(None);
+        };
+        let Some(child_source) = self.visible_table_row_source(plan.child_table) else {
+            return Ok(None);
+        };
+
+        let mut group_map: HashMap<Vec<u8>, usize> = HashMap::new();
+        let mut join_map: HashMap<i64, usize> = HashMap::new();
+        let mut groups: Vec<HashGroupedState> = Vec::new();
+        group_source.visit_projected_rows(&plan.parent_projection, |_row_id, values| {
+            let Some(Value::Int64(join_key)) = values.get(plan.parent_join_position) else {
+                return Ok(true);
+            };
+            let Some(group_value) = values.get(plan.parent_group_position) else {
+                return Ok(true);
+            };
+            let key = super::expressions::row_identity(std::slice::from_ref(group_value))?;
+            let group_index = if let Some(index) = group_map.get(&key) {
+                *index
+            } else {
+                let index = groups.len();
+                groups.push(HashGroupedState::new(group_value.clone(), &plan.aggregates));
+                group_map.insert(key, index);
+                index
+            };
+            join_map.insert(*join_key, group_index);
+            Ok(true)
+        })?;
+
+        child_source.visit_projected_rows(&plan.child_projection, |_row_id, values| {
+            let Some(Value::Int64(join_key)) = values.get(plan.child_join_position) else {
+                return Ok(true);
+            };
+            let Some(group_index) = join_map.get(join_key) else {
+                return Ok(true);
+            };
+            let state = &mut groups[*group_index];
+            state.matched_rows = state.matched_rows.saturating_add(1);
+            for (accumulator, kind) in state.accumulators.iter_mut().zip(&plan.aggregates) {
+                match accumulator {
+                    HashGroupedAccumulator::CountRows(count) => {
+                        *count = count.saturating_add(1);
+                    }
+                    HashGroupedAccumulator::Sum(sum) => {
+                        if let HashGroupedAggregateKind::Sum { value_position } = kind
+                            && let Some(value) = values.get(*value_position)
+                        {
+                            sum.add(value)?;
+                        }
+                    }
+                }
+            }
+            Ok(true)
+        })?;
+
+        let mut rows = Vec::with_capacity(groups.len());
+        for state in groups {
+            if state.matched_rows == 0 {
+                continue;
+            }
+            let mut output = Vec::with_capacity(plan.column_names.len());
+            output.push(state.group_value);
+            for accumulator in state.accumulators {
+                match accumulator {
+                    HashGroupedAccumulator::CountRows(count) => {
+                        output.push(Value::Int64(count));
+                    }
+                    HashGroupedAccumulator::Sum(sum) => {
+                        output.push(sum.value(crate::exec::expressions::NumericAgg::Sum)?);
+                    }
+                }
+            }
+            rows.push(QueryRow::new(output));
+        }
+
+        Ok(Some(apply_simple_projection_postprocessing_with_order(
+            Some(self),
+            rows,
+            plan.column_names,
+            plan.order_by.as_deref(),
+            plan.limit,
+            plan.offset,
+        )?))
+    }
+
+    fn analyze_hash_join_grouped_aggregate_query<'a>(
+        &'a self,
+        query: &'a Query,
+        params: &[Value],
+    ) -> Result<Option<HashJoinGroupedAggregatePlan<'a>>> {
+        if !query.ctes.is_empty() || query.recursive {
+            return Ok(None);
+        }
+        let QueryBody::Select(select) = &query.body else {
+            return Ok(None);
+        };
+        if select.distinct
+            || !select.distinct_on.is_empty()
+            || select.filter.is_some()
+            || select.having.is_some()
+            || select.group_by.len() != 1
+            || select.from.len() != 1
+            || select.projection.len() < 2
+        {
+            return Ok(None);
+        }
+        let FromItem::Join {
+            left,
+            right,
+            kind: JoinKind::Inner,
+            constraint,
+        } = &select.from[0]
+        else {
+            return Ok(None);
+        };
+        let (left_name, left_alias) = match &**left {
+            FromItem::Table { name, alias } => (name.as_str(), alias),
+            _ => return Ok(None),
+        };
+        let (right_name, right_alias) = match &**right {
+            FromItem::Table { name, alias } => (name.as_str(), alias),
+            _ => return Ok(None),
+        };
+        for table in [left_name, right_name] {
+            if self
+                .visible_view(table, NameResolutionScope::Session)
+                .is_some()
+                || self.visible_table_is_temporary(table)
+            {
+                return Ok(None);
+            }
+        }
+        let Some(left_schema) = self.table_schema(left_name) else {
+            return Ok(None);
+        };
+        let Some(right_schema) = self.table_schema(right_name) else {
+            return Ok(None);
+        };
+        if !generated_columns_are_stored(left_schema) || !generated_columns_are_stored(right_schema)
+        {
+            return Ok(None);
+        }
+        let left_binding = TableBindingRef {
+            name: left_name,
+            alias: left_alias,
+        };
+        let right_binding = TableBindingRef {
+            name: right_name,
+            alias: right_alias,
+        };
+
+        let Expr::Column {
+            table: group_qualifier,
+            column: group_column,
+        } = &select.group_by[0]
+        else {
+            return Ok(None);
+        };
+        let left_has_group = schema_column_index(left_schema, group_column).is_some();
+        let right_has_group = schema_column_index(right_schema, group_column).is_some();
+        let group_is_left = if let Some(qualifier) = group_qualifier {
+            let matches_left = matches_table_binding(left_binding, Some(qualifier));
+            let matches_right = matches_table_binding(right_binding, Some(qualifier));
+            if matches_left && !matches_right && left_has_group {
+                true
+            } else if matches_right && !matches_left && right_has_group {
+                false
+            } else {
+                return Ok(None);
+            }
+        } else {
+            match (left_has_group, right_has_group) {
+                (true, false) => true,
+                (false, true) => false,
+                _ => return Ok(None),
+            }
+        };
+        let (
+            group_name,
+            _group_alias,
+            group_binding,
+            group_schema,
+            child_name,
+            _child_alias,
+            child_binding,
+            child_schema,
+        ) = if group_is_left {
+            (
+                left_name,
+                left_alias,
+                left_binding,
+                left_schema,
+                right_name,
+                right_alias,
+                right_binding,
+                right_schema,
+            )
+        } else {
+            (
+                right_name,
+                right_alias,
+                right_binding,
+                right_schema,
+                left_name,
+                left_alias,
+                left_binding,
+                left_schema,
+            )
+        };
+
+        let Some(group_column_index) = schema_column_index(group_schema, group_column) else {
+            return Ok(None);
+        };
+        let Some(group_join_columns) = simple_indexed_join_constraint_equalities(
+            constraint,
+            left_binding,
+            right_binding,
+            left_schema,
+            right_schema,
+        ) else {
+            return Ok(None);
+        };
+        let Some((group_join_columns, child_join_columns)) =
+            orient_join_equalities(&group_join_columns, group_binding, child_binding)
+        else {
+            return Ok(None);
+        };
+        let ([group_join_column], [child_join_column]) =
+            (group_join_columns.as_slice(), child_join_columns.as_slice())
+        else {
+            return Ok(None);
+        };
+        let Some(group_join_index) = schema_column_index(group_schema, group_join_column) else {
+            return Ok(None);
+        };
+        let Some(child_join_index) = schema_column_index(child_schema, child_join_column) else {
+            return Ok(None);
+        };
+        if group_schema.primary_key_columns.len() != 1
+            || !identifiers_equal(&group_schema.primary_key_columns[0], group_join_column)
+        {
+            return Ok(None);
+        }
+        if group_schema
+            .columns
+            .get(group_join_index)
+            .is_none_or(|column| column.column_type != ColumnType::Int64)
+            || child_schema
+                .columns
+                .get(child_join_index)
+                .is_none_or(|column| column.column_type != ColumnType::Int64)
+        {
+            return Ok(None);
+        }
+
+        let SelectItem::Expr {
+            expr: group_projection,
+            alias: group_projection_alias,
+        } = &select.projection[0]
+        else {
+            return Ok(None);
+        };
+        if !grouped_projection_expr_matches_group_expr(
+            group_projection,
+            &select.group_by[0],
+            group_binding,
+        ) {
+            return Ok(None);
+        }
+
+        let mut column_names = Vec::with_capacity(select.projection.len());
+        column_names.push(
+            group_projection_alias
+                .clone()
+                .unwrap_or_else(|| infer_expr_name(group_projection, 1)),
+        );
+        let mut aggregate_specs: Vec<Option<usize>> = Vec::new();
+        let mut sum_columns = Vec::new();
+        for (index, item) in select.projection.iter().enumerate().skip(1) {
+            let SelectItem::Expr { expr, alias } = item else {
+                return Ok(None);
+            };
+            let Expr::Aggregate {
+                name,
+                args,
+                distinct,
+                star,
+                order_by: aggregate_order_by,
+                within_group,
+            } = expr
+            else {
+                return Ok(None);
+            };
+            if *distinct || !aggregate_order_by.is_empty() || *within_group {
+                return Ok(None);
+            }
+            if name.eq_ignore_ascii_case("count") && *star && args.is_empty() {
+                aggregate_specs.push(None);
+            } else if name.eq_ignore_ascii_case("sum") && !*star && args.len() == 1 {
+                let Expr::Column {
+                    table: sum_qualifier,
+                    column: sum_column,
+                } = &args[0]
+                else {
+                    return Ok(None);
+                };
+                if let Some(qualifier) = sum_qualifier {
+                    if !matches_table_binding(child_binding, Some(qualifier)) {
+                        return Ok(None);
+                    }
+                } else if schema_column_index(group_schema, sum_column).is_some() {
+                    return Ok(None);
+                }
+                let Some(sum_column_index) = schema_column_index(child_schema, sum_column) else {
+                    return Ok(None);
+                };
+                let numeric = child_schema
+                    .columns
+                    .get(sum_column_index)
+                    .is_some_and(|column| {
+                        matches!(
+                            column.column_type,
+                            ColumnType::Int64 | ColumnType::Float64 | ColumnType::Decimal
+                        )
+                    });
+                if !numeric {
+                    return Ok(None);
+                }
+                sum_columns.push(sum_column_index);
+                aggregate_specs.push(Some(sum_column_index));
+            } else {
+                return Ok(None);
+            }
+            column_names.push(
+                alias
+                    .clone()
+                    .unwrap_or_else(|| infer_expr_name(expr, index + 1)),
+            );
+        }
+
+        let mut parent_projection = vec![group_join_index, group_column_index];
+        parent_projection.sort_unstable();
+        parent_projection.dedup();
+        let Some(parent_join_position) = parent_projection
+            .iter()
+            .position(|index| *index == group_join_index)
+        else {
+            return Ok(None);
+        };
+        let Some(parent_group_position) = parent_projection
+            .iter()
+            .position(|index| *index == group_column_index)
+        else {
+            return Ok(None);
+        };
+
+        let mut child_projection = vec![child_join_index];
+        child_projection.extend(sum_columns);
+        child_projection.sort_unstable();
+        child_projection.dedup();
+        let Some(child_join_position) = child_projection
+            .iter()
+            .position(|index| *index == child_join_index)
+        else {
+            return Ok(None);
+        };
+        let mut aggregates = Vec::with_capacity(aggregate_specs.len());
+        for sum_column in aggregate_specs {
+            match sum_column {
+                None => aggregates.push(HashGroupedAggregateKind::CountRows),
+                Some(column_index) => {
+                    let Some(value_position) = child_projection
+                        .iter()
+                        .position(|index| *index == column_index)
+                    else {
+                        return Ok(None);
+                    };
+                    aggregates.push(HashGroupedAggregateKind::Sum { value_position });
+                }
+            }
+        }
+
+        let order_by = if query.order_by.is_empty() {
+            None
+        } else {
+            let Some(order_by) = projection_order_by_plan(&query.order_by, &select.projection)
+            else {
+                return Ok(None);
+            };
+            Some(order_by)
+        };
+        let limit = query
+            .limit
+            .as_ref()
+            .map(|expr| self.eval_constant_i64(expr, params, &BTreeMap::new()))
+            .transpose()?
+            .map(|value| usize::try_from(value.max(0)).unwrap_or(usize::MAX));
+        let offset = query
+            .offset
+            .as_ref()
+            .map(|expr| self.eval_constant_i64(expr, params, &BTreeMap::new()))
+            .transpose()?
+            .map(|value| usize::try_from(value.max(0)).unwrap_or(usize::MAX))
+            .unwrap_or(0);
+
+        Ok(Some(HashJoinGroupedAggregatePlan {
+            group_table: group_name,
+            parent_projection,
+            parent_join_position,
+            parent_group_position,
+            child_table: child_name,
+            child_projection,
+            child_join_position,
+            aggregates,
+            column_names,
+            order_by,
+            limit,
+            offset,
+        }))
+    }
+
     /// Executes `a JOIN b ON b.fk = a.key JOIN c ON c.key = b.key2
     /// GROUP BY a.<column>` with `COUNT(*)`/`AVG(c.<column>)` aggregates.
     ///
@@ -3587,4 +4091,48 @@ impl EngineRuntime {
             offset,
         }))
     }
+}
+
+/// Returns whether grouping by the supplied parent columns can emit at most one
+/// row per group. A nullable unique key cannot satisfy this because SQL treats
+/// NULLs as distinct for uniqueness but groups all NULLs together.
+pub(crate) fn group_by_determines_parent_row(
+    group_column_indexes: &[usize],
+    parent_schema: &TableSchema,
+    catalog: &CatalogState,
+) -> bool {
+    let groups_column = |name: &str| {
+        parent_schema
+            .columns
+            .iter()
+            .position(|column| identifiers_equal(&column.name, name))
+            .is_some_and(|index| group_column_indexes.contains(&index))
+    };
+
+    if !parent_schema.primary_key_columns.is_empty()
+        && parent_schema
+            .primary_key_columns
+            .iter()
+            .all(|name| groups_column(name))
+    {
+        return true;
+    }
+
+    catalog.indexes.values().any(|index| {
+        identifiers_equal(&index.table_name, &parent_schema.name)
+            && index.kind == IndexKind::Btree
+            && index.unique
+            && index.predicate_sql.is_none()
+            && !index.columns.is_empty()
+            && index.columns.iter().all(|key| {
+                key.expression_sql.is_none()
+                    && key.column_name.as_deref().is_some_and(|name| {
+                        parent_schema.columns.iter().any(|column| {
+                            identifiers_equal(&column.name, name)
+                                && !column.nullable
+                                && groups_column(name)
+                        })
+                    })
+            })
+    })
 }

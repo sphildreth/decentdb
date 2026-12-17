@@ -150,6 +150,18 @@ impl WalIndex {
         self.mark_dirty_since_demote(page_id);
     }
 
+    /// Adds the latest recovered version of every page that advanced past
+    /// `cutoff`, retaining existing versions required by active readers.
+    pub(crate) fn merge_newer_versions_after(&mut self, newer: &Self, cutoff: u64) {
+        for (page_id, versions) in &newer.pages {
+            if let Some(version) = versions.last()
+                && version.lsn > cutoff
+            {
+                self.add_version(*page_id, version.clone(), true);
+            }
+        }
+    }
+
     pub(crate) fn latest_visible(&self, page_id: PageId, snapshot_lsn: u64) -> Option<&WalVersion> {
         self.pages.get(&page_id).and_then(|versions| {
             versions

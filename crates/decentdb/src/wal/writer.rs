@@ -130,7 +130,15 @@ pub(crate) fn commit_pages(
     max_page_count: u32,
 ) -> Result<u64> {
     let _process_guard = wal.lock_process_writer()?;
-    wal.refresh_from_coordination(pager)?;
+    match wal.refresh_from_coordination(pager)? {
+        crate::wal::CoordinationRefreshOutcome::UpToDate
+        | crate::wal::CoordinationRefreshOutcome::Refreshed => {}
+        crate::wal::CoordinationRefreshOutcome::SkippedActiveReaders => {
+            return Err(DbError::busy(
+                "WAL refresh deferred by active readers; retry after readers finish",
+            ));
+        }
+    }
     let mut writer_state = wal
         .inner
         .write_lock
@@ -224,7 +232,14 @@ pub(crate) fn commit_pages_if_latest(
     expected_checkpoint_epoch: u64,
 ) -> Result<u64> {
     let _process_guard = wal.lock_process_writer()?;
-    wal.refresh_from_coordination(pager)?;
+    if matches!(
+        wal.refresh_from_coordination(pager)?,
+        crate::wal::CoordinationRefreshOutcome::SkippedActiveReaders
+    ) {
+        return Err(DbError::busy(
+            "WAL refresh deferred by active readers; retry after readers finish",
+        ));
+    }
     let mut writer_state = wal
         .inner
         .write_lock
@@ -242,7 +257,9 @@ pub(crate) fn commit_pages_if_latest(
         // every durable page, so our staged pages are safe to append at the
         // current WAL end.
         let current_epoch = wal.inner.checkpoint_epoch.load(Ordering::Acquire);
-        if current_epoch == expected_checkpoint_epoch {
+        if current_epoch == expected_checkpoint_epoch
+            || wal.process_coordination_snapshot()?.is_some()
+        {
             return Err(DbError::transaction(format!(
                 "transaction conflict: WAL advanced from {expected_latest_lsn} to {latest}"
             )));

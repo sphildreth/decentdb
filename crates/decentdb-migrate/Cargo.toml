@@ -11,7 +11,7 @@ repository.workspace = true
 [dependencies]
 anyhow.workspace = true
 clap = { workspace = true, features = ["derive"] }
-decentdb = { version = "3.1.0", path = "../decentdb" }
+decentdb = { version = "3.1.1", path = "../decentdb" }
 flate2 = "1.1.11"
 getrandom = "0.4.3"
 serde_json = "1.0.157"

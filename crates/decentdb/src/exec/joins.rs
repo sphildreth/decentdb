@@ -1650,6 +1650,24 @@ impl EngineRuntime {
             }
         }
 
+        if let Some(row_ids) = self.simple_compound_range_indexed_row_ids(
+            table,
+            name,
+            alias.as_deref().unwrap_or(name),
+            filter,
+            params,
+        )? {
+            return self
+                .dataset_from_row_id_set(
+                    table,
+                    row_source,
+                    alias,
+                    RuntimeRowIdSet::Many(&row_ids),
+                    false,
+                )
+                .map(Some);
+        }
+
         if let Some(row_ids) =
             self.trigram_candidate_row_ids_for_filter(name, alias, filter, params, ctes)?
         {
@@ -2999,8 +3017,16 @@ impl EngineRuntime {
                 if join_values.len() == 1 {
                     keys.row_ids_for_value_set(join_values[0])?
                 } else {
+                    let index = probe_index.ok_or_else(|| {
+                        DbError::internal("index-backed join is missing its probe index")
+                    })?;
+                    let values = join_values
+                        .iter()
+                        .map(|value| (*value).clone())
+                        .collect::<Vec<_>>();
+                    let encoded = encode_composite_index_key_for_index(index, &values)?;
                     keys.row_id_set_for_key(&RuntimeBtreeKey::Encoded(RuntimeEncodedKey::from_vec(
-                        Row::new(join_values.into_iter().cloned().collect()).encode()?,
+                        encoded,
                     )))
                 }
             } else if join_values.len() == 1 {
@@ -3328,10 +3354,16 @@ impl EngineRuntime {
                     if join_values.len() == 1 {
                         keys.row_ids_for_value_set(join_values[0])?
                     } else {
+                        let index = probe_index.ok_or_else(|| {
+                            DbError::internal("index-backed join is missing its probe index")
+                        })?;
+                        let values = join_values
+                            .iter()
+                            .map(|value| (*value).clone())
+                            .collect::<Vec<_>>();
+                        let encoded = encode_composite_index_key_for_index(index, &values)?;
                         keys.row_id_set_for_key(&RuntimeBtreeKey::Encoded(
-                            RuntimeEncodedKey::from_vec(
-                                Row::new(join_values.into_iter().cloned().collect()).encode()?,
-                            ),
+                            RuntimeEncodedKey::from_vec(encoded),
                         ))
                     }
                 } else if join_values.len() == 1 {

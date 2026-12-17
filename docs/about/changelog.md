@@ -33,6 +33,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   themselves under `DDB_DISABLE_FAST_PATHS=1`, matching the documented
   differential-testing convention.
 
+## [3.1.1] - 2026-12-15
+
+### Added
+
+- **Bounded composite index ranges** (DDB-133): newly created composite B-tree
+  indexes use an opt-in order-preserving key encoding carried by an optional
+  backward-compatible catalog marker, enabling equality-prefix + trailing-range
+  seeks, ordered sort elision, and covering projections on runtime and
+  persisted page-level secondary trees. Legacy indexes keep their old key bytes
+  and take the fallback path; no database/WAL format bump or migration parser
+  is required.
+
+### Fixed
+
+- **Single-row DML on large indexed tables** (DDB-134): paged table manifests
+  preserve dense directory capacity across commits, only changed tail chunks
+  are checksummed/applied during append-only persistence, reader metadata is
+  not rebuilt for large tables on every write, and write transactions detach
+  copy-on-write runtime state before mutating. A write-hot decoded manifest
+  cache avoids repeating table reloads at the low-memory default setting.
+- **Grouped join aggregates** (DDB-132): qualified or ordinal `GROUP BY`
+  queries on indexed joins now fall back to generic grouping unless the group
+  key functionally determines the parent row. Integer `SUM` values retain
+  exact `INT64` type and precision on the remaining unique-key fast path.
+- **Cross-process WAL writers** (DDB-131): commits now refresh to the
+  coordination WAL position before appending, merging new page versions while
+  preserving versions needed by active readers; direct writers serialize their
+  read-modify-write cycle, explicit write transactions serialize through commit
+  and release their reader before commit, and committed WAL positions must
+  advance monotonically. Publication rejects any WAL-end regression
+  unconditionally, reader-safe refreshes leave spilled WAL-index versions
+  untouched, and read-only explicit transactions no longer hold the
+  cross-process writer lock.
+
+### Changed
+
+- **Read-path fast paths** (DDB-137, DDB-139): warm 1M-row point hit/miss
+  now pass the 1.25x comparison target, grouped-join aggregates use a
+  hash-group path, JSON root keys and LIKE/trigram substring filters reuse
+  projected caches, and fulltext/trigram id projections avoid unnecessary
+  row materialization. The indexed range, window, build B-tree and build
+  fulltext cases remain slower than SQLite and are tracked in the performance
+  plan.
+- **Prepared-read row-source cap** (DDB-137): prepared simple point reads may
+  retain a row source up to 1,048,576 rows within the existing cache-derived
+  budget and four-table residency bound. This trades memory for hot-read
+  latency; the first read after reopen still pays the load.
+- **Page-native table primitives** (DDB-147): incremental B+tree insert,
+  overflow-backed row values, and a typed incremental table-row tree with
+  tombstone deletion were added as the foundation for the table/WAL rewrite.
+  They are not yet wired into table persistence.
+
 ## [3.1.0] - 2026-12-13
 
 This minor release publishes the Python driver to PyPI, promotes the

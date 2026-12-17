@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::btree::cursor::BtreeCursor;
+use crate::btree::incremental::IncrementalBtree;
 use crate::btree::page::BtreePage;
 use crate::btree::page::decode_page;
 use crate::btree::read::find_exact;
@@ -27,6 +28,24 @@ pub(crate) struct TableBtree<S: PageStore> {
     tree: Btree<S>,
 }
 
+/// Page-native table tree with incremental inserts and overflow-backed rows.
+///
+/// Unlike [`TableBtree`], inserting a row does not rebuild the whole tree.
+/// Deletes write a tombstone row that point lookups and cursors skip; physical
+/// page reclamation is deferred to a later compaction.
+#[derive(Debug)]
+pub(crate) struct IncrementalTableBtree<S: PageStore> {
+    tree: IncrementalBtree<S>,
+}
+
+#[derive(Debug)]
+pub(crate) struct IncrementalTableBtreeCursor<'a, S: PageStore> {
+    inner: BtreeCursor<'a, S>,
+}
+
+const ROW_VALUE_TAG: u8 = 1;
+const TOMBSTONE_VALUE_TAG: u8 = 0;
+
 #[derive(Debug)]
 pub(crate) struct TableBtreeCursor<'a, S: PageStore> {
     inner: BtreeCursor<'a, S>,
@@ -36,6 +55,154 @@ pub(crate) struct TableBtreeCursor<'a, S: PageStore> {
 pub(crate) struct TableBtreeView<'a, S: PageStore> {
     store: &'a S,
     root_page_id: Option<PageId>,
+}
+
+impl<S: PageStore> IncrementalTableBtree<S> {
+    pub(crate) fn new(store: S) -> Self {
+        Self {
+            tree: IncrementalBtree::new(store),
+        }
+    }
+
+    pub(crate) fn with_root(store: S, root_page_id: Option<PageId>) -> Self {
+        Self {
+            tree: IncrementalBtree::with_root(store, root_page_id),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn root_page_id(&self) -> Option<PageId> {
+        self.tree.root_page_id()
+    }
+
+    #[must_use]
+    pub(crate) fn page_size(&self) -> u32 {
+        self.tree.page_size()
+    }
+
+    #[must_use]
+    pub(crate) fn store(&self) -> &S {
+        self.tree.store()
+    }
+
+    pub(crate) fn into_parts(self) -> (S, Option<PageId>) {
+        self.tree.into_parts()
+    }
+
+    pub(crate) fn insert_row(
+        &mut self,
+        row_id: i64,
+        values: Vec<Value>,
+    ) -> Result<Option<TableRow>> {
+        let payload = encode_incremental_row::<S>(values)?;
+        self.tree
+            .insert(encode_row_id_key(row_id), payload)?
+            .map(|previous| decode_incremental_row(row_id, previous))
+            .transpose()
+            .map(Option::flatten)
+    }
+
+    pub(crate) fn get_row(&self, row_id: i64) -> Result<Option<TableRow>> {
+        self.tree
+            .get(encode_row_id_key(row_id))?
+            .map(|payload| decode_incremental_row(row_id, payload))
+            .transpose()
+            .map(Option::flatten)
+    }
+
+    pub(crate) fn delete_row(&mut self, row_id: i64) -> Result<Option<TableRow>> {
+        self.tree
+            .insert(encode_row_id_key(row_id), vec![TOMBSTONE_VALUE_TAG])?
+            .map(|previous| decode_incremental_row(row_id, previous))
+            .transpose()
+            .map(Option::flatten)
+    }
+
+    pub(crate) fn cursor_from_start(&self) -> Result<IncrementalTableBtreeCursor<'_, S>> {
+        Ok(IncrementalTableBtreeCursor {
+            inner: BtreeCursor::from_start(self.tree.store(), self.tree.root_page_id())?,
+        })
+    }
+
+    pub(crate) fn cursor_from_end(&self) -> Result<IncrementalTableBtreeCursor<'_, S>> {
+        Ok(IncrementalTableBtreeCursor {
+            inner: BtreeCursor::from_end(self.tree.store(), self.tree.root_page_id())?,
+        })
+    }
+
+    pub(crate) fn cursor_seek_forward(
+        &self,
+        row_id: i64,
+    ) -> Result<IncrementalTableBtreeCursor<'_, S>> {
+        Ok(IncrementalTableBtreeCursor {
+            inner: BtreeCursor::seek_forward(
+                self.tree.store(),
+                self.tree.root_page_id(),
+                encode_row_id_key(row_id),
+            )?,
+        })
+    }
+
+    pub(crate) fn cursor_seek_backward(
+        &self,
+        row_id: i64,
+    ) -> Result<IncrementalTableBtreeCursor<'_, S>> {
+        Ok(IncrementalTableBtreeCursor {
+            inner: BtreeCursor::seek_backward(
+                self.tree.store(),
+                self.tree.root_page_id(),
+                encode_row_id_key(row_id),
+            )?,
+        })
+    }
+}
+
+impl<'a, S: PageStore> IncrementalTableBtreeCursor<'a, S> {
+    pub(crate) fn next(&mut self) -> Result<Option<TableRow>> {
+        while let Some((key, payload)) = self.inner.next()? {
+            if let Some(row) = decode_incremental_row(decode_row_id_key(key), payload)? {
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn prev(&mut self) -> Result<Option<TableRow>> {
+        while let Some((key, payload)) = self.inner.prev()? {
+            if let Some(row) = decode_incremental_row(decode_row_id_key(key), payload)? {
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn encode_incremental_row<S: PageStore>(values: Vec<Value>) -> Result<Vec<u8>> {
+    let mut payload = encode_row_payload::<S>(values)?;
+    payload.insert(0, ROW_VALUE_TAG);
+    Ok(payload)
+}
+
+fn decode_incremental_row(row_id: i64, payload: Vec<u8>) -> Result<Option<TableRow>> {
+    match payload.first().copied() {
+        Some(TOMBSTONE_VALUE_TAG) => Ok(None),
+        Some(ROW_VALUE_TAG) => {
+            let row = Row::decode(&payload[1..])?;
+            Ok(Some(TableRow {
+                row_id,
+                values: row.values().to_vec(),
+            }))
+        }
+        _ => Err(crate::error::DbError::corruption(
+            "incremental table row has an unknown value tag",
+        )),
+    }
+}
+
+impl IncrementalTableBtree<InMemoryPageStore> {
+    pub(crate) fn with_page_size(page_size: u32) -> Self {
+        Self::new(InMemoryPageStore::new(page_size))
+    }
 }
 
 impl<S: PageStore> TableBtree<S> {
@@ -613,5 +780,89 @@ mod tests {
 
         assert_eq!(collected, expected);
         assert_eq!(reopened, expected);
+    }
+
+    #[test]
+    fn incremental_table_tree_deletes_are_tombstoned_and_skipped() {
+        use crate::btree::table::IncrementalTableBtree;
+
+        let mut tree = IncrementalTableBtree::with_page_size(256);
+        for row_id in 0..5_i64 {
+            tree.insert_row(row_id, vec![Value::Int64(row_id)])
+                .expect("insert");
+        }
+        assert_eq!(tree.delete_row(2).expect("delete").expect("row").row_id, 2);
+        assert!(tree.get_row(2).expect("get").is_none());
+        assert!(tree.delete_row(2).expect("delete").is_none());
+        let scan = |tree: &IncrementalTableBtree<_>| {
+            let mut cursor = tree.cursor_from_start().expect("cursor");
+            let mut ids = Vec::new();
+            while let Some(row) = cursor.next().expect("step") {
+                ids.push(row.row_id);
+            }
+            ids
+        };
+        assert_eq!(scan(&tree), vec![0, 1, 3, 4]);
+        tree.insert_row(2, vec![Value::Int64(22)])
+            .expect("reinsert after delete");
+        assert_eq!(
+            tree.get_row(2).expect("get").expect("row").values,
+            vec![Value::Int64(22)]
+        );
+        assert_eq!(scan(&tree), vec![0, 1, 2, 3, 4]);
+        for row_id in 0..5_i64 {
+            if row_id != 4 {
+                tree.delete_row(row_id).expect("delete");
+            }
+        }
+        assert_eq!(scan(&tree), vec![4]);
+        let (store, root) = tree.into_parts();
+        let reopened = IncrementalTableBtree::with_root(store, root);
+        assert!(reopened.get_row(0).expect("get").is_none());
+        assert_eq!(reopened.get_row(4).expect("get").expect("row").row_id, 4);
+    }
+
+    #[test]
+    fn incremental_table_tree_stores_overflow_rows_and_reopens() {
+        use crate::btree::table::IncrementalTableBtree;
+
+        let mut tree = IncrementalTableBtree::with_page_size(256);
+        let mut expected = std::collections::BTreeMap::new();
+        for row_id in 0..300_i64 {
+            let values = vec![
+                Value::Int64(row_id),
+                Value::Text(format!(
+                    "row-{row_id}-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-padding-{}",
+                    row_id % 7
+                )),
+            ];
+            assert!(
+                tree.insert_row(row_id, values.clone())
+                    .expect("insert")
+                    .is_none()
+            );
+            expected.insert(row_id, values);
+        }
+        for (row_id, values) in &expected {
+            assert_eq!(
+                tree.get_row(*row_id).expect("get").expect("row").values,
+                *values
+            );
+        }
+        let rows = {
+            let mut cursor = tree.cursor_from_start().expect("cursor");
+            let mut rows = Vec::new();
+            while let Some(row) = cursor.next().expect("step") {
+                rows.push(row.row_id);
+            }
+            rows
+        };
+        assert_eq!(rows, expected.keys().copied().collect::<Vec<_>>());
+        let (store, root) = tree.into_parts();
+        let reopened = IncrementalTableBtree::with_root(store, root);
+        assert_eq!(
+            reopened.get_row(42).expect("get").expect("row").values,
+            expected[&42]
+        );
     }
 }

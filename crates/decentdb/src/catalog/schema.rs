@@ -197,6 +197,12 @@ pub(crate) struct IndexSchema {
     pub(crate) predicate_sql: Option<String>,
     pub(crate) full_text: Option<crate::search::fulltext::AnalyzerConfig>,
     pub(crate) fresh: bool,
+    /// Whether multi-column index keys use the order-preserving framed
+    /// encoding (`record::key::encode_composite_index_key`) instead of the
+    /// legacy `Row::encode` bytes. Legacy indexes keep their stored bytes;
+    /// newly created indexes opt in and persist the marker through an
+    /// optional catalog section.
+    pub(crate) composite_key_v2: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -552,6 +558,7 @@ mod tests {
             include_columns: vec![],
             predicate_sql: None,
             full_text: None,
+            composite_key_v2: false,
             fresh: true,
         };
         let copied = index.clone();

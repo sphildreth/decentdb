@@ -24,9 +24,10 @@ use super::{
     EngineRuntime, PAGED_TABLE_RESIDENT_APPEND_ROW_THRESHOLD, PreparedTablePageAppend,
     RuntimeBtreeKey, RuntimeIndex, RuntimeRowIdSet, StoredRow, TablePageManifest, TableRowRef,
     TableRowSource, compare_values, compute_index_key, compute_index_values,
-    covering_payload_values_for_row, generated_columns_are_stored, infer_expr_name,
-    plain_single_text_index_column_position, row_satisfies_index_predicate,
-    row_satisfies_index_predicate_with_expr, spatial_index_value_for_row, table_row_dataset,
+    covering_payload_values_for_row, encode_composite_index_key_for_index,
+    generated_columns_are_stored, infer_expr_name, plain_single_text_index_column_position,
+    row_satisfies_index_predicate, row_satisfies_index_predicate_with_expr,
+    spatial_index_value_for_row, table_row_dataset,
 };
 
 #[cfg(test)]
@@ -66,6 +67,7 @@ pub(crate) struct PreparedBtreeIndex {
     pub(crate) covering_payload_column_indexes: Vec<usize>,
     pub(crate) nullable: bool,
     pub(crate) unique: bool,
+    pub(crate) composite_key_v2: bool,
     pub(crate) predicate_expr: Option<Expr>,
 }
 
@@ -1766,7 +1768,10 @@ impl EngineRuntime {
                         row_ids_have_live_row(
                             self,
                             &child.child_table_name,
-                            keys.row_ids_for_encoded_key_prefix(&[Value::Int64(row_id)])?,
+                            keys.row_ids_for_encoded_key_prefix(
+                                &[Value::Int64(row_id)],
+                                index_schema.composite_key_v2,
+                            )?,
                         )?
                     } else {
                         row_id_set_has_live_row(
@@ -6507,6 +6512,7 @@ fn prepare_btree_insert_index(
         int64_key,
         uuid_key,
         has_covering_payload: !index.include_columns.is_empty(),
+        composite_key_v2: index.composite_key_v2,
         covering_payload_column_indexes: prepare_btree_index_covering_payload_column_indexes(
             table, index,
         ),
@@ -6706,6 +6712,13 @@ fn validate_prepared_insert(
         {
             continue;
         }
+        let Some(parent_index_schema) = runtime.catalog.index(&foreign_key.parent_index_name)
+        else {
+            return Err(DbError::internal(format!(
+                "runtime index {} is missing",
+                foreign_key.parent_index_name
+            )));
+        };
         let Some(super::RuntimeIndex::Btree { keys, .. }) =
             runtime.index(&foreign_key.parent_index_name)
         else {
@@ -6726,9 +6739,16 @@ fn validate_prepared_insert(
         let matched_row_ids = if child_values.len() == 1 {
             keys.row_ids_for_value(child_values[0])?
         } else {
-            keys.row_ids_for_key(&RuntimeBtreeKey::Encoded(RuntimeEncodedKey::from_vec(
-                Row::new(child_values.iter().map(|value| (*value).clone()).collect()).encode()?,
-            )))
+            let values = child_values
+                .iter()
+                .map(|value| (*value).clone())
+                .collect::<Vec<_>>();
+            {
+                let encoded = encode_composite_index_key_for_index(parent_index_schema, &values)?;
+                keys.row_ids_for_key(&RuntimeBtreeKey::Encoded(RuntimeEncodedKey::from_vec(
+                    encoded,
+                )))
+            }
         };
         if matched_row_ids.is_empty() {
             return Err(DbError::constraint(format!(
@@ -7355,6 +7375,10 @@ fn prepared_btree_index_key(index: &PreparedBtreeIndex, row: &[Value]) -> Result
         .collect::<Result<Vec<_>>>()?;
     if values.len() == 1 {
         encode_runtime_index_key(&values[0]).map(RuntimeBtreeKey::Encoded)
+    } else if index.composite_key_v2 {
+        crate::record::key::encode_composite_index_key(&values)
+            .map(RuntimeEncodedKey::from_vec)
+            .map(RuntimeBtreeKey::Encoded)
     } else {
         Row::new(values)
             .encode()
@@ -7924,6 +7948,7 @@ fn compound_btree_range_row_ids_for_filter(
                 prefix_values.len(),
                 lower.as_ref(),
                 upper.as_ref(),
+                index.composite_key_v2,
             )?,
             fully_covers_filter: used_predicate_count == predicates.len(),
         }));
@@ -8262,7 +8287,66 @@ fn compound_btree_range_row_ids(
     range_value_index: usize,
     lower: Option<&DmlRangeBoundValue>,
     upper: Option<&DmlRangeBoundValue>,
+    composite_key_v2: bool,
 ) -> Result<Vec<i64>> {
+    if composite_key_v2 {
+        use std::ops::Bound;
+        let equality_prefix = crate::record::key::composite_index_key_prefix(prefix_values)?;
+        let lower_bound = match lower {
+            None => Bound::Included(equality_prefix.clone()),
+            Some(bound) => {
+                let mut values = prefix_values.to_vec();
+                values.push(bound.value.clone());
+                let prefix = crate::record::key::composite_index_key_prefix(&values)?;
+                if bound.inclusive {
+                    Bound::Included(prefix)
+                } else {
+                    match crate::record::key::index_prefix_successor(&prefix) {
+                        Some(successor) => Bound::Included(successor),
+                        None => return Ok(Vec::new()),
+                    }
+                }
+            }
+        };
+        let upper_bound = match upper {
+            None => match crate::record::key::index_prefix_successor(&equality_prefix) {
+                Some(successor) => Bound::Excluded(successor),
+                None => Bound::Unbounded,
+            },
+            Some(bound) => {
+                let mut values = prefix_values.to_vec();
+                values.push(bound.value.clone());
+                let prefix = crate::record::key::composite_index_key_prefix(&values)?;
+                if bound.inclusive {
+                    match crate::record::key::index_prefix_successor(&prefix) {
+                        Some(successor) => Bound::Excluded(successor),
+                        None => Bound::Unbounded,
+                    }
+                } else {
+                    Bound::Excluded(prefix)
+                }
+            }
+        };
+        let lower_ref = match &lower_bound {
+            Bound::Included(key) => Bound::Included(key.as_slice()),
+            Bound::Excluded(key) => Bound::Excluded(key.as_slice()),
+            Bound::Unbounded => Bound::Unbounded,
+        };
+        let upper_ref = match &upper_bound {
+            Bound::Included(key) => Bound::Included(key.as_slice()),
+            Bound::Excluded(key) => Bound::Excluded(key.as_slice()),
+            Bound::Unbounded => Bound::Unbounded,
+        };
+        let mut row_ids = Vec::new();
+        keys.for_each_encoded_key_range(lower_ref, upper_ref, false, |_key, row_id| {
+            row_ids.push(row_id);
+            Ok(false)
+        })?;
+        row_ids.sort_unstable();
+        row_ids.dedup();
+        return Ok(row_ids);
+    }
+    let _ = range_value_index;
     let mut row_ids = Vec::new();
     let mut collect_matching_row_ids =
         |encoded_key: &[u8], entry_row_ids: &[i64], deleted: &BTreeSet<i64>| -> Result<()> {
@@ -9289,7 +9373,8 @@ fn matching_foreign_key_children_for_parent_rows(
     let mut matching_children = BTreeMap::<i64, StoredRow>::new();
     if use_prefix_scan {
         let parent_key_refs = parent_keys.iter().map(Vec::as_slice).collect::<Vec<_>>();
-        let row_ids = keys.row_ids_for_encoded_key_prefixes(&parent_key_refs)?;
+        let row_ids =
+            keys.row_ids_for_encoded_key_prefixes(&parent_key_refs, index_schema.composite_key_v2)?;
         for row_id in row_ids {
             let Some(row) = row_source.row_by_id(row_id)? else {
                 continue;
@@ -9323,8 +9408,9 @@ fn matching_foreign_key_children_for_parent_rows(
             }
         } else {
             for parent_key in &parent_keys {
+                let encoded = encode_composite_index_key_for_index(index_schema, parent_key)?;
                 keys.row_ids_for_key(&RuntimeBtreeKey::Encoded(RuntimeEncodedKey::from_vec(
-                    Row::new(parent_key.clone()).encode()?,
+                    encoded,
                 )))
                 .into_iter()
                 .try_for_each(|row_id| -> Result<()> {
@@ -9452,6 +9538,7 @@ fn prepared_delete_has_referencing_child(
                     .iter()
                     .map(|value| (*value).clone())
                     .collect::<Vec<_>>(),
+                index_schema.composite_key_v2,
             )?;
             return row_ids_have_live_row(runtime, &child.child_table_name, row_ids);
         }
@@ -9462,8 +9549,13 @@ fn prepared_delete_has_referencing_child(
                 keys.row_ids_for_value_set(parent_values[0])?,
             );
         }
+        let parent_values = parent_values
+            .iter()
+            .map(|value| (*value).clone())
+            .collect::<Vec<_>>();
+        let encoded = encode_composite_index_key_for_index(index_schema, &parent_values)?;
         let row_ids = keys.row_ids_for_key(&RuntimeBtreeKey::Encoded(RuntimeEncodedKey::from_vec(
-            Row::new(parent_values.iter().map(|value| (*value).clone()).collect()).encode()?,
+            encoded,
         )));
         return row_ids_have_live_row(runtime, &child.child_table_name, row_ids);
     }
@@ -10418,9 +10510,8 @@ fn fk_matching_row_ids_via_index(
     if foreign_key.columns.len() == 1 {
         return keys.row_ids_for_value(&parent_key[0]).map(Some);
     }
-    let key = RuntimeBtreeKey::Encoded(RuntimeEncodedKey::from_vec(
-        Row::new(parent_key.to_vec()).encode()?,
-    ));
+    let encoded = encode_composite_index_key_for_index(index, parent_key)?;
+    let key = RuntimeBtreeKey::Encoded(RuntimeEncodedKey::from_vec(encoded));
     Ok(Some(keys.row_ids_for_key(&key)))
 }
 
@@ -11401,6 +11492,7 @@ mod tests {
             covering_payload_column_indexes: vec![],
             nullable: true,
             unique: false,
+            composite_key_v2: false,
             predicate_expr: None,
         };
         let row = vec![Value::Text("a".to_string()), Value::Null];
@@ -11415,6 +11507,7 @@ mod tests {
             covering_payload_column_indexes: vec![],
             nullable: false,
             unique: false,
+            composite_key_v2: false,
             predicate_expr: None,
         };
         let key = prepared_btree_index_key(&index2, &[Value::Int64(99)]).unwrap();
@@ -11433,6 +11526,7 @@ mod tests {
             covering_payload_column_indexes: vec![],
             nullable: false,
             unique: false,
+            composite_key_v2: false,
             predicate_expr: None,
         };
         let key = prepared_btree_index_key(&index_uuid, &[Value::Uuid(uuid)]).unwrap();
@@ -11447,6 +11541,7 @@ mod tests {
             covering_payload_column_indexes: vec![],
             nullable: false,
             unique: false,
+            composite_key_v2: false,
             predicate_expr: None,
         };
         match prepared_btree_index_key(&index3, &[Value::Text("x".to_string())]).unwrap() {
@@ -12026,6 +12121,7 @@ mod tests {
                 include_columns: vec![],
                 predicate_sql: None,
                 full_text: None,
+                composite_key_v2: false,
                 fresh: true,
             },
         );
@@ -12209,6 +12305,7 @@ mod tests {
                 include_columns: vec![],
                 predicate_sql: None,
                 full_text: None,
+                composite_key_v2: false,
                 fresh: true,
             },
         );
@@ -13498,6 +13595,7 @@ mod dml_private_tests {
             covering_payload_column_indexes: vec![],
             nullable: true,
             unique: false,
+            composite_key_v2: false,
             predicate_expr: None,
         };
         let row = vec![Value::Null];
@@ -13517,6 +13615,7 @@ mod dml_private_tests {
             covering_payload_column_indexes: vec![],
             nullable: false,
             unique: false,
+            composite_key_v2: false,
             predicate_expr: None,
         };
         let row3 = vec![Value::Text("x".to_string())];
@@ -13535,6 +13634,7 @@ mod dml_private_tests {
             covering_payload_column_indexes: vec![],
             nullable: false,
             unique: false,
+            composite_key_v2: false,
             predicate_expr: None,
         };
         let row4 = vec![Value::Text("a".to_string()), Value::Int64(2)];

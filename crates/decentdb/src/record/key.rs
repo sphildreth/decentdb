@@ -9,8 +9,8 @@ use smallvec::SmallVec;
 
 use crate::error::{DbError, Result};
 use crate::record::value::{
-    IP_FAMILY_V4, Value, compare_cidr, compare_decimal, compare_interval, compare_ip_addr,
-    compare_mac_addr, normalize_decimal,
+    IP_FAMILY_V4, IP_FAMILY_V6, Value, compare_cidr, compare_decimal, compare_interval,
+    compare_ip_addr, compare_mac_addr, normalize_decimal,
 };
 
 const TAG_NULL: u8 = 0;
@@ -180,6 +180,299 @@ pub(crate) fn encode_runtime_index_key(value: &Value) -> Result<RuntimeEncodedKe
             "spatial values cannot be encoded as generic BTREE index keys",
         )),
     }
+}
+
+/// Encodes a multi-column index key with an order-preserving, self-delimiting
+/// field framing.
+///
+/// Each field is the canonical single-value index key wrapped as
+/// `escape(0x00) || field || 0x00 0x00`, where `0x00` bytes inside the field
+/// are escaped as `0x00 0x01`. Lexicographic comparison of the concatenated
+/// wrapped fields therefore matches tuple comparison of the field values, and
+/// concatenating wrapped leading fields is a true prefix of every full key
+/// with those leading values. Legacy composite indexes keep their historical
+/// `Row::encode` key bytes; new indexes opt into this encoding explicitly.
+pub(crate) fn encode_composite_index_key(values: &[Value]) -> Result<Vec<u8>> {
+    let mut output = Vec::new();
+    append_composite_index_key_prefix(&mut output, values)?;
+    Ok(output)
+}
+
+pub(crate) fn append_composite_index_key_prefix(
+    output: &mut Vec<u8>,
+    values: &[Value],
+) -> Result<()> {
+    for value in values {
+        let encoded = encode_runtime_index_key(value)?;
+        append_wrapped_index_field(output, &encoded);
+    }
+    Ok(())
+}
+
+pub(crate) fn composite_index_key_prefix(values: &[Value]) -> Result<Vec<u8>> {
+    let mut output = Vec::new();
+    append_composite_index_key_prefix(&mut output, values)?;
+    Ok(output)
+}
+
+fn append_wrapped_index_field(output: &mut Vec<u8>, field: &[u8]) {
+    for byte in field {
+        if *byte == 0 {
+            output.push(0);
+            output.push(1);
+        } else {
+            output.push(*byte);
+        }
+    }
+    output.push(0);
+    output.push(0);
+}
+
+fn read_wrapped_index_field(bytes: &[u8], offset: &mut usize) -> Option<Vec<u8>> {
+    let mut field = Vec::new();
+    loop {
+        let byte = *bytes.get(*offset)?;
+        *offset += 1;
+        if byte == 0 {
+            let next = *bytes.get(*offset)?;
+            *offset += 1;
+            match next {
+                0 => return Some(field),
+                1 => field.push(0),
+                _ => return None,
+            }
+        } else {
+            field.push(byte);
+        }
+    }
+}
+
+pub(crate) fn composite_index_key_matches_prefix(
+    key: &[u8],
+    prefix_values: &[Value],
+) -> Result<bool> {
+    if prefix_values.is_empty() {
+        return Ok(true);
+    }
+    let prefix = composite_index_key_prefix(prefix_values)?;
+    Ok(key.starts_with(prefix.as_slice()))
+}
+
+pub(crate) fn decode_composite_index_key(bytes: &[u8]) -> Option<Vec<Value>> {
+    let mut values = Vec::new();
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let field = read_wrapped_index_field(bytes, &mut offset)?;
+        values.push(decode_runtime_index_key_value(&field)?);
+    }
+    Some(values)
+}
+
+/// Returns the smallest byte string strictly greater than every key that
+/// starts with `prefix`, or `None` when no such byte string exists.
+pub(crate) fn index_prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut successor = prefix.to_vec();
+    while let Some(last) = successor.pop() {
+        if last != u8::MAX {
+            successor.push(last + 1);
+            return Some(successor);
+        }
+    }
+    None
+}
+
+pub(crate) fn decode_runtime_index_key_value(key: &[u8]) -> Option<Value> {
+    let (tag, payload) = key.split_first()?;
+    match *tag {
+        0 if payload.is_empty() => Some(Value::Null),
+        1 if payload.len() == 1 => match payload[0] {
+            0 => Some(Value::Bool(false)),
+            1 => Some(Value::Bool(true)),
+            _ => None,
+        },
+        2 if payload.len() == 8 => {
+            let mut bytes = [0_u8; 8];
+            bytes.copy_from_slice(payload);
+            let bits = u64::from_be_bytes(bytes) ^ 0x8000_0000_0000_0000;
+            Some(Value::Int64(i64::from_be_bytes(bits.to_be_bytes())))
+        }
+        3 if payload.len() == 8 => {
+            let mut bytes = [0_u8; 8];
+            bytes.copy_from_slice(payload);
+            let sortable = u64::from_be_bytes(bytes);
+            let bits = if sortable & (1_u64 << 63) != 0 {
+                sortable ^ (1_u64 << 63)
+            } else {
+                !sortable
+            };
+            Some(Value::Float64(f64::from_bits(bits)))
+        }
+        4 => decode_sortable_decimal_value(payload),
+        5 if payload.len() == 8 => {
+            let mut bytes = [0_u8; 8];
+            bytes.copy_from_slice(payload);
+            let bits = u64::from_be_bytes(bytes) ^ 0x8000_0000_0000_0000;
+            Some(Value::TimestampMicros(i64::from_be_bytes(
+                bits.to_be_bytes(),
+            )))
+        }
+        6 if payload.len() == 16 => {
+            let mut bytes = [0_u8; 16];
+            bytes.copy_from_slice(payload);
+            Some(Value::Uuid(bytes))
+        }
+        7 => String::from_utf8(payload.to_vec()).ok().map(Value::Text),
+        8 => Some(Value::Blob(payload.to_vec())),
+        9 if payload.len() == 16 => {
+            let mut enum_type_id = [0_u8; 8];
+            enum_type_id.copy_from_slice(&payload[..8]);
+            let mut label_id = [0_u8; 8];
+            label_id.copy_from_slice(&payload[8..16]);
+            Some(Value::Enum {
+                enum_type_id: u64::from_be_bytes(enum_type_id),
+                label_id: u64::from_be_bytes(label_id),
+            })
+        }
+        10 if payload.len() == 17 => {
+            let family = *payload.last()?;
+            match family {
+                IP_FAMILY_V4 => {
+                    let mut addr = [0_u8; 16];
+                    addr[..4].copy_from_slice(&payload[12..16]);
+                    Some(Value::IpAddr { family, addr })
+                }
+                IP_FAMILY_V6 => {
+                    let mut addr = [0_u8; 16];
+                    addr.copy_from_slice(&payload[..16]);
+                    Some(Value::IpAddr { family, addr })
+                }
+                _ => None,
+            }
+        }
+        11 if matches!(payload.len(), 6 | 18) => {
+            let family = payload[0];
+            let prefix_len = payload[1];
+            if family != IP_FAMILY_V4 && family != IP_FAMILY_V6 {
+                return None;
+            }
+            let mut network = [0_u8; 16];
+            if family == IP_FAMILY_V4 {
+                if payload.len() != 6 {
+                    return None;
+                }
+                network[..4].copy_from_slice(&payload[2..6]);
+            } else {
+                network.copy_from_slice(&payload[2..18]);
+            }
+            Some(Value::Cidr {
+                family,
+                prefix_len,
+                network,
+            })
+        }
+        12 if payload.len() == 4 => {
+            let mut bytes = [0_u8; 4];
+            bytes.copy_from_slice(payload);
+            let raw = u32::from_be_bytes(bytes) ^ 0x8000_0000;
+            Some(Value::DateDays(i32::from_be_bytes(raw.to_be_bytes())))
+        }
+        13 if payload.len() == 8 => {
+            let mut bytes = [0_u8; 8];
+            bytes.copy_from_slice(payload);
+            let bits = u64::from_be_bytes(bytes) ^ 0x8000_0000_0000_0000;
+            Some(Value::TimeMicros(i64::from_be_bytes(bits.to_be_bytes())))
+        }
+        14 if payload.len() == 8 => {
+            let mut bytes = [0_u8; 8];
+            bytes.copy_from_slice(payload);
+            let bits = u64::from_be_bytes(bytes) ^ 0x8000_0000_0000_0000;
+            Some(Value::TimestampTzMicros(i64::from_be_bytes(
+                bits.to_be_bytes(),
+            )))
+        }
+        15 if payload.len() == 16 => {
+            let mut months = [0_u8; 4];
+            months.copy_from_slice(&payload[..4]);
+            let mut days = [0_u8; 4];
+            days.copy_from_slice(&payload[4..8]);
+            let mut micros = [0_u8; 8];
+            micros.copy_from_slice(&payload[8..16]);
+            Some(Value::Interval {
+                months: {
+                    let raw = u32::from_be_bytes(months) ^ 0x8000_0000;
+                    i32::from_be_bytes(raw.to_be_bytes())
+                },
+                days: {
+                    let raw = u32::from_be_bytes(days) ^ 0x8000_0000;
+                    i32::from_be_bytes(raw.to_be_bytes())
+                },
+                micros: {
+                    let bits = u64::from_be_bytes(micros) ^ 0x8000_0000_0000_0000;
+                    i64::from_be_bytes(bits.to_be_bytes())
+                },
+            })
+        }
+        16 if !payload.is_empty() => {
+            let len = *payload.last()?;
+            if len > 8 {
+                return None;
+            }
+            let len_usize = usize::from(len);
+            if payload.len() != len_usize + 1 {
+                return None;
+            }
+            let mut bytes = [0_u8; 8];
+            bytes[..len_usize].copy_from_slice(&payload[..len_usize]);
+            Some(Value::MacAddr { len, bytes })
+        }
+        _ => None,
+    }
+}
+
+fn decode_sortable_decimal_value(payload: &[u8]) -> Option<Value> {
+    let marker = *payload.first()?;
+    if marker == 1 {
+        if payload.len() != 1 {
+            return None;
+        }
+        return Some(Value::Decimal {
+            scaled: 0,
+            scale: 0,
+        });
+    }
+    if marker != 0 && marker != 2 {
+        return None;
+    }
+    if payload.len() < 3 {
+        return None;
+    }
+    let mut exponent_bytes = [0_u8; 2];
+    exponent_bytes.copy_from_slice(&payload[1..3]);
+    let encoded_exponent = u16::from_be_bytes(exponent_bytes);
+    let biased = if marker == 0 {
+        u16::MAX - encoded_exponent
+    } else {
+        encoded_exponent
+    };
+    let adjusted_exponent = i32::from(biased) - 1024;
+    let digit_bytes = &payload[3..];
+    if digit_bytes.is_empty() {
+        return None;
+    }
+    let mut digits = String::with_capacity(digit_bytes.len());
+    for byte in digit_bytes {
+        let digit = if marker == 0 { u8::MAX - *byte } else { *byte };
+        if !digit.is_ascii_digit() {
+            return None;
+        }
+        digits.push(char::from(digit));
+    }
+    let magnitude = digits.parse::<i64>().ok()?;
+    let scaled = if marker == 0 { -magnitude } else { magnitude };
+    let scale = i64::try_from(digits.len()).ok()? - i64::from(adjusted_exponent);
+    let scale = u8::try_from(scale).ok()?;
+    let (scaled, scale) = normalize_decimal(scaled, scale);
+    Some(Value::Decimal { scaled, scale })
 }
 
 pub(crate) fn encode_runtime_index_key_text(value: &str) -> RuntimeEncodedKey {
@@ -790,6 +1083,37 @@ mod tests {
                 .map(RuntimeEncodedKey::as_slice)
                 .collect::<Vec<_>>(),
             canonical.iter().map(Vec::as_slice).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn order_preserving_composite_keys_follow_value_order_and_decode_roundtrip() {
+        let mut previous: Option<Vec<u8>> = None;
+        for value in [-128_i64, -1, 0, 1, 126, 127, 128, 255, 256, 1_000] {
+            let values = vec![Value::Int64(1), Value::Int64(value)];
+            let encoded = super::encode_composite_index_key(&values).expect("encode");
+            if let Some(previous) = previous.as_ref() {
+                assert!(
+                    previous < &encoded,
+                    "composite key order must follow value order for {value}"
+                );
+            }
+            let decoded = super::decode_composite_index_key(&encoded).expect("decode");
+            assert_eq!(decoded, values);
+            previous = Some(encoded);
+        }
+        // Equality prefixes are true byte prefixes of every matching key.
+        let prefix = super::composite_index_key_prefix(&[Value::Int64(1)]).expect("prefix");
+        let key =
+            super::encode_composite_index_key(&[Value::Int64(1), Value::Int64(999)]).expect("key");
+        assert!(key.starts_with(&prefix));
+        assert!(
+            super::composite_index_key_matches_prefix(&key, &[Value::Int64(1)])
+                .expect("prefix match")
+        );
+        assert!(
+            !super::composite_index_key_matches_prefix(&key, &[Value::Int64(2)])
+                .expect("prefix mismatch")
         );
     }
 }

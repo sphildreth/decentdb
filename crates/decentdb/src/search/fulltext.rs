@@ -311,6 +311,35 @@ impl FullTextIndex {
     ) -> Result<Vec<FullTextSearchHit>, FullTextIndexError> {
         self.search_top_k(query_text, usize::MAX)
     }
+    /// Returns the ids of live documents matching the query, in ascending
+    /// row-id order and without computing BM25 scores.
+    ///
+    /// A caller that only projects the row id does not need document scoring;
+    /// avoiding it lets full-text filtering use the postings lists instead of
+    /// scanning the base table.
+    pub(crate) fn matching_row_ids(
+        &self,
+        query_text: &str,
+    ) -> Result<Vec<u64>, FullTextIndexError> {
+        let query = parse_runtime_query(&self.config, query_text)?;
+        let mut row_ids = if query_is_postings_resolvable(&query) {
+            candidate_row_ids_for_query(self, &query)
+        } else {
+            let mut matched = Vec::new();
+            for (row_id, document) in self.documents.iter() {
+                if !self.deleted_row_ids.contains(row_id)
+                    && query_matches_document(self, document, &query)
+                {
+                    matched.push(*row_id);
+                }
+            }
+            matched
+        };
+        row_ids.retain(|row_id| !self.deleted_row_ids.contains(row_id));
+        row_ids.sort_unstable();
+        row_ids.dedup();
+        Ok(row_ids)
+    }
 
     pub(crate) fn search_top_k(
         &self,

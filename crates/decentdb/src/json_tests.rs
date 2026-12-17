@@ -2,8 +2,55 @@
 
 #[cfg(test)]
 mod tests {
-    use crate::json::{JsonPathSegment, JsonValue, parse_json, parse_json_path};
+    use crate::json::{
+        JsonPathSegment, JsonValue, extract_json_root_key, parse_json, parse_json_path,
+        try_extract_json_root_key_int,
+    };
     use std::collections::BTreeMap;
+
+    #[test]
+    fn extracts_root_key_with_general_parser() {
+        assert_eq!(
+            extract_json_root_key("{\"tier\":2,\"other\":true}", "tier").unwrap(),
+            Some(JsonValue::Number("2".to_string()))
+        );
+        assert_eq!(
+            extract_json_root_key("{\"tier\":1,\"tier\":3}", "tier").unwrap(),
+            Some(JsonValue::Number("3".to_string()))
+        );
+        assert_eq!(
+            extract_json_root_key("{\"tier\":2}", "missing").unwrap(),
+            None
+        );
+        assert_eq!(extract_json_root_key("[2]", "tier").unwrap(), None);
+        assert!(extract_json_root_key("{\"tier\":}", "tier").is_err());
+    }
+
+    #[test]
+    fn integer_root_key_fast_path_only_accepts_exact_single_member() {
+        assert_eq!(
+            try_extract_json_root_key_int("{\"tier\":2}", "tier"),
+            Some(2)
+        );
+        assert_eq!(
+            try_extract_json_root_key_int(" { \"tier\" : -7 } ", "tier"),
+            Some(-7)
+        );
+        assert_eq!(
+            try_extract_json_root_key_int("{\"tier\":2,\"x\":1}", "tier"),
+            None
+        );
+        assert_eq!(
+            try_extract_json_root_key_int("{\"tier\":2.0}", "tier"),
+            None
+        );
+        assert_eq!(
+            try_extract_json_root_key_int("{\"tier\":\"2\"}", "tier"),
+            None
+        );
+        assert_eq!(try_extract_json_root_key_int("{\"tier\":2}", "other"), None);
+        assert_eq!(try_extract_json_root_key_int("[\"tier\"]", "tier"), None);
+    }
 
     #[test]
     fn test_parse_json_null() {

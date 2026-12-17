@@ -1632,6 +1632,10 @@ fn left_join_aggregate_sum_preserves_int64_type() {
     );
     execute_sql(
         &mut runtime,
+        "CREATE UNIQUE INDEX idx_users_name ON users (name)",
+    );
+    execute_sql(
+        &mut runtime,
         "CREATE INDEX idx_orders_user ON orders (user_id)",
     );
     execute_sql(

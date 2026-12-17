@@ -24,6 +24,7 @@ mod runtime_unit_tests;
 pub(crate) mod cte;
 mod decimal;
 mod expressions;
+mod pk_locator_index;
 mod type_of;
 
 pub(crate) mod codec;
@@ -182,6 +183,7 @@ const PK_INDEX_ROOTS_SECTION_MAGIC: &[u8; 8] = b"DDBPKR01";
 const SPATIAL_COLUMNS_SECTION_MAGIC: &[u8; 8] = b"DDBSPT01";
 const ENUM_COLUMNS_SECTION_MAGIC: &[u8; 8] = b"DDBENU01";
 const FULL_TEXT_OPTIONS_SECTION_MAGIC: &[u8; 8] = b"DDBFTS01";
+const COMPOSITE_INDEX_KEY_SECTION_MAGIC: &[u8; 8] = b"DDBICV01";
 const SIGNED_ROW_ID_BIAS: u64 = 0x8000_0000_0000_0000;
 const DEFERRED_COMPRESSED_LOOKUP_CACHE_LIMIT: usize = 32;
 const DEFERRED_RUNTIME_BTREE_INDEX_CACHE_LIMIT: usize = 16;
@@ -1138,9 +1140,16 @@ fn try_reserve_paged_directory_amortized<T>(
             "injected paged row directory reservation failure for {allocation_name}"
         )));
     }
-    values.try_reserve(additional).map_err(|error| {
+    // `Vec::try_reserve` grows only to the requested length in current Rust
+    // releases. Appending one row would then reallocate and copy the complete
+    // dense locator directory on every statement. Request a geometric target
+    // explicitly so single-row appends stay amortized O(1).
+    let required = values.len().saturating_add(additional);
+    let target = values.capacity().saturating_mul(2).max(required).max(4);
+    let to_reserve = target.saturating_sub(values.len());
+    values.try_reserve_exact(to_reserve).map_err(|error| {
         DbError::internal(format!(
-            "failed to reserve {additional} entries for {allocation_name}: {error}"
+            "failed to reserve {to_reserve} entries for {allocation_name}: {error}"
         ))
     })
 }
@@ -1988,6 +1997,13 @@ impl RuntimeIndex {
     }
 }
 
+fn runtime_index_key_count(index: &RuntimeIndex) -> usize {
+    match index {
+        RuntimeIndex::Btree { keys, .. } => keys.key_count(),
+        _ => runtime_index_entry_count(index),
+    }
+}
+
 fn runtime_index_entry_count(index: &RuntimeIndex) -> usize {
     match index {
         RuntimeIndex::Btree { keys, .. } => keys.total_row_id_count(),
@@ -2188,6 +2204,8 @@ fn analyze_stat_count(index_name: &str, label: &str, value: impl TryInto<i64>) -
     })
 }
 
+type HotWrittenPagedManifest = Option<(String, PersistedTableState, Arc<TablePageManifest>)>;
+
 #[derive(Debug)]
 pub(crate) struct EngineRuntime {
     pub(crate) catalog: Arc<CatalogState>,
@@ -2228,6 +2246,7 @@ pub(crate) struct EngineRuntime {
     payload_cache: Arc<Mutex<PayloadCache>>,
     /// Per-database budgeted cache of clean committed `TablePageManifest` instances.
     paged_manifest_cache: Arc<Mutex<RuntimePagedManifestCache>>,
+    hot_written_paged_manifest: Arc<Mutex<HotWrittenPagedManifest>>,
     root_state: Option<RootHeader>,
     pub(crate) index_state_epoch: u64,
     pub(crate) paged_row_storage: bool,
@@ -2248,6 +2267,8 @@ pub(crate) struct EngineRuntime {
     pub(crate) tracing: Option<Arc<crate::tracing::RuntimeTraceState>>,
     fts_eval_context: Arc<Mutex<FtsEvalContext>>,
     in_subquery_cache: Arc<Mutex<InSubqueryCache>>,
+    projected_text_column_cache: Arc<Mutex<ProjectedTextColumnCache>>,
+    projected_json_path_cache: Arc<Mutex<ProjectedJsonPathCache>>,
 }
 
 /// One incremental change to a native secondary B+Tree.
@@ -2266,6 +2287,39 @@ struct FtsEvalContext {
 #[derive(Debug, Default)]
 struct InSubqueryCache {
     entries: HashMap<usize, Arc<InSubqueryResult>>,
+}
+
+/// Cached decoded text for one column of one paged table. The manifest Arc is
+/// kept with the entry so a replaced row source invalidates it by identity.
+#[derive(Debug)]
+struct CachedTextColumn {
+    manifest: Arc<TablePageManifest>,
+    schema_cookie: u32,
+    column_index: usize,
+    row_ids: Vec<i64>,
+    values: Vec<Option<Arc<str>>>,
+}
+
+#[derive(Debug, Default)]
+struct ProjectedTextColumnCache {
+    entries: BTreeMap<String, Arc<CachedTextColumn>>,
+}
+
+/// Cached extracted JSON path values for one table column. Only numeric and
+/// null values are cached because the simple count fast path uses numeric
+/// equality.
+#[derive(Debug)]
+struct CachedJsonPathColumn {
+    manifest: Arc<TablePageManifest>,
+    schema_cookie: u32,
+    column_index: usize,
+    path: String,
+    values: Vec<Value>,
+}
+
+#[derive(Debug, Default)]
+struct ProjectedJsonPathCache {
+    entries: BTreeMap<String, Arc<CachedJsonPathColumn>>,
 }
 
 #[derive(Debug)]
@@ -2368,6 +2422,11 @@ impl RuntimePagedManifestCache {
         if let Some(removed) = self.entries.remove(table_name) {
             self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
         }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
     }
 
     fn evict_excess(&mut self) {
@@ -2574,6 +2633,7 @@ impl Clone for EngineRuntime {
             pending_bulk_chunks: BTreeMap::new(),
             payload_cache: Arc::clone(&self.payload_cache),
             paged_manifest_cache: Arc::clone(&self.paged_manifest_cache),
+            hot_written_paged_manifest: Arc::clone(&self.hot_written_paged_manifest),
             root_state: self.root_state,
             index_state_epoch: self.index_state_epoch,
             paged_row_storage: self.paged_row_storage,
@@ -2595,6 +2655,8 @@ impl Clone for EngineRuntime {
             tracing: self.tracing.as_ref().map(Arc::clone),
             fts_eval_context: Arc::clone(&self.fts_eval_context),
             in_subquery_cache: Arc::clone(&self.in_subquery_cache),
+            projected_text_column_cache: Arc::clone(&self.projected_text_column_cache),
+            projected_json_path_cache: Arc::clone(&self.projected_json_path_cache),
         }
     }
 }
@@ -2721,6 +2783,7 @@ impl EngineRuntime {
             paged_manifest_cache: Arc::new(Mutex::new(RuntimePagedManifestCache::new(
                 paged_manifest_cache_budget_bytes(config),
             ))),
+            hot_written_paged_manifest: Arc::new(Mutex::new(None)),
             root_state: None,
             index_state_epoch: 0,
             paged_row_storage: config.paged_row_storage,
@@ -2739,6 +2802,8 @@ impl EngineRuntime {
             tracing: None,
             fts_eval_context: Arc::new(Mutex::new(FtsEvalContext::default())),
             in_subquery_cache: Arc::new(Mutex::new(InSubqueryCache::default())),
+            projected_text_column_cache: Arc::new(Mutex::new(ProjectedTextColumnCache::default())),
+            projected_json_path_cache: Arc::new(Mutex::new(ProjectedJsonPathCache::default())),
         }
     }
 
@@ -2993,6 +3058,15 @@ impl EngineRuntime {
         table_name: &str,
         expected_state: PersistedTableState,
     ) -> Option<Arc<TablePageManifest>> {
+        if let Ok(hot) = self.hot_written_paged_manifest.lock()
+            && let Some((hot_name, hot_state, hot_manifest)) = hot.as_ref()
+            && hot_name == table_name
+            && hot_state.pointer == expected_state.pointer
+            && hot_state.checksum == expected_state.checksum
+            && hot_state.row_count == expected_state.row_count
+        {
+            return Some(Arc::clone(hot_manifest));
+        }
         self.paged_manifest_cache
             .lock()
             .expect("paged manifest cache lock should not be poisoned")
@@ -3009,6 +3083,17 @@ impl EngineRuntime {
             .lock()
             .expect("paged manifest cache lock should not be poisoned")
             .insert(table_name, state, manifest);
+    }
+
+    pub(crate) fn remember_written_paged_manifest(
+        &self,
+        table_name: &str,
+        state: PersistedTableState,
+        manifest: Arc<TablePageManifest>,
+    ) {
+        if let Ok(mut hot) = self.hot_written_paged_manifest.lock() {
+            *hot = Some((table_name.to_string(), state, manifest));
+        }
     }
 
     pub(crate) fn paged_manifest_cache_remove(&self, table_name: &str) {
@@ -3207,33 +3292,49 @@ impl EngineRuntime {
                 };
                 if let Some(manifest) = row_source.paged_manifest() {
                     self.overflow_chain_caches.remove(&canonical_table_name);
-                    if delta.append_count > 0
-                        && delta.updated_rows.is_empty()
-                        && delta.deleted_rows.is_empty()
-                        && manifest.tombstoned_row_ids.is_empty()
-                        && !db.config().persistent_pk_index
-                        && let Some((new_state, persisted_chunks)) =
-                            try_append_only_paged_table_from_manifest(
-                                &mut store,
-                                previous_state,
-                                manifest,
-                            )?
+                    if let Some((new_state, persisted_chunks)) =
+                        try_append_only_paged_table_from_manifest(
+                            &mut store,
+                            previous_state,
+                            manifest,
+                        )?
                     {
                         self.persisted_tables_mut()
                             .insert(canonical_table_name.clone(), new_state);
-                        let pk_index_root = self
-                            .refresh_paged_lookup_cache_and_pk_index_from_chunks(
+                        let incremental_pk_safe =
+                            delta.updated_rows.is_empty() && delta.deleted_rows.is_empty();
+                        let pk_index_root =
+                            if db.config().persistent_pk_index && incremental_pk_safe {
+                                self.refresh_paged_lookup_cache_and_incremental_pk_index(
+                                    db,
+                                    &canonical_table_name,
+                                    new_state,
+                                    &persisted_chunks,
+                                    manifest.chunks.as_slice(),
+                                    previous_state.pk_index_root,
+                                )?
+                            } else {
+                                self.refresh_paged_lookup_cache_and_pk_index_from_chunks(
+                                    db,
+                                    &canonical_table_name,
+                                    new_state,
+                                    &persisted_chunks,
+                                )?
+                            };
+                        if db.config().persistent_pk_index && incremental_pk_safe {
+                            install_table_pk_index_root(
+                                self,
+                                &canonical_table_name,
+                                pk_index_root,
+                            )?;
+                        } else {
+                            replace_table_pk_index_root(
+                                self,
                                 db,
                                 &canonical_table_name,
-                                new_state,
-                                &persisted_chunks,
+                                pk_index_root,
                             )?;
-                        replace_table_pk_index_root(
-                            self,
-                            db,
-                            &canonical_table_name,
-                            pk_index_root,
-                        )?;
+                        }
                         let persisted_manifest =
                             table_page_manifest_with_persisted_chunks(manifest, &persisted_chunks);
                         self.replace_table_row_source(
@@ -3294,6 +3395,18 @@ impl EngineRuntime {
                             &data.rows[existing_count..],
                             db.config().page_size,
                         )?;
+                        let previous_chunk_count = if db.config().persistent_pk_index
+                            && previous_state.pk_index_root.is_some()
+                            && data.row_count() > 4096
+                        {
+                            Some(
+                                read_cached_paged_table_manifest(&store, previous_state)?
+                                    .chunks
+                                    .len(),
+                            )
+                        } else {
+                            None
+                        };
                         let new_state = if !appended_chunks.is_empty() {
                             append_paged_table_chunks(
                                 &mut store,
@@ -3307,18 +3420,51 @@ impl EngineRuntime {
                         };
                         self.persisted_tables_mut()
                             .insert(canonical_table_name.clone(), new_state);
-                        let pk_index_root = self.refresh_paged_lookup_cache_and_pk_index(
-                            db,
-                            &store,
-                            &canonical_table_name,
-                            new_state,
-                        )?;
-                        replace_table_pk_index_root(
-                            self,
-                            db,
-                            &canonical_table_name,
-                            pk_index_root,
-                        )?;
+                        let (pk_index_root, incremental) = if let Some(first_chunk_index) =
+                            previous_chunk_count
+                            && !appended_chunks.is_empty()
+                        {
+                            self.deferred_paged_row_locator_caches_mut()
+                                .remove(&canonical_table_name);
+                            let previous_root = previous_state.pk_index_root.ok_or_else(|| {
+                                DbError::internal(
+                                    "persistent PK locator root disappeared during append",
+                                )
+                            })?;
+                            (
+                                pk_locator_index::append_chunks_to_paged_row_locator_index(
+                                    &mut store,
+                                    previous_root,
+                                    first_chunk_index,
+                                    &appended_chunks,
+                                )?,
+                                true,
+                            )
+                        } else {
+                            (
+                                self.refresh_paged_lookup_cache_and_pk_index(
+                                    db,
+                                    &store,
+                                    &canonical_table_name,
+                                    new_state,
+                                )?,
+                                false,
+                            )
+                        };
+                        if incremental {
+                            install_table_pk_index_root(
+                                self,
+                                &canonical_table_name,
+                                pk_index_root,
+                            )?;
+                        } else {
+                            replace_table_pk_index_root(
+                                self,
+                                db,
+                                &canonical_table_name,
+                                pk_index_root,
+                            )?;
+                        }
                         self.cache_payload_remove(&canonical_table_name);
                         continue;
                     }
@@ -4071,6 +4217,7 @@ impl EngineRuntime {
                             &temp_dir,
                             index_build::INDEX_BUILD_RUN_BUDGET_BYTES,
                         )?;
+                    let built_empty = built.is_none();
                     if let Some(root) = built {
                         self.catalog_mut()
                             .native_index_roots
@@ -4081,6 +4228,12 @@ impl EngineRuntime {
                     {
                         catalog_index.fresh = false;
                         self.pending_index_stats.remove(&index.name);
+                    }
+                    // An empty build has no native root. Keep the runtime
+                    // index (when the table is loaded) so inserts that follow
+                    // an index created on an empty table remain indexed.
+                    if built_empty {
+                        continue;
                     }
                     self.indexes_mut().remove(&index.name);
                     continue;
@@ -4688,6 +4841,37 @@ impl EngineRuntime {
     /// Rebuild only the stale/non-resident indexes that belong to the given
     /// tables. Used after per-table deferred row-source materialization so a
     /// query never rebuilds every index in the database (DDB-103).
+    /// Drop shared cache references to large manifests and deferred indexes
+    /// before a transaction mutates them. Cache entries are disposable; once
+    /// the engine runtime has been detached from the transaction runtime this
+    /// lets row/index containers become uniquely owned and avoids cloning a
+    /// whole table on the first write.
+    pub(crate) fn release_shared_write_caches(&mut self) {
+        self.paged_manifest_cache
+            .lock()
+            .expect("paged manifest cache lock should not be poisoned")
+            .clear();
+        Arc::make_mut(&mut self.deferred_paged_row_locator_caches).clear();
+        clear_deferred_runtime_btree_index_cache();
+        if let Ok(mut hot) = self.hot_written_paged_manifest.lock() {
+            *hot = None;
+        }
+    }
+
+    pub(crate) fn remember_written_paged_manifests(&self, table_names: &[String]) {
+        for table_name in table_names {
+            let Some(state) = self.persisted_tables.get(table_name).copied() else {
+                continue;
+            };
+            let Some(TableRowSource::Paged(manifest)) = self.tables.get(table_name) else {
+                continue;
+            };
+            if state.pointer.is_table_paged_manifest() {
+                self.remember_written_paged_manifest(table_name, state, Arc::clone(manifest));
+            }
+        }
+    }
+
     pub(crate) fn rebuild_stale_indexes_for_tables(
         &mut self,
         table_names: &[String],
@@ -5320,7 +5504,19 @@ impl EngineRuntime {
                 // aggregate fast paths do not carry those bindings, so route
                 // every query that mentions fulltext_match/bm25 through the
                 // general evaluator.
+                if let Some(result) =
+                    self.try_execute_trigram_row_id_projection_query(query, params)?
+                {
+                    record_execution_path("fast-path trigram-row-id-projection");
+                    return Ok(result);
+                }
                 if query_select_contains_fulltext_function(query) {
+                    if let Some(result) =
+                        self.try_execute_fulltext_row_id_projection_query(query, params)?
+                    {
+                        record_execution_path("fast-path fulltext-row-id-projection");
+                        return Ok(result);
+                    }
                     record_execution_path("generic (full-text index scan)");
                     return self
                         .evaluate_query(query, params, &BTreeMap::new())
@@ -5442,6 +5638,10 @@ impl EngineRuntime {
                     dispatch_fast_path!(
                         "indexed_join_grouped_count",
                         self.try_execute_indexed_join_grouped_count_query(query, params)?
+                    );
+                    dispatch_fast_path!(
+                        "hash_join_grouped_aggregate",
+                        self.try_execute_hash_join_grouped_aggregate_query(query, params)?
                     );
                     dispatch_fast_path!(
                         "three_table_join_grouped_aggregate",
@@ -5909,6 +6109,18 @@ impl EngineRuntime {
         let Some(state) = self.persisted_table_state(canonical_table_name) else {
             return Ok(None);
         };
+        if state.pointer.is_table_paged_manifest()
+            && let Some(manifest) = self.get_cached_paged_manifest(canonical_table_name, state)
+        {
+            let rows = manifest
+                .projected_values_by_id(request.lookup_row_id, request.projection_indexes)?
+                .map(|values| vec![QueryRow::new(values)])
+                .unwrap_or_default();
+            return Ok(Some(QueryResult::with_shared_columns(
+                Arc::clone(&request.column_names),
+                rows,
+            )));
+        }
         let paged_locator_cache = self
             .catalog
             .table(canonical_table_name)
@@ -6723,6 +6935,7 @@ struct SimpleIndexedProjectionPlan<'a> {
     filter_column: &'a str,
     lookup_value: Value,
     extra_lookup_terms: Vec<(&'a str, Value)>,
+    composite_key_v2: bool,
     projection_indexes: Vec<usize>,
     column_names: Vec<String>,
     order_by: Option<Vec<SimpleOrderByPlan>>,
@@ -9497,12 +9710,6 @@ pub(crate) fn append_paged_table_chunks<S: PageStore>(
     })
 }
 
-fn persisted_paged_chunk_is_plain(chunk: &PersistedTableChunkState) -> bool {
-    chunk.tombstoned_row_ids.is_empty()
-        && chunk.overlay_pointer.is_none()
-        && chunk.overlay_checksum.is_none()
-}
-
 fn persisted_chunk_metadata_matches_current(
     persisted: &PersistedTableChunkState,
     current: &TablePageManifestChunk,
@@ -9517,24 +9724,6 @@ fn persisted_chunk_metadata_matches_current(
             .tombstoned_row_ids
             .iter()
             .all(|row_id| current.tombstoned_row_ids.contains(row_id))
-}
-
-fn persisted_chunk_from_current(
-    pointer: OverflowPointer,
-    checksum: u32,
-    row_count: usize,
-    current_chunk: &TablePageManifestChunk,
-) -> TablePageManifestChunk {
-    TablePageManifestChunk {
-        pointer,
-        checksum,
-        row_count,
-        payload: Arc::clone(&current_chunk.payload),
-        tombstoned_row_ids: Arc::clone(&current_chunk.tombstoned_row_ids),
-        overlay_pointer: None,
-        overlay_checksum: None,
-        overlay_payload: None,
-    }
 }
 
 fn persist_paged_table<S: PageStore>(
@@ -9642,6 +9831,23 @@ fn build_persistent_pk_index_root_from_chunk_payloads(
     tree.replace_entries(entries)?;
     let (_store, root_page_id) = tree.into_parts();
     Ok(root_page_id)
+}
+
+fn install_table_pk_index_root(
+    runtime: &mut EngineRuntime,
+    table_name: &str,
+    new_pk_index_root: Option<PageId>,
+) -> Result<()> {
+    let table = runtime
+        .catalog_mut()
+        .tables
+        .get_mut(table_name)
+        .ok_or_else(|| DbError::internal(format!("table schema for {table_name} is missing")))?;
+    table.pk_index_root = new_pk_index_root;
+    if let Some(state) = runtime.persisted_tables_mut().get_mut(table_name) {
+        state.pk_index_root = new_pk_index_root;
+    }
+    Ok(())
 }
 
 fn replace_table_pk_index_root(
@@ -10222,8 +10428,13 @@ fn row_ids_for_simple_indexed_projection_lookup<'a>(
                 .map(|(_, value)| value.clone()),
         )
         .collect::<Vec<_>>();
+    let encoded = if plan.composite_key_v2 {
+        crate::record::key::encode_composite_index_key(&values)?
+    } else {
+        Row::new(values).encode()?
+    };
     Ok(SimpleIndexedProjectionRowIds::Owned(keys.row_ids_for_key(
-        &RuntimeBtreeKey::Encoded(RuntimeEncodedKey::from_vec(Row::new(values).encode()?)),
+        &RuntimeBtreeKey::Encoded(RuntimeEncodedKey::from_vec(encoded)),
     )))
 }
 
@@ -13287,6 +13498,13 @@ fn cached_deferred_runtime_btree_index(
     Ok(cache.entries.get(key).cloned())
 }
 
+pub(crate) fn clear_deferred_runtime_btree_index_cache() {
+    if let Ok(mut cache) = deferred_runtime_btree_index_cache().lock() {
+        cache.entries.clear();
+        cache.insertion_order.clear();
+    }
+}
+
 fn cache_deferred_runtime_btree_index(
     key: DeferredRuntimeBtreeIndexCacheKey,
     entry: DeferredRuntimeBtreeIndexCacheEntry,
@@ -13765,6 +13983,157 @@ fn read_row_from_table_payload_by_id(payload: &[u8], row_id: i64) -> Result<Opti
     Ok(None)
 }
 
+type PagedChunkRowBounds = Option<(i64, i64)>;
+#[derive(Debug)]
+struct CachedPagedChunkBounds {
+    per_chunk: Vec<PagedChunkRowBounds>,
+    non_empty: Vec<(i64, i64, usize)>,
+    total_row_count: usize,
+}
+
+fn scan_table_payload_row_id_bounds_and_lookup(
+    payload: &[u8],
+    row_id: i64,
+    bounds: &mut PagedChunkRowBounds,
+) -> Result<Option<StoredRow>> {
+    if payload.is_empty() {
+        return Ok(None);
+    }
+    let mut cursor = Cursor::new(payload);
+    let magic = cursor.read_slice(TABLE_PAYLOAD_MAGIC.len())?;
+    if magic != TABLE_PAYLOAD_MAGIC {
+        return Err(DbError::corruption("table payload magic is invalid"));
+    }
+    let row_count = cursor.read_u32()? as usize;
+    let mut found = None;
+    for _ in 0..row_count {
+        let candidate_row_id = cursor.read_i64()?;
+        let (is_tombstone, row_bytes_len) = split_table_payload_row_len(cursor.read_u32()?);
+        let row_bytes = cursor.read_slice(row_bytes_len)?;
+        if is_tombstone {
+            continue;
+        }
+        match bounds {
+            Some((min_id, max_id)) => {
+                if candidate_row_id < *min_id {
+                    *min_id = candidate_row_id;
+                }
+                if candidate_row_id > *max_id {
+                    *max_id = candidate_row_id;
+                }
+            }
+            None => *bounds = Some((candidate_row_id, candidate_row_id)),
+        }
+        if found.is_none() && candidate_row_id == row_id {
+            let row = Row::decode(row_bytes)?;
+            found = Some(StoredRow {
+                row_id: candidate_row_id,
+                values: row.into_values(),
+            });
+        }
+    }
+    Ok(found)
+}
+
+fn read_deferred_row_by_id_and_bounds_from_paged_chunk<S: PageStore>(
+    store: &S,
+    chunk: &PersistedTableChunkState,
+    row_id: i64,
+) -> Result<(Option<StoredRow>, PagedChunkRowBounds)> {
+    let mut bounds: PagedChunkRowBounds = None;
+    let mut found = None;
+    if let Some(overlay_pointer) = chunk.overlay_pointer {
+        let overlay_payload = match chunk.overlay_checksum {
+            Some(checksum) => read_cached_paged_chunk_payload(
+                store,
+                overlay_pointer,
+                checksum,
+                "paged table overlay chunk checksum mismatch",
+            )?,
+            None => Arc::new(read_overflow(store, overlay_pointer)?),
+        };
+        if let Some(row) = scan_table_payload_row_id_bounds_and_lookup(
+            overlay_payload.as_slice(),
+            row_id,
+            &mut bounds,
+        )? {
+            found = Some(row);
+        }
+    }
+
+    let payload = read_cached_paged_chunk_payload(
+        store,
+        chunk.pointer,
+        chunk.checksum,
+        "paged table chunk checksum mismatch",
+    )?;
+    if let Some(row) =
+        scan_table_payload_row_id_bounds_and_lookup(payload.as_slice(), row_id, &mut bounds)?
+        && found.is_none()
+        && (chunk.tombstoned_row_ids.is_empty() || !chunk.tombstoned_row_ids.contains(&row_id))
+    {
+        found = Some(row);
+    }
+    Ok((found, bounds))
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct PagedChunkBoundsCacheKey {
+    head_page_id: u32,
+    logical_len: u32,
+    flags: u8,
+    checksum: u32,
+}
+
+#[derive(Debug, Default)]
+struct PagedChunkBoundsCache {
+    order: VecDeque<PagedChunkBoundsCacheKey>,
+    entries: HashMap<PagedChunkBoundsCacheKey, Arc<CachedPagedChunkBounds>>,
+}
+
+const PAGED_CHUNK_BOUNDS_CACHE_MAX_ENTRIES: usize = 64;
+static PAGED_CHUNK_BOUNDS_CACHE: OnceLock<Mutex<PagedChunkBoundsCache>> = OnceLock::new();
+
+fn paged_chunk_bounds_cache_key(state: PersistedTableState) -> PagedChunkBoundsCacheKey {
+    PagedChunkBoundsCacheKey {
+        head_page_id: state.pointer.head_page_id,
+        logical_len: state.pointer.logical_len,
+        flags: state.pointer.flags,
+        checksum: state.checksum,
+    }
+}
+
+fn cached_paged_chunk_bounds(state: PersistedTableState) -> Option<Arc<CachedPagedChunkBounds>> {
+    PAGED_CHUNK_BOUNDS_CACHE
+        .get_or_init(|| Mutex::new(PagedChunkBoundsCache::default()))
+        .lock()
+        .ok()?
+        .entries
+        .get(&paged_chunk_bounds_cache_key(state))
+        .map(Arc::clone)
+}
+
+fn cache_paged_chunk_bounds(state: PersistedTableState, bounds: Arc<CachedPagedChunkBounds>) {
+    let Ok(mut cache) = PAGED_CHUNK_BOUNDS_CACHE
+        .get_or_init(|| Mutex::new(PagedChunkBoundsCache::default()))
+        .lock()
+    else {
+        return;
+    };
+    let key = paged_chunk_bounds_cache_key(state);
+    if cache.entries.contains_key(&key) {
+        return;
+    }
+    while cache.entries.len() >= PAGED_CHUNK_BOUNDS_CACHE_MAX_ENTRIES {
+        let Some(oldest) = cache.order.pop_front() else {
+            break;
+        };
+        cache.entries.remove(&oldest);
+    }
+    cache.order.push_back(key);
+    cache.entries.insert(key, bounds);
+}
+
 fn read_deferred_row_by_id_from_paged_table_manifest<S: PageStore>(
     store: &S,
     state: PersistedTableState,
@@ -13779,6 +14148,27 @@ fn read_deferred_row_by_id_from_paged_table_manifest<S: PageStore>(
         return Err(DbError::corruption(
             "paged table manifest row count mismatch",
         ));
+    }
+
+    if let Some(bounds) = cached_paged_chunk_bounds(state)
+        && bounds.per_chunk.len() == manifest.chunks.len()
+        && (state.row_count == 0 || bounds.total_row_count == state.row_count)
+    {
+        let position = bounds
+            .non_empty
+            .partition_point(|(_, max_id, _)| *max_id < row_id);
+        if let Some((min_id, max_id, chunk_index)) = bounds.non_empty.get(position)
+            && row_id >= *min_id
+            && row_id <= *max_id
+            && let Some(row) = read_deferred_row_by_id_from_paged_chunk(
+                store,
+                &manifest.chunks[*chunk_index],
+                row_id,
+            )?
+        {
+            return Ok(Some(row));
+        }
+        return Ok(None);
     }
 
     let mut checked_chunks = BTreeSet::new();
@@ -13805,14 +14195,31 @@ fn read_deferred_row_by_id_from_paged_table_manifest<S: PageStore>(
         }
     }
 
-    for (chunk_index, chunk) in manifest.chunks.iter().enumerate() {
-        if checked_chunks.contains(&chunk_index) {
-            continue;
-        }
-        if let Some(row) = read_deferred_row_by_id_from_paged_chunk(store, chunk, row_id)? {
+    let mut bounds = Vec::with_capacity(manifest.chunks.len());
+    for chunk in &manifest.chunks {
+        let (found, chunk_bounds) =
+            read_deferred_row_by_id_and_bounds_from_paged_chunk(store, chunk, row_id)?;
+        if let Some(row) = found {
             return Ok(Some(row));
         }
+        bounds.push(chunk_bounds);
     }
+    let mut non_empty = bounds
+        .iter()
+        .enumerate()
+        .filter_map(|(chunk_index, chunk_bounds)| {
+            chunk_bounds.map(|(min_id, max_id)| (min_id, max_id, chunk_index))
+        })
+        .collect::<Vec<_>>();
+    non_empty.sort_unstable_by_key(|(min_id, _, _)| *min_id);
+    cache_paged_chunk_bounds(
+        state,
+        Arc::new(CachedPagedChunkBounds {
+            per_chunk: bounds,
+            non_empty,
+            total_row_count,
+        }),
+    );
     Ok(None)
 }
 
@@ -13921,6 +14328,16 @@ pub(crate) fn read_deferred_stored_row_by_id<S: PageStore>(
         }
         result
     };
+    if state.pointer.is_table_page_btree() {
+        let view =
+            crate::btree::table::TableBtreeView::new(store, Some(state.pointer.head_page_id));
+        return finish(view.get_row(row_id).map(|row| {
+            row.map(|row| StoredRow {
+                row_id,
+                values: row.values,
+            })
+        }));
+    }
     let locator = if use_persistent_pk_index {
         if let Some(pk_index_root) = table_schema.pk_index_root {
             btree_find_exact(
@@ -14974,6 +15391,7 @@ pub(crate) struct SimpleTrigramLookup<'a> {
     column_name: &'a str,
     pattern_expr: &'a Expr,
     has_additional_filter: bool,
+    case_insensitive: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -15482,6 +15900,46 @@ pub(super) fn column_schema<'a>(
         .columns
         .iter()
         .find(|column| identifiers_equal(&column.name, column_name))
+}
+
+/// Encodes a multi-column index key using the encoding owned by the index
+/// definition. New indexes use the order-preserving framed encoding; legacy
+/// indexes that were created before that encoding keep their historical
+/// `Row::encode` bytes so upgraded databases remain readable and writable.
+pub(crate) fn encode_composite_index_key_for_index(
+    index: &IndexSchema,
+    values: &[Value],
+) -> Result<Vec<u8>> {
+    if index.composite_key_v2 {
+        crate::record::key::encode_composite_index_key(values)
+    } else {
+        Row::new(values.to_vec()).encode()
+    }
+}
+
+/// Encodes a prefix of a multi-column index key using the index's encoding.
+pub(crate) fn encode_composite_index_key_prefix_for_index(
+    index: &IndexSchema,
+    values: &[Value],
+) -> Result<Vec<u8>> {
+    if index.composite_key_v2 {
+        crate::record::key::composite_index_key_prefix(values)
+    } else {
+        let mut prefix = Vec::new();
+        crate::record::encode_varint_u64_into(
+            u64::try_from(index.columns.len())
+                .map_err(|_| DbError::constraint("composite index column count exceeds u64"))?,
+            &mut prefix,
+        );
+        for value in values {
+            let encoded = Row::new(vec![value.clone()]).encode()?;
+            let field = encoded.get(1..).ok_or_else(|| {
+                DbError::internal("composite index field encoding is missing its header")
+            })?;
+            prefix.extend_from_slice(field);
+        }
+        Ok(prefix)
+    }
 }
 
 #[cfg(test)]
