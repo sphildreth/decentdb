@@ -5355,7 +5355,21 @@ pub(super) fn compare_order_values(
             std::cmp::Ordering::Less
         }),
         _ => {
-            let ordering = compare_values_with_runtime_collation(runtime, left, right, collation)?;
+            let ordering = if collation.is_none() {
+                match (left, right) {
+                    (Value::Int64(left), Value::Int64(right)) => Some(left.cmp(right)),
+                    (Value::Float64(left), Value::Float64(right)) => Some(left.total_cmp(right)),
+                    (Value::Bool(left), Value::Bool(right)) => Some(left.cmp(right)),
+                    (Value::Uuid(left), Value::Uuid(right)) => Some(left.cmp(right)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let ordering = match ordering {
+                Some(ordering) => ordering,
+                None => compare_values_with_runtime_collation(runtime, left, right, collation)?,
+            };
             Ok(if descending {
                 ordering.reverse()
             } else {

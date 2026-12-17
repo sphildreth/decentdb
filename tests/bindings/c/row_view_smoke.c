@@ -85,6 +85,56 @@ int main(void) {
   expect_text(&values[3], "Grace", "batch second name");
 
   check(ddb_stmt_free(&stmt), "free batch");
+
+  /* Combined reset+execute+row-view fetch for zero-parameter queries. */
+  check(ddb_db_prepare(db, "SELECT id, name FROM t ORDER BY id", &stmt),
+        "prepare combined");
+  {
+    const ddb_value_view_t *combined_values = NULL;
+    size_t combined_rows = 0;
+    size_t combined_columns = 0;
+    check(ddb_stmt_reset_step_fetch_row_views(
+              stmt, &combined_values, &combined_rows, &combined_columns),
+          "reset_step_fetch_row_views");
+    if (combined_rows != 3 || combined_columns != 2) {
+      fprintf(stderr,
+              "expected combined 3 rows x 2 columns, got %zu rows %zu columns\n",
+              combined_rows, combined_columns);
+      exit(1);
+    }
+    expect_int64(&combined_values[0], 1, "combined first id");
+    expect_text(&combined_values[1], "Ada", "combined first name");
+    expect_int64(&combined_values[4], 3, "combined third id");
+    expect_text(&combined_values[5], "Linus", "combined third name");
+  }
+  check(ddb_stmt_free(&stmt), "free combined");
+
+  /* Combined rebind+execute+row-view fetch for parameterized queries. */
+  check(ddb_db_prepare(db, "SELECT id, name FROM t WHERE id = $1", &stmt),
+        "prepare rebind combined");
+  {
+    ddb_value_t key;
+    memset(&key, 0, sizeof(key));
+    key.tag = DDB_VALUE_INT64;
+    key.int64_value = 2;
+    const ddb_value_view_t *combined_values = NULL;
+    size_t combined_rows = 0;
+    size_t combined_columns = 0;
+    check(ddb_stmt_rebind_values_fetch_row_views(
+              stmt, &key, 1, &combined_values, &combined_rows,
+              &combined_columns),
+          "rebind_values_fetch_row_views");
+    if (combined_rows != 1 || combined_columns != 2) {
+      fprintf(stderr,
+              "expected combined rebind 1 row x 2 columns, got %zu rows %zu columns\n",
+              combined_rows, combined_columns);
+      exit(1);
+    }
+    expect_int64(&combined_values[0], 2, "combined rebind id");
+    expect_text(&combined_values[1], "Grace", "combined rebind name");
+  }
+  check(ddb_stmt_free(&stmt), "free rebind combined");
+
   check(ddb_db_free(&db), "close");
   puts("c row-view smoke ok");
   return 0;

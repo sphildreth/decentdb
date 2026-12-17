@@ -617,6 +617,45 @@ impl TablePageManifest {
         self.row_at_entry(entry)
     }
 
+    pub(crate) fn projected_query_rows_in_id_range(
+        &self,
+        low: i64,
+        high_exclusive: i64,
+        limit: usize,
+        offset: usize,
+        projection_indexes: &[usize],
+    ) -> Option<Vec<QueryRow>> {
+        if high_exclusive <= low || limit == 0 {
+            return Some(Vec::new());
+        }
+        let mut position = self.rows.first_position_at_or_after(low);
+        let mut skipped = 0usize;
+        let mut projected = Vec::with_capacity(limit.min(64));
+        while let Some(entry) = self.rows.entry_at(position).ok().flatten() {
+            if entry.row_id >= high_exclusive {
+                break;
+            }
+            position = position.saturating_add(1);
+            if self.tombstoned_row_ids.contains(&entry.row_id) {
+                continue;
+            }
+            if skipped < offset {
+                skipped += 1;
+                continue;
+            }
+            if projected.len() >= limit {
+                break;
+            }
+            let values = match self.projected_values_for_entry(entry, projection_indexes) {
+                Ok(Some(values)) => values,
+                Ok(None) => continue,
+                Err(_) => return None,
+            };
+            projected.push(QueryRow::new(values));
+        }
+        Some(projected)
+    }
+
     pub(crate) fn row_ids_in_range(&self, low: i64, high: i64) -> Vec<i64> {
         self.rows.row_ids_in_range(low, high)
     }

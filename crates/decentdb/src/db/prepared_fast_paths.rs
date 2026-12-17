@@ -1657,6 +1657,12 @@ impl Db {
             resident_read_base_tables: Arc::new(OnceLock::new()),
             statement_is_temp_only: Arc::new(OnceLock::new()),
             system_inspection_candidate,
+            three_table_join_plan_cache: crate::exec::new_three_table_join_plan_cache(
+                bundle.statement.as_ref(),
+            ),
+            filtered_left_join_plan_cache: crate::exec::new_filtered_left_join_plan_cache(
+                bundle.statement.as_ref(),
+            ),
         }))
     }
     pub(crate) fn prepared_simple_row_id_projection(

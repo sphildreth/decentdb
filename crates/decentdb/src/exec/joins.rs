@@ -232,7 +232,7 @@ struct IndexedJoinRowProjection {
 }
 
 fn indexed_join_row_projection(
-    plan: &IndexedJoinLimitPlan<'_>,
+    plan: &IndexedJoinLimitPlan,
     second_table_order_column: Option<usize>,
 ) -> IndexedJoinRowProjection {
     let mut column_indexes = vec![Vec::new(); plan.tables.len()];
@@ -268,7 +268,7 @@ fn walk_indexed_join_limit_rows(
     sources: &[VisibleTableRowSource<'_>],
     keys: &[Option<&RuntimeBtreeKeys>],
     projection: Option<&IndexedJoinRowProjection>,
-    plan: &IndexedJoinLimitPlan<'_>,
+    plan: &IndexedJoinLimitPlan,
     level: usize,
     current: &mut Vec<Vec<Value>>,
     second_table_order_column: Option<usize>,
@@ -277,6 +277,32 @@ fn walk_indexed_join_limit_rows(
     rows: &mut Vec<QueryRow>,
 ) -> Result<bool> {
     if level == plan.tables.len() {
+        if projection.is_some() {
+            let leaf_index = plan.tables.len() - 1;
+            let projections_are_leaf_identity = current
+                .get(leaf_index)
+                .is_some_and(|leaf| leaf.len() == plan.projections.len())
+                && plan
+                    .projections
+                    .iter()
+                    .enumerate()
+                    .all(|(index, projection)| {
+                        projection.table_index == leaf_index && projection.column_index == index
+                    });
+            if projections_are_leaf_identity {
+                if *offset_remaining > 0 {
+                    *offset_remaining -= 1;
+                    return Ok(false);
+                }
+                if *limit_remaining == 0 {
+                    return Ok(true);
+                }
+                let leaf_values = std::mem::take(&mut current[leaf_index]);
+                rows.push(QueryRow::new(leaf_values));
+                *limit_remaining = (*limit_remaining).saturating_sub(1);
+                return Ok(*limit_remaining == 0);
+            }
+        }
         let current_refs = current.iter().map(Vec::as_slice).collect::<Vec<_>>();
         return Ok(push_indexed_join_limit_projection(
             &current_refs,
@@ -332,6 +358,72 @@ fn walk_indexed_join_limit_rows(
         }
     }
     Ok(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_three_table_leaf_order_candidates(
+    sources: &[VisibleTableRowSource<'_>],
+    keys: &[Option<&RuntimeBtreeKeys>],
+    projection: &IndexedJoinRowProjection,
+    plan: &IndexedJoinLimitPlan,
+    order_column_indexes: &[usize],
+    level: usize,
+    current: &mut Vec<Vec<Value>>,
+    leaf_row_id: Option<i64>,
+    candidates: &mut Vec<(i64, QueryRow)>,
+) -> Result<()> {
+    let leaf_index = plan.tables.len() - 1;
+    if level == plan.tables.len() {
+        let Some(leaf_row_id) = leaf_row_id else {
+            return Err(DbError::internal("indexed join leaf row id is missing"));
+        };
+        let leaf_values = std::mem::take(&mut current[leaf_index]);
+        candidates.push((leaf_row_id, QueryRow::new(leaf_values)));
+        return Ok(());
+    }
+    let step = &plan.steps[level - 1];
+    let Some(probe_value) = current
+        .get(step.previous_table_index)
+        .and_then(|row| row.get(step.previous_column_index))
+    else {
+        return Err(DbError::internal("join probe row is shorter than schema"));
+    };
+    let row_ids = indexed_join_row_ids_for_value(keys[level - 1], probe_value)?;
+    for row_id in row_ids {
+        let values = if level == leaf_index {
+            let Some(values) =
+                sources[level].projected_row_values_by_id(row_id, order_column_indexes)?
+            else {
+                continue;
+            };
+            values
+        } else {
+            let Some(values) = sources[level]
+                .projected_row_values_by_id(row_id, &projection.column_indexes[level])?
+            else {
+                continue;
+            };
+            values
+        };
+        current.push(values);
+        collect_three_table_leaf_order_candidates(
+            sources,
+            keys,
+            projection,
+            plan,
+            order_column_indexes,
+            level + 1,
+            current,
+            if level == leaf_index {
+                Some(row_id)
+            } else {
+                leaf_row_id
+            },
+            candidates,
+        )?;
+        current.pop();
+    }
+    Ok(())
 }
 
 pub(crate) enum FulltextProjection {
@@ -488,6 +580,162 @@ impl EngineRuntime {
         }
         Ok(())
     }
+    pub(crate) fn try_execute_filtered_inner_parent_left_join_aggregate_query(
+        &self,
+        query: &Query,
+        params: &[Value],
+    ) -> Result<Option<QueryResult>> {
+        let query_ptr = query as *const Query as usize;
+        let plan_cache = current_prepared_filtered_left_join_plan_cache(query);
+        let plan = if let Some(cache) = plan_cache.as_ref() {
+            if let Some(plan) = cache.get(query_ptr, self.index_state_epoch, params) {
+                plan
+            } else {
+                let Some(plan) =
+                    self.analyze_filtered_inner_parent_left_join_aggregate_query(query, params)?
+                else {
+                    return Ok(None);
+                };
+                let plan = Arc::new(plan);
+                cache.store(query_ptr, self.index_state_epoch, params, Arc::clone(&plan));
+                plan
+            }
+        } else {
+            let Some(plan) =
+                self.analyze_filtered_inner_parent_left_join_aggregate_query(query, params)?
+            else {
+                return Ok(None);
+            };
+            Arc::new(plan)
+        };
+        let Some(child_schema) = self.table_schema(&plan.child_table_name) else {
+            return Ok(None);
+        };
+        let Some(root_source) = self.visible_table_row_source(&plan.root_table_name) else {
+            return Ok(None);
+        };
+        let Some(parent_source) = self.visible_table_row_source(&plan.parent_table_name) else {
+            return Ok(None);
+        };
+        let Some(child_source) = self.visible_table_row_source(&plan.child_table_name) else {
+            return Ok(None);
+        };
+        let Some(root_keys) = self.fresh_btree_keys(&plan.root_filter_index_name) else {
+            return Ok(None);
+        };
+        let Some(parent_keys) = self.fresh_btree_keys(&plan.parent_index_name) else {
+            return Ok(None);
+        };
+        let Some(child_keys) = self.fresh_btree_keys(&plan.child_index_name) else {
+            return Ok(None);
+        };
+        let mut child_projection = Vec::new();
+        for kind in &plan.aggregate_kinds {
+            if let Some(column) = indexed_join_aggregate_kind_column(kind) {
+                child_projection.push(column);
+            }
+        }
+        child_projection.sort_unstable();
+        child_projection.dedup();
+        let child_is_paged = matches!(
+            child_source,
+            VisibleTableRowSource::Base(crate::exec::table_data::TableRowSource::Paged(_))
+        );
+        let use_child_projection = child_is_paged
+            && !child_projection.is_empty()
+            && child_projection.len() < child_schema.columns.len()
+            && child_projection
+                .iter()
+                .all(|index| *index < child_schema.columns.len());
+
+        let mut root_row_ids = Vec::new();
+        root_keys
+            .row_ids_for_value_set(&plan.root_filter_value)?
+            .for_each(|row_id| root_row_ids.push(row_id));
+
+        let mut seen_parents = std::collections::HashSet::new();
+        let mut rows = Vec::new();
+        for root_row_id in root_row_ids {
+            let Some(root_row) = root_source.row_by_id(root_row_id)? else {
+                continue;
+            };
+            let root_values = root_row.values();
+            let Some(root_join_value) = root_values.get(plan.root_join_column_index) else {
+                return Err(DbError::internal(
+                    "filtered left join root row is shorter than schema",
+                ));
+            };
+            let mut parent_row_ids = Vec::new();
+            parent_keys
+                .row_ids_for_value_set(root_join_value)?
+                .for_each(|row_id| parent_row_ids.push(row_id));
+            if parent_row_ids.is_empty() {
+                continue;
+            }
+            if parent_row_ids.len() != 1 {
+                return Ok(None);
+            }
+            let parent_row_id = parent_row_ids[0];
+            if !seen_parents.insert(parent_row_id) {
+                return Ok(None);
+            }
+            let Some(parent_row) = parent_source.row_by_id(parent_row_id)? else {
+                return Err(DbError::internal(
+                    "filtered left join parent index referenced a missing row",
+                ));
+            };
+            let parent_values = parent_row.values();
+            let Some(child_join_value) = parent_values.get(plan.parent_child_join_index) else {
+                return Err(DbError::internal(
+                    "filtered left join parent row is shorter than schema",
+                ));
+            };
+            let mut state = IndexedJoinAggregateState::new(&plan.aggregate_kinds);
+            let matched_child = if matches!(child_join_value, Value::Null) {
+                false
+            } else {
+                accumulate_indexed_join_aggregate_children(
+                    &child_source,
+                    &child_projection,
+                    use_child_projection,
+                    child_keys.row_ids_for_value_set(child_join_value)?,
+                    &mut state,
+                )?
+            };
+            if !matched_child {
+                let null_child = vec![Value::Null; child_schema.columns.len()];
+                state.accumulate(&null_child)?;
+            }
+            let mut aggregate_values = Vec::with_capacity(plan.aggregate_kinds.len());
+            state.finalize_into(&mut aggregate_values)?;
+
+            let mut output = Vec::with_capacity(plan.output.len());
+            for source in &plan.output {
+                let value = match source {
+                    FilteredLeftJoinOutput::Root(index) => root_values.get(*index),
+                    FilteredLeftJoinOutput::Parent(index) => parent_values.get(*index),
+                    FilteredLeftJoinOutput::Aggregate(index) => aggregate_values.get(*index),
+                };
+                let Some(value) = value else {
+                    return Err(DbError::internal(
+                        "filtered left join output index exceeded row width",
+                    ));
+                };
+                output.push(value.clone());
+            }
+            rows.push(QueryRow::new(output));
+        }
+
+        Ok(Some(apply_simple_projection_postprocessing_with_order(
+            Some(self),
+            rows,
+            plan.column_names.clone(),
+            Some(plan.order_by.as_slice()),
+            plan.limit,
+            plan.offset,
+        )?))
+    }
+
     pub(crate) fn try_execute_left_join_aggregate_query(
         &self,
         query: &Query,
@@ -740,13 +988,13 @@ impl EngineRuntime {
     }
     pub(crate) fn execute_indexed_join_limit_projection_plan(
         &self,
-        plan: &IndexedJoinLimitPlan<'_>,
+        plan: &IndexedJoinLimitPlan,
     ) -> Result<QueryResult> {
         let sources = plan
             .tables
             .iter()
             .map(|table| {
-                self.visible_table_row_source(table.name).ok_or_else(|| {
+                self.visible_table_row_source(&table.name).ok_or_else(|| {
                     DbError::internal(format!("table {} row source is missing", table.name))
                 })
             })
@@ -793,7 +1041,7 @@ impl EngineRuntime {
     }
     pub(crate) fn execute_ordered_indexed_join_limit_projection_plan(
         &self,
-        plan: &IndexedJoinLimitPlan<'_>,
+        plan: &IndexedJoinLimitPlan,
         root_filter: Option<&Expr>,
         root_filter_columns: Option<Vec<ColumnBinding>>,
         order_index_name: &str,
@@ -804,7 +1052,7 @@ impl EngineRuntime {
             .tables
             .iter()
             .map(|table| {
-                self.visible_table_row_source(table.name).ok_or_else(|| {
+                self.visible_table_row_source(&table.name).ok_or_else(|| {
                     DbError::internal(format!("table {} row source is missing", table.name))
                 })
             })
@@ -872,7 +1120,7 @@ impl EngineRuntime {
     }
     pub(crate) fn execute_indexed_join_projection_rows(
         &self,
-        plan: &IndexedJoinLimitPlan<'_>,
+        plan: &IndexedJoinLimitPlan,
         enforce_root_rowid_order: bool,
         second_table_order_column: Option<usize>,
         params: &[Value],
@@ -881,7 +1129,7 @@ impl EngineRuntime {
             .tables
             .iter()
             .map(|table| {
-                self.visible_table_row_source(table.name).ok_or_else(|| {
+                self.visible_table_row_source(&table.name).ok_or_else(|| {
                     DbError::internal(format!("table {} row source is missing", table.name))
                 })
             })
@@ -904,7 +1152,7 @@ impl EngineRuntime {
 
         let root_row_ids = if let Some(driving_filter) = plan.driving_filter.as_ref() {
             let root_schema = self
-                .table_schema(plan.tables[0].name)
+                .table_schema(&plan.tables[0].name)
                 .ok_or_else(|| DbError::internal("indexed join root table schema is missing"))?;
             let value = self.eval_expr(
                 &driving_filter.value_expr,
@@ -924,21 +1172,15 @@ impl EngineRuntime {
                 &driving_filter.value_expr,
                 value,
             )?;
-            let Some(index) = self.catalog.indexes.values().find(|index| {
-                identifiers_equal(&index.table_name, plan.tables[0].name)
-                    && index.fresh
-                    && index.kind == IndexKind::Btree
-                    && index.columns.len() == 1
-                    && index.columns[0].expression_sql.is_none()
-                    && index.columns[0]
-                        .column_name
-                        .as_deref()
-                        .is_some_and(|indexed| identifiers_equal(indexed, &column.name))
-                    && index.predicate_sql.is_none()
-            }) else {
+            let Some(index_schema) = self.catalog.index(&driving_filter.root_index_name) else {
                 return Ok(Vec::new());
             };
-            let Some(RuntimeIndex::Btree { keys, .. }) = self.index(&index.name) else {
+            if !index_schema.fresh {
+                return Ok(Vec::new());
+            }
+            let Some(RuntimeIndex::Btree { keys, .. }) =
+                self.index(&driving_filter.root_index_name)
+            else {
                 return Ok(Vec::new());
             };
             let row_ids = keys.row_ids_for_value_set(&value)?;
@@ -983,6 +1225,151 @@ impl EngineRuntime {
             )?;
         }
         Ok(rows)
+    }
+
+    pub(crate) fn execute_three_table_leaf_top_k_rows(
+        &self,
+        plan: &IndexedJoinLimitPlan,
+        order_by: &[SimpleOrderByPlan],
+        offset: usize,
+        limit: usize,
+        params: &[Value],
+    ) -> Result<Option<Vec<QueryRow>>> {
+        if plan.tables.len() != 3 || plan.steps.len() != 2 || order_by.is_empty() {
+            return Ok(None);
+        }
+        let Some(driving_filter) = plan.driving_filter.as_ref() else {
+            return Ok(None);
+        };
+        let leaf_index = 2;
+        for (index, projection) in plan.projections.iter().enumerate() {
+            if projection.table_index != leaf_index || projection.column_index != index {
+                return Ok(None);
+            }
+        }
+        let mut order_column_indexes = Vec::with_capacity(order_by.len());
+        for order in order_by {
+            if order.projection_index >= plan.projections.len() {
+                return Ok(None);
+            }
+            order_column_indexes.push(order.projection_index);
+        }
+        order_column_indexes.sort_unstable();
+        order_column_indexes.dedup();
+        if order_column_indexes.is_empty() {
+            return Ok(None);
+        }
+
+        let sources = plan
+            .tables
+            .iter()
+            .map(|table| {
+                self.visible_table_row_source(&table.name).ok_or_else(|| {
+                    DbError::internal(format!("table {} row source is missing", table.name))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let keys = plan
+            .steps
+            .iter()
+            .map(|step| {
+                let Some(index_name) = step.right_index_name.as_deref() else {
+                    return Ok(None);
+                };
+                let Some(RuntimeIndex::Btree { keys, .. }) = self.index(index_name) else {
+                    return Err(DbError::internal(format!(
+                        "index {index_name} is missing for indexed join leaf top-k plan",
+                    )));
+                };
+                Ok(Some(keys))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let Some(index_schema) = self.catalog.index(&driving_filter.root_index_name) else {
+            return Ok(None);
+        };
+        if !index_schema.fresh {
+            return Ok(None);
+        }
+        let root_schema = self
+            .table_schema(&plan.tables[0].name)
+            .ok_or_else(|| DbError::internal("indexed join root table schema is missing"))?;
+        let value = self.eval_expr(
+            &driving_filter.value_expr,
+            &Dataset::empty(),
+            &[],
+            params,
+            &BTreeMap::new(),
+            None,
+        )?;
+        let column = root_schema
+            .columns
+            .get(driving_filter.column_index)
+            .ok_or_else(|| DbError::internal("indexed join driving column is invalid"))?;
+        let value =
+            coerce_lookup_literal(root_schema, &column.name, &driving_filter.value_expr, value)?;
+        let Some(RuntimeIndex::Btree {
+            keys: root_keys, ..
+        }) = self.index(&driving_filter.root_index_name)
+        else {
+            return Ok(None);
+        };
+        let mut root_row_ids = Vec::new();
+        root_keys
+            .row_ids_for_value_set(&value)?
+            .for_each(|row_id| root_row_ids.push(row_id));
+
+        let projection = indexed_join_row_projection(plan, None);
+        let mut candidates = Vec::new();
+        let mut current = Vec::with_capacity(plan.tables.len());
+        for root_row_id in root_row_ids {
+            let Some(root_values) = sources[0]
+                .projected_row_values_by_id(root_row_id, &projection.column_indexes[0])?
+            else {
+                continue;
+            };
+            current.push(root_values);
+            collect_three_table_leaf_order_candidates(
+                &sources,
+                &keys,
+                &projection,
+                plan,
+                &order_column_indexes,
+                1,
+                &mut current,
+                None,
+                &mut candidates,
+            )?;
+            current.pop();
+        }
+
+        crate::cancel::check_statement_cancelled()?;
+        let mut sort_error = None;
+        candidates.sort_by(|(_, left), (_, right)| {
+            match compare_query_rows_by_projection_order(Some(self), left, right, order_by) {
+                Ok(ordering) => ordering,
+                Err(error) => {
+                    if sort_error.is_none() {
+                        sort_error = Some(error);
+                    }
+                    std::cmp::Ordering::Equal
+                }
+            }
+        });
+        if let Some(error) = sort_error {
+            return Err(error);
+        }
+
+        let full_leaf_column_indexes = (0..plan.projections.len()).collect::<Vec<_>>();
+        let mut rows = Vec::with_capacity(limit.min(candidates.len()));
+        for (leaf_row_id, _) in candidates.into_iter().skip(offset).take(limit) {
+            let Some(values) = sources[leaf_index]
+                .projected_row_values_by_id(leaf_row_id, &full_leaf_column_indexes)?
+            else {
+                continue;
+            };
+            rows.push(QueryRow::new(values));
+        }
+        Ok(Some(rows))
     }
 
     pub(crate) fn execute_base_table_join_from_sources(

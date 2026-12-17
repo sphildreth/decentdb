@@ -6325,6 +6325,7 @@ impl EngineRuntime {
             &pushed_projection,
             limit,
             offset,
+            false,
         )?
         else {
             return Ok(None);
@@ -6358,9 +6359,9 @@ impl EngineRuntime {
             return Ok(None);
         }
 
-        let root_table = plan.tables[0];
-        let root_binding = root_table.alias.as_deref().unwrap_or(root_table.name);
-        let Some(root_schema) = self.table_schema(root_table.name) else {
+        let root_table = &plan.tables[0];
+        let root_binding = root_table.alias.as_deref().unwrap_or(&root_table.name);
+        let Some(root_schema) = self.table_schema(&root_table.name) else {
             return Ok(None);
         };
         let Some(order_column_schema) = root_schema.columns.get(order_column_index) else {
@@ -6395,7 +6396,7 @@ impl EngineRuntime {
         };
 
         let Some(index) = self.ordered_view_root_btree_index(
-            root_table.name,
+            &root_table.name,
             &order_column_schema.name,
             view_select.filter.as_ref(),
             root_binding,
@@ -8168,6 +8169,17 @@ impl EngineRuntime {
                         "simple LIKE projection column {filter_column} missing from {name}"
                     ))
                 })?;
+            if let Some(result) = self.try_simple_cached_contains_like_projection_result(
+                row_source,
+                table_schema,
+                name,
+                filter_column_index,
+                literal,
+                &projection_indexes,
+                &column_names,
+            )? {
+                return Ok(Some(result));
+            }
             return Ok(Some(
                 self.simple_contains_like_projection_result_from_source(
                     row_source,
@@ -9271,6 +9283,135 @@ impl EngineRuntime {
         )))
     }
 
+    /// Projects the indexed text and/or the row-id alias using only the
+    /// runtime trigram index text cache. This avoids fetching base-table rows
+    /// when an exact LIKE filter's projection is limited to those columns.
+    #[allow(clippy::too_many_arguments)]
+    fn try_simple_trigram_indexed_projection_result(
+        &self,
+        query: &Query,
+        select: &Select,
+        table_schema: &TableSchema,
+        table_name: &str,
+        alias: &Option<String>,
+        projection_plan: &SimpleExpressionProjectionPlan<'_>,
+        params: &[Value],
+        limit: Option<usize>,
+        offset: usize,
+    ) -> Result<Option<QueryResult>> {
+        if select.distinct
+            || !query.order_by.is_empty()
+            || projection_plan.sources.is_empty()
+            || self.security_rules_active()?
+        {
+            return Ok(None);
+        }
+        let Some(filter) = select.filter.as_ref() else {
+            return Ok(None);
+        };
+        let Some(lookup) = simple_trigram_lookup(filter) else {
+            return Ok(None);
+        };
+        if lookup.has_additional_filter {
+            return Ok(None);
+        }
+        let binding_name = alias.as_deref().unwrap_or(table_name);
+        if lookup.table_qualifier.is_some_and(|qualifier| {
+            !identifiers_equal(qualifier, table_name) && !identifiers_equal(qualifier, binding_name)
+        }) {
+            return Ok(None);
+        }
+        let Some(row_id_column) = row_id_alias_column_name(table_schema) else {
+            return Ok(None);
+        };
+        let Some(row_id_index) = schema_column_index(table_schema, row_id_column) else {
+            return Ok(None);
+        };
+        if table_schema.columns[row_id_index].column_type != ColumnType::Int64 {
+            return Ok(None);
+        }
+        let Some(filter_column_index) = schema_column_index(table_schema, lookup.column_name)
+        else {
+            return Ok(None);
+        };
+        if table_schema.columns[filter_column_index].column_type != ColumnType::Text {
+            return Ok(None);
+        }
+        for source in &projection_plan.sources {
+            let SimpleExpressionProjectionSource::Column(index) = source else {
+                return Ok(None);
+            };
+            if *index != row_id_index && *index != filter_column_index {
+                return Ok(None);
+            }
+        }
+        let Some(index_schema) = self.trigram_index_for_filter(table_name, alias, filter) else {
+            return Ok(None);
+        };
+        let Some(RuntimeIndex::Trigram { index }) = self.index(&index_schema.name) else {
+            return Ok(None);
+        };
+        if !index.has_complete_texts() || !index.planner_may_use_index() {
+            return Ok(None);
+        }
+        let pattern = self.eval_expr(
+            lookup.pattern_expr,
+            &Dataset::empty(),
+            &[],
+            params,
+            &BTreeMap::new(),
+            None,
+        )?;
+        let Value::Text(pattern) = pattern else {
+            return Ok(None);
+        };
+        let candidates = match index.query_candidates(&pattern, false)? {
+            crate::search::TrigramQueryResult::Candidates(ids)
+            | crate::search::TrigramQueryResult::Capped(ids) => ids,
+            _ => return Ok(None),
+        };
+        let take = limit.unwrap_or(usize::MAX);
+        let mut skipped = 0usize;
+        let mut rows = Vec::with_capacity(take.min(candidates.len()));
+        for row_id in candidates {
+            let Some(text) = index.text_for_row(row_id) else {
+                return Ok(None);
+            };
+            if !crate::exec::expressions::like_match(text, &pattern, lookup.case_insensitive, None)
+            {
+                continue;
+            }
+            if skipped < offset {
+                skipped += 1;
+                continue;
+            }
+            if rows.len() >= take {
+                break;
+            }
+            let Ok(row_id_i64) = i64::try_from(row_id) else {
+                return Ok(None);
+            };
+            let mut output = Vec::with_capacity(projection_plan.sources.len());
+            for source in &projection_plan.sources {
+                let SimpleExpressionProjectionSource::Column(index) = source else {
+                    return Ok(None);
+                };
+                if *index == row_id_index {
+                    output.push(Value::Int64(row_id_i64));
+                } else if *index == filter_column_index {
+                    output.push(Value::Text(text.to_string()));
+                } else {
+                    return Ok(None);
+                }
+            }
+            rows.push(QueryRow::new(output));
+        }
+        Ok(Some(QueryResult::with_rows(
+            projection_plan.column_names.clone(),
+            rows,
+        )))
+    }
+
     /// Resolves an id-only, ordered trigram LIKE query before the general
     /// dispatch. The trigram fast path is used even when the base table is
     /// deferred, as long as the runtime index carries its text cache.
@@ -10083,6 +10224,19 @@ impl EngineRuntime {
         if let Some(result) = self.try_simple_trigram_row_id_projection(
             select,
             query,
+            table_schema,
+            name,
+            alias,
+            &projection_plan,
+            params,
+            limit,
+            offset,
+        )? {
+            return Ok(Some(result));
+        }
+        if let Some(result) = self.try_simple_trigram_indexed_projection_result(
+            query,
+            select,
             table_schema,
             name,
             alias,
@@ -11731,6 +11885,65 @@ impl EngineRuntime {
             offset,
         )
     }
+    /// Projects row-id and/or filter-column values from the decoded text-column
+    /// cache for an exact contains-like filter. This avoids re-scanning every
+    /// paged row when the projection only needs data already present in the
+    /// cached text column.
+    #[allow(clippy::too_many_arguments)]
+    fn try_simple_cached_contains_like_projection_result(
+        &self,
+        row_source: VisibleTableRowSource<'_>,
+        table_schema: &TableSchema,
+        table_name: &str,
+        filter_column_index: usize,
+        literal: &str,
+        projection_indexes: &[usize],
+        column_names: &[String],
+    ) -> Result<Option<QueryResult>> {
+        if projection_indexes.is_empty() {
+            return Ok(None);
+        }
+        let Some(row_id_column) = row_id_alias_column_name(table_schema) else {
+            return Ok(None);
+        };
+        let Some(row_id_index) = schema_column_index(table_schema, row_id_column) else {
+            return Ok(None);
+        };
+        if table_schema.columns[row_id_index].column_type != ColumnType::Int64
+            || !projection_indexes
+                .iter()
+                .all(|index| *index == row_id_index || *index == filter_column_index)
+        {
+            return Ok(None);
+        }
+        let Some(cached) =
+            self.cached_text_column_for_row_source(table_name, row_source, filter_column_index)?
+        else {
+            return Ok(None);
+        };
+        let mut rows = Vec::new();
+        for (&row_id, text) in cached.row_ids.iter().zip(&cached.values) {
+            let Some(text) = text.as_deref() else {
+                continue;
+            };
+            if !text.contains(literal) {
+                continue;
+            }
+            let mut output = Vec::with_capacity(projection_indexes.len());
+            for index in projection_indexes {
+                if *index == row_id_index {
+                    output.push(Value::Int64(row_id));
+                } else if *index == filter_column_index {
+                    output.push(Value::Text(text.to_string()));
+                } else {
+                    return Ok(None);
+                }
+            }
+            rows.push(QueryRow::new(output));
+        }
+        Ok(Some(QueryResult::with_rows(column_names.to_vec(), rows)))
+    }
+
     fn simple_contains_like_projection_result_from_source(
         &self,
         row_source: VisibleTableRowSource<'_>,

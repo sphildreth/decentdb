@@ -781,6 +781,155 @@ fn indexed_join_projection_orders_three_table_chain_without_limit() {
 }
 
 #[test]
+fn indexed_join_projection_reorders_to_filtered_root_table() {
+    let mut runtime = EngineRuntime::empty(1);
+    execute_sql(
+        &mut runtime,
+        "CREATE TABLE movies (id INT64 PRIMARY KEY, title TEXT, release_year INT64)",
+    );
+    execute_sql(
+        &mut runtime,
+        "CREATE TABLE movietags (movie_id INT64, tag_id INT64)",
+    );
+    execute_sql(
+        &mut runtime,
+        "CREATE TABLE tags (id INT64 PRIMARY KEY, name TEXT)",
+    );
+    execute_sql(
+        &mut runtime,
+        "CREATE INDEX idx_movietags_tag ON movietags (tag_id)",
+    );
+    execute_sql(
+        &mut runtime,
+        "CREATE INDEX idx_tags_name ON tags (name)",
+    );
+    for (id, title, year) in [
+        (10, "M1", 2020),
+        (11, "M2", 2021),
+        (12, "M3", 2020),
+    ] {
+        execute_sql(
+            &mut runtime,
+            &format!(
+                "INSERT INTO movies (id, title, release_year) VALUES ({id}, '{title}', {year})"
+            ),
+        );
+    }
+    for (id, name) in [(1, "Action"), (2, "Drama")] {
+        execute_sql(
+            &mut runtime,
+            &format!("INSERT INTO tags (id, name) VALUES ({id}, '{name}')"),
+        );
+    }
+    for (movie_id, tag_id) in [(10, 1), (11, 1), (11, 2), (12, 2)] {
+        execute_sql(
+            &mut runtime,
+            &format!("INSERT INTO movietags (movie_id, tag_id) VALUES ({movie_id}, {tag_id})"),
+        );
+    }
+
+    let statement = parse_sql_statement(
+        "SELECT m.id, m.title, m.release_year \
+         FROM movies m JOIN movietags mt ON mt.movie_id = m.id \
+         JOIN tags t ON t.id = mt.tag_id \
+         WHERE t.name = 'Action' \
+         ORDER BY m.release_year DESC, m.id ASC LIMIT 2",
+    )
+    .expect("parse");
+    let crate::sql::ast::Statement::Query(query) = &statement else {
+        panic!("expected query");
+    };
+    let result = runtime
+        .try_execute_three_table_indexed_join_projection_query(query, &[])
+        .expect("execute")
+        .expect("filtered three-table indexed join path should reorder to the filtered root");
+
+    let actual = result
+        .rows()
+        .iter()
+        .map(|row| row.values().to_vec())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        actual,
+        vec![
+            vec![
+                Value::Int64(11),
+                Value::Text("M2".to_string()),
+                Value::Int64(2021),
+            ],
+            vec![
+                Value::Int64(10),
+                Value::Text("M1".to_string()),
+                Value::Int64(2020),
+            ],
+        ]
+    );
+}
+
+#[test]
+fn indexed_join_projection_does_not_reorder_when_natural_order_is_required() {
+    let mut runtime = EngineRuntime::empty(1);
+    execute_sql(
+        &mut runtime,
+        "CREATE TABLE movies (id INT64 PRIMARY KEY, title TEXT)",
+    );
+    execute_sql(
+        &mut runtime,
+        "CREATE TABLE movietags (movie_id INT64, tag_id INT64)",
+    );
+    execute_sql(
+        &mut runtime,
+        "CREATE TABLE tags (id INT64 PRIMARY KEY, name TEXT)",
+    );
+    execute_sql(
+        &mut runtime,
+        "CREATE INDEX idx_movietags_tag ON movietags (tag_id)",
+    );
+    execute_sql(
+        &mut runtime,
+        "CREATE INDEX idx_tags_name ON tags (name)",
+    );
+    execute_sql(
+        &mut runtime,
+        "INSERT INTO movies (id, title) VALUES (10, 'M1')",
+    );
+    execute_sql(
+        &mut runtime,
+        "INSERT INTO movies (id, title) VALUES (11, 'M2')",
+    );
+    execute_sql(
+        &mut runtime,
+        "INSERT INTO tags (id, name) VALUES (1, 'Action')",
+    );
+    execute_sql(
+        &mut runtime,
+        "INSERT INTO movietags (movie_id, tag_id) VALUES (10, 1)",
+    );
+    execute_sql(
+        &mut runtime,
+        "INSERT INTO movietags (movie_id, tag_id) VALUES (11, 1)",
+    );
+
+    let statement = parse_sql_statement(
+        "SELECT m.id, m.title \
+         FROM movies m JOIN movietags mt ON mt.movie_id = m.id \
+         JOIN tags t ON t.id = mt.tag_id \
+         WHERE t.name = 'Action' ORDER BY m.id LIMIT 2",
+    )
+    .expect("parse");
+    let crate::sql::ast::Statement::Query(query) = &statement else {
+        panic!("expected query");
+    };
+    let result = runtime
+        .try_execute_three_table_indexed_join_projection_query(query, &[])
+        .expect("execute");
+    assert!(
+        result.is_none(),
+        "a query ordered by the original root row id must keep the natural root order and fall back"
+    );
+}
+
+#[test]
 fn view_projection_limit_pushes_into_indexed_join_chain() {
     let mut runtime = EngineRuntime::empty(1);
     execute_sql(
@@ -1667,6 +1816,154 @@ fn left_join_aggregate_sum_preserves_int64_type() {
             Value::Text("Ada".to_string()),
             Value::Int64(2),
             Value::Int64(125),
+        ]
+    );
+}
+
+
+#[test]
+fn filtered_inner_parent_left_join_aggregate_matches_watchlist_shape() {
+    let mut runtime = EngineRuntime::empty(1);
+    execute_sql(
+        &mut runtime,
+        "CREATE TABLE watchlist (id TEXT PRIMARY KEY, user_handle TEXT, movie_id TEXT, priority INT64)",
+    );
+    execute_sql(
+        &mut runtime,
+        "CREATE TABLE movies (id TEXT PRIMARY KEY, title TEXT)",
+    );
+    execute_sql(
+        &mut runtime,
+        "CREATE TABLE reviews (id TEXT PRIMARY KEY, movie_id TEXT, score FLOAT64)",
+    );
+    execute_sql(
+        &mut runtime,
+        "CREATE INDEX ix_watchlist_user ON watchlist (user_handle)",
+    );
+    execute_sql(
+        &mut runtime,
+        "CREATE INDEX ix_reviews_movie ON reviews (movie_id)",
+    );
+    execute_sql(
+        &mut runtime,
+        "INSERT INTO movies (id, title) VALUES ('m1', 'Alpha'), ('m2', 'Beta'), ('m3', 'Gamma')",
+    );
+    execute_sql(
+        &mut runtime,
+        "INSERT INTO watchlist (id, user_handle, movie_id, priority) VALUES              ('w1', 'bob', 'm1', 1), ('w2', 'bob', 'm2', 1), ('w3', 'alice', 'm3', 5)",
+    );
+    execute_sql(
+        &mut runtime,
+        "INSERT INTO reviews (id, movie_id, score) VALUES              ('r1', 'm1', 8.0), ('r2', 'm1', 6.0), ('r3', 'm3', 2.0)",
+    );
+
+    let statement = parse_sql_statement(
+        "SELECT m.id, m.title, w.priority, AVG(r.score) AS avg \
+         FROM watchlist w JOIN movies m ON m.id = w.movie_id \
+         LEFT JOIN reviews r ON r.movie_id = m.id \
+         WHERE w.user_handle = 'bob' GROUP BY m.id \
+         ORDER BY w.priority DESC, avg DESC NULLS LAST LIMIT 10",
+    )
+    .expect("parse");
+    let crate::sql::ast::Statement::Query(query) = &statement else {
+        panic!("expected query");
+    };
+    let result = runtime
+        .try_execute_filtered_inner_parent_left_join_aggregate_query(query, &[])
+        .expect("execute")
+        .expect("filtered inner-parent left-join aggregate path should match");
+
+    let actual = result
+        .rows()
+        .iter()
+        .map(|row| row.values().to_vec())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        actual,
+        vec![
+            vec![
+                Value::Text("m1".to_string()),
+                Value::Text("Alpha".to_string()),
+                Value::Int64(1),
+                Value::Float64(7.0),
+            ],
+            vec![
+                Value::Text("m2".to_string()),
+                Value::Text("Beta".to_string()),
+                Value::Int64(1),
+                Value::Null,
+            ],
+        ]
+    );
+
+    execute_sql(
+        &mut runtime,
+        "INSERT INTO watchlist (id, user_handle, movie_id, priority) VALUES ('w4', 'bob', 'm1', 9)",
+    );
+    let duplicate = runtime
+        .try_execute_filtered_inner_parent_left_join_aggregate_query(query, &[])
+        .expect("execute");
+    assert!(
+        duplicate.is_none(),
+        "duplicate filtered root rows must fall back to the generic grouped evaluator"
+    );
+}
+
+#[test]
+fn filtered_inner_parent_left_join_aggregate_preserves_count_star_on_empty_child() {
+    let mut runtime = EngineRuntime::empty(1);
+    execute_sql(
+        &mut runtime,
+        "CREATE TABLE watchlist (id TEXT PRIMARY KEY, user_handle TEXT, movie_id TEXT, priority INT64)",
+    );
+    execute_sql(
+        &mut runtime,
+        "CREATE TABLE movies (id TEXT PRIMARY KEY, title TEXT)",
+    );
+    execute_sql(
+        &mut runtime,
+        "CREATE TABLE reviews (id TEXT PRIMARY KEY, movie_id TEXT, score FLOAT64)",
+    );
+    execute_sql(
+        &mut runtime,
+        "CREATE INDEX ix_watchlist_user ON watchlist (user_handle)",
+    );
+    execute_sql(
+        &mut runtime,
+        "CREATE INDEX ix_reviews_movie ON reviews (movie_id)",
+    );
+    execute_sql(
+        &mut runtime,
+        "INSERT INTO movies (id, title) VALUES ('m1', 'Alpha')",
+    );
+    execute_sql(
+        &mut runtime,
+        "INSERT INTO watchlist (id, user_handle, movie_id, priority) VALUES ('w1', 'bob', 'm1', 1)",
+    );
+
+    let statement = parse_sql_statement(
+        "SELECT m.id, w.priority, COUNT(*) AS reviews, AVG(r.score) AS avg \
+         FROM watchlist w JOIN movies m ON m.id = w.movie_id \
+         LEFT JOIN reviews r ON r.movie_id = m.id \
+         WHERE w.user_handle = 'bob' GROUP BY m.id \
+         ORDER BY w.priority DESC LIMIT 10",
+    )
+    .expect("parse");
+    let crate::sql::ast::Statement::Query(query) = &statement else {
+        panic!("expected query");
+    };
+    let result = runtime
+        .try_execute_filtered_inner_parent_left_join_aggregate_query(query, &[])
+        .expect("execute")
+        .expect("filtered inner-parent left-join aggregate path should match");
+
+    assert_eq!(
+        result.rows()[0].values(),
+        &[
+            Value::Text("m1".to_string()),
+            Value::Int64(1),
+            Value::Int64(1),
+            Value::Null,
         ]
     );
 }

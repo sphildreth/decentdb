@@ -363,6 +363,8 @@ pub struct PreparedStatement {
     /// input SQL on every call, so statements that cannot satisfy their fixed
     /// prefixes skip that string work entirely.
     system_inspection_candidate: bool,
+    three_table_join_plan_cache: Option<Arc<crate::exec::PreparedThreeTableJoinPlanCache>>,
+    filtered_left_join_plan_cache: Option<Arc<crate::exec::PreparedFilteredLeftJoinPlanCache>>,
 }
 
 #[derive(Clone, Debug)]
@@ -4233,6 +4235,39 @@ impl Db {
     /// Prepared statements are bound to the current schema cookie. If the schema
     /// changes, the handle must be recreated before it can be executed again.
     pub fn prepare(&self, sql: &str) -> Result<PreparedStatement> {
+        if !self.inner.sql_txn_active.load(Ordering::Acquire)
+            && let Some(statement) = crate::sql::simple_upsert::parse_simple_upsert_sql(sql)
+        {
+            self.refresh_engine_from_storage()?;
+            let temp_schema_cookie = self
+                .inner
+                .temp_state
+                .lock()
+                .map_err(|_| DbError::internal("temp schema lock poisoned"))?
+                .schema_cookie;
+            let (schema_cookie, table_exists) = {
+                let runtime = self
+                    .inner
+                    .engine
+                    .read()
+                    .map_err(|_| DbError::internal("engine runtime lock poisoned"))?;
+                let table_exists = match &statement {
+                    SqlStatement::Insert(insert) => {
+                        runtime.catalog.table(&insert.table_name).is_some()
+                    }
+                    _ => false,
+                };
+                (runtime.catalog.schema_cookie, table_exists)
+            };
+            if table_exists {
+                return Ok(self.prepared_literal_upsert(
+                    sql,
+                    statement,
+                    schema_cookie,
+                    temp_schema_cookie,
+                ));
+            }
+        }
         if !self.inner.sql_txn_active.load(Ordering::Acquire) {
             let prepared_sql = prepared_statement_sql(sql)?;
             if let Some(prepared) = self.try_prepare_from_plan_cache(&prepared_sql)? {
@@ -4241,6 +4276,41 @@ impl Db {
         }
         let runtime = self.runtime_for_prepare()?;
         self.prepare_with_runtime(sql, &runtime)
+    }
+
+    fn prepared_literal_upsert(
+        &self,
+        sql: &str,
+        statement: SqlStatement,
+        schema_cookie: u32,
+        temp_schema_cookie: u32,
+    ) -> PreparedStatement {
+        PreparedStatement {
+            db: self.clone(),
+            schema_cookie,
+            temp_schema_cookie,
+            statement: Arc::new(statement),
+            prepared_sql: sql.to_string(),
+            simple_row_id_projection: None,
+            simple_indexed_projection: None,
+            simple_row_id_range_projection: None,
+            simple_ordered_row_id_projection: None,
+            simple_row_id_join_projection: None,
+            simple_scalar_filtered_aggregate: None,
+            simple_filtered_projection: None,
+            simple_grouped_numeric_aggregate: None,
+            order_payment_history: None,
+            prepared_insert: None,
+            prepared_insert_returning: None,
+            prepared_update: None,
+            prepared_delete: None,
+            read_only: false,
+            resident_read_base_tables: Arc::new(OnceLock::new()),
+            statement_is_temp_only: Arc::new(OnceLock::new()),
+            system_inspection_candidate: false,
+            three_table_join_plan_cache: None,
+            filtered_left_join_plan_cache: None,
+        }
     }
 
     /// Loads rows into a table as a single writer-held bulk operation.
@@ -6340,6 +6410,33 @@ impl Db {
         prepared: &PreparedStatement,
         params: &[Value],
     ) -> Result<QueryResult> {
+        let _three_table_join_plan_guard =
+            prepared
+                .three_table_join_plan_cache
+                .as_ref()
+                .and_then(|cache| {
+                    let SqlStatement::Query(query) = prepared.statement.as_ref() else {
+                        return None;
+                    };
+                    let query_ref: &crate::sql::ast::Query = query;
+                    Some(crate::exec::push_prepared_three_table_join_plan_cache(
+                        Arc::clone(cache),
+                        query_ref as *const _ as usize,
+                    ))
+                });
+        let _filtered_left_join_plan_guard = prepared
+            .filtered_left_join_plan_cache
+            .as_ref()
+            .and_then(|cache| {
+                let SqlStatement::Query(query) = prepared.statement.as_ref() else {
+                    return None;
+                };
+                let query_ref: &crate::sql::ast::Query = query;
+                Some(crate::exec::push_prepared_filtered_left_join_plan_cache(
+                    Arc::clone(cache),
+                    query_ref as *const _ as usize,
+                ))
+            });
         let use_fast_paths = !self.fast_paths_disabled();
         if use_fast_paths
             && params.is_empty()
@@ -7501,6 +7598,12 @@ impl Db {
                 resident_read_base_tables: Arc::new(OnceLock::new()),
                 statement_is_temp_only: Arc::new(OnceLock::new()),
                 system_inspection_candidate,
+                three_table_join_plan_cache: crate::exec::new_three_table_join_plan_cache(
+                    bundle.statement.as_ref(),
+                ),
+                filtered_left_join_plan_cache: crate::exec::new_filtered_left_join_plan_cache(
+                    bundle.statement.as_ref(),
+                ),
             });
         }
         if let Some(request) = parse_simple_row_id_range_delete_sql(&prepared_sql)
@@ -7559,6 +7662,8 @@ impl Db {
                 resident_read_base_tables: Arc::new(OnceLock::new()),
                 statement_is_temp_only: Arc::new(OnceLock::new()),
                 system_inspection_candidate,
+                three_table_join_plan_cache: None,
+                filtered_left_join_plan_cache: None,
             });
         }
         let statement = self.parsed_prepared_statement(&prepared_sql)?;
@@ -7666,6 +7771,12 @@ impl Db {
             resident_read_base_tables: Arc::new(OnceLock::new()),
             statement_is_temp_only: Arc::new(OnceLock::new()),
             system_inspection_candidate,
+            three_table_join_plan_cache: crate::exec::new_three_table_join_plan_cache(
+                statement.as_ref(),
+            ),
+            filtered_left_join_plan_cache: crate::exec::new_filtered_left_join_plan_cache(
+                statement.as_ref(),
+            ),
         })
     }
 

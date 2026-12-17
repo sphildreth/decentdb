@@ -930,6 +930,39 @@ impl TablePageDirectory {
         }
     }
 
+    fn first_position_at_or_after(&self, row_id: i64) -> usize {
+        match self {
+            Self::Dense(directory) => {
+                let Some(first) = directory.first_row_id() else {
+                    return 0;
+                };
+                if row_id <= first {
+                    0
+                } else {
+                    directory
+                        .position_for_row_id(row_id)
+                        .unwrap_or(directory.len())
+                }
+            }
+            Self::Sparse(entries) => {
+                if entries.pending.is_empty() && entries.deleted.is_empty() {
+                    entries
+                        .sorted
+                        .partition_point(|entry| entry.row_id < row_id)
+                } else {
+                    let sorted_before = entries
+                        .sorted
+                        .partition_point(|entry| entry.row_id < row_id);
+                    let deleted_before = entries.deleted.range(..row_id).count();
+                    let pending_before = entries.pending.range(..row_id).count();
+                    sorted_before
+                        .saturating_sub(deleted_before)
+                        .saturating_add(pending_before)
+                }
+            }
+        }
+    }
+
     fn entry_by_row_id(&self, row_id: i64) -> Result<Option<TablePageEntry>> {
         match self {
             Self::Dense(directory) => {
@@ -5612,6 +5645,12 @@ impl EngineRuntime {
                         self.try_execute_left_join_status_aggregate_query(query, params)?
                     );
                     dispatch_fast_path!(
+                        "filtered_left_join_aggregate",
+                        self.try_execute_filtered_inner_parent_left_join_aggregate_query(
+                            query, params
+                        )?
+                    );
+                    dispatch_fast_path!(
                         "left_join_aggregate",
                         self.try_execute_left_join_aggregate_query(query, params)?
                     );
@@ -7055,6 +7094,31 @@ pub(crate) struct LeftJoinAggregatePlan<'a> {
     include_empty_parent: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum FilteredLeftJoinOutput {
+    Root(usize),
+    Parent(usize),
+    Aggregate(usize),
+}
+
+pub(crate) struct FilteredInnerParentLeftJoinAggregatePlan {
+    root_table_name: String,
+    root_filter_value: Value,
+    root_filter_index_name: String,
+    root_join_column_index: usize,
+    parent_table_name: String,
+    parent_index_name: String,
+    parent_child_join_index: usize,
+    child_table_name: String,
+    child_index_name: String,
+    output: Vec<FilteredLeftJoinOutput>,
+    aggregate_kinds: Vec<IndexedJoinAggregateKind>,
+    column_names: Vec<String>,
+    order_by: Vec<SimpleOrderByPlan>,
+    limit: Option<usize>,
+    offset: usize,
+}
+
 struct IndexedJoinAggregateState {
     accumulators: Vec<IndexedJoinAccumulator>,
 }
@@ -7622,10 +7686,10 @@ impl IndexedJoinGroupedCountPlan<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
-struct IndexedJoinLimitTablePlan<'a> {
-    name: &'a str,
-    alias: &'a Option<String>,
+#[derive(Clone)]
+struct IndexedJoinLimitTablePlan {
+    name: String,
+    alias: Option<String>,
 }
 
 struct IndexedJoinLimitStep {
@@ -7640,8 +7704,8 @@ struct IndexedJoinLimitProjection {
     column_name: String,
 }
 
-pub(crate) struct IndexedJoinLimitPlan<'a> {
-    tables: Vec<IndexedJoinLimitTablePlan<'a>>,
+pub(crate) struct IndexedJoinLimitPlan {
+    tables: Vec<IndexedJoinLimitTablePlan>,
     steps: Vec<IndexedJoinLimitStep>,
     projections: Vec<IndexedJoinLimitProjection>,
     limit: usize,
@@ -7652,6 +7716,305 @@ pub(crate) struct IndexedJoinLimitPlan<'a> {
 pub(crate) struct IndexedJoinDrivingFilter {
     column_index: usize,
     value_expr: Expr,
+    root_index_name: String,
+}
+#[derive(Clone)]
+pub(crate) struct CachedThreeTableJoinPlan {
+    query_ptr: usize,
+    index_state_epoch: u64,
+    plan: Arc<IndexedJoinLimitPlan>,
+    natural_order: Option<Option<usize>>,
+    order_by: Option<Arc<[SimpleOrderByPlan]>>,
+}
+
+pub(crate) struct PreparedThreeTableJoinPlanCache {
+    cached: Mutex<Option<CachedThreeTableJoinPlan>>,
+}
+
+impl PreparedThreeTableJoinPlanCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            cached: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn get(
+        &self,
+        query_ptr: usize,
+        index_state_epoch: u64,
+    ) -> Option<CachedThreeTableJoinPlan> {
+        let guard = self.cached.lock().ok()?;
+        let entry = guard.as_ref()?;
+        if entry.query_ptr == query_ptr && entry.index_state_epoch == index_state_epoch {
+            Some(entry.clone())
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn store(
+        &self,
+        query_ptr: usize,
+        index_state_epoch: u64,
+        plan: Arc<IndexedJoinLimitPlan>,
+        natural_order: Option<Option<usize>>,
+        order_by: Option<Arc<[SimpleOrderByPlan]>>,
+    ) {
+        if let Ok(mut guard) = self.cached.lock() {
+            *guard = Some(CachedThreeTableJoinPlan {
+                query_ptr,
+                index_state_epoch,
+                plan,
+                natural_order,
+                order_by,
+            });
+        }
+    }
+}
+
+impl std::fmt::Debug for PreparedThreeTableJoinPlanCache {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("PreparedThreeTableJoinPlanCache")
+    }
+}
+
+/// Returns a cache when the statement may use the three-table indexed-join
+/// projection fast path. The cache is populated lazily on first execution.
+pub(crate) fn new_three_table_join_plan_cache(
+    statement: &Statement,
+) -> Option<Arc<PreparedThreeTableJoinPlanCache>> {
+    let Statement::Query(query) = statement else {
+        return None;
+    };
+    if query.recursive || !query.ctes.is_empty() {
+        return None;
+    }
+    let QueryBody::Select(select) = &query.body else {
+        return None;
+    };
+    if select.from.len() != 1 {
+        return None;
+    }
+    let mut tables = Vec::new();
+    let mut constraints = Vec::new();
+    if !flatten_left_deep_inner_join_tables(&select.from[0], &mut tables, &mut constraints)
+        || !(3..=9).contains(&tables.len())
+        || constraints.len() + 1 != tables.len()
+    {
+        return None;
+    }
+    Some(Arc::new(PreparedThreeTableJoinPlanCache::new()))
+}
+
+#[derive(Clone)]
+struct ThreeTableJoinPlanCacheContext {
+    cache: Arc<PreparedThreeTableJoinPlanCache>,
+    top_query_ptr: usize,
+}
+
+thread_local! {
+    static THREE_TABLE_JOIN_PLAN_CACHE_STACK: RefCell<Vec<ThreeTableJoinPlanCacheContext>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+#[must_use]
+pub(crate) struct PreparedThreeTableJoinPlanGuard {
+    active: bool,
+}
+
+impl Drop for PreparedThreeTableJoinPlanGuard {
+    fn drop(&mut self) {
+        if self.active {
+            THREE_TABLE_JOIN_PLAN_CACHE_STACK.with(|stack| {
+                let _ = stack.borrow_mut().pop();
+            });
+        }
+    }
+}
+
+pub(crate) fn push_prepared_three_table_join_plan_cache(
+    cache: Arc<PreparedThreeTableJoinPlanCache>,
+    top_query_ptr: usize,
+) -> PreparedThreeTableJoinPlanGuard {
+    THREE_TABLE_JOIN_PLAN_CACHE_STACK.with(|stack| {
+        stack.borrow_mut().push(ThreeTableJoinPlanCacheContext {
+            cache,
+            top_query_ptr,
+        });
+    });
+    PreparedThreeTableJoinPlanGuard { active: true }
+}
+
+pub(crate) fn current_prepared_three_table_join_plan_cache(
+    query: &Query,
+) -> Option<Arc<PreparedThreeTableJoinPlanCache>> {
+    let query_ptr = query as *const Query as usize;
+    THREE_TABLE_JOIN_PLAN_CACHE_STACK.with(|stack| {
+        let stack = stack.borrow();
+        let context = stack.last()?;
+        if context.top_query_ptr == query_ptr {
+            Some(Arc::clone(&context.cache))
+        } else {
+            None
+        }
+    })
+}
+
+#[derive(Clone)]
+pub(crate) struct CachedFilteredLeftJoinPlan {
+    query_ptr: usize,
+    index_state_epoch: u64,
+    params: Vec<Value>,
+    plan: Arc<FilteredInnerParentLeftJoinAggregatePlan>,
+}
+
+pub(crate) struct PreparedFilteredLeftJoinPlanCache {
+    cached: Mutex<Option<CachedFilteredLeftJoinPlan>>,
+}
+
+impl PreparedFilteredLeftJoinPlanCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            cached: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn get(
+        &self,
+        query_ptr: usize,
+        index_state_epoch: u64,
+        params: &[Value],
+    ) -> Option<Arc<FilteredInnerParentLeftJoinAggregatePlan>> {
+        let guard = self.cached.lock().ok()?;
+        let entry = guard.as_ref()?;
+        if entry.query_ptr == query_ptr
+            && entry.index_state_epoch == index_state_epoch
+            && entry.params.as_slice() == params
+        {
+            Some(Arc::clone(&entry.plan))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn store(
+        &self,
+        query_ptr: usize,
+        index_state_epoch: u64,
+        params: &[Value],
+        plan: Arc<FilteredInnerParentLeftJoinAggregatePlan>,
+    ) {
+        if let Ok(mut guard) = self.cached.lock() {
+            *guard = Some(CachedFilteredLeftJoinPlan {
+                query_ptr,
+                index_state_epoch,
+                params: params.to_vec(),
+                plan,
+            });
+        }
+    }
+}
+
+impl std::fmt::Debug for PreparedFilteredLeftJoinPlanCache {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("PreparedFilteredLeftJoinPlanCache")
+    }
+}
+
+/// Returns a cache when the statement may use the filtered inner-parent
+/// left-join aggregate fast path.
+pub(crate) fn new_filtered_left_join_plan_cache(
+    statement: &Statement,
+) -> Option<Arc<PreparedFilteredLeftJoinPlanCache>> {
+    let Statement::Query(query) = statement else {
+        return None;
+    };
+    if query.recursive || !query.ctes.is_empty() || query.order_by.is_empty() {
+        return None;
+    }
+    let QueryBody::Select(select) = &query.body else {
+        return None;
+    };
+    if select.from.len() != 1
+        || select.group_by.is_empty()
+        || select.distinct
+        || !select.distinct_on.is_empty()
+        || select.having.is_some()
+    {
+        return None;
+    }
+    let FromItem::Join {
+        left,
+        kind: JoinKind::Left,
+        ..
+    } = &select.from[0]
+    else {
+        return None;
+    };
+    if !matches!(
+        &**left,
+        FromItem::Join {
+            kind: JoinKind::Inner,
+            ..
+        }
+    ) {
+        return None;
+    }
+    Some(Arc::new(PreparedFilteredLeftJoinPlanCache::new()))
+}
+
+#[derive(Clone)]
+struct FilteredLeftJoinPlanCacheContext {
+    cache: Arc<PreparedFilteredLeftJoinPlanCache>,
+    top_query_ptr: usize,
+}
+
+thread_local! {
+    static FILTERED_LEFT_JOIN_PLAN_CACHE_STACK: RefCell<Vec<FilteredLeftJoinPlanCacheContext>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+#[must_use]
+pub(crate) struct PreparedFilteredLeftJoinPlanGuard {
+    active: bool,
+}
+
+impl Drop for PreparedFilteredLeftJoinPlanGuard {
+    fn drop(&mut self) {
+        if self.active {
+            FILTERED_LEFT_JOIN_PLAN_CACHE_STACK.with(|stack| {
+                let _ = stack.borrow_mut().pop();
+            });
+        }
+    }
+}
+
+pub(crate) fn push_prepared_filtered_left_join_plan_cache(
+    cache: Arc<PreparedFilteredLeftJoinPlanCache>,
+    top_query_ptr: usize,
+) -> PreparedFilteredLeftJoinPlanGuard {
+    FILTERED_LEFT_JOIN_PLAN_CACHE_STACK.with(|stack| {
+        stack.borrow_mut().push(FilteredLeftJoinPlanCacheContext {
+            cache,
+            top_query_ptr,
+        });
+    });
+    PreparedFilteredLeftJoinPlanGuard { active: true }
+}
+
+pub(crate) fn current_prepared_filtered_left_join_plan_cache(
+    query: &Query,
+) -> Option<Arc<PreparedFilteredLeftJoinPlanCache>> {
+    let query_ptr = query as *const Query as usize;
+    FILTERED_LEFT_JOIN_PLAN_CACHE_STACK.with(|stack| {
+        let stack = stack.borrow();
+        let context = stack.last()?;
+        if context.top_query_ptr == query_ptr {
+            Some(Arc::clone(&context.cache))
+        } else {
+            None
+        }
+    })
 }
 
 pub(crate) struct BaseTableJoinPlan<'a> {
@@ -11984,7 +12347,7 @@ pub(crate) fn orient_join_equalities<'a>(
 
 fn flatten_left_deep_inner_join_tables<'a>(
     item: &'a FromItem,
-    tables: &mut Vec<IndexedJoinLimitTablePlan<'a>>,
+    tables: &mut Vec<IndexedJoinLimitTablePlan>,
     constraints: &mut Vec<&'a JoinConstraint>,
 ) -> bool {
     match item {
@@ -11993,8 +12356,8 @@ fn flatten_left_deep_inner_join_tables<'a>(
                 return false;
             }
             tables.push(IndexedJoinLimitTablePlan {
-                name: name.as_str(),
-                alias,
+                name: name.clone(),
+                alias: alias.clone(),
             });
             true
         }
@@ -12011,8 +12374,8 @@ fn flatten_left_deep_inner_join_tables<'a>(
                 return false;
             };
             tables.push(IndexedJoinLimitTablePlan {
-                name: name.as_str(),
-                alias,
+                name: name.clone(),
+                alias: alias.clone(),
             });
             constraints.push(constraint);
             true
@@ -12083,7 +12446,7 @@ fn indexed_join_grouped_count_is_safe(
 
 fn indexed_join_limit_projection_column(
     expr: &Expr,
-    tables: &[IndexedJoinLimitTablePlan<'_>],
+    tables: &[IndexedJoinLimitTablePlan],
     runtime: &EngineRuntime,
 ) -> Option<(usize, usize)> {
     let Expr::Column {
@@ -12099,20 +12462,20 @@ fn indexed_join_limit_projection_column(
             .iter()
             .filter(|candidate| {
                 runtime
-                    .table_schema(candidate.name)
+                    .table_schema(&candidate.name)
                     .is_some_and(|schema| schema_column_index(schema, column).is_some())
             })
             .count()
             == 1;
     for (table_index, table_plan) in tables.iter().enumerate() {
         let binding = TableBindingRef {
-            name: table_plan.name,
-            alias: table_plan.alias,
+            name: &table_plan.name,
+            alias: &table_plan.alias,
         };
         let qualifier_matches = qualifier
             .as_deref()
             .is_some_and(|qualifier| matches_table_binding(binding, Some(qualifier)));
-        let schema = runtime.table_schema(table_plan.name)?;
+        let schema = runtime.table_schema(&table_plan.name)?;
         let Some(column_index) = schema_column_index(schema, column) else {
             continue;
         };
@@ -12229,13 +12592,13 @@ fn view_output_column_name(
 }
 
 fn indexed_join_table_eval_columns(
-    tables: &[IndexedJoinLimitTablePlan<'_>],
+    tables: &[IndexedJoinLimitTablePlan],
     runtime: &EngineRuntime,
 ) -> Option<Vec<ColumnBinding>> {
     let mut columns = Vec::new();
     for table in tables {
-        let schema = runtime.table_schema(table.name)?;
-        let binding_name = table.alias.as_deref().unwrap_or(table.name);
+        let schema = runtime.table_schema(&table.name)?;
+        let binding_name = table.alias.as_deref().unwrap_or(&table.name);
         columns.extend(schema.columns.iter().map(|column| {
             ColumnBinding::visible_source(
                 Some(binding_name.to_string()),
@@ -12571,7 +12934,7 @@ fn push_indexed_join_limit_projection(
     *limit_remaining == 0
 }
 
-fn indexed_join_limit_result(plan: &IndexedJoinLimitPlan<'_>, rows: Vec<QueryRow>) -> QueryResult {
+fn indexed_join_limit_result(plan: &IndexedJoinLimitPlan, rows: Vec<QueryRow>) -> QueryResult {
     QueryResult::with_rows(
         plan.projections
             .iter()

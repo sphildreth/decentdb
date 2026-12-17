@@ -1028,7 +1028,13 @@ impl TableRowSource {
                 offset,
                 projection_indexes,
             ),
-            Self::Paged(_) => None,
+            Self::Paged(manifest) => manifest.projected_query_rows_in_id_range(
+                low,
+                high_exclusive,
+                limit,
+                offset,
+                projection_indexes,
+            ),
         }
     }
 

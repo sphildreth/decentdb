@@ -3,12 +3,31 @@
 use super::*;
 use std::collections::HashMap;
 
+/// Bound under which a sorted three-table join collects only order-key
+/// columns while locating candidate rows, then fetches full leaf rows for the
+/// retained rows.
+const THREE_TABLE_LEAF_TOPK_MAX_BOUND: usize = 64;
+
 fn is_column_free_constant(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(_) | Expr::Parameter(_) => true,
         Expr::Cast { expr, .. } | Expr::Unary { expr, .. } => is_column_free_constant(expr),
         _ => false,
     }
+}
+
+fn qualified_projection_column_index(
+    expr: &Expr,
+    binding: TableBindingRef<'_>,
+    schema: &TableSchema,
+) -> Option<usize> {
+    let Expr::Column { table, column } = expr else {
+        return None;
+    };
+    if !matches_table_binding(binding, table.as_deref()) {
+        return None;
+    }
+    schema_column_index(schema, column)
 }
 
 fn flip_comparison_op(op: BinaryOp) -> Option<BinaryOp> {
@@ -21,6 +40,81 @@ fn flip_comparison_op(op: BinaryOp) -> Option<BinaryOp> {
         BinaryOp::GtEq => Some(BinaryOp::LtEq),
         _ => None,
     }
+}
+
+fn reorder_indexed_join_tables_for_driving_filter_root<'a>(
+    tables: &[IndexedJoinLimitTablePlan],
+    constraints: &[&'a JoinConstraint],
+    root_index: usize,
+) -> Option<(Vec<IndexedJoinLimitTablePlan>, Vec<&'a JoinConstraint>)> {
+    if root_index >= tables.len() || constraints.len() + 1 != tables.len() {
+        return None;
+    }
+    let mut ordered_indexes = Vec::with_capacity(tables.len());
+    ordered_indexes.push(root_index);
+    let mut used = vec![false; constraints.len()];
+    let mut ordered_constraints = Vec::with_capacity(constraints.len());
+    while ordered_indexes.len() < tables.len() {
+        let mut found = None;
+        for (constraint_index, constraint) in constraints.iter().enumerate() {
+            if used[constraint_index] {
+                continue;
+            }
+            let JoinConstraint::On(on) = constraint else {
+                continue;
+            };
+            let Some(equalities) = simple_join_equalities(on) else {
+                continue;
+            };
+            if equalities.len() != 1 {
+                continue;
+            }
+            let (left_ref, right_ref) = &equalities[0];
+            let Some(left_index) = tables.iter().position(|table| {
+                matches_table_binding(
+                    TableBindingRef {
+                        name: &table.name,
+                        alias: &table.alias,
+                    },
+                    left_ref.table,
+                )
+            }) else {
+                continue;
+            };
+            let Some(right_index) = tables.iter().position(|table| {
+                matches_table_binding(
+                    TableBindingRef {
+                        name: &table.name,
+                        alias: &table.alias,
+                    },
+                    right_ref.table,
+                )
+            }) else {
+                continue;
+            };
+            let left_present = ordered_indexes.contains(&left_index);
+            let right_present = ordered_indexes.contains(&right_index);
+            let next = match (left_present, right_present) {
+                (true, false) => right_index,
+                (false, true) => left_index,
+                _ => continue,
+            };
+            found = Some((constraint_index, next));
+            break;
+        }
+        let (constraint_index, next_index) = found?;
+        used[constraint_index] = true;
+        ordered_indexes.push(next_index);
+        ordered_constraints.push(constraints[constraint_index]);
+    }
+    if used.iter().any(|used| !used) {
+        return None;
+    }
+    let ordered_tables = ordered_indexes
+        .into_iter()
+        .map(|index| tables[index].clone())
+        .collect();
+    Some((ordered_tables, ordered_constraints))
 }
 
 fn parse_left_join_aggregate_having<'a>(
@@ -271,6 +365,325 @@ impl EngineRuntime {
             plan.offset,
         )?))
     }
+    pub(crate) fn analyze_filtered_inner_parent_left_join_aggregate_query<'a>(
+        &'a self,
+        query: &'a Query,
+        params: &[Value],
+    ) -> Result<Option<FilteredInnerParentLeftJoinAggregatePlan>> {
+        if query.recursive || !query.ctes.is_empty() {
+            return Ok(None);
+        }
+        let QueryBody::Select(select) = &query.body else {
+            return Ok(None);
+        };
+        if select.distinct
+            || !select.distinct_on.is_empty()
+            || select.having.is_some()
+            || select.group_by.is_empty()
+            || select.from.len() != 1
+            || query.order_by.is_empty()
+        {
+            return Ok(None);
+        }
+        let FromItem::Join {
+            left: outer_left,
+            right: outer_right,
+            kind: JoinKind::Left,
+            constraint: outer_constraint,
+        } = &select.from[0]
+        else {
+            return Ok(None);
+        };
+        let FromItem::Join {
+            left: root_item,
+            right: parent_item,
+            kind: JoinKind::Inner,
+            constraint: inner_constraint,
+        } = &**outer_left
+        else {
+            return Ok(None);
+        };
+        let (root_name, root_alias) = match &**root_item {
+            FromItem::Table { name, alias } => (name.as_str(), alias),
+            _ => return Ok(None),
+        };
+        let (parent_name, parent_alias) = match &**parent_item {
+            FromItem::Table { name, alias } => (name.as_str(), alias),
+            _ => return Ok(None),
+        };
+        let (child_name, child_alias) = match &**outer_right {
+            FromItem::Table { name, alias } => (name.as_str(), alias),
+            _ => return Ok(None),
+        };
+        for table in [root_name, parent_name, child_name] {
+            if self
+                .visible_view(table, NameResolutionScope::Session)
+                .is_some()
+                || self.visible_table_is_temporary(table)
+            {
+                return Ok(None);
+            }
+        }
+        let Some(root_schema) = self.table_schema(root_name) else {
+            return Ok(None);
+        };
+        let Some(parent_schema) = self.table_schema(parent_name) else {
+            return Ok(None);
+        };
+        let Some(child_schema) = self.table_schema(child_name) else {
+            return Ok(None);
+        };
+        if !generated_columns_are_stored(root_schema)
+            || !generated_columns_are_stored(parent_schema)
+            || !generated_columns_are_stored(child_schema)
+        {
+            return Ok(None);
+        }
+        let root_binding = TableBindingRef {
+            name: root_name,
+            alias: root_alias,
+        };
+        let parent_binding = TableBindingRef {
+            name: parent_name,
+            alias: parent_alias,
+        };
+        let child_binding = TableBindingRef {
+            name: child_name,
+            alias: child_alias,
+        };
+        if select
+            .group_by
+            .iter()
+            .any(|expr| !matches!(expr, Expr::Column { table: Some(_), .. }))
+        {
+            return Ok(None);
+        }
+        let Some(group_column_indexes) =
+            indexed_join_group_column_indexes(&select.group_by, parent_binding, parent_schema)
+        else {
+            return Ok(None);
+        };
+        if !group_by_determines_parent_row(
+            &group_column_indexes,
+            parent_schema,
+            self.catalog.as_ref(),
+        ) {
+            return Ok(None);
+        }
+
+        let Some(inner_equalities) = simple_indexed_join_constraint_equalities(
+            inner_constraint,
+            root_binding,
+            parent_binding,
+            root_schema,
+            parent_schema,
+        ) else {
+            return Ok(None);
+        };
+        let Some((root_join_columns, parent_join_columns)) =
+            orient_join_equalities(&inner_equalities, root_binding, parent_binding)
+        else {
+            return Ok(None);
+        };
+        if root_join_columns.len() != 1 || parent_join_columns.len() != 1 {
+            return Ok(None);
+        }
+        let Some(root_join_column_index) = schema_column_index(root_schema, root_join_columns[0])
+        else {
+            return Ok(None);
+        };
+        let Some(parent_join_column_index) =
+            schema_column_index(parent_schema, parent_join_columns[0])
+        else {
+            return Ok(None);
+        };
+        if root_schema.columns[root_join_column_index].column_type
+            != parent_schema.columns[parent_join_column_index].column_type
+        {
+            return Ok(None);
+        }
+
+        let Some(outer_equalities) = simple_indexed_join_constraint_equalities(
+            outer_constraint,
+            parent_binding,
+            child_binding,
+            parent_schema,
+            child_schema,
+        ) else {
+            return Ok(None);
+        };
+        let Some((parent_child_columns, child_join_columns)) =
+            orient_join_equalities(&outer_equalities, parent_binding, child_binding)
+        else {
+            return Ok(None);
+        };
+        if parent_child_columns.len() != 1 || child_join_columns.len() != 1 {
+            return Ok(None);
+        }
+        let Some(parent_child_join_index) =
+            schema_column_index(parent_schema, parent_child_columns[0])
+        else {
+            return Ok(None);
+        };
+        let Some(child_join_column_index) =
+            schema_column_index(child_schema, child_join_columns[0])
+        else {
+            return Ok(None);
+        };
+        if parent_schema.columns[parent_child_join_index].column_type
+            != child_schema.columns[child_join_column_index].column_type
+        {
+            return Ok(None);
+        }
+
+        let Some(parent_index) =
+            self.single_column_btree_index(parent_name, parent_join_columns[0])
+        else {
+            return Ok(None);
+        };
+        if !parent_index.unique || parent_schema.columns[parent_join_column_index].nullable {
+            return Ok(None);
+        }
+        let Some(child_index) = self.single_column_btree_index(child_name, child_join_columns[0])
+        else {
+            return Ok(None);
+        };
+
+        let Some(filter) = select.filter.as_ref() else {
+            return Ok(None);
+        };
+        let mut conjuncts = Vec::new();
+        crate::planner::flatten_conjuncts_for_driving_filter(filter, &mut conjuncts);
+        if conjuncts.len() != 1 {
+            return Ok(None);
+        }
+        let Expr::Binary {
+            left,
+            op: BinaryOp::Eq,
+            right,
+        } = conjuncts[0]
+        else {
+            return Ok(None);
+        };
+        let (filter_column_expr, filter_value_expr) = match (left.as_ref(), right.as_ref()) {
+            (Expr::Column { .. }, value) if crate::planner::is_constant_lookup_expr(value) => {
+                (left.as_ref(), value)
+            }
+            (value, Expr::Column { .. }) if crate::planner::is_constant_lookup_expr(value) => {
+                (right.as_ref(), value)
+            }
+            _ => return Ok(None),
+        };
+        let Expr::Column {
+            table: filter_table,
+            column: filter_column,
+        } = filter_column_expr
+        else {
+            return Ok(None);
+        };
+        let Some(filter_table_name) = filter_table.as_deref() else {
+            return Ok(None);
+        };
+        if !matches_table_binding(root_binding, Some(filter_table_name)) {
+            return Ok(None);
+        }
+        let Some(filter_index) = self.single_column_btree_index(root_name, filter_column) else {
+            return Ok(None);
+        };
+        let filter_value = self.eval_expr(
+            filter_value_expr,
+            &Dataset::empty(),
+            &[],
+            params,
+            &BTreeMap::new(),
+            None,
+        )?;
+        let filter_value = super::simple_queries::coerce_lookup_literal(
+            root_schema,
+            filter_column,
+            filter_value_expr,
+            filter_value,
+        )?;
+
+        let mut output = Vec::with_capacity(select.projection.len());
+        let mut aggregate_kinds = Vec::new();
+        let mut column_names = Vec::with_capacity(select.projection.len());
+        for (position, item) in select.projection.iter().enumerate() {
+            let SelectItem::Expr { expr, alias } = item else {
+                return Ok(None);
+            };
+            if let Some(kind) = classify_indexed_join_aggregate(expr, child_binding, child_schema) {
+                if let IndexedJoinAggregateKind::Sum(index) | IndexedJoinAggregateKind::Avg(index) =
+                    kind
+                    && child_schema
+                        .columns
+                        .get(index)
+                        .is_some_and(|column| column.column_type == ColumnType::Decimal)
+                {
+                    return Ok(None);
+                }
+                output.push(FilteredLeftJoinOutput::Aggregate(aggregate_kinds.len()));
+                aggregate_kinds.push(kind);
+            } else if let Some(index) =
+                qualified_projection_column_index(expr, root_binding, root_schema)
+            {
+                output.push(FilteredLeftJoinOutput::Root(index));
+            } else if let Some(index) =
+                qualified_projection_column_index(expr, parent_binding, parent_schema)
+            {
+                output.push(FilteredLeftJoinOutput::Parent(index));
+            } else {
+                return Ok(None);
+            }
+            column_names.push(
+                alias
+                    .clone()
+                    .unwrap_or_else(|| infer_expr_name(expr, position + 1)),
+            );
+        }
+        if aggregate_kinds.is_empty() {
+            return Ok(None);
+        }
+
+        let Some(order_by) = projection_order_by_plan(&query.order_by, &select.projection) else {
+            return Ok(None);
+        };
+        if order_by.is_empty() {
+            return Ok(None);
+        }
+        let limit = query
+            .limit
+            .as_ref()
+            .map(|expr| self.eval_constant_i64(expr, params, &BTreeMap::new()))
+            .transpose()?
+            .map(|value| usize::try_from(value.max(0)).unwrap_or(usize::MAX));
+        let offset = query
+            .offset
+            .as_ref()
+            .map(|expr| self.eval_constant_i64(expr, params, &BTreeMap::new()))
+            .transpose()?
+            .map(|value| usize::try_from(value.max(0)).unwrap_or(usize::MAX))
+            .unwrap_or(0);
+
+        Ok(Some(FilteredInnerParentLeftJoinAggregatePlan {
+            root_table_name: root_name.to_string(),
+            root_filter_value: filter_value,
+            root_filter_index_name: filter_index.name.clone(),
+            root_join_column_index,
+            parent_table_name: parent_name.to_string(),
+            parent_index_name: parent_index.name.clone(),
+            parent_child_join_index,
+            child_table_name: child_name.to_string(),
+            child_index_name: child_index.name.clone(),
+            output,
+            aggregate_kinds,
+            column_names,
+            order_by,
+            limit,
+            offset,
+        }))
+    }
+
     pub(crate) fn analyze_left_join_aggregate_query<'a>(
         &'a self,
         query: &'a Query,
@@ -1547,6 +1960,7 @@ impl EngineRuntime {
             &select.projection,
             limit,
             offset,
+            false,
         )?
         else {
             return Ok(None);
@@ -1554,14 +1968,14 @@ impl EngineRuntime {
         let Some(root_table) = plan.tables.first() else {
             return Ok(None);
         };
-        let root_binding = root_table.alias.as_deref().unwrap_or(root_table.name);
+        let root_binding = root_table.alias.as_deref().unwrap_or(&root_table.name);
         if order_table.as_deref().is_some_and(|qualifier| {
-            !identifiers_equal(qualifier, root_table.name)
+            !identifiers_equal(qualifier, &root_table.name)
                 && !identifiers_equal(qualifier, root_binding)
         }) {
             return Ok(None);
         }
-        let Some(root_schema) = self.table_schema(root_table.name) else {
+        let Some(root_schema) = self.table_schema(&root_table.name) else {
             return Ok(None);
         };
         let Some(order_column_schema) = root_schema
@@ -1580,8 +1994,8 @@ impl EngineRuntime {
         }
 
         let root_binding_ref = TableBindingRef {
-            name: root_table.name,
-            alias: root_table.alias,
+            name: &root_table.name,
+            alias: &root_table.alias,
         };
         let root_filter_columns = if let Some(filter) = select.filter.as_ref() {
             if !expr_references_only_binding(filter, root_binding_ref) {
@@ -1597,7 +2011,7 @@ impl EngineRuntime {
         };
 
         let Some(index) = self.ordered_view_root_btree_index(
-            root_table.name,
+            &root_table.name,
             &order_column_schema.name,
             select.filter.as_ref(),
             root_binding,
@@ -1642,8 +2056,9 @@ impl EngineRuntime {
         if select.filter.is_some() {
             return Ok(None);
         }
-        let Some(plan) =
-            self.analyze_indexed_join_limit_projection_select(select, projection, limit, offset)?
+        let Some(plan) = self.analyze_indexed_join_limit_projection_select(
+            select, projection, limit, offset, false,
+        )?
         else {
             return Ok(None);
         };
@@ -1656,7 +2071,8 @@ impl EngineRuntime {
         projection: &'a [SelectItem],
         limit: usize,
         offset: usize,
-    ) -> Result<Option<IndexedJoinLimitPlan<'a>>> {
+        allow_driving_filter_root_reorder: bool,
+    ) -> Result<Option<IndexedJoinLimitPlan>> {
         if select.distinct
             || !select.distinct_on.is_empty()
             || !select.group_by.is_empty()
@@ -1711,22 +2127,50 @@ impl EngineRuntime {
                 else {
                     return Ok(None);
                 };
+                if allow_driving_filter_root_reorder
+                    && let Some(qualifier) = column_table.as_deref()
+                {
+                    let Some(root_index) = tables.iter().position(|table| {
+                        matches_table_binding(
+                            TableBindingRef {
+                                name: &table.name,
+                                alias: &table.alias,
+                            },
+                            Some(qualifier),
+                        )
+                    }) else {
+                        return Ok(None);
+                    };
+                    if root_index != 0 {
+                        let Some((reordered_tables, reordered_constraints)) =
+                            reorder_indexed_join_tables_for_driving_filter_root(
+                                &tables,
+                                &constraints,
+                                root_index,
+                            )
+                        else {
+                            return Ok(None);
+                        };
+                        tables = reordered_tables;
+                        constraints = reordered_constraints;
+                    }
+                }
                 let root = &tables[0];
-                let root_binding = root.alias.as_deref().unwrap_or(root.name);
+                let root_binding = root.alias.as_deref().unwrap_or(&root.name);
                 if column_table.as_deref().is_some_and(|qualifier| {
-                    !identifiers_equal(qualifier, root.name)
+                    !identifiers_equal(qualifier, &root.name)
                         && !identifiers_equal(qualifier, root_binding)
                 }) {
                     return Ok(None);
                 }
-                let Some(schema) = self.table_schema(root.name) else {
+                let Some(schema) = self.table_schema(&root.name) else {
                     return Ok(None);
                 };
                 let Some(column_index) = schema_column_index(schema, column) else {
                     return Ok(None);
                 };
-                let has_index = self.catalog.indexes.values().any(|index| {
-                    identifiers_equal(&index.table_name, root.name)
+                let Some(root_index) = self.catalog.indexes.values().find(|index| {
+                    identifiers_equal(&index.table_name, &root.name)
                         && index.fresh
                         && index.kind == IndexKind::Btree
                         && index.predicate_sql.is_none()
@@ -1736,29 +2180,29 @@ impl EngineRuntime {
                             .column_name
                             .as_deref()
                             .is_some_and(|indexed| identifiers_equal(indexed, column))
-                });
-                if !has_index {
+                }) else {
                     return Ok(None);
-                }
+                };
                 Some(IndexedJoinDrivingFilter {
                     column_index,
                     value_expr: value_expr.clone(),
+                    root_index_name: root_index.name.clone(),
                 })
             }
         };
         for table in &tables {
             if self
-                .visible_view(table.name, NameResolutionScope::Session)
+                .visible_view(&table.name, NameResolutionScope::Session)
                 .is_some()
-                || self.visible_table_is_temporary(table.name)
+                || self.visible_table_is_temporary(&table.name)
             {
                 return Ok(None);
             }
-            let Some(schema) = self.table_schema(table.name) else {
+            let Some(schema) = self.table_schema(&table.name) else {
                 return Ok(None);
             };
             if !generated_columns_are_stored(schema)
-                || self.visible_table_row_source(table.name).is_none()
+                || self.visible_table_row_source(&table.name).is_none()
             {
                 return Ok(None);
             }
@@ -1809,7 +2253,7 @@ impl EngineRuntime {
     }
     fn indexed_join_limit_step_for_constraint(
         &self,
-        tables: &[IndexedJoinLimitTablePlan<'_>],
+        tables: &[IndexedJoinLimitTablePlan],
         right_table_index: usize,
         constraint: &JoinConstraint,
     ) -> Result<Option<IndexedJoinLimitStep>> {
@@ -1822,10 +2266,10 @@ impl EngineRuntime {
         if equalities.len() != 1 {
             return Ok(None);
         }
-        let right_table = tables[right_table_index];
+        let right_table = &tables[right_table_index];
         let right_binding = TableBindingRef {
-            name: right_table.name,
-            alias: right_table.alias,
+            name: &right_table.name,
+            alias: &right_table.alias,
         };
         let (left_ref, right_ref) = equalities[0];
         let (previous_ref, right_ref) = if matches_table_binding(right_binding, right_ref.table) {
@@ -1837,11 +2281,11 @@ impl EngineRuntime {
         };
 
         let Some(previous_table_index) = (0..right_table_index).find(|index| {
-            let table = tables[*index];
+            let table = &tables[*index];
             matches_table_binding(
                 TableBindingRef {
-                    name: table.name,
-                    alias: table.alias,
+                    name: &table.name,
+                    alias: &table.alias,
                 },
                 previous_ref.table,
             )
@@ -1849,10 +2293,10 @@ impl EngineRuntime {
             return Ok(None);
         };
         let previous_schema = self
-            .table_schema(tables[previous_table_index].name)
+            .table_schema(&tables[previous_table_index].name)
             .ok_or_else(|| DbError::internal("indexed join previous table missing"))?;
         let right_schema = self
-            .table_schema(right_table.name)
+            .table_schema(&right_table.name)
             .ok_or_else(|| DbError::internal("indexed join right table missing"))?;
         let Some(previous_column_index) = schema_column_index(previous_schema, previous_ref.column)
         else {
@@ -1878,7 +2322,7 @@ impl EngineRuntime {
             }));
         }
         let Some(index) = self.catalog.indexes.values().find(|index| {
-            identifiers_equal(&index.table_name, right_table.name)
+            identifiers_equal(&index.table_name, &right_table.name)
                 && index.fresh
                 && index.kind == IndexKind::Btree
                 && index.predicate_sql.is_none()
@@ -1941,6 +2385,21 @@ impl EngineRuntime {
         if select.from.len() != 1 {
             return Ok(None);
         }
+        let query_ptr = query as *const Query as usize;
+        let plan_cache = current_prepared_three_table_join_plan_cache(query);
+        if let Some(cache) = plan_cache.as_ref()
+            && let Some(entry) = cache.get(query_ptr, self.index_state_epoch)
+        {
+            let result = self.execute_three_table_join_projection_plan(
+                query,
+                params,
+                entry.plan.as_ref(),
+                entry.natural_order,
+                entry.order_by.as_deref(),
+            )?;
+            return Ok(Some(result));
+        }
+
         let mut tables = Vec::new();
         let mut constraints = Vec::new();
         if !flatten_left_deep_inner_join_tables(&select.from[0], &mut tables, &mut constraints)
@@ -1954,20 +2413,22 @@ impl EngineRuntime {
         } else {
             self.three_table_join_natural_order(query, &tables)
         };
-        let order_by = if query.order_by.is_empty() || natural_order.is_some() {
-            None
-        } else {
-            let Some(order_by) = projection_order_by_plan(&query.order_by, &select.projection)
-            else {
-                return Ok(None);
+        let order_by: Option<Arc<[SimpleOrderByPlan]>> =
+            if query.order_by.is_empty() || natural_order.is_some() {
+                None
+            } else {
+                let Some(order_by) = projection_order_by_plan(&query.order_by, &select.projection)
+                else {
+                    return Ok(None);
+                };
+                Some(Arc::from(order_by))
             };
-            Some(order_by)
-        };
         let Some(plan) = self.analyze_indexed_join_limit_projection_select(
             select,
             &select.projection,
             usize::MAX,
             0,
+            natural_order.is_none(),
         )?
         else {
             return Ok(None);
@@ -1975,17 +2436,34 @@ impl EngineRuntime {
         if plan.tables.len() != tables.len() {
             return Ok(None);
         }
-
-        let mut rows = self.execute_indexed_join_projection_rows(
-            &plan,
-            natural_order.is_some(),
-            natural_order.flatten(),
-            params,
-        )?;
-        if let Some(order_by) = order_by.as_deref() {
-            sort_query_rows_by_projection_order(Some(self), &mut rows, order_by)?;
+        let plan = Arc::new(plan);
+        if let Some(cache) = plan_cache.as_ref() {
+            cache.store(
+                query_ptr,
+                self.index_state_epoch,
+                Arc::clone(&plan),
+                natural_order,
+                order_by.clone(),
+            );
         }
+        let result = self.execute_three_table_join_projection_plan(
+            query,
+            params,
+            plan.as_ref(),
+            natural_order,
+            order_by.as_deref(),
+        )?;
+        Ok(Some(result))
+    }
 
+    fn execute_three_table_join_projection_plan(
+        &self,
+        query: &Query,
+        params: &[Value],
+        plan: &IndexedJoinLimitPlan,
+        natural_order: Option<Option<usize>>,
+        order_by: Option<&[SimpleOrderByPlan]>,
+    ) -> Result<QueryResult> {
         let ctes = BTreeMap::new();
         let offset = query
             .offset
@@ -2000,25 +2478,70 @@ impl EngineRuntime {
             .map(|expr| self.eval_constant_i64(expr, params, &ctes))
             .transpose()?
             .map(|value| usize::try_from(value.max(0)).unwrap_or(usize::MAX));
-        if offset > 0 || limit.is_some() {
-            rows = rows
-                .into_iter()
-                .skip(offset)
-                .take(limit.unwrap_or(usize::MAX))
-                .collect();
+        let leaf_identity = plan
+            .projections
+            .iter()
+            .enumerate()
+            .all(|(index, projection)| {
+                projection.table_index == plan.tables.len().saturating_sub(1)
+                    && projection.column_index == index
+            });
+        if natural_order.is_none()
+            && plan.driving_filter.is_some()
+            && plan.tables.len() == 3
+            && leaf_identity
+            && let Some(limit_value) = limit
+            && limit_value > 0
+            && offset.saturating_add(limit_value) <= THREE_TABLE_LEAF_TOPK_MAX_BOUND
+            && let Some(order_by) = order_by
+            && let Some(rows) = self.execute_three_table_leaf_top_k_rows(
+                plan,
+                order_by,
+                offset,
+                limit_value,
+                params,
+            )?
+        {
+            return Ok(QueryResult::with_rows(
+                plan.projections
+                    .iter()
+                    .map(|projection| projection.column_name.clone())
+                    .collect(),
+                rows,
+            ));
         }
-        Ok(Some(QueryResult::with_rows(
+        let mut rows = self.execute_indexed_join_projection_rows(
+            plan,
+            natural_order.is_some(),
+            natural_order.flatten(),
+            params,
+        )?;
+        if let Some(order_by) = order_by {
+            sort_query_rows_by_projection_order(Some(self), &mut rows, order_by)?;
+        }
+        if offset >= rows.len() {
+            rows.clear();
+        } else {
+            if offset > 0 {
+                rows.drain(..offset);
+            }
+            if let Some(limit) = limit {
+                rows.truncate(limit);
+            }
+        }
+        Ok(QueryResult::with_rows(
             plan.projections
                 .iter()
                 .map(|projection| projection.column_name.clone())
                 .collect(),
             rows,
-        )))
+        ))
     }
+
     fn three_table_join_natural_order(
         &self,
         query: &Query,
-        tables: &[IndexedJoinLimitTablePlan<'_>],
+        tables: &[IndexedJoinLimitTablePlan],
     ) -> Option<Option<usize>> {
         if !(1..=2).contains(&query.order_by.len()) {
             return None;
@@ -2028,7 +2551,7 @@ impl EngineRuntime {
         }) {
             return None;
         }
-        let first_schema = self.table_schema(tables[0].name)?;
+        let first_schema = self.table_schema(&tables[0].name)?;
         let first_rowid_column = crate::exec::dml::row_id_alias_column_name(first_schema)?;
         let Expr::Column {
             table: first_table,
@@ -2039,8 +2562,8 @@ impl EngineRuntime {
         };
         if !matches_table_binding(
             TableBindingRef {
-                name: tables[0].name,
-                alias: tables[0].alias,
+                name: &tables[0].name,
+                alias: &tables[0].alias,
             },
             first_table.as_deref(),
         ) || !identifiers_equal(first_column, first_rowid_column)
@@ -2051,7 +2574,7 @@ impl EngineRuntime {
             return Some(None);
         }
 
-        let second_schema = self.table_schema(tables[1].name)?;
+        let second_schema = self.table_schema(&tables[1].name)?;
         let Expr::Column {
             table: second_table,
             column: second_column,
@@ -2061,8 +2584,8 @@ impl EngineRuntime {
         };
         if !matches_table_binding(
             TableBindingRef {
-                name: tables[1].name,
-                alias: tables[1].alias,
+                name: &tables[1].name,
+                alias: &tables[1].alias,
             },
             second_table.as_deref(),
         ) {

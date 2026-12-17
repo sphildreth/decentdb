@@ -1372,6 +1372,8 @@ class Cursor:
         self._lib = load_library()
         self._stmt = None
         self._last_sql = None
+        self._last_operation = None
+        self._last_fast_zero_params = False
         self._col_count = 0
         self._has_buffered_row = False
         self._buffered_row = None
@@ -1600,6 +1602,26 @@ class Cursor:
             if _fastdecode_native is not None
             else None
         )
+        self._native_prepare_execute_simple_dml = (
+            getattr(_fastdecode_native, "prepare_execute_simple_dml", None)
+            if _fastdecode_native is not None
+            else None
+        )
+        self._native_execute_fast_repeat = (
+            getattr(_fastdecode_native, "execute_fast_repeat", None)
+            if _fastdecode_native is not None
+            else None
+        )
+        self._native_execute_fast_repeat_entry = (
+            getattr(_fastdecode_native, "execute_fast_repeat_entry", None)
+            if _fastdecode_native is not None
+            else None
+        )
+        self._native_execute_first_simple_dml = (
+            getattr(_fastdecode_native, "execute_first_simple_dml", None)
+            if _fastdecode_native is not None
+            else None
+        )
         self._native_fetch_one_generic = (
             getattr(_fastdecode_native, "fetch_one_generic", None)
             if _fastdecode_native is not None
@@ -1818,6 +1840,8 @@ class Cursor:
         self._fast_repeat_cache.clear()
         self._select_fast_info.clear()
         self._last_sql = None
+        self._last_operation = None
+        self._last_fast_zero_params = False
         self._col_count = 0
         self._has_buffered_row = False
         self._buffered_row = None
@@ -2482,6 +2506,79 @@ class Cursor:
         if code:
             self._fast_repeat_cache[id(operation)] = (code, operation, self._last_sql)
 
+    def _maybe_install_zero_param_fast_repeat(self, row_count):
+        if (
+            self._native_reset_step_fetch_all_row_views is None
+            or not self._last_fast_zero_params
+            or self._last_sql is None
+            or self._last_operation is None
+            or self._col_count <= 0
+            or self.description is None
+            or row_count > 4096
+            or self._last_sql in self._native_decode_generic_unsupported_sql
+        ):
+            return
+        operation = self._last_operation
+        if id(operation) in self._fast_repeat_cache:
+            return
+        sql = self._last_sql
+        self._select_fast_info[sql] = (self.description, self._col_count)
+        self._fast_repeat_cache[id(operation)] = (5, operation, sql)
+
+    def _try_native_simple_dml(self, operation, sql, params, param_count):
+        native = self._native_prepare_execute_simple_dml
+        if native is None or param_count != 0:
+            return False
+        if not isinstance(operation, str) or not isinstance(params, (tuple, list)):
+            return False
+        if len(params) != 0 or self._connection._in_explicit_txn:
+            return False
+        normalized = " ".join(sql.lower().split())
+        if not normalized.startswith(("insert ", "update ", "delete ")):
+            return False
+        if ";" in normalized:
+            return False
+        if _is_dml_returning_sql(normalized):
+            return False
+        if self._stmt is not None and self._last_sql == sql:
+            return False
+        if any(slot_sql == sql for slot_sql, _ in self._cursor_stmt_slots):
+            return False
+        if sql in self._connection._stmt_cache:
+            return False
+        if not self._connection._db:
+            return False
+
+        if self._stmt is not None:
+            if len(self._cursor_stmt_slots) < 4:
+                self._cursor_stmt_slots.append((self._last_sql, self._stmt))
+            else:
+                evict_sql, evict_stmt = self._cursor_stmt_slots.pop(0)
+                self._connection._recycle_statement(evict_sql, evict_stmt)
+                self._cursor_stmt_slots.append((self._last_sql, self._stmt))
+            self._stmt = None
+            self._last_sql = None
+            self._bound_param_count = None
+
+        stmt_addr, affected = native(self._connection._db.value, sql, params, self)
+        self._stmt = ctypes.c_void_p(stmt_addr)
+        self._last_sql = sql
+        self._bound_param_count = 0
+        self._last_operation = None
+        self._last_fast_zero_params = False
+        self._store_cached_non_query_metadata(sql)
+        self._col_count = 0
+        self.description = None
+        self._query_active = False
+        self._has_buffered_row = False
+        self._buffered_row = None
+        self._prefetched_rows = None
+        self._last_column_batch = None
+        self.rowcount = int(affected)
+        self._connection._stats["prepare_count"] += 1
+        self._setup_fast_repeat(operation, params)
+        return True
+
     def _fast_repeat_find_stmt(self, cached_sql):
         """Find a stmt by SQL, checking active stmt then LRU slots."""
         if self._last_sql == cached_sql:
@@ -3121,6 +3218,53 @@ class Cursor:
         return total_affected
 
     def execute(self, operation, parameters=None):
+        cache = self._fast_repeat_cache
+        try_early_dml = not cache
+        parameters_is_sequence = (
+            type(parameters) is tuple or type(parameters) is list
+        )
+        if cache:
+            fast_repeat = self._native_execute_fast_repeat
+            if parameters_is_sequence and parameters:
+                if fast_repeat is not None and fast_repeat(
+                    self, operation, parameters, cache
+                ):
+                    return self
+            elif parameters is None or (
+                parameters_is_sequence and len(parameters) == 0
+            ):
+                cached = cache.get(id(operation))
+                if cached is not None:
+                    fast_repeat_entry = self._native_execute_fast_repeat_entry
+                    if fast_repeat_entry is not None:
+                        if fast_repeat_entry(
+                            self, operation, parameters, cache, cached
+                        ):
+                            return self
+                    elif fast_repeat is not None and fast_repeat(
+                        self, operation, parameters, cache
+                    ):
+                        return self
+                else:
+                    try_early_dml = True
+        if (
+            try_early_dml
+            and (
+                parameters is None
+                or (parameters_is_sequence and len(parameters) == 0)
+            )
+            and isinstance(operation, str)
+            and self._native_execute_first_simple_dml is not None
+        ):
+            head = operation.lstrip()[:7].lower()
+            if head in ("insert ", "update ", "delete "):
+                if self._native_execute_first_simple_dml(
+                    self,
+                    operation,
+                    parameters if parameters is not None else (),
+                    cache,
+                ):
+                    return self
         if parameters is not None and self._fast_repeat_cache:
             cached = self._fast_repeat_cache.get(id(operation))
             if cached is not None:
@@ -3131,7 +3275,33 @@ class Cursor:
                     and self._stmt is not None
                     and not self._connection._closed
                 ):
-                    if frc == 8:
+                    if frc == 5 and (
+                        type(parameters) is tuple or type(parameters) is list
+                    ) and len(parameters) == 0:
+                        # Zero-parameter repeated SELECT: one native call resets,
+                        # steps, fetches every row, and decodes. Handle it in the
+                        # first cache branch so hot no-argument queries skip the
+                        # slower second dispatch pass.
+                        sel_info = self._select_fast_info.get(cached_sql)
+                        if sel_info is not None:
+                            try:
+                                rows = self._native_reset_step_fetch_all_row_views(
+                                    self._stmt.value
+                                )
+                            except Exception as exc:
+                                self._fast_repeat_cache.clear()
+                                if isinstance(exc, Error):
+                                    raise
+                            else:
+                                self._has_buffered_row = False
+                                self._buffered_row = None
+                                self._prefetched_rows = rows
+                                self._query_active = True
+                                self.description = sel_info[0]
+                                self._col_count = sel_info[1]
+                                self.rowcount = -1
+                                return self
+                    elif frc == 8:
                         # Minimal repeated-DML fast path: one native call covers
                         # reset, generic binding, execution, and affected rows.
                         try:
@@ -3399,6 +3569,14 @@ class Cursor:
             if cached_non_query is not None:
                 self._setup_fast_repeat(operation, parameters)
                 return cached_non_query
+            if self._try_native_simple_dml(operation, sql, params, param_count):
+                return self
+            if isinstance(operation, str):
+                self._last_operation = operation
+                self._last_fast_zero_params = (
+                    param_count == 0
+                    and isinstance(parameters, (tuple, list))
+                )
             self._activate_statement(sql, params, param_count)
             affected_rowcount = None
             prefetched_rows = None
@@ -4903,7 +5081,9 @@ class Cursor:
                 return rows
         chunk_size = self._fetchall_chunk_rows
         if chunk_size <= 0:
-            return self._fetch_rows(limit=None)
+            rows = self._fetch_rows(limit=None)
+            self._maybe_install_zero_param_fast_repeat(len(rows))
+            return rows
 
         rows = []
         while True:
@@ -4913,6 +5093,7 @@ class Cursor:
             rows.extend(batch)
             if len(batch) < chunk_size:
                 break
+        self._maybe_install_zero_param_fast_repeat(len(rows))
         return rows
 
     def _fetch_rows(self, limit):
