@@ -3694,6 +3694,71 @@ static PyObject *execute_fetchone_generic(PyObject *self, PyObject *args) {
     return decode_row_generic_values(out_values, columns);
 }
 
+static PyObject *execute_fetchall_generic(PyObject *self, PyObject *args) {
+    (void)self;
+    unsigned long long stmt_addr = 0;
+    PyObject *params = NULL;
+    PyObject *cursor = NULL;
+    if (!PyArg_ParseTuple(args, "KOO", &stmt_addr, &params, &cursor)) {
+        return NULL;
+    }
+    if (stmt_addr == 0) {
+        PyErr_SetString(PyExc_ValueError, "statement pointer is null");
+        return NULL;
+    }
+    ddb_stmt_t *stmt = (ddb_stmt_t *)(uintptr_t)stmt_addr;
+
+    ddb_value_t stack_values[32];
+    ddb_value_t *bind_values = NULL;
+    size_t value_count = 0;
+    int heap = 0;
+    int filled = fill_core_param_array(
+        params,
+        stack_values,
+        sizeof(stack_values) / sizeof(stack_values[0]),
+        &bind_values,
+        &value_count,
+        &heap);
+    if (filled < 0) {
+        return NULL;
+    }
+    if (filled == 0) {
+        /* Non-core parameter types take the Python fallback binder. */
+        Py_RETURN_NONE;
+    }
+
+    const ddb_value_view_t *out_values = NULL;
+    size_t columns = 0;
+    uint8_t has_row = 0;
+    ddb_status_t code;
+    Py_BEGIN_ALLOW_THREADS
+    code = ddb_stmt_rebind_values_step_row_view(
+        stmt, bind_values, value_count, &out_values, &columns, &has_row);
+    Py_END_ALLOW_THREADS
+    if (heap) {
+        PyMem_Free(bind_values);
+    }
+    if (code != DDB_OK) {
+        return raise_via_cursor(
+            cursor, code, "ddb_stmt_rebind_values_step_row_view");
+    }
+    if (!has_row) {
+        return PyList_New(0);
+    }
+
+    const ddb_value_view_t *rows_values = NULL;
+    size_t row_count = 0;
+    size_t column_count = 0;
+    Py_BEGIN_ALLOW_THREADS
+    code = ddb_stmt_fetch_row_views(
+        stmt, 1, 0, &rows_values, &row_count, &column_count);
+    Py_END_ALLOW_THREADS
+    if (code != DDB_OK) {
+        return raise_via_cursor(cursor, code, "ddb_stmt_fetch_row_views");
+    }
+    return decode_known_fast_matrix(rows_values, row_count, column_count);
+}
+
 static PyObject *fetch_one_generic(PyObject *self, PyObject *args) {
     (void)self;
     unsigned long long stmt_addr = 0;
@@ -4131,6 +4196,8 @@ static PyMethodDef methods[] = {
      "Repeated-DML fast path for immutable scalar parameter rows."},
     {"execute_fetchone_generic", execute_fetchone_generic, METH_VARARGS,
      "Reset, bind any parameters, step, and decode at most one row."},
+    {"execute_fetchall_generic", execute_fetchall_generic, METH_VARARGS,
+     "Reset, bind any parameters, and decode every result row."},
     {"fetch_one_generic", fetch_one_generic, METH_VARARGS,
      "Step the statement and decode at most one row of any schema."},
     {"fetch_rows_generic", fetch_rows_generic, METH_VARARGS,

@@ -611,6 +611,19 @@ impl SparsePagedRows {
         self.iter().nth(position)
     }
 
+    fn entry_by_row_id(&self, row_id: i64) -> Option<TablePageEntry> {
+        if let Ok(index) = self
+            .sorted
+            .binary_search_by_key(&row_id, |entry| entry.row_id)
+        {
+            if !self.deleted.contains(&row_id) {
+                return self.sorted.get(index).copied();
+            }
+            return self.pending.get(&row_id).copied();
+        }
+        self.pending.get(&row_id).copied()
+    }
+
     fn entry_for_row_id(&self, row_id: i64) -> Option<(usize, TablePageEntry)> {
         let sorted_index = self
             .sorted
@@ -631,10 +644,6 @@ impl SparsePagedRows {
             .saturating_sub(self.deleted.range(..row_id).count())
             .saturating_add(self.pending.range(..row_id).count());
         Some((position, *entry))
-    }
-
-    fn position_for_row_id(&self, row_id: i64) -> Option<usize> {
-        self.entry_for_row_id(row_id).map(|(position, _)| position)
     }
 
     fn row_ids_in_range(&self, low: i64, high: i64) -> Vec<i64> {
@@ -919,19 +928,30 @@ impl TablePageDirectory {
         }
     }
 
-    fn position_for_row_id(&self, row_id: i64) -> Option<usize> {
+    fn entry_by_row_id(&self, row_id: i64) -> Result<Option<TablePageEntry>> {
         match self {
-            Self::Dense(directory) => directory.position_for_row_id(row_id),
-            Self::Sparse(entries) => entries.position_for_row_id(row_id),
+            Self::Dense(directory) => {
+                let Some(position) = directory.position_for_row_id(row_id) else {
+                    return Ok(None);
+                };
+                directory.entry_at(position)
+            }
+            Self::Sparse(entries) => Ok(entries.entry_by_row_id(row_id)),
         }
     }
 
     fn entry_for_row_id(&self, row_id: i64) -> Result<Option<(usize, TablePageEntry)>> {
-        let Some(position) = self.position_for_row_id(row_id) else {
-            return Ok(None);
-        };
-        self.entry_at(position)
-            .map(|entry| entry.map(|entry| (position, entry)))
+        match self {
+            Self::Dense(directory) => {
+                let Some(position) = directory.position_for_row_id(row_id) else {
+                    return Ok(None);
+                };
+                directory
+                    .entry_at(position)
+                    .map(|entry| entry.map(|entry| (position, entry)))
+            }
+            Self::Sparse(entries) => Ok(entries.entry_for_row_id(row_id)),
+        }
     }
 
     fn row_ids_in_range(&self, low: i64, high: i64) -> Vec<i64> {
@@ -2062,6 +2082,77 @@ pub(crate) fn reset_nested_loop_join_pair_count() {
 #[cfg(test)]
 pub(crate) fn nested_loop_join_pair_count() -> u64 {
     NESTED_LOOP_JOIN_PAIR_COUNT.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Number of ordered filtered persisted-index scans executed since the
+    /// last reset. Used to verify the ordered scan path is selected.
+    static PERSISTED_ORDERED_FILTER_SCAN_COUNT: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn record_persisted_ordered_filter_scan() {
+    PERSISTED_ORDERED_FILTER_SCAN_COUNT.with(|count| count.set(count.get().saturating_add(1)));
+}
+
+#[cfg(test)]
+pub(crate) fn reset_persisted_ordered_filter_scan_count() {
+    PERSISTED_ORDERED_FILTER_SCAN_COUNT.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn persisted_ordered_filter_scan_count() -> u64 {
+    PERSISTED_ORDERED_FILTER_SCAN_COUNT.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Number of times the in-memory filtered-projection range path deferred
+    /// to an ordered index scan because the range candidate set was large
+    /// relative to the requested limit.
+    static IN_MEMORY_ORDERED_FILTER_PREFERENCE_COUNT: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn record_in_memory_ordered_filter_preference() {
+    IN_MEMORY_ORDERED_FILTER_PREFERENCE_COUNT
+        .with(|count| count.set(count.get().saturating_add(1)));
+}
+
+#[cfg(test)]
+pub(crate) fn reset_in_memory_ordered_filter_preference_count() {
+    IN_MEMORY_ORDERED_FILTER_PREFERENCE_COUNT.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn in_memory_ordered_filter_preference_count() -> u64 {
+    IN_MEMORY_ORDERED_FILTER_PREFERENCE_COUNT.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Number of left-join aggregate fast-path executions that used the lazy
+    /// parent/child projection pushdown.
+    static LEFT_JOIN_AGGREGATE_PROJECTION_COUNT: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn record_left_join_aggregate_projection() {
+    LEFT_JOIN_AGGREGATE_PROJECTION_COUNT.with(|count| count.set(count.get().saturating_add(1)));
+}
+
+#[cfg(test)]
+pub(crate) fn reset_left_join_aggregate_projection_count() {
+    LEFT_JOIN_AGGREGATE_PROJECTION_COUNT.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn left_join_aggregate_projection_count() -> u64 {
+    LEFT_JOIN_AGGREGATE_PROJECTION_COUNT.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]
@@ -3994,9 +4085,14 @@ impl EngineRuntime {
                     self.indexes_mut().remove(&index.name);
                     continue;
                 }
-                if self.tables.contains_key(&index.table_name) {
+                if self.tables.contains_key(&index.table_name)
+                    && (!index.fresh || !self.indexes.contains_key(&index.name))
+                {
                     // Small indexes are refreshed synchronously so their
                     // snapshots always reflect the committed row source.
+                    // CREATE INDEX already rebuilt the runtime index during the
+                    // statement; do not rebuild it a second time just to write
+                    // its persisted snapshot.
                     self.rebuild_index(&index.name, db.config().page_size)?;
                 }
                 match index.kind {
@@ -4027,10 +4123,14 @@ impl EngineRuntime {
                             .index(&index.name)
                             .map(RuntimeIndex::content_signature)
                             .unwrap_or_default();
-                        let table_row_count = self
-                            .tables
-                            .get(&index.table_name)
-                            .map_or(0, |source| source.row_count() as u64);
+                        let table_row_count = self.tables.get(&index.table_name).map_or_else(
+                            || {
+                                self.persisted_tables
+                                    .get(&index.table_name)
+                                    .map_or(0, |state| state.row_count as u64)
+                            },
+                            |source| source.row_count() as u64,
+                        );
                         let table_checksum = self
                             .persisted_tables
                             .get(&index.table_name)
@@ -4071,10 +4171,14 @@ impl EngineRuntime {
                             .index(&index.name)
                             .map(RuntimeIndex::content_signature)
                             .unwrap_or_default();
-                        let table_row_count = self
-                            .tables
-                            .get(&index.table_name)
-                            .map_or(0, |source| source.row_count() as u64);
+                        let table_row_count = self.tables.get(&index.table_name).map_or_else(
+                            || {
+                                self.persisted_tables
+                                    .get(&index.table_name)
+                                    .map_or(0, |state| state.row_count as u64)
+                            },
+                            |source| source.row_count() as u64,
+                        );
                         let table_checksum = self
                             .persisted_tables
                             .get(&index.table_name)
@@ -5230,78 +5334,126 @@ impl EngineRuntime {
                         }
                     };
                 }
-                dispatch_fast_path!(
-                    "simple_integer_series",
-                    Self::try_execute_simple_integer_series_query(query)
-                );
-                dispatch_fast_path!(
-                    "simple_count",
-                    self.try_execute_simple_count_query(query, params)?
-                );
-                dispatch_fast_path!(
-                    "simple_min_max",
-                    self.try_execute_simple_min_max_query(query)?
-                );
-                dispatch_fast_path!(
-                    "simple_indexed_projection",
-                    self.try_execute_simple_indexed_projection_query(query, params)?
-                );
-                dispatch_fast_path!(
-                    "simple_distinct_filtered_projection",
-                    self.try_execute_simple_distinct_filtered_projection_query(query, params)?
-                );
-                dispatch_fast_path!(
-                    "simple_distinct_projection",
-                    self.try_execute_simple_distinct_projection_query(query, params)?
-                );
-                dispatch_fast_path!(
-                    "simple_filtered_projection",
-                    self.try_execute_simple_filtered_projection_query(query, params)?
-                );
-                dispatch_fast_path!(
-                    "simple_expression_projection",
-                    self.try_execute_simple_expression_projection_query(query, params)?
-                );
-                dispatch_fast_path!(
-                    "simple_table_projection",
-                    self.try_execute_simple_table_projection_query(query, params)?
-                );
-                dispatch_fast_path!(
-                    "left_join_status_aggregate",
-                    self.try_execute_left_join_status_aggregate_query(query, params)?
-                );
-                dispatch_fast_path!(
-                    "left_join_aggregate",
-                    self.try_execute_left_join_aggregate_query(query, params)?
-                );
-                dispatch_fast_path!(
-                    "simple_range_aggregate",
-                    self.try_execute_simple_range_aggregate_query(query, params)?
-                );
-                dispatch_fast_path!(
-                    "simple_grouped_count",
-                    self.try_execute_simple_grouped_count_query(query, params)?
-                );
-                dispatch_fast_path!(
-                    "simple_grouped_numeric_aggregate",
-                    self.try_execute_simple_grouped_numeric_aggregate_query(query, params)?
-                );
-                dispatch_fast_path!(
-                    "general_grouped",
-                    self.try_execute_general_grouped_query(query, params)?
-                );
-                dispatch_fast_path!(
-                    "indexed_join_grouped_count",
-                    self.try_execute_indexed_join_grouped_count_query(query, params)?
-                );
-                dispatch_fast_path!(
-                    "three_table_join_grouped_aggregate",
-                    self.try_execute_three_table_join_grouped_aggregate_query(query, params)?
-                );
-                dispatch_fast_path!(
-                    "simple_view_projection_limit",
-                    self.try_execute_simple_view_projection_limit_query(query, params)?
-                );
+                let from_is_single_table =
+                    if let crate::sql::ast::QueryBody::Select(select) = &query.body {
+                        matches!(
+                            select.from.as_slice(),
+                            [crate::sql::ast::FromItem::Table { .. }]
+                        )
+                    } else {
+                        false
+                    };
+                let select_is_plain_columns =
+                    if let crate::sql::ast::QueryBody::Select(select) = &query.body {
+                        select.group_by.is_empty()
+                            && select.having.is_none()
+                            && !select.distinct
+                            && select.distinct_on.is_empty()
+                            && select.projection.iter().all(|item| {
+                                matches!(
+                                    item,
+                                    crate::sql::ast::SelectItem::Expr {
+                                        expr: crate::sql::ast::Expr::Column { .. },
+                                        ..
+                                    }
+                                )
+                            })
+                            && query.order_by.iter().all(|order| {
+                                matches!(&order.expr, crate::sql::ast::Expr::Column { .. })
+                            })
+                    } else {
+                        false
+                    };
+                if from_is_single_table {
+                    dispatch_fast_path!(
+                        "simple_integer_series",
+                        Self::try_execute_simple_integer_series_query(query)
+                    );
+                    if !select_is_plain_columns {
+                        dispatch_fast_path!(
+                            "simple_count",
+                            self.try_execute_simple_count_query(query, params)?
+                        );
+                        dispatch_fast_path!(
+                            "simple_min_max",
+                            self.try_execute_simple_min_max_query(query)?
+                        );
+                    }
+                    dispatch_fast_path!(
+                        "simple_indexed_projection",
+                        self.try_execute_simple_indexed_projection_query(query, params)?
+                    );
+                    dispatch_fast_path!(
+                        "simple_distinct_filtered_projection",
+                        self.try_execute_simple_distinct_filtered_projection_query(query, params)?
+                    );
+                    dispatch_fast_path!(
+                        "simple_distinct_projection",
+                        self.try_execute_simple_distinct_projection_query(query, params)?
+                    );
+                    dispatch_fast_path!(
+                        "simple_filtered_projection",
+                        self.try_execute_simple_filtered_projection_query(query, params)?
+                    );
+                    dispatch_fast_path!(
+                        "simple_expression_projection",
+                        self.try_execute_simple_expression_projection_query(query, params)?
+                    );
+                    dispatch_fast_path!(
+                        "simple_table_projection",
+                        self.try_execute_simple_table_projection_query(query, params)?
+                    );
+                    if !select_is_plain_columns {
+                        dispatch_fast_path!(
+                            "simple_rolling_window",
+                            self.try_execute_simple_rolling_window_query(query, params)?
+                        );
+                    }
+                }
+                if !select_is_plain_columns {
+                    dispatch_fast_path!(
+                        "left_join_status_aggregate",
+                        self.try_execute_left_join_status_aggregate_query(query, params)?
+                    );
+                    dispatch_fast_path!(
+                        "left_join_aggregate",
+                        self.try_execute_left_join_aggregate_query(query, params)?
+                    );
+                }
+                if from_is_single_table && !select_is_plain_columns {
+                    dispatch_fast_path!(
+                        "simple_range_aggregate",
+                        self.try_execute_simple_range_aggregate_query(query, params)?
+                    );
+                    dispatch_fast_path!(
+                        "simple_grouped_count",
+                        self.try_execute_simple_grouped_count_query(query, params)?
+                    );
+                    dispatch_fast_path!(
+                        "simple_grouped_numeric_aggregate",
+                        self.try_execute_simple_grouped_numeric_aggregate_query(query, params)?
+                    );
+                }
+                if !select_is_plain_columns {
+                    dispatch_fast_path!(
+                        "general_grouped",
+                        self.try_execute_general_grouped_query(query, params)?
+                    );
+                    dispatch_fast_path!(
+                        "indexed_join_grouped_count",
+                        self.try_execute_indexed_join_grouped_count_query(query, params)?
+                    );
+                    dispatch_fast_path!(
+                        "three_table_join_grouped_aggregate",
+                        self.try_execute_three_table_join_grouped_aggregate_query(query, params)?
+                    );
+                }
+                if from_is_single_table {
+                    dispatch_fast_path!(
+                        "simple_view_projection_limit",
+                        self.try_execute_simple_view_projection_limit_query(query, params)?
+                    );
+                }
                 dispatch_fast_path!(
                     "indexed_join_limit_projection",
                     self.try_execute_indexed_join_limit_projection_query(query, params)?
@@ -5559,6 +5711,14 @@ impl EngineRuntime {
     }
 
     fn index_needs_analyze_materialization(&self, index: &IndexSchema) -> bool {
+        // A fresh runtime index can supply entry/distinct statistics directly,
+        // so ANALYZE does not need the deferred table row source. Spatial
+        // indexes keep the existing materialization path because they have no
+        // persisted snapshot equivalent.
+        if index.kind != IndexKind::Spatial && index.fresh && self.indexes.contains_key(&index.name)
+        {
+            return false;
+        }
         !index.fresh
             || index.kind == IndexKind::Spatial
             || (!self.catalog.index_stats.contains_key(&index.name)
@@ -6643,7 +6803,7 @@ impl LeftJoinStatusCounts {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum IndexedJoinAggregateKind {
     CountRows,
     CountNonNull(usize),
@@ -6654,6 +6814,12 @@ enum IndexedJoinAggregateKind {
     Max(usize),
 }
 
+struct LeftJoinAggregateHaving {
+    aggregate_index: usize,
+    op: BinaryOp,
+    value: Value,
+}
+
 #[allow(dead_code)]
 pub(crate) struct LeftJoinAggregatePlan<'a> {
     parent_table_name: &'a str,
@@ -6661,9 +6827,15 @@ pub(crate) struct LeftJoinAggregatePlan<'a> {
     child_table_name: &'a str,
     child_join_index: usize,
     child_index_name: Option<String>,
-    group_column_indexes: Vec<usize>,
+    parent_projection_indexes: Vec<usize>,
     aggregate_kinds: Vec<IndexedJoinAggregateKind>,
     column_names: Vec<String>,
+    filter_expr: Option<Expr>,
+    filter_bindings: Vec<ColumnBinding>,
+    filter_column_index: Option<usize>,
+    filter_lower_bound: Option<SimpleRangeBoundValue>,
+    filter_upper_bound: Option<SimpleRangeBoundValue>,
+    having: Option<LeftJoinAggregateHaving>,
     order_by: Option<Vec<SimpleOrderByPlan>>,
     limit: Option<usize>,
     offset: usize,
@@ -6675,13 +6847,34 @@ struct IndexedJoinAggregateState {
 }
 
 enum IndexedJoinAccumulator {
-    CountRows { count: i64 },
-    CountNonNull { col: usize, count: i64 },
-    CountDistinct { col: usize, seen: BTreeSet<Vec<u8>> },
-    Sum { col: usize, sum: f64, count: i64 },
-    Avg { col: usize, sum: f64, count: i64 },
-    Min { col: usize, value: Option<Value> },
-    Max { col: usize, value: Option<Value> },
+    CountRows {
+        count: i64,
+    },
+    CountNonNull {
+        col: usize,
+        count: i64,
+    },
+    CountDistinct {
+        col: usize,
+        seen: BTreeSet<Vec<u8>>,
+    },
+    Sum {
+        col: usize,
+        state: NumericAggregateState,
+    },
+    Avg {
+        col: usize,
+        sum: f64,
+        count: i64,
+    },
+    Min {
+        col: usize,
+        value: Option<Value>,
+    },
+    Max {
+        col: usize,
+        value: Option<Value>,
+    },
 }
 
 impl IndexedJoinAggregateState {
@@ -6706,8 +6899,7 @@ impl IndexedJoinAggregateState {
                 }
                 IndexedJoinAggregateKind::Sum(col) => IndexedJoinAccumulator::Sum {
                     col: *col,
-                    sum: 0.0,
-                    count: 0,
+                    state: NumericAggregateState::default(),
                 },
                 IndexedJoinAggregateKind::Avg(col) => IndexedJoinAccumulator::Avg {
                     col: *col,
@@ -6747,12 +6939,11 @@ impl IndexedJoinAggregateState {
                         seen.insert(row_identity(std::slice::from_ref(value))?);
                     }
                 }
-                IndexedJoinAccumulator::Sum { col, sum, count } => {
+                IndexedJoinAccumulator::Sum { col, state } => {
                     if let Some(value) = child_values.get(*col)
-                        && let Some(f) = indexed_join_aggregate_as_f64(value)
+                        && !matches!(value, Value::Null)
                     {
-                        *sum += f;
-                        *count = count.saturating_add(1);
+                        state.add(value)?;
                     }
                 }
                 IndexedJoinAccumulator::Avg { col, sum, count } => {
@@ -6800,7 +6991,7 @@ impl IndexedJoinAggregateState {
         Ok(())
     }
 
-    fn finalize_into(self, output: &mut Vec<Value>) {
+    fn finalize_into(self, output: &mut Vec<Value>) -> Result<()> {
         for acc in self.accumulators {
             match acc {
                 IndexedJoinAccumulator::CountRows { count } => {
@@ -6812,12 +7003,8 @@ impl IndexedJoinAggregateState {
                 IndexedJoinAccumulator::CountDistinct { seen, .. } => {
                     output.push(Value::Int64(seen.len() as i64));
                 }
-                IndexedJoinAccumulator::Sum { sum, count, .. } => {
-                    if count == 0 {
-                        output.push(Value::Null);
-                    } else {
-                        output.push(Value::Float64(sum));
-                    }
+                IndexedJoinAccumulator::Sum { state, .. } => {
+                    output.push(state.value(NumericAgg::Sum)?);
                 }
                 IndexedJoinAccumulator::Avg { sum, count, .. } => {
                     if count == 0 {
@@ -6834,6 +7021,7 @@ impl IndexedJoinAggregateState {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -6940,11 +7128,12 @@ pub(crate) struct SimpleGroupedCountPlan<'a> {
     offset: usize,
 }
 
-struct SimpleGroupedNumericAggregatePlan<'a> {
-    table_name: &'a str,
-    binding_name: &'a str,
-    table_schema: &'a TableSchema,
-    group_exprs: &'a [Expr],
+#[derive(Clone, Debug)]
+pub(crate) struct SimpleGroupedNumericAggregatePlan {
+    table_name: String,
+    binding_name: String,
+    table_schema: TableSchema,
+    group_exprs: Vec<Expr>,
     group_eval_bindings: Vec<ColumnBinding>,
     filter_expr: Option<Expr>,
     column_names: Vec<String>,
@@ -6956,6 +7145,129 @@ struct SimpleGroupedNumericAggregatePlan<'a> {
     order_by: Option<Vec<SimpleOrderByPlan>>,
     limit: Option<usize>,
     offset: usize,
+}
+
+impl SimpleGroupedNumericAggregatePlan {
+    /// Base table name referenced by this prepared plan.
+    pub(crate) fn table_name(&self) -> &str {
+        self.table_name.as_str()
+    }
+
+    /// Conservative byte estimate for plan-cache accounting.
+    pub(crate) fn accounted_size_bytes(&self) -> u64 {
+        let column_name_bytes = self
+            .column_names
+            .iter()
+            .map(|name| name.len() as u64)
+            .sum::<u64>();
+        (std::mem::size_of::<Self>() as u64)
+            .saturating_add(self.table_name.len() as u64)
+            .saturating_add(self.binding_name.len() as u64)
+            .saturating_add(column_name_bytes)
+            .saturating_add((self.group_exprs.len() * std::mem::size_of::<Expr>()) as u64)
+            .saturating_add(
+                (self.aggregate_bindings.len()
+                    * std::mem::size_of::<SimpleGroupedNumericAggregateBinding>())
+                    as u64,
+            )
+            .saturating_add(256)
+    }
+}
+
+/// Owned analysis result for the prepared order/payment history join shape.
+#[derive(Clone, Debug)]
+pub(crate) struct OrderPaymentHistoryPlan {
+    order_table: String,
+    payment_table: String,
+    order_item_table: String,
+    item_table: String,
+    order_user_index: String,
+    payment_order_index: String,
+    order_item_order_index: String,
+    item_id_index: String,
+    order_id_index: usize,
+    order_total_amount_index: usize,
+    payment_status_index: usize,
+    order_item_item_id_index: usize,
+    order_item_quantity_index: usize,
+    order_item_price_index: usize,
+    item_name_index: usize,
+    filter_value_expr: Expr,
+    column_names: Vec<String>,
+}
+
+impl OrderPaymentHistoryPlan {
+    /// Base tables referenced by this prepared plan.
+    pub(crate) fn table_names(&self) -> [&str; 4] {
+        [
+            self.order_table.as_str(),
+            self.payment_table.as_str(),
+            self.order_item_table.as_str(),
+            self.item_table.as_str(),
+        ]
+    }
+
+    /// Conservative byte estimate for plan-cache accounting.
+    pub(crate) fn accounted_size_bytes(&self) -> u64 {
+        let column_name_bytes = self
+            .column_names
+            .iter()
+            .map(|name| name.len() as u64)
+            .sum::<u64>();
+        (std::mem::size_of::<Self>() as u64)
+            .saturating_add(
+                (self.order_table.len()
+                    + self.payment_table.len()
+                    + self.order_item_table.len()
+                    + self.item_table.len()
+                    + self.order_user_index.len()
+                    + self.payment_order_index.len()
+                    + self.order_item_order_index.len()
+                    + self.item_id_index.len()) as u64,
+            )
+            .saturating_add(column_name_bytes)
+    }
+}
+
+/// Owned analysis result for a prepared single-table filtered projection.
+///
+/// Only constant LIMIT/OFFSET queries are cached; filter bounds remain
+/// parameter-dependent and are evaluated on each execution.
+#[derive(Clone, Debug)]
+pub(crate) struct SimpleFilteredProjectionPlan {
+    table_name: String,
+    binding_name: String,
+    table_alias: Option<String>,
+    table_schema: TableSchema,
+    filter_expr: Expr,
+    projection_indexes: Vec<usize>,
+    column_names: Vec<String>,
+    order_by: Option<Vec<SimpleOrderByPlan>>,
+    raw_order_by: Vec<crate::sql::ast::OrderBy>,
+    limit: Option<usize>,
+    offset: usize,
+}
+
+impl SimpleFilteredProjectionPlan {
+    /// Base table name referenced by this prepared plan.
+    pub(crate) fn table_name(&self) -> &str {
+        self.table_name.as_str()
+    }
+
+    /// Conservative byte estimate for plan-cache accounting.
+    pub(crate) fn accounted_size_bytes(&self) -> u64 {
+        let column_name_bytes = self
+            .column_names
+            .iter()
+            .map(|name| name.len() as u64)
+            .sum::<u64>();
+        (std::mem::size_of::<Self>() as u64)
+            .saturating_add(self.table_name.len() as u64)
+            .saturating_add(self.binding_name.len() as u64)
+            .saturating_add(column_name_bytes)
+            .saturating_add((self.projection_indexes.len() * std::mem::size_of::<usize>()) as u64)
+            .saturating_add((self.raw_order_by.len() * std::mem::size_of::<OrderBy>()) as u64)
+    }
 }
 
 struct GeneralGroupedSingleTablePlan<'a> {
@@ -6980,7 +7292,7 @@ struct WindowEvalContext<'a> {
 
 struct WindowSortedRow {
     row_index: usize,
-    order_keys: Vec<Value>,
+    order_keys: SmallVec<[Value; 2]>,
 }
 
 fn compare_window_sorted_rows(
@@ -7072,7 +7384,8 @@ pub(crate) struct IndexedJoinGroupedCountPlan<'a> {
     parent_table_name: &'a str,
     parent_join_column: &'a str,
     child_index_name: String,
-    group_column_indexes: Vec<usize>,
+    parent_projection_indexes: Vec<usize>,
+    group_column_count: usize,
     column_names: Vec<String>,
     order_by: Option<Vec<SimpleOrderByPlan>>,
     limit: Option<usize>,
@@ -7086,7 +7399,7 @@ impl IndexedJoinGroupedCountPlan<'_> {
             return None;
         };
         if self.offset != 0
-            || order.projection_index != self.group_column_indexes.len()
+            || order.projection_index != self.parent_projection_indexes.len()
             || !order.descending
             || order.collation.is_some()
         {
@@ -10299,7 +10612,7 @@ fn evaluate_simple_grouped_values(
 fn render_simple_grouped_numeric_aggregate_groups(
     runtime: &EngineRuntime,
     groups: Vec<SimpleGroupedNumericAggregate>,
-    plan: &SimpleGroupedNumericAggregatePlan<'_>,
+    plan: &SimpleGroupedNumericAggregatePlan,
     params: &[Value],
 ) -> Result<QueryResult> {
     if let (Some(projection_exprs), Some(raw_projection_bindings)) =

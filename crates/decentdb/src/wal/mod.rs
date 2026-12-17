@@ -385,13 +385,25 @@ impl WalHandle {
             .index
             .lock()
             .map_err(|_| DbError::internal("wal index lock poisoned"))?;
-        if index.latest_visible(page_id, snapshot_lsn).is_none() {
+        // Resolve the version once. Previously this path performed three
+        // `latest_visible` lookups (two here and one inside
+        // `materialize_latest_visible_locked`) and updated the LRU touch maps
+        // even when the hot-set spill policy was disabled. Those maps are only
+        // consumed by `spill_one_cold_latest`, so skip the work when spilling
+        // is disabled.
+        let mut version = index.latest_visible(page_id, snapshot_lsn).cloned();
+        if version.is_none() {
             self.promote_spilled_latest_locked(&mut index, page_id, snapshot_lsn)?;
+            version = index.latest_visible(page_id, snapshot_lsn).cloned();
         }
-        if index.latest_visible(page_id, snapshot_lsn).is_some() {
+        let Some(version) = version else {
+            return Ok(None);
+        };
+        if self.inner.wal_index_hot_set_pages != 0 {
             index.touch(page_id);
         }
-        self.materialize_latest_visible_locked(&index, pager, page_id, snapshot_lsn)
+        self.materialize_version_locked(&index, pager, page_id, &version)
+            .map(Some)
     }
 
     pub(crate) fn materialize_checkpoint_version(

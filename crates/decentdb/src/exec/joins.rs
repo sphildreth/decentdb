@@ -227,10 +227,47 @@ pub(crate) fn nested_loop_join(
     Ok(Dataset::with_rows(columns, rows))
 }
 
+struct IndexedJoinRowProjection {
+    column_indexes: Vec<Vec<usize>>,
+}
+
+fn indexed_join_row_projection(
+    plan: &IndexedJoinLimitPlan<'_>,
+    second_table_order_column: Option<usize>,
+) -> IndexedJoinRowProjection {
+    let mut column_indexes = vec![Vec::new(); plan.tables.len()];
+    for projection in &plan.projections {
+        if let Some(indexes) = column_indexes.get_mut(projection.table_index) {
+            indexes.push(projection.column_index);
+        }
+    }
+    for step in &plan.steps {
+        if let Some(indexes) = column_indexes.get_mut(step.previous_table_index) {
+            indexes.push(step.previous_column_index);
+        }
+    }
+    if let Some(filter) = plan.driving_filter.as_ref()
+        && let Some(indexes) = column_indexes.first_mut()
+    {
+        indexes.push(filter.column_index);
+    }
+    if let Some(column_index) = second_table_order_column
+        && let Some(indexes) = column_indexes.get_mut(1)
+    {
+        indexes.push(column_index);
+    }
+    for indexes in &mut column_indexes {
+        indexes.sort_unstable();
+        indexes.dedup();
+    }
+    IndexedJoinRowProjection { column_indexes }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn walk_indexed_join_limit_rows(
     sources: &[VisibleTableRowSource<'_>],
     keys: &[Option<&RuntimeBtreeKeys>],
+    projection: Option<&IndexedJoinRowProjection>,
     plan: &IndexedJoinLimitPlan<'_>,
     level: usize,
     current: &mut Vec<Vec<Value>>,
@@ -263,13 +300,24 @@ fn walk_indexed_join_limit_rows(
         row_ids = sort_join_row_ids_by_column(sources[1], row_ids, column_index)?;
     }
     for row_id in row_ids {
-        let Some(row) = sources[level].row_by_id(row_id)? else {
-            continue;
+        let values = if let Some(projection) = projection {
+            let column_indexes = &projection.column_indexes[level];
+            let Some(values) = sources[level].projected_row_values_by_id(row_id, column_indexes)?
+            else {
+                continue;
+            };
+            values
+        } else {
+            let Some(row) = sources[level].row_by_id(row_id)? else {
+                continue;
+            };
+            row.values().to_vec()
         };
-        current.push(row.values().to_vec());
+        current.push(values);
         let stop = walk_indexed_join_limit_rows(
             sources,
             keys,
+            projection,
             plan,
             level + 1,
             current,
@@ -300,7 +348,146 @@ pub(crate) struct FulltextTopKPlan {
     pub(crate) column_names: Vec<String>,
 }
 
+fn indexed_join_aggregate_kind_column(kind: &IndexedJoinAggregateKind) -> Option<usize> {
+    match kind {
+        IndexedJoinAggregateKind::CountRows => None,
+        IndexedJoinAggregateKind::CountNonNull(column)
+        | IndexedJoinAggregateKind::CountDistinct(column)
+        | IndexedJoinAggregateKind::Sum(column)
+        | IndexedJoinAggregateKind::Avg(column)
+        | IndexedJoinAggregateKind::Min(column)
+        | IndexedJoinAggregateKind::Max(column) => Some(*column),
+    }
+}
+
+fn accumulate_indexed_join_aggregate_child_row(
+    child_source: &VisibleTableRowSource<'_>,
+    child_projection: &[usize],
+    use_child_projection: bool,
+    child_row_id: i64,
+    state: &mut IndexedJoinAggregateState,
+) -> Result<()> {
+    if use_child_projection
+        && let Some(values) =
+            child_source.projected_row_values_by_id(child_row_id, child_projection)?
+    {
+        state.accumulate(&values)?;
+        return Ok(());
+    }
+    let Some(child_row) = child_source.row_by_id(child_row_id)? else {
+        return Err(DbError::internal("child index referenced missing row id"));
+    };
+    state.accumulate(child_row.values())
+}
+
+fn accumulate_indexed_join_aggregate_children(
+    child_source: &VisibleTableRowSource<'_>,
+    child_projection: &[usize],
+    use_child_projection: bool,
+    child_row_ids: RuntimeRowIdSet,
+    state: &mut IndexedJoinAggregateState,
+) -> Result<bool> {
+    let mut matched = false;
+    match child_row_ids {
+        RuntimeRowIdSet::Empty => {}
+        RuntimeRowIdSet::Single(child_row_id) => {
+            accumulate_indexed_join_aggregate_child_row(
+                child_source,
+                child_projection,
+                use_child_projection,
+                child_row_id,
+                state,
+            )?;
+            matched = true;
+        }
+        RuntimeRowIdSet::Contiguous { start, len } => {
+            for child_row_id in contiguous_row_ids(start, len) {
+                accumulate_indexed_join_aggregate_child_row(
+                    child_source,
+                    child_projection,
+                    use_child_projection,
+                    child_row_id,
+                    state,
+                )?;
+                matched = true;
+            }
+        }
+        RuntimeRowIdSet::Many(row_ids) => {
+            for child_row_id in row_ids {
+                accumulate_indexed_join_aggregate_child_row(
+                    child_source,
+                    child_projection,
+                    use_child_projection,
+                    *child_row_id,
+                    state,
+                )?;
+                matched = true;
+            }
+        }
+        RuntimeRowIdSet::Owned(row_ids) => {
+            for child_row_id in row_ids {
+                accumulate_indexed_join_aggregate_child_row(
+                    child_source,
+                    child_projection,
+                    use_child_projection,
+                    child_row_id,
+                    state,
+                )?;
+                matched = true;
+            }
+        }
+    }
+    Ok(matched)
+}
+
+fn finalize_left_join_aggregate_values(
+    plan: &LeftJoinAggregatePlan<'_>,
+    state: IndexedJoinAggregateState,
+) -> Result<Option<Vec<Value>>> {
+    let mut aggregate_values = Vec::with_capacity(plan.aggregate_kinds.len());
+    state.finalize_into(&mut aggregate_values)?;
+    if let Some(having) = plan.having.as_ref() {
+        let Some(aggregate_value) = aggregate_values.get(having.aggregate_index) else {
+            return Err(DbError::internal(
+                "left join aggregate HAVING referenced a missing aggregate value",
+            ));
+        };
+        let matches = eval_binary(&having.op, aggregate_value.clone(), having.value.clone())?;
+        if !matches!(matches, Value::Bool(true)) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(aggregate_values))
+}
+
 impl EngineRuntime {
+    fn push_left_join_aggregate_output_row(
+        &self,
+        plan: &LeftJoinAggregatePlan<'_>,
+        parent_output_values: &[Value],
+        aggregate_values: Vec<Value>,
+        rows: &mut Vec<QueryRow>,
+        bounded_order: Option<(&[SimpleOrderByPlan], usize)>,
+    ) -> Result<()> {
+        let mut output =
+            Vec::with_capacity(plan.parent_projection_indexes.len() + aggregate_values.len());
+        for index in &plan.parent_projection_indexes {
+            let Some(value) = parent_output_values.get(*index) else {
+                return Err(DbError::internal(
+                    "left join aggregate parent projection is shorter than schema",
+                ));
+            };
+            output.push(value.clone());
+        }
+        output.extend(aggregate_values);
+        let row = QueryRow::new(output);
+        if let Some((order_by, limit)) = bounded_order {
+            push_bounded_projection_ordered_query_row(Some(self), rows, row, order_by, limit)?;
+        } else {
+            rows.push(row);
+        }
+        Ok(())
+    }
     pub(crate) fn try_execute_left_join_aggregate_query(
         &self,
         query: &Query,
@@ -310,6 +497,9 @@ impl EngineRuntime {
             return Ok(None);
         };
         let Some(child_schema) = self.table_schema(plan.child_table_name) else {
+            return Ok(None);
+        };
+        let Some(parent_schema) = self.table_schema(plan.parent_table_name) else {
             return Ok(None);
         };
         if plan.aggregate_kinds.iter().any(|kind| match kind {
@@ -342,92 +532,195 @@ impl EngineRuntime {
         }
         let keys = child_index_keys.unwrap();
 
+        let child_is_paged = matches!(
+            child_source,
+            VisibleTableRowSource::Base(crate::exec::table_data::TableRowSource::Paged(_))
+        );
+        let mut child_projection = Vec::new();
+        for kind in &plan.aggregate_kinds {
+            if let Some(column) = indexed_join_aggregate_kind_column(kind) {
+                child_projection.push(column);
+            }
+        }
+        child_projection.sort_unstable();
+        child_projection.dedup();
+        let use_child_projection = child_is_paged
+            && !child_projection.is_empty()
+            && child_projection.len() < child_schema.columns.len()
+            && child_projection
+                .iter()
+                .all(|index| *index < child_schema.columns.len());
+        let parent_is_paged = matches!(
+            parent_source,
+            VisibleTableRowSource::Base(crate::exec::table_data::TableRowSource::Paged(_))
+        );
+        let optimize_parent = parent_is_paged
+            && plan.filter_column_index.is_some()
+            && plan.having.is_some()
+            && !plan.include_empty_parent;
         let bounded_order = plan
             .order_by
             .as_deref()
             .zip(plan.limit)
             .filter(|(_, _)| plan.offset == 0);
         let mut rows = Vec::new();
+        let filter_dataset = plan
+            .filter_expr
+            .as_ref()
+            .map(|_| Dataset::with_rows(plan.filter_bindings.clone(), Vec::new()));
 
-        for parent_row in parent_source.rows() {
-            let parent_row = parent_row?;
-            let parent_values = parent_row.values();
-            let Some(join_value) = parent_values.get(plan.parent_join_index) else {
-                return Err(DbError::internal("parent join row is shorter than schema"));
+        if optimize_parent {
+            let Some(filter_column_index) = plan.filter_column_index else {
+                return Ok(None);
             };
-
-            let mut state = IndexedJoinAggregateState::new(&plan.aggregate_kinds);
-            let mut matched_child = false;
-
-            if !matches!(join_value, Value::Null) {
-                let child_row_ids = keys.row_ids_for_value_set(join_value)?;
-                match child_row_ids {
-                    RuntimeRowIdSet::Empty => {}
-                    RuntimeRowIdSet::Single(child_row_id) => {
-                        let Some(child_row) = child_source.row_by_id(child_row_id)? else {
-                            return Err(DbError::internal("child index referenced missing row id"));
+            let mut parent_min_projection = vec![filter_column_index, plan.parent_join_index];
+            parent_min_projection.sort_unstable();
+            parent_min_projection.dedup();
+            if parent_min_projection
+                .iter()
+                .any(|index| *index >= parent_schema.columns.len())
+            {
+                return Ok(None);
+            }
+            let mut parent_output_projection = plan.parent_projection_indexes.clone();
+            parent_output_projection.sort_unstable();
+            parent_output_projection.dedup();
+            if parent_output_projection
+                .iter()
+                .any(|index| *index >= parent_schema.columns.len())
+            {
+                return Ok(None);
+            }
+            let parent_output_is_lazy = plan
+                .parent_projection_indexes
+                .iter()
+                .any(|index| !parent_min_projection.contains(index));
+            let parent_output_source = parent_source;
+            #[cfg(test)]
+            crate::exec::record_left_join_aggregate_projection();
+            parent_source.visit_projected_rows_with_ids(
+                parent_schema.columns.len(),
+                &parent_min_projection,
+                |parent_row_id, parent_values| {
+                    let Some(candidate) = parent_values.get(filter_column_index) else {
+                        return Err(DbError::internal(
+                            "parent filter row is shorter than schema",
+                        ));
+                    };
+                    if !super::simple_queries::simple_range_bound_matches(
+                        candidate,
+                        plan.filter_lower_bound.as_ref(),
+                        plan.filter_upper_bound.as_ref(),
+                    )? {
+                        return Ok(());
+                    }
+                    let Some(join_value) = parent_values.get(plan.parent_join_index) else {
+                        return Err(DbError::internal("parent join row is shorter than schema"));
+                    };
+                    let mut state = IndexedJoinAggregateState::new(&plan.aggregate_kinds);
+                    let mut matched_child = false;
+                    if !matches!(join_value, Value::Null) {
+                        let child_row_ids = keys.row_ids_for_value_set(join_value)?;
+                        matched_child = accumulate_indexed_join_aggregate_children(
+                            &child_source,
+                            &child_projection,
+                            use_child_projection,
+                            child_row_ids,
+                            &mut state,
+                        )?;
+                    }
+                    if !matched_child && !plan.include_empty_parent {
+                        return Ok(());
+                    }
+                    let Some(aggregate_values) = finalize_left_join_aggregate_values(&plan, state)?
+                    else {
+                        return Ok(());
+                    };
+                    let lazy_parent_output = if parent_output_is_lazy {
+                        let Some(values) = parent_output_source
+                            .projected_row_values_by_id(parent_row_id, &parent_output_projection)?
+                        else {
+                            return Err(DbError::internal(
+                                "parent row disappeared during left join aggregate",
+                            ));
                         };
-                        matched_child = true;
-                        state.accumulate(child_row.values())?;
+                        Some(values)
+                    } else {
+                        None
+                    };
+                    let parent_output_values =
+                        lazy_parent_output.as_deref().unwrap_or(parent_values);
+                    self.push_left_join_aggregate_output_row(
+                        &plan,
+                        parent_output_values,
+                        aggregate_values,
+                        &mut rows,
+                        bounded_order,
+                    )
+                },
+            )?;
+        } else {
+            for parent_row in parent_source.rows() {
+                let parent_row = parent_row?;
+                let parent_values = parent_row.values();
+                if let Some(column_index) = plan.filter_column_index {
+                    let Some(candidate) = parent_values.get(column_index) else {
+                        return Err(DbError::internal(
+                            "parent filter row is shorter than schema",
+                        ));
+                    };
+                    if !super::simple_queries::simple_range_bound_matches(
+                        candidate,
+                        plan.filter_lower_bound.as_ref(),
+                        plan.filter_upper_bound.as_ref(),
+                    )? {
+                        continue;
                     }
-                    RuntimeRowIdSet::Contiguous { start, len } => {
-                        for child_row_id in contiguous_row_ids(start, len) {
-                            let Some(child_row) = child_source.row_by_id(child_row_id)? else {
-                                return Err(DbError::internal(
-                                    "child index referenced missing row id",
-                                ));
-                            };
-                            matched_child = true;
-                            state.accumulate(child_row.values())?;
-                        }
-                    }
-                    RuntimeRowIdSet::Many(row_ids) => {
-                        for child_row_id in row_ids {
-                            let Some(child_row) = child_source.row_by_id(*child_row_id)? else {
-                                return Err(DbError::internal(
-                                    "child index referenced missing row id",
-                                ));
-                            };
-                            matched_child = true;
-                            state.accumulate(child_row.values())?;
-                        }
-                    }
-                    RuntimeRowIdSet::Owned(row_ids) => {
-                        for child_row_id in row_ids {
-                            let Some(child_row) = child_source.row_by_id(child_row_id)? else {
-                                return Err(DbError::internal(
-                                    "child index referenced missing row id",
-                                ));
-                            };
-                            matched_child = true;
-                            state.accumulate(child_row.values())?;
-                        }
+                } else if let (Some(filter_expr), Some(filter_dataset)) =
+                    (plan.filter_expr.as_ref(), filter_dataset.as_ref())
+                {
+                    let matches = self.eval_expr(
+                        filter_expr,
+                        filter_dataset,
+                        parent_values,
+                        params,
+                        &BTreeMap::new(),
+                        None,
+                    )?;
+                    if !matches!(matches, Value::Bool(true)) {
+                        continue;
                     }
                 }
-            }
+                let Some(join_value) = parent_values.get(plan.parent_join_index) else {
+                    return Err(DbError::internal("parent join row is shorter than schema"));
+                };
 
-            if !matched_child && !plan.include_empty_parent {
-                continue;
-            }
-
-            let mut output =
-                Vec::with_capacity(plan.group_column_indexes.len() + plan.aggregate_kinds.len());
-            for index in &plan.group_column_indexes {
-                output.push(parent_values[*index].clone());
-            }
-            state.finalize_into(&mut output);
-            let row = QueryRow::new(output);
-
-            if let Some((order_by, limit)) = bounded_order {
-                push_bounded_projection_ordered_query_row(
-                    Some(self),
+                let mut state = IndexedJoinAggregateState::new(&plan.aggregate_kinds);
+                let mut matched_child = false;
+                if !matches!(join_value, Value::Null) {
+                    let child_row_ids = keys.row_ids_for_value_set(join_value)?;
+                    matched_child = accumulate_indexed_join_aggregate_children(
+                        &child_source,
+                        &child_projection,
+                        use_child_projection,
+                        child_row_ids,
+                        &mut state,
+                    )?;
+                }
+                if !matched_child && !plan.include_empty_parent {
+                    continue;
+                }
+                let Some(aggregate_values) = finalize_left_join_aggregate_values(&plan, state)?
+                else {
+                    continue;
+                };
+                self.push_left_join_aggregate_output_row(
+                    &plan,
+                    parent_values,
+                    aggregate_values,
                     &mut rows,
-                    row,
-                    order_by,
-                    limit,
+                    bounded_order,
                 )?;
-            } else {
-                rows.push(row);
             }
         }
 
@@ -474,6 +767,7 @@ impl EngineRuntime {
             })
             .collect::<Result<Vec<_>>>()?;
 
+        let projection = indexed_join_row_projection(plan, None);
         let mut rows = Vec::new();
         let mut offset_remaining = plan.offset;
         let mut limit_remaining = plan.limit;
@@ -483,6 +777,7 @@ impl EngineRuntime {
             if walk_indexed_join_limit_rows(
                 &sources,
                 &keys,
+                Some(&projection),
                 plan,
                 1,
                 &mut current,
@@ -562,6 +857,7 @@ impl EngineRuntime {
             walk_indexed_join_limit_rows(
                 &sources,
                 &keys,
+                None,
                 plan,
                 1,
                 &mut current,
@@ -651,9 +947,10 @@ impl EngineRuntime {
             ids
         } else {
             let mut ids = Vec::with_capacity(sources[0].row_count());
-            for root_row in sources[0].rows() {
-                ids.push(root_row?.row_id());
-            }
+            sources[0].visit_row_ids(|row_id| {
+                ids.push(row_id);
+                Ok(())
+            })?;
             ids
         };
         let mut root_row_ids = root_row_ids;
@@ -661,17 +958,21 @@ impl EngineRuntime {
             root_row_ids.sort_unstable();
         }
 
+        let projection = indexed_join_row_projection(plan, second_table_order_column);
         let mut rows = Vec::new();
         for root_row_id in root_row_ids {
-            let Some(root_row) = sources[0].row_by_id(root_row_id)? else {
+            let Some(root_values) = sources[0]
+                .projected_row_values_by_id(root_row_id, &projection.column_indexes[0])?
+            else {
                 continue;
             };
-            let mut current = vec![root_row.values().to_vec()];
+            let mut current = vec![root_values];
             let mut offset_remaining = 0usize;
             let mut limit_remaining = usize::MAX;
             walk_indexed_join_limit_rows(
                 &sources,
                 &keys,
+                Some(&projection),
                 plan,
                 1,
                 &mut current,
@@ -1959,6 +2260,255 @@ impl EngineRuntime {
                     .is_some_and(|indexed| identifiers_equal(indexed, column_name))
         })
     }
+    /// Evaluates a join tree starting from the base table selected by a
+    /// simple equality WHERE predicate. All-inner join trees are reordered so
+    /// the selective table drives the joins; chains of LEFT joins whose
+    /// filter-bearing side is the preserved side are evaluated after the
+    /// reordered inner subtree. Any other shape returns `None` so the generic
+    /// executor keeps its existing semantics.
+    #[allow(clippy::too_many_arguments)]
+    fn try_reordered_prefiltered_join_tree(
+        &self,
+        item: &FromItem,
+        params: &[Value],
+        ctes: &BTreeMap<String, Dataset>,
+        filter_table: &str,
+        filter_column: &str,
+        value_expr: &Expr,
+    ) -> Result<Option<Dataset>> {
+        match item {
+            FromItem::Join {
+                kind: JoinKind::Inner,
+                ..
+            } => self.try_reordered_prefiltered_inner_join_tree(
+                item,
+                params,
+                ctes,
+                filter_table,
+                filter_column,
+                value_expr,
+            ),
+            FromItem::Join {
+                left,
+                right,
+                kind: JoinKind::Left,
+                constraint,
+            } => {
+                let FromItem::Table { name, .. } = right.as_ref() else {
+                    return Ok(None);
+                };
+                if ctes.contains_key(name)
+                    || self
+                        .visible_view(name, NameResolutionScope::Session)
+                        .is_some()
+                    || self.visible_table_is_temporary(name)
+                {
+                    return Ok(None);
+                }
+                let Some(left_dataset) = self.try_reordered_prefiltered_join_tree(
+                    left,
+                    params,
+                    ctes,
+                    filter_table,
+                    filter_column,
+                    value_expr,
+                )?
+                else {
+                    return Ok(None);
+                };
+                self.try_indexed_equi_join_with_right_table(
+                    &left_dataset,
+                    right,
+                    JoinKind::Left,
+                    constraint,
+                    ctes,
+                )
+            }
+            _ => Ok(None),
+        }
+    }
+    /// Reorders an all-inner join tree so that the table carrying a simple
+    /// equality WHERE predicate is evaluated (through its index when one is
+    /// available) before the remaining tables are joined one at a time. The
+    /// generic executor otherwise follows the syntactic FROM order, which can
+    /// build every join pair before applying the filter and is much more
+    /// expensive than starting from the selective table.
+    ///
+    /// Only trees whose join conditions are fully expressible as column
+    /// equalities over plain base tables are handled; anything else returns
+    /// `None` so the caller keeps the existing evaluation path.
+    #[allow(clippy::too_many_arguments)]
+    fn try_reordered_prefiltered_inner_join_tree(
+        &self,
+        root: &FromItem,
+        params: &[Value],
+        ctes: &BTreeMap<String, Dataset>,
+        filter_table: &str,
+        filter_column: &str,
+        value_expr: &Expr,
+    ) -> Result<Option<Dataset>> {
+        let mut tables = Vec::new();
+        let mut equalities = Vec::new();
+        if !flatten_reorderable_inner_join_tables(root, &mut tables, &mut equalities)
+            || tables.len() < 2
+        {
+            return Ok(None);
+        }
+        let bindings: Vec<TableBindingRef<'_>> = tables
+            .iter()
+            .map(|table| TableBindingRef {
+                name: table.name,
+                alias: table.alias,
+            })
+            .collect();
+        let Some(start) = bindings
+            .iter()
+            .position(|binding| matches_table_binding(*binding, Some(filter_table)))
+        else {
+            return Ok(None);
+        };
+        let mut equality_pairs = Vec::with_capacity(equalities.len());
+        for (_, left_ref, right_ref) in &equalities {
+            let resolve = |reference: QualifiedColumnRef<'_>| -> Option<usize> {
+                let mut found = None;
+                for (index, binding) in bindings.iter().enumerate() {
+                    if matches_table_binding(*binding, reference.table) {
+                        if found.is_some() {
+                            return None;
+                        }
+                        found = Some(index);
+                    }
+                }
+                found
+            };
+            let (Some(left_index), Some(right_index)) = (resolve(*left_ref), resolve(*right_ref))
+            else {
+                return Ok(None);
+            };
+            if left_index == right_index {
+                return Ok(None);
+            }
+            equality_pairs.push((left_index, right_index));
+        }
+
+        let start_table = &tables[start];
+        let mut current = match self.indexed_table_lookup(
+            start_table.name,
+            start_table.alias,
+            filter_column,
+            value_expr,
+            params,
+            ctes,
+        )? {
+            Some(dataset) => dataset,
+            None => match self.equality_prefiltered_table_scan(
+                start_table.name,
+                start_table.alias,
+                filter_column,
+                value_expr,
+                params,
+                ctes,
+            )? {
+                Some(dataset) => dataset,
+                None => return Ok(None),
+            },
+        };
+
+        let mut joined = vec![false; tables.len()];
+        joined[start] = true;
+        for _ in 1..tables.len() {
+            let mut chosen: Option<(usize, bool, u64)> = None;
+            for index in 0..tables.len() {
+                if joined[index] {
+                    continue;
+                }
+                let connections = connecting_equalities(&equality_pairs, &joined, index);
+                if connections.is_empty() {
+                    continue;
+                }
+                let has_index = connections.iter().any(|&equality_index| {
+                    let (left, _) = equality_pairs[equality_index];
+                    let own_column = if left == index {
+                        equalities[equality_index].1.column
+                    } else {
+                        equalities[equality_index].2.column
+                    };
+                    self.catalog.indexes.values().any(|index_schema| {
+                        identifiers_equal(&index_schema.table_name, tables[index].name)
+                            && index_schema.fresh
+                            && index_schema.kind == IndexKind::Btree
+                            && index_schema.predicate_sql.is_none()
+                            && index_schema
+                                .columns
+                                .first()
+                                .and_then(|column| column.column_name.as_deref())
+                                .is_some_and(|column| identifiers_equal(column, own_column))
+                    })
+                });
+                let rows = self
+                    .table_row_source(tables[index].name)
+                    .map_or(u64::MAX, |source| source.row_count() as u64);
+                let replace = match chosen {
+                    None => true,
+                    Some((chosen_index, chosen_has_index, chosen_rows)) => {
+                        if has_index != chosen_has_index {
+                            has_index
+                        } else if rows != chosen_rows {
+                            rows < chosen_rows
+                        } else {
+                            index < chosen_index
+                        }
+                    }
+                };
+                if replace {
+                    chosen = Some((index, has_index, rows));
+                }
+            }
+            let Some((index, _, _)) = chosen else {
+                return Ok(None);
+            };
+            let connection_exprs = connecting_equalities(&equality_pairs, &joined, index)
+                .into_iter()
+                .map(|equality_index| equalities[equality_index].0.clone())
+                .collect::<Vec<_>>();
+            let Some(on_expr) = connection_exprs
+                .into_iter()
+                .reduce(|left, right| Expr::Binary {
+                    left: Box::new(left),
+                    op: BinaryOp::And,
+                    right: Box::new(right),
+                })
+            else {
+                return Ok(None);
+            };
+            let table = &tables[index];
+            let constraint = JoinConstraint::On(on_expr);
+            let indexed = self.try_indexed_equi_join_with_right_table(
+                &current,
+                table.item,
+                JoinKind::Inner,
+                &constraint,
+                ctes,
+            )?;
+            current = match indexed {
+                Some(dataset) => dataset,
+                None => {
+                    let right = self.evaluate_from_item(table.item, params, ctes)?;
+                    nested_loop_join(
+                        current,
+                        right,
+                        JoinKind::Inner,
+                        &constraint,
+                        self,
+                        params,
+                        ctes,
+                    )?
+                }
+            };
+            joined[index] = true;
+        }
+        Ok(Some(current))
+    }
     pub(crate) fn try_indexed_prefiltered_inner_join_tree(
         &self,
         select: &Select,
@@ -1975,7 +2525,18 @@ impl EngineRuntime {
         else {
             return Ok(None);
         };
-        if !from_item_is_all_inner_table_joins(&select.from[0]) {
+        let all_inner = from_item_is_all_inner_table_joins(&select.from[0]);
+        if let Some(dataset) = self.try_reordered_prefiltered_join_tree(
+            &select.from[0],
+            params,
+            ctes,
+            filter_table,
+            filter_column,
+            value_expr,
+        )? {
+            return Ok(Some(dataset));
+        }
+        if !all_inner {
             return Ok(None);
         }
 
@@ -3000,4 +3561,75 @@ impl EngineRuntime {
         }
         Ok(Dataset::with_rows(columns, rows))
     }
+}
+
+struct ReorderableInnerJoinTable<'a> {
+    item: &'a FromItem,
+    name: &'a str,
+    alias: &'a Option<String>,
+}
+
+fn flatten_reorderable_inner_join_tables<'a>(
+    item: &'a FromItem,
+    tables: &mut Vec<ReorderableInnerJoinTable<'a>>,
+    equalities: &mut Vec<(Expr, QualifiedColumnRef<'a>, QualifiedColumnRef<'a>)>,
+) -> bool {
+    match item {
+        FromItem::Table { name, alias } => {
+            tables.push(ReorderableInnerJoinTable { item, name, alias });
+            true
+        }
+        FromItem::Join {
+            left,
+            right,
+            kind: JoinKind::Inner,
+            constraint: JoinConstraint::On(on),
+        } => {
+            flatten_reorderable_inner_join_tables(left, tables, equalities)
+                && flatten_reorderable_inner_join_tables(right, tables, equalities)
+                && collect_reorderable_join_equalities(on, equalities)
+        }
+        _ => false,
+    }
+}
+
+fn collect_reorderable_join_equalities<'a>(
+    on: &'a Expr,
+    equalities: &mut Vec<(Expr, QualifiedColumnRef<'a>, QualifiedColumnRef<'a>)>,
+) -> bool {
+    match on {
+        Expr::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } => {
+            collect_reorderable_join_equalities(left, equalities)
+                && collect_reorderable_join_equalities(right, equalities)
+        }
+        _ => match simple_join_equality(on) {
+            Some((left_ref, right_ref)) => {
+                equalities.push((on.clone(), left_ref, right_ref));
+                true
+            }
+            None => false,
+        },
+    }
+}
+
+fn connecting_equalities(
+    equality_pairs: &[(usize, usize)],
+    joined: &[bool],
+    candidate: usize,
+) -> Vec<usize> {
+    equality_pairs
+        .iter()
+        .enumerate()
+        .filter_map(|(equality_index, (left, right))| {
+            if (*left == candidate && joined[*right]) || (*right == candidate && joined[*left]) {
+                Some(equality_index)
+            } else {
+                None
+            }
+        })
+        .collect()
 }

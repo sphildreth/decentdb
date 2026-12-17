@@ -452,3 +452,432 @@ fn checkpoint_compaction_retains_persistent_pk_index_and_rows() {
         vec![vec![Value::Text("item-195".to_string())]]
     );
 }
+
+fn ddb_ordered_filter_insert_rows(db: &Db) {
+    db.execute(
+        "CREATE TABLE ordered_filter (
+            id INT64 PRIMARY KEY,
+            filter_col INT64 NOT NULL,
+            order_col INT64 NOT NULL,
+            payload TEXT NOT NULL
+        )",
+    )
+    .expect("create ordered_filter");
+    let payload = "x".repeat(1024);
+    let mut txn = db.transaction().expect("begin txn");
+    let insert = txn
+        .prepare("INSERT INTO ordered_filter VALUES ($1, $2, $3, $4)")
+        .expect("prepare insert");
+    for id in 1..=300_i64 {
+        insert
+            .execute_in(
+                &mut txn,
+                &[
+                    Value::Int64(id),
+                    Value::Int64(id % 100),
+                    Value::Int64(id % 7),
+                    Value::Text(payload.clone()),
+                ],
+            )
+            .expect("insert ordered_filter row");
+    }
+    txn.commit().expect("commit ordered_filter rows");
+}
+
+fn ddb_ordered_filter_prepare_db(path: &std::path::Path, config: DbConfig) {
+    {
+        let db = Db::create(path, config.clone()).expect("create ordered_filter db");
+        ddb_ordered_filter_insert_rows(&db);
+        db.checkpoint().expect("checkpoint ordered_filter rows");
+    }
+    {
+        let db = Db::open_or_create(path, config).expect("reopen for ordered_filter indexes");
+        db.execute("CREATE INDEX ordered_filter_filter_idx ON ordered_filter(filter_col)")
+            .expect("create filter index");
+        db.execute("CREATE INDEX ordered_filter_order_idx ON ordered_filter(order_col)")
+            .expect("create order index");
+        db.checkpoint().expect("checkpoint ordered_filter indexes");
+    }
+}
+
+fn ddb_ordered_filter_expected_rows(
+    min_filter: i64,
+    descending: bool,
+    limit: usize,
+    offset: usize,
+) -> Vec<Vec<Value>> {
+    let mut rows: Vec<(i64, i64, i64)> = (1..=300_i64)
+        .filter(|id| id % 100 >= min_filter)
+        .map(|id| (id, id % 7, id % 100))
+        .collect();
+    rows.sort_by(|left, right| {
+        let order = if descending {
+            right.1.cmp(&left.1)
+        } else {
+            left.1.cmp(&right.1)
+        };
+        order.then_with(|| left.0.cmp(&right.0))
+    });
+    rows.into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(|(id, order_col, filter_col)| {
+            vec![
+                Value::Int64(id),
+                Value::Int64(order_col),
+                Value::Int64(filter_col),
+            ]
+        })
+        .collect()
+}
+
+#[test]
+fn persisted_ordered_filter_scan_matches_generic_and_uses_native_index() {
+    if std::env::var_os("DDB_DISABLE_FAST_PATHS").is_some() {
+        return;
+    }
+    let tempdir = TempDir::new().expect("tempdir");
+    let fast_path = tempdir.path().join("ordered-filter-fast.ddb");
+    let generic_path = tempdir.path().join("ordered-filter-generic.ddb");
+    let fast_config = ddb125_base_config();
+    let generic_config = ddb125_generic_config();
+    ddb_ordered_filter_prepare_db(&fast_path, fast_config.clone());
+    ddb_ordered_filter_prepare_db(&generic_path, generic_config.clone());
+    let fast = Db::open_or_create(&fast_path, fast_config).expect("reopen ordered_filter fast");
+    let generic =
+        Db::open_or_create(&generic_path, generic_config).expect("reopen ordered_filter generic");
+
+    let ordered_queries = [
+        (
+            "SELECT id, order_col, filter_col FROM ordered_filter \
+             WHERE filter_col >= 25 ORDER BY order_col DESC, id ASC LIMIT 10",
+            true,
+            10usize,
+            0usize,
+        ),
+        (
+            "SELECT id, order_col, filter_col FROM ordered_filter \
+             WHERE filter_col >= 25 ORDER BY order_col ASC, id ASC LIMIT 8 OFFSET 5",
+            false,
+            8usize,
+            5usize,
+        ),
+    ];
+    for (sql, descending, limit, offset) in ordered_queries {
+        crate::exec::reset_persisted_ordered_filter_scan_count();
+        crate::exec::begin_execution_path_capture();
+        let fast_rows = ddb125_rows(&fast, sql);
+        let path = crate::exec::take_execution_path();
+        crate::exec::end_execution_path_capture();
+        assert_eq!(
+            path.as_deref(),
+            Some("fast-path persisted_secondary_index_snapshot"),
+            "unexpected execution path for {sql}"
+        );
+        assert_eq!(
+            crate::exec::persisted_ordered_filter_scan_count(),
+            1,
+            "ordered persisted scan was not selected for {sql}"
+        );
+        assert_eq!(
+            fast_rows,
+            ddb_ordered_filter_expected_rows(25, descending, limit, offset),
+            "unexpected ordered rows for {sql}"
+        );
+        let generic_rows = ddb125_rows(&generic, sql);
+        assert_eq!(fast_rows, generic_rows, "row mismatch for {sql}");
+    }
+
+    // A highly selective filter should take the existing filter-index path;
+    // it must still produce the same result as the generic executor.
+    crate::exec::reset_persisted_ordered_filter_scan_count();
+    let selective =
+        "SELECT id, order_col, filter_col FROM ordered_filter WHERE filter_col >= 98 \
+         ORDER BY order_col DESC, id ASC LIMIT 5";
+    let fast_selective = ddb125_rows(&fast, selective);
+    assert_eq!(crate::exec::persisted_ordered_filter_scan_count(), 0);
+    assert_eq!(fast_selective, ddb125_rows(&generic, selective));
+}
+
+fn ddb_ordered_filter_text_expected_rows(
+    min_filter: i64,
+    descending: bool,
+    limit: usize,
+    offset: usize,
+) -> Vec<Vec<Value>> {
+    let mut rows: Vec<(i64, f64, i64)> = (1..=300_i64)
+        .filter(|id| id % 100 >= min_filter)
+        .map(|id| (id, (id % 7) as f64, id % 100))
+        .collect();
+    rows.sort_by(|left, right| {
+        let order = if descending {
+            right.1.total_cmp(&left.1)
+        } else {
+            left.1.total_cmp(&right.1)
+        };
+        order.then_with(|| left.0.cmp(&right.0))
+    });
+    rows.into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(|(id, order_col, filter_col)| {
+            vec![
+                Value::Int64(id),
+                Value::Float64(order_col),
+                Value::Text(format!("f{filter_col:03}")),
+            ]
+        })
+        .collect()
+}
+
+fn ddb_ordered_filter_mem_insert_rows(db: &Db) {
+    db.execute(
+        "CREATE TABLE ordered_filter_mem (
+            id INT64 PRIMARY KEY,
+            filter_col TEXT NOT NULL,
+            order_col FLOAT64 NOT NULL
+        )",
+    )
+    .expect("create ordered_filter_mem");
+    let mut txn = db.transaction().expect("begin txn");
+    let insert = txn
+        .prepare("INSERT INTO ordered_filter_mem VALUES ($1, $2, $3)")
+        .expect("prepare insert");
+    for id in 1..=300_i64 {
+        insert
+            .execute_in(
+                &mut txn,
+                &[
+                    Value::Int64(id),
+                    Value::Text(format!("f{:03}", id % 100)),
+                    Value::Float64((id % 7) as f64),
+                ],
+            )
+            .expect("insert ordered_filter_mem row");
+    }
+    txn.commit().expect("commit ordered_filter_mem rows");
+    db.execute(
+        "CREATE INDEX ordered_filter_mem_filter_idx ON ordered_filter_mem(filter_col)",
+    )
+    .expect("create mem filter index");
+    db.execute("CREATE INDEX ordered_filter_mem_order_idx ON ordered_filter_mem(order_col)")
+        .expect("create mem order index");
+}
+
+#[test]
+fn in_memory_ordered_filter_preference_matches_expected_rows() {
+    if std::env::var_os("DDB_DISABLE_FAST_PATHS").is_some() {
+        return;
+    }
+    let tempdir = TempDir::new().expect("tempdir");
+    let fast_path = tempdir.path().join("ordered-filter-mem-fast.ddb");
+    let generic_path = tempdir.path().join("ordered-filter-mem-generic.ddb");
+    let fast = Db::create(&fast_path, ddb125_base_config()).expect("create mem fast db");
+    let generic = Db::create(&generic_path, ddb125_generic_config()).expect("create mem generic db");
+    ddb_ordered_filter_mem_insert_rows(&fast);
+    ddb_ordered_filter_mem_insert_rows(&generic);
+
+    let sql = "SELECT id, order_col, filter_col FROM ordered_filter_mem \
+               WHERE filter_col >= 'f075' ORDER BY order_col DESC, id ASC LIMIT 10";
+    // Warm the load/index paths, then verify the next execution uses the
+    // in-memory ordered preference rather than materializing the range hits.
+    let _ = ddb125_rows(&fast, sql);
+    crate::exec::reset_in_memory_ordered_filter_preference_count();
+    crate::exec::begin_execution_path_capture();
+    let fast_rows = ddb125_rows(&fast, sql);
+    let path = crate::exec::take_execution_path();
+    crate::exec::end_execution_path_capture();
+    assert_eq!(path.as_deref(), Some("fast-path simple_filtered_projection"));
+    assert_eq!(
+        crate::exec::in_memory_ordered_filter_preference_count(),
+        1,
+        "in-memory ordered preference was not selected"
+    );
+    assert_eq!(fast_rows, ddb_ordered_filter_text_expected_rows(75, true, 10, 0));
+    assert_eq!(fast_rows, ddb125_rows(&generic, sql));
+}
+
+fn ddb_left_join_aggregate_projection_seed(db: &Db) {
+    db.execute(
+        "CREATE TABLE agg_movies (
+            id INT64 PRIMARY KEY,
+            title TEXT NOT NULL,
+            year INT64 NOT NULL,
+            synopsis TEXT NOT NULL
+        )",
+    )
+    .expect("create agg_movies");
+    db.execute(
+        "CREATE TABLE agg_reviews (
+            id INT64 PRIMARY KEY,
+            movie_id INT64 NOT NULL,
+            score FLOAT64 NOT NULL,
+            body TEXT NOT NULL
+        )",
+    )
+    .expect("create agg_reviews");
+    let synopsis = "s".repeat(2048);
+    let body = "b".repeat(1024);
+    let mut txn = db.transaction().expect("begin txn");
+    let parent_insert = txn
+        .prepare("INSERT INTO agg_movies VALUES ($1, $2, $3, $4)")
+        .expect("prepare parent insert");
+    for id in 1..=100_i64 {
+        let year = if id <= 50 { 2020 } else { 2021 };
+        parent_insert
+            .execute_in(
+                &mut txn,
+                &[
+                    Value::Int64(id),
+                    Value::Text(format!("Movie {id:03}")),
+                    Value::Int64(year),
+                    Value::Text(synopsis.clone()),
+                ],
+            )
+            .expect("insert agg_movies row");
+    }
+    let child_insert = txn
+        .prepare("INSERT INTO agg_reviews VALUES ($1, $2, $3, $4)")
+        .expect("prepare child insert");
+    for movie_id in 1..=100_i64 {
+        let review_count = if movie_id <= 25 {
+            1
+        } else if movie_id <= 50 {
+            2
+        } else {
+            1
+        };
+        let score = if movie_id <= 25 {
+            7.0
+        } else if movie_id <= 50 {
+            9.0
+        } else {
+            5.0
+        };
+        for j in 1..=review_count {
+            child_insert
+                .execute_in(
+                    &mut txn,
+                    &[
+                        Value::Int64(movie_id * 10 + j),
+                        Value::Int64(movie_id),
+                        Value::Float64(score),
+                        Value::Text(body.clone()),
+                    ],
+                )
+                .expect("insert agg_reviews row");
+        }
+    }
+    txn.commit().expect("commit agg rows");
+    db.execute("CREATE INDEX agg_reviews_movie_idx ON agg_reviews(movie_id)")
+        .expect("create agg_reviews movie index");
+}
+
+#[test]
+fn left_join_aggregate_projection_matches_generic_and_uses_lazy_parent_projection() {
+    if std::env::var_os("DDB_DISABLE_FAST_PATHS").is_some() {
+        return;
+    }
+    let tempdir = TempDir::new().expect("tempdir");
+    let fast_path = tempdir.path().join("left-join-projection-fast.ddb");
+    let generic_path = tempdir.path().join("left-join-projection-generic.ddb");
+    let fast_config = ddb125_base_config();
+    let generic_config = ddb125_generic_config();
+    for (path, config) in [
+        (&fast_path, fast_config.clone()),
+        (&generic_path, generic_config.clone()),
+    ] {
+        let db = Db::create(path, config).expect("create left-join projection db");
+        ddb_left_join_aggregate_projection_seed(&db);
+        db.checkpoint().expect("checkpoint left-join projection db");
+    }
+    let fast = Db::open_or_create(&fast_path, fast_config).expect("reopen fast left-join db");
+    let generic =
+        Db::open_or_create(&generic_path, generic_config).expect("reopen generic left-join db");
+    let sql = "SELECT m.id, m.title, m.year, m.synopsis, \
+               AVG(r.score) AS avg_score, COUNT(r.id) AS review_count \
+               FROM agg_movies m JOIN agg_reviews r ON r.movie_id = m.id \
+               WHERE m.year = 2020 GROUP BY m.id \
+               HAVING COUNT(r.id) >= 2 \
+               ORDER BY avg_score DESC, m.title LIMIT 10";
+    crate::exec::reset_left_join_aggregate_projection_count();
+    crate::exec::begin_execution_path_capture();
+    let fast_rows = ddb125_rows(&fast, sql);
+    let path = crate::exec::take_execution_path();
+    crate::exec::end_execution_path_capture();
+    assert_eq!(path.as_deref(), Some("fast-path left_join_aggregate"));
+    assert!(
+        crate::exec::left_join_aggregate_projection_count() > 0,
+        "left-join aggregate projection pushdown was not used"
+    );
+    let generic_rows = ddb125_rows(&generic, sql);
+    assert_eq!(fast_rows, generic_rows);
+    assert_eq!(fast_rows.len(), 10);
+}
+
+fn ddb_rolling_window_seed(db: &Db) {
+    db.execute(
+        "CREATE TABLE rolling_metrics (
+            id INT64 PRIMARY KEY,
+            rating FLOAT64,
+            filler TEXT NOT NULL
+        )",
+    )
+    .expect("create rolling_metrics");
+    let filler = "x".repeat(512);
+    let mut txn = db.transaction().expect("begin txn");
+    let insert = txn
+        .prepare("INSERT INTO rolling_metrics VALUES ($1, $2, $3)")
+        .expect("prepare rolling insert");
+    for id in 1..=300_i64 {
+        let rating = if id == 1 || id % 7 == 0 {
+            Value::Null
+        } else {
+            Value::Float64((id % 11) as f64)
+        };
+        insert
+            .execute_in(
+                &mut txn,
+                &[Value::Int64(id), rating, Value::Text(filler.clone())],
+            )
+            .expect("insert rolling_metrics row");
+    }
+    txn.commit().expect("commit rolling rows");
+}
+
+#[test]
+fn rolling_window_fast_path_matches_generic_with_nulls() {
+    if std::env::var_os("DDB_DISABLE_FAST_PATHS").is_some() {
+        return;
+    }
+    let tempdir = TempDir::new().expect("tempdir");
+    let fast_path = tempdir.path().join("rolling-window-fast.ddb");
+    let generic_path = tempdir.path().join("rolling-window-generic.ddb");
+    let fast_config = ddb125_base_config();
+    let generic_config = ddb125_generic_config();
+    for (path, config) in [
+        (&fast_path, fast_config.clone()),
+        (&generic_path, generic_config.clone()),
+    ] {
+        let db = Db::create(path, config).expect("create rolling window db");
+        ddb_rolling_window_seed(&db);
+        db.checkpoint().expect("checkpoint rolling window db");
+    }
+    let fast = Db::open_or_create(&fast_path, fast_config).expect("reopen fast rolling db");
+    let generic =
+        Db::open_or_create(&generic_path, generic_config).expect("reopen generic rolling db");
+    let sql = "SELECT id, rating, \
+               AVG(rating) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) \
+               AS rolling \
+               FROM rolling_metrics ORDER BY id";
+    crate::exec::begin_execution_path_capture();
+    let fast_rows = ddb125_rows(&fast, sql);
+    let path = crate::exec::take_execution_path();
+    crate::exec::end_execution_path_capture();
+    assert_eq!(path.as_deref(), Some("fast-path simple_rolling_window"));
+    let generic_rows = ddb125_rows(&generic, sql);
+    assert_eq!(fast_rows, generic_rows);
+    assert_eq!(fast_rows.len(), 300);
+    assert_eq!(fast_rows[0][2], Value::Null);
+    assert!(matches!(fast_rows[2][2], Value::Float64(_)));
+}

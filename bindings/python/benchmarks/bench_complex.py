@@ -3267,7 +3267,7 @@ def run_showdown_benchmark(
             FROM top_dirs d
             JOIN directed dir ON dir.person_id = d.person_id
             GROUP BY d.person_id, d.films, d.avg_rating
-            ORDER BY d.avg_rating DESC
+            ORDER BY d.avg_rating DESC, d.person_id ASC
             LIMIT 20
             """,
             (),

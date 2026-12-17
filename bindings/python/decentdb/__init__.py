@@ -1595,6 +1595,11 @@ class Cursor:
             if _fastdecode_native is not None
             else None
         )
+        self._native_execute_fetchall_generic = (
+            getattr(_fastdecode_native, "execute_fetchall_generic", None)
+            if _fastdecode_native is not None
+            else None
+        )
         self._native_fetch_one_generic = (
             getattr(_fastdecode_native, "fetch_one_generic", None)
             if _fastdecode_native is not None
@@ -3173,6 +3178,32 @@ class Cursor:
                                 self._fast_repeat_cache.clear()
                                 if isinstance(exc, Error):
                                     raise
+                    elif frc == 10 and (
+                        type(parameters) is tuple or type(parameters) is list
+                    ):
+                        # Repeated parameterized SELECT: one native call resets,
+                        # binds, steps, fetches every row, and decodes.
+                        sel_info = self._select_fast_info.get(cached_sql)
+                        if sel_info is not None:
+                            try:
+                                rows = self._native_execute_fetchall_generic(
+                                    self._stmt.value, parameters, self
+                                )
+                            except Exception as exc:
+                                self._fast_repeat_cache.clear()
+                                if isinstance(exc, Error):
+                                    raise
+                            else:
+                                if rows is not None:
+                                    self._has_buffered_row = False
+                                    self._buffered_row = None
+                                    self._prefetched_rows = rows
+                                    self._query_active = True
+                                    self.description = sel_info[0]
+                                    self._col_count = sel_info[1]
+                                    self.rowcount = -1
+                                    return self
+                                self._fast_repeat_cache.pop(id(operation), None)
         if parameters is None and self._fast_repeat_cache:
             cached = self._fast_repeat_cache.get(id(operation))
             if cached is not None:
@@ -3299,6 +3330,31 @@ class Cursor:
                                     self.rowcount = -1
                                     return self
                                 affected = None
+                            elif frc == 10 and (
+                                type(parameters) is tuple or type(parameters) is list
+                            ):
+                                sel_info = self._select_fast_info.get(cached_sql)
+                                affected = None
+                                if sel_info is not None:
+                                    try:
+                                        rows = self._native_execute_fetchall_generic(
+                                            sv, parameters, self
+                                        )
+                                    except Exception as exc:
+                                        self._fast_repeat_cache.clear()
+                                        if isinstance(exc, Error):
+                                            raise
+                                    else:
+                                        if rows is not None:
+                                            self._has_buffered_row = False
+                                            self._buffered_row = None
+                                            self._prefetched_rows = rows
+                                            self._query_active = True
+                                            self.description = sel_info[0]
+                                            self._col_count = sel_info[1]
+                                            self.rowcount = -1
+                                            return self
+                                        self._fast_repeat_cache.pop(id(operation), None)
                             if affected is not None:
                                 self.rowcount = int(affected)
                                 self._has_buffered_row = False
@@ -3532,6 +3588,27 @@ class Cursor:
                     )
                     self._fast_repeat_cache[id(operation)] = (
                         9,
+                        operation,
+                        sql,
+                    )
+                elif (
+                    self._native_execute_fetchall_generic is not None
+                    and (type(params) is tuple or type(params) is list)
+                    and param_count is not None
+                    and param_count > 0
+                    and sql not in self._native_decode_generic_unsupported_sql
+                    and all(
+                        type(param)
+                        in (int, str, float, bool, bytes, type(None))
+                        for param in params
+                    )
+                ):
+                    self._select_fast_info[sql] = (
+                        self.description,
+                        self._col_count,
+                    )
+                    self._fast_repeat_cache[id(operation)] = (
+                        10,
                         operation,
                         sql,
                     )
@@ -4819,6 +4896,11 @@ class Cursor:
         return self._fetch_rows(limit=size)
 
     def fetchall(self):
+        if self._query_active:
+            rows = self._prefetched_rows
+            if rows is not None:
+                self._prefetched_rows = None
+                return rows
         chunk_size = self._fetchall_chunk_rows
         if chunk_size <= 0:
             return self._fetch_rows(limit=None)

@@ -702,6 +702,18 @@ pub(super) fn eval_function(
             super::type_of::type_name(&args[0], &value, dataset, params).to_string(),
         ));
     }
+    if name.eq_ignore_ascii_case("strftime")
+        && args.len() == 2
+        && let Expr::Literal(Value::Text(format)) = &args[0]
+    {
+        let value = runtime.eval_expr(&args[1], dataset, row, params, ctes, excluded)?;
+        if format == "%Y"
+            && let Some(year) = strftime_year_int64(&value)
+        {
+            return Ok(Value::Text(year.to_string()));
+        }
+        return eval_strftime(vec![Value::Text(format.clone()), value]);
+    }
 
     let values = args
         .iter()
@@ -2664,10 +2676,35 @@ pub(super) fn eval_strftime(values: Vec<Value>) -> Result<Value> {
     let Some(format) = expect_text_arg("STRFTIME", "first", &values[0])? else {
         return Ok(Value::Null);
     };
+    if format == "%Y"
+        && values.len() == 2
+        && let Value::DateDays(days) = values[1]
+        && let Some(year) = date_days_year(days)
+        && (1000..=9999).contains(&year)
+    {
+        return Ok(Value::Text(year.to_string()));
+    }
     let Some(datetime) = resolve_datetime_arguments("STRFTIME", &values[1..], true)? else {
         return Ok(Value::Null);
     };
     Ok(Value::Text(datetime.format(format).to_string()))
+}
+
+fn date_days_year(days: i32) -> Option<i32> {
+    // 1970-01-01 is CE day 719163.
+    let ce_days = i64::from(days).checked_add(719_163)?;
+    let ce_days = i32::try_from(ce_days).ok()?;
+    NaiveDate::from_num_days_from_ce_opt(ce_days).map(|date| date.year())
+}
+
+/// Returns the integer year produced by `strftime('%Y', value)` when the
+/// value is a date in the same four-digit-year range the fast path handles.
+pub(super) fn strftime_year_int64(value: &Value) -> Option<i64> {
+    let Value::DateDays(days) = value else {
+        return None;
+    };
+    let year = date_days_year(*days)?;
+    (1000..=9999).contains(&year).then_some(i64::from(year))
 }
 
 pub(super) fn eval_extract(values: Vec<Value>) -> Result<Value> {
@@ -6202,7 +6239,7 @@ pub(super) fn window_order_keys_equal(left: &[Value], right: &[Value]) -> Result
 }
 
 pub(super) fn compute_window_peer_bounds(
-    order_keys: &[Vec<Value>],
+    order_keys: &[SmallVec<[Value; 2]>],
 ) -> Result<(Vec<usize>, Vec<usize>)> {
     let mut starts = vec![0_usize; order_keys.len()];
     let mut ends = vec![0_usize; order_keys.len()];

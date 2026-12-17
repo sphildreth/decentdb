@@ -208,6 +208,7 @@ impl Db {
         self.try_load_prepared_read_row_sources_at_snapshot(
             &[plan.table_name.as_str()],
             snapshot_lsn,
+            PREPARED_ROW_ID_READ_ROW_SOURCE_MIN_ROWS,
         )?;
         let Some(runtime) = self.runtime_read_for_fast_read_at_snapshot(snapshot_lsn)? else {
             drop(reader);
@@ -245,6 +246,11 @@ impl Db {
         let Some(plan) = prepared.simple_indexed_projection.as_ref() else {
             return Ok(None);
         };
+        if let Some(result) =
+            self.try_execute_resident_prepared_simple_indexed_projection(prepared, plan, params)?
+        {
+            return Ok(Some(result));
+        }
         // Deferred tables keep their secondary indexes as persisted on-disk
         // snapshots instead of resident runtime B-trees. Serving the prepared
         // projection directly from the snapshot avoids re-analyzing the query
@@ -301,6 +307,7 @@ impl Db {
         self.try_load_prepared_read_row_sources_at_snapshot(
             &[plan.table_name.as_str()],
             snapshot_lsn,
+            PREPARED_READ_ROW_SOURCE_MIN_ROWS,
         )?;
         let Some(runtime) = self.runtime_read_for_fast_read_at_snapshot(snapshot_lsn)? else {
             drop(reader);
@@ -316,6 +323,51 @@ impl Db {
         drop(runtime);
         drop(reader);
         Ok(result)
+    }
+
+    /// Serves a prepared indexed projection directly from an already resident
+    /// table and runtime index. This avoids the persisted-snapshot probe and
+    /// the generic read-only table-residency bookkeeping (which walks the
+    /// statement AST) on every repeated point lookup.
+    fn try_execute_resident_prepared_simple_indexed_projection(
+        &self,
+        prepared: &PreparedStatement,
+        plan: &PreparedSimpleIndexedProjection,
+        params: &[Value],
+    ) -> Result<Option<QueryResult>> {
+        if self.inner.config.extension_unsigned_development_mode
+            || !self.inner.config.extension_trust_anchors.is_empty()
+        {
+            return Ok(None);
+        }
+        let runtime = self
+            .inner
+            .engine
+            .read()
+            .map_err(|_| DbError::internal("engine runtime lock poisoned"))?;
+        self.validate_prepared_schema_cookie(
+            prepared,
+            runtime.catalog.schema_cookie,
+            runtime.temp_schema_cookie,
+        )?;
+        if Self::runtime_has_deferred_security_tables(&runtime)
+            || runtime.security_rules_active()?
+        {
+            return Ok(None);
+        }
+        if runtime.temp_table_schema(&plan.table_name).is_some()
+            || runtime.table_row_source(&plan.table_name).is_none()
+        {
+            return Ok(None);
+        }
+        let result =
+            self.execute_prepared_simple_indexed_projection_in_runtime(&runtime, plan, params)?;
+        let Some(result) = result else {
+            return Ok(None);
+        };
+        drop(runtime);
+        self.touch_read_only_paged_tables(&[plan.table_name.as_str()])?;
+        Ok(Some(result))
     }
 
     /// Executes a prepared single-column equality projection against a
@@ -589,6 +641,7 @@ impl Db {
         self.try_load_prepared_read_row_sources_at_snapshot(
             &[plan.table_name.as_str()],
             snapshot_lsn,
+            PREPARED_ROW_ID_READ_ROW_SOURCE_MIN_ROWS,
         )?;
         let Some(runtime) = self.runtime_read_for_fast_read_at_snapshot(snapshot_lsn)? else {
             drop(reader);
@@ -670,7 +723,11 @@ impl Db {
             drop(runtime);
         }
         self.refresh_engine_from_snapshot(snapshot_lsn)?;
-        self.try_load_prepared_read_row_sources_at_snapshot(&join_tables, snapshot_lsn)?;
+        self.try_load_prepared_read_row_sources_at_snapshot(
+            &join_tables,
+            snapshot_lsn,
+            PREPARED_ROW_ID_READ_ROW_SOURCE_MIN_ROWS,
+        )?;
         let Some(runtime) = self.runtime_read_for_fast_read_at_snapshot(snapshot_lsn)? else {
             drop(reader);
             return Ok(None);
@@ -779,6 +836,99 @@ impl Db {
         drop(runtime);
         drop(reader);
         Ok(result)
+    }
+    pub(crate) fn try_execute_prepared_simple_grouped_numeric_aggregate(
+        &self,
+        prepared: &PreparedStatement,
+        params: &[Value],
+    ) -> Result<Option<QueryResult>> {
+        if self.inner.sql_txn_active.load(Ordering::Acquire)
+            || self.inner.config.extension_unsigned_development_mode
+            || !self.inner.config.extension_trust_anchors.is_empty()
+        {
+            return Ok(None);
+        }
+        let Some(plan) = prepared.simple_grouped_numeric_aggregate.as_ref() else {
+            return Ok(None);
+        };
+        let Some(runtime) = self.try_resident_read_for_single_process_statement(
+            prepared.statement.as_ref(),
+            Some(prepared),
+        )?
+        else {
+            return Ok(None);
+        };
+        let result = runtime.execute_prepared_simple_grouped_numeric_aggregate(plan, params)?;
+        drop(runtime);
+        let Some(result) = result else {
+            return Ok(None);
+        };
+        // The prepared plan already identifies the single base table, so keep
+        // its read-only residency lease without re-walking the statement AST
+        // through the generic finalizer.
+        let _touched = self.touch_read_only_paged_tables(&[plan.table_name()])?;
+        Ok(Some(result))
+    }
+    pub(crate) fn try_execute_prepared_simple_filtered_projection(
+        &self,
+        prepared: &PreparedStatement,
+        params: &[Value],
+    ) -> Result<Option<QueryResult>> {
+        if self.inner.sql_txn_active.load(Ordering::Acquire)
+            || self.inner.config.extension_unsigned_development_mode
+            || !self.inner.config.extension_trust_anchors.is_empty()
+        {
+            return Ok(None);
+        }
+        let Some(plan) = prepared.simple_filtered_projection.as_ref() else {
+            return Ok(None);
+        };
+        let Some(runtime) = self.try_resident_read_for_single_process_statement(
+            prepared.statement.as_ref(),
+            Some(prepared),
+        )?
+        else {
+            return Ok(None);
+        };
+        let result = runtime.execute_prepared_simple_filtered_projection_plan(plan, params)?;
+        drop(runtime);
+        let Some(result) = result else {
+            return Ok(None);
+        };
+        crate::exec::record_execution_path("fast-path simple_filtered_projection");
+        let _touched = self.touch_read_only_paged_tables(&[plan.table_name()])?;
+        Ok(Some(result))
+    }
+    pub(crate) fn try_execute_prepared_order_payment_history(
+        &self,
+        prepared: &PreparedStatement,
+        params: &[Value],
+    ) -> Result<Option<QueryResult>> {
+        if self.inner.sql_txn_active.load(Ordering::Acquire)
+            || self.inner.config.extension_unsigned_development_mode
+            || !self.inner.config.extension_trust_anchors.is_empty()
+        {
+            return Ok(None);
+        }
+        let Some(plan) = prepared.order_payment_history.as_ref() else {
+            return Ok(None);
+        };
+        let Some(runtime) = self.try_resident_read_for_single_process_statement(
+            prepared.statement.as_ref(),
+            Some(prepared),
+        )?
+        else {
+            return Ok(None);
+        };
+        let result = runtime.execute_order_payment_history_plan(plan, params)?;
+        drop(runtime);
+        let Some(result) = result else {
+            return Ok(None);
+        };
+        crate::exec::record_execution_path("fast-path order_payment_history");
+        let names = plan.table_names();
+        let _touched = self.touch_read_only_paged_tables(&names)?;
+        Ok(Some(result))
     }
     pub(crate) fn execute_autocommit_temp_only_statement(
         &self,
@@ -1483,6 +1633,7 @@ impl Db {
         else {
             return Ok(None);
         };
+        let system_inspection_candidate = prepared_sql_is_system_inspection_candidate(prepared_sql);
         Ok(Some(PreparedStatement {
             db: self.clone(),
             schema_cookie: persistent_cookie,
@@ -1495,11 +1646,17 @@ impl Db {
             simple_ordered_row_id_projection: bundle.simple_ordered_row_id_projection,
             simple_row_id_join_projection: bundle.simple_row_id_join_projection,
             simple_scalar_filtered_aggregate: bundle.simple_scalar_filtered_aggregate,
+            simple_filtered_projection: bundle.simple_filtered_projection,
+            simple_grouped_numeric_aggregate: bundle.simple_grouped_numeric_aggregate,
+            order_payment_history: bundle.order_payment_history,
             prepared_insert: bundle.prepared_insert,
             prepared_insert_returning: bundle.prepared_insert_returning,
             prepared_update: bundle.prepared_update,
             prepared_delete: bundle.prepared_delete,
             read_only: bundle.read_only,
+            resident_read_base_tables: Arc::new(OnceLock::new()),
+            statement_is_temp_only: Arc::new(OnceLock::new()),
+            system_inspection_candidate,
         }))
     }
     pub(crate) fn prepared_simple_row_id_projection(
@@ -1677,8 +1834,7 @@ impl Db {
                         .indexes
                         .values()
                         .find(|index| {
-                            index.fresh
-                                && index.kind == crate::catalog::IndexKind::Btree
+                            index.kind == crate::catalog::IndexKind::Btree
                                 && identifiers_equal(&index.table_name, &table.name)
                                 && index.predicate_sql.is_none()
                                 && index.columns.len() == 1
@@ -2185,6 +2341,15 @@ impl Db {
                 .saturating_add(128)
                 .saturating_add(string_bytes(&plan.table_name));
         }
+        if let Some(plan) = &bundle.simple_filtered_projection {
+            total = total.saturating_add(plan.accounted_size_bytes());
+        }
+        if let Some(plan) = &bundle.simple_grouped_numeric_aggregate {
+            total = total.saturating_add(plan.accounted_size_bytes());
+        }
+        if let Some(plan) = &bundle.order_payment_history {
+            total = total.saturating_add(plan.accounted_size_bytes());
+        }
         if bundle.prepared_insert.is_some() {
             total = total.saturating_add(512);
         }
@@ -2370,7 +2535,7 @@ impl Db {
         if !runtime.can_reuse_prepared_simple_update(prepared_update) {
             return Ok(None);
         }
-        let temp_only = self.statement_is_temp_only(runtime, prepared_statement.statement.as_ref());
+        let temp_only = self.prepared_statement_is_temp_only(runtime, prepared_statement);
         let result = runtime.execute_prepared_simple_update(
             prepared_update,
             params,
@@ -2407,7 +2572,7 @@ impl Db {
         if !runtime.can_reuse_prepared_simple_delete(prepared_delete) {
             return Ok(None);
         }
-        let temp_only = self.statement_is_temp_only(runtime, prepared_statement.statement.as_ref());
+        let temp_only = self.prepared_statement_is_temp_only(runtime, prepared_statement);
         let result = runtime.execute_prepared_simple_delete(
             prepared_delete,
             params,
@@ -2422,6 +2587,9 @@ impl Db {
         prepared: &PreparedStatement,
         params: &[Value],
     ) -> Result<Option<QueryResult>> {
+        if !prepared.system_inspection_candidate {
+            return Ok(None);
+        }
         if let Some(result) =
             self.try_execute_sync_inspection_query(&prepared.prepared_sql, params)?
         {

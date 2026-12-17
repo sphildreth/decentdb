@@ -1449,3 +1449,220 @@ fn row_equality_key_encoding_matches_row_identity() {
         .expect("projected row identity");
     assert_eq!(key, expected);
 }
+
+#[test]
+fn strftime_year_fast_path_matches_date_values() {
+    let mut runtime = EngineRuntime::empty(1);
+    execute_sql(
+        &mut runtime,
+        "CREATE TABLE dates (id INT64 PRIMARY KEY, d DATE)",
+    );
+    execute_sql(
+        &mut runtime,
+        "INSERT INTO dates (id, d) VALUES (1, CAST('2024-03-15' AS DATE))",
+    );
+    execute_sql(
+        &mut runtime,
+        "INSERT INTO dates (id, d) VALUES (2, CAST('0999-12-31' AS DATE))",
+    );
+    execute_sql(
+        &mut runtime,
+        "INSERT INTO dates (id, d) VALUES (3, CAST('1000-01-01' AS DATE))",
+    );
+    let statement = parse_sql_statement("SELECT strftime('%Y', d) FROM dates ORDER BY id")
+        .expect("parse SQL");
+    let result = runtime
+        .execute_statement(&statement, &[], PAGE_SIZE)
+        .expect("execute SQL");
+    let years = result
+        .rows()
+        .iter()
+        .map(|row| row.values()[0].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        years,
+        vec![
+            Value::Text("2024".to_string()),
+            Value::Text("0999".to_string()),
+            Value::Text("1000".to_string()),
+        ]
+    );
+
+    let statement =
+        parse_sql_statement("SELECT strftime('%Y', '2024-03-15')").expect("parse SQL");
+    let result = runtime
+        .execute_statement(&statement, &[], PAGE_SIZE)
+        .expect("execute SQL");
+    assert_eq!(
+        result.rows()[0].values()[0],
+        Value::Text("2024".to_string())
+    );
+}
+
+#[test]
+fn indexed_join_aggregate_supports_parent_filters_having_and_extra_columns() {
+    let mut runtime = EngineRuntime::empty(1);
+    execute_sql(
+        &mut runtime,
+        "CREATE TABLE movies (id INT64 PRIMARY KEY, title TEXT, year INT64)",
+    );
+    execute_sql(
+        &mut runtime,
+        "CREATE TABLE reviews (id INT64 PRIMARY KEY, movie_id INT64, score FLOAT64)",
+    );
+    execute_sql(
+        &mut runtime,
+        "CREATE INDEX ix_reviews_movie ON reviews (movie_id)",
+    );
+    execute_sql(
+        &mut runtime,
+        "INSERT INTO movies (id, title, year) VALUES \
+             (1, 'Alpha', 2020), (2, 'Beta', 2020), (3, 'Gamma', 2020), \
+             (4, 'Delta', 2021), (5, 'Epsilon', 2021)",
+    );
+    execute_sql(
+        &mut runtime,
+        "INSERT INTO reviews (id, movie_id, score) VALUES \
+             (1, 1, 8.0), (2, 1, 6.0), (3, 2, 9.0), \
+             (4, 3, 7.0), (5, 3, 7.0), (6, 3, 7.0), \
+             (7, 4, 10.0), (8, 4, 8.0), (9, 5, 5.0)",
+    );
+
+    let statement = parse_sql_statement(
+        "SELECT m.id, m.title, m.year, AVG(r.score) AS AvgScore, \
+                COUNT(r.id) AS ReviewCount \
+             FROM movies m JOIN reviews r ON r.movie_id = m.id \
+             WHERE m.year = $1 GROUP BY m.id HAVING COUNT(r.id) >= $2 \
+             ORDER BY AvgScore DESC, m.title LIMIT $3",
+    )
+    .expect("parse SQL");
+    let crate::sql::ast::Statement::Query(query) = &statement else {
+        panic!("expected query");
+    };
+    let params = [
+        Value::Int64(2020),
+        Value::Int64(2),
+        Value::Int64(10),
+    ];
+
+    runtime.fast_paths_disabled = true;
+    let generic = runtime
+        .execute_statement(&statement, &params, PAGE_SIZE)
+        .expect("generic execution");
+    runtime.fast_paths_disabled = false;
+    let lifted = runtime
+        .try_execute_left_join_aggregate_query(query, &params)
+        .expect("fast execution")
+        .expect("left join aggregate path should handle the query");
+
+    assert_eq!(lifted.rows().len(), generic.rows().len());
+    for (fast_row, generic_row) in lifted.rows().iter().zip(generic.rows()) {
+        assert_eq!(fast_row.values(), generic_row.values());
+    }
+    assert_eq!(
+        lifted.rows()[0].values(),
+        &[
+            Value::Int64(1),
+            Value::Text("Alpha".to_string()),
+            Value::Int64(2020),
+            Value::Float64(7.0),
+            Value::Int64(2),
+        ]
+    );
+    assert_eq!(
+        lifted.rows()[1].values(),
+        &[
+            Value::Int64(3),
+            Value::Text("Gamma".to_string()),
+            Value::Int64(2020),
+            Value::Float64(7.0),
+            Value::Int64(3),
+        ]
+    );
+
+    // A residual parent predicate uses the general expression fallback.
+    let statement = parse_sql_statement(
+        "SELECT m.id, m.title, m.year, AVG(r.score) AS AvgScore, \
+                COUNT(r.id) AS ReviewCount \
+             FROM movies m JOIN reviews r ON r.movie_id = m.id \
+             WHERE m.year = $1 AND m.title <> 'Alpha' \
+             GROUP BY m.id HAVING COUNT(r.id) >= $2 \
+             ORDER BY AvgScore DESC, m.title LIMIT $3",
+    )
+    .expect("parse SQL");
+    let crate::sql::ast::Statement::Query(query) = &statement else {
+        panic!("expected query");
+    };
+    runtime.fast_paths_disabled = true;
+    let generic = runtime
+        .execute_statement(&statement, &params, PAGE_SIZE)
+        .expect("generic execution");
+    runtime.fast_paths_disabled = false;
+    let lifted = runtime
+        .try_execute_left_join_aggregate_query(query, &params)
+        .expect("fast execution")
+        .expect("left join aggregate path should handle the residual filter");
+    assert_eq!(lifted.rows().len(), generic.rows().len());
+    for (fast_row, generic_row) in lifted.rows().iter().zip(generic.rows()) {
+        assert_eq!(fast_row.values(), generic_row.values());
+    }
+    assert_eq!(lifted.rows().len(), 1);
+    assert_eq!(
+        lifted.rows()[0].values(),
+        &[
+            Value::Int64(3),
+            Value::Text("Gamma".to_string()),
+            Value::Int64(2020),
+            Value::Float64(7.0),
+            Value::Int64(3),
+        ]
+    );
+}
+
+#[test]
+fn left_join_aggregate_sum_preserves_int64_type() {
+    let mut runtime = EngineRuntime::empty(1);
+    execute_sql(
+        &mut runtime,
+        "CREATE TABLE users (id INT64 PRIMARY KEY, name TEXT NOT NULL)",
+    );
+    execute_sql(
+        &mut runtime,
+        "CREATE TABLE orders (id INT64 PRIMARY KEY, user_id INT64, total INT64)",
+    );
+    execute_sql(
+        &mut runtime,
+        "CREATE INDEX idx_orders_user ON orders (user_id)",
+    );
+    execute_sql(
+        &mut runtime,
+        "INSERT INTO users (id, name) VALUES (1, 'Ada'), (2, 'Grace')",
+    );
+    execute_sql(
+        &mut runtime,
+        "INSERT INTO orders (id, user_id, total) VALUES (10, 1, 50), (11, 1, 75)",
+    );
+
+    let statement = parse_sql_statement(
+        "SELECT u.name, COUNT(o.id) AS order_count, SUM(o.total) AS total_sum \
+         FROM users AS u LEFT JOIN orders AS o ON u.id = o.user_id \
+         GROUP BY u.name HAVING COUNT(o.id) >= 1 \
+         ORDER BY total_sum DESC LIMIT 1",
+    )
+    .expect("parse SQL");
+    let crate::sql::ast::Statement::Query(query) = &statement else {
+        panic!("expected query");
+    };
+    let result = runtime
+        .try_execute_left_join_aggregate_query(query, &[])
+        .expect("execute")
+        .expect("left join aggregate path should handle SUM over INT64");
+    assert_eq!(
+        result.rows()[0].values(),
+        &[
+            Value::Text("Ada".to_string()),
+            Value::Int64(2),
+            Value::Int64(125),
+        ]
+    );
+}

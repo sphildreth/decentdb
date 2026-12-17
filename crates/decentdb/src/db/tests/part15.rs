@@ -506,6 +506,40 @@ fn paged_grouped_numeric_aggregate_btree_index_ranges_and_empty_bounds() {
         assert!((actual_sum - *sum).abs() < 1e-9);
     }
 
+    let residual_grouped = db
+        .execute_with_params(
+            "SELECT grp, COUNT(*), SUM(amount) FROM items \
+             WHERE seq >= $1 AND seq <= $2 AND amount < $3 GROUP BY grp ORDER BY grp",
+            &[
+                Value::Int64(0),
+                Value::Int64(159),
+                Value::Float64(100.0),
+            ],
+        )
+        .expect("residual grouped range");
+    let mut expected_residual: BTreeMap<i64, (i64, f64)> = BTreeMap::new();
+    for id in 0..=159_i64 {
+        if id % 25 == 0 || id as f64 * 1.5 >= 100.0 {
+            continue;
+        }
+        let entry = expected_residual.entry(id % 4).or_insert((0, 0.0));
+        entry.0 += 1;
+        entry.1 += id as f64 * 1.5;
+    }
+    assert_eq!(residual_grouped.rows().len(), expected_residual.len());
+    for (row, (grp, (cnt, sum))) in residual_grouped
+        .rows()
+        .iter()
+        .zip(expected_residual.iter())
+    {
+        assert_eq!(row.values()[0], Value::Int64(*grp));
+        assert_eq!(row.values()[1], Value::Int64(*cnt));
+        let Value::Float64(actual_sum) = row.values()[2] else {
+            panic!("expected FLOAT64 sum");
+        };
+        assert!((actual_sum - *sum).abs() < 1e-9);
+    }
+
     let ungrouped_empty = db
         .execute_with_params(
             "SELECT COUNT(*), SUM(amount) FROM items WHERE seq >= $1 AND seq <= $2",

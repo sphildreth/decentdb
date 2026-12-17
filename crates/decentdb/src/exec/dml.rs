@@ -1264,7 +1264,7 @@ impl EngineRuntime {
 
         if !row_source_is_paged {
             {
-                let (row_index, current_values) = {
+                let (row_index, no_op, current_values) = {
                     let Some(table_data) = self.table_data(&prepared.table_name) else {
                         return Err(DbError::internal(format!(
                             "table data for {} is missing",
@@ -1274,16 +1274,29 @@ impl EngineRuntime {
                     let Some(row_index) = table_data.row_index_by_id(row_id) else {
                         return Ok(QueryResult::with_affected_rows(0));
                     };
-                    let Some(current_values) =
-                        table_data.rows.get(row_index).map(|row| row.values.clone())
-                    else {
+                    let Some(row) = table_data.rows.get(row_index) else {
                         return Err(DbError::internal(format!(
                             "row index {} is invalid for {}",
                             row_index, prepared.table_name
                         )));
                     };
-                    (row_index, current_values)
+                    let no_op = resolved_assignments
+                        .iter()
+                        .all(|(column_index, next_value)| {
+                            row.values
+                                .get(*column_index)
+                                .is_some_and(|current| current == next_value)
+                        });
+                    let current_values = if no_op {
+                        Vec::new()
+                    } else {
+                        row.values.clone()
+                    };
+                    (row_index, no_op, current_values)
                 };
+                if no_op {
+                    return Ok(QueryResult::with_affected_rows(1));
+                }
                 let mut next_values = current_values.clone();
                 for (column_index, next_value) in &resolved_assignments {
                     let Some(slot) = next_values.get_mut(*column_index) else {
@@ -1293,9 +1306,6 @@ impl EngineRuntime {
                         )));
                     };
                     *slot = next_value.clone();
-                }
-                if next_values == current_values {
-                    return Ok(QueryResult::with_affected_rows(1));
                 }
 
                 let mut indexes_remain_fresh = true;
@@ -1381,6 +1391,17 @@ impl EngineRuntime {
                 let Some(current_row) = manifest.row_by_id(row_id)? else {
                     return Ok(QueryResult::with_affected_rows(0));
                 };
+                let no_op = resolved_assignments
+                    .iter()
+                    .all(|(column_index, next_value)| {
+                        current_row
+                            .values()
+                            .get(*column_index)
+                            .is_some_and(|current| current == next_value)
+                    });
+                if no_op {
+                    return Ok(QueryResult::with_affected_rows(1));
+                }
                 let mut next_values = current_row.values().to_vec();
                 let current_values = next_values.clone();
                 for (column_index, next_value) in &resolved_assignments {
@@ -1391,9 +1412,6 @@ impl EngineRuntime {
                         )));
                     };
                     *slot = next_value.clone();
-                }
-                if next_values == current_values {
-                    return Ok(QueryResult::with_affected_rows(1));
                 }
                 let mut indexes_remain_fresh = true;
                 if !all_indexes_present {
@@ -3350,7 +3368,6 @@ impl EngineRuntime {
         else {
             return Ok(None);
         };
-
         let resolved_delta = resolve_prepared_simple_value(&prepared_update.delta_source, params)?;
         let mut affected_rows = 0_u64;
         let mut changed_rows = 0_u64;
@@ -3621,7 +3638,6 @@ impl EngineRuntime {
         let Some(TableRowSource::Resident(_)) = self.table_row_source(&table.name) else {
             return Ok(None);
         };
-
         let resolved_delta = resolve_prepared_simple_value(&prepared_update.delta_source, params)?;
         let mut affected_rows = 0_u64;
         let mut changed_rows = 0_u64;

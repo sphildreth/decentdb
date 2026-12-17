@@ -7,7 +7,7 @@ pub(crate) fn paged_row_append_plan_count() -> u64 {
     PAGED_ROW_APPEND_PLAN_COUNT.with(std::cell::Cell::get)
 }
 
-const OVERLAY_COMPACT_MAX_BYTES: usize = 16_384;
+const OVERLAY_COMPACT_MAX_BYTES: usize = 65_536;
 const OVERLAY_COMPACT_MAX_ROWS: usize = 128;
 const SMALL_PAGED_DELETE_INPLACE_LIMIT: usize = 64;
 
@@ -267,26 +267,56 @@ pub(crate) fn apply_paged_chunk_row_update(
             locator,
         });
     } else {
-        let existing_overlay = chunk
-            .overlay_payload
-            .as_deref()
-            .map_or(&[][..], |payload| payload.as_slice());
-        let empty_skip = BTreeSet::new();
-        let rewritten = rewrite_overlay_payload_raw(
-            existing_overlay,
-            &empty_skip,
-            Some((entry.row_id, &encoded_values)),
-        )?;
-        chunk.overlay_payload = rewritten.payload.map(Arc::new);
-        tombstoned_row_ids.insert(entry.row_id);
-        for (updated_row_id, locator) in rewritten.locators {
-            sparse.update_entry(TablePageEntry {
-                row_id: updated_row_id,
-                chunk_index: entry.chunk_index,
-                is_overlay: true,
-                locator,
-            });
+        // Repeated updates usually rewrite a row already stored in the chunk's
+        // overlay with an encoded value of the same width. Overwrite those
+        // bytes in place instead of re-encoding every overlay row; the locator
+        // and all other rows' offsets stay valid.
+        let in_place = {
+            let existing_overlay = chunk
+                .overlay_payload
+                .as_deref()
+                .map_or(&[][..], |payload| payload.as_slice());
+            entry.is_overlay
+                && entry.locator.byte_len as usize == encoded_values.len()
+                && usize::try_from(entry.locator.byte_offset)
+                    .ok()
+                    .and_then(|offset| offset.checked_add(encoded_values.len()))
+                    .is_some_and(|end| end <= existing_overlay.len())
+        };
+        if in_place {
+            if let Some(payload) = chunk.overlay_payload.as_mut() {
+                let payload = Arc::make_mut(payload);
+                let offset = entry.locator.byte_offset as usize;
+                let end = offset.saturating_add(encoded_values.len());
+                let Some(slot) = payload.get_mut(offset..end) else {
+                    return Err(DbError::corruption(
+                        "paged row overlay locator is outside the overlay payload",
+                    ));
+                };
+                slot.copy_from_slice(&encoded_values);
+            }
+        } else {
+            let existing_overlay = chunk
+                .overlay_payload
+                .as_deref()
+                .map_or(&[][..], |payload| payload.as_slice());
+            let empty_skip = BTreeSet::new();
+            let rewritten = rewrite_overlay_payload_raw(
+                existing_overlay,
+                &empty_skip,
+                Some((entry.row_id, &encoded_values)),
+            )?;
+            chunk.overlay_payload = rewritten.payload.map(Arc::new);
+            for (updated_row_id, locator) in rewritten.locators {
+                sparse.update_entry(TablePageEntry {
+                    row_id: updated_row_id,
+                    chunk_index: entry.chunk_index,
+                    is_overlay: true,
+                    locator,
+                });
+            }
         }
+        tombstoned_row_ids.insert(entry.row_id);
     }
 
     chunk.overlay_pointer = None;

@@ -281,10 +281,19 @@ impl<'a> PreparedIndexKeyEval<'a> {
                     "typed INT64 runtime indexes require exactly one indexed column",
                 ));
             };
-            let position = column
-                .column_name
+            let position = self
+                .plain_positions
                 .as_ref()
-                .and_then(|name| column_position(self.table, name))
+                .and_then(|positions| match positions.as_slice() {
+                    [position] => Some(*position),
+                    _ => None,
+                })
+                .or_else(|| {
+                    column
+                        .column_name
+                        .as_ref()
+                        .and_then(|name| column_position(self.table, name))
+                })
                 .ok_or_else(|| DbError::constraint("index column does not exist"))?;
             let Value::Int64(value) = row_values
                 .get(position)
@@ -302,10 +311,19 @@ impl<'a> PreparedIndexKeyEval<'a> {
                     "typed UUID runtime indexes require exactly one indexed column",
                 ));
             };
-            let position = column
-                .column_name
+            let position = self
+                .plain_positions
                 .as_ref()
-                .and_then(|name| column_position(self.table, name))
+                .and_then(|positions| match positions.as_slice() {
+                    [position] => Some(*position),
+                    _ => None,
+                })
+                .or_else(|| {
+                    column
+                        .column_name
+                        .as_ref()
+                        .and_then(|name| column_position(self.table, name))
+                })
                 .ok_or_else(|| DbError::constraint("index column does not exist"))?;
             let Value::Uuid(value) = row_values
                 .get(position)
@@ -681,9 +699,8 @@ impl EngineRuntime {
         ctes: &BTreeMap<String, Dataset>,
         excluded: Option<&Dataset>,
     ) -> Result<Dataset> {
-        if !self.security_masks_active()?
-            && let Some(projected) = try_project_simple_select_items(dataset, items)?
-        {
+        let masks_active = self.security_masks_active()?;
+        if !masks_active && let Some(projected) = try_project_simple_select_items(dataset, items)? {
             return Ok(projected);
         }
         let window_values = self.compute_projection_window_values(dataset, items, params, ctes)?;
@@ -716,6 +733,24 @@ impl EngineRuntime {
                 ),
             }
         }
+        // Resolve direct-column projection targets once instead of re-running
+        // a case-insensitive binding search and `eval_expr` for every row.
+        let mut simple_column_plan = Vec::with_capacity(items.len());
+        for item in items {
+            let planned = match item {
+                SelectItem::Expr {
+                    expr: Expr::Column { table, column },
+                    ..
+                } if excluded.is_none() => super::simple_queries::simple_select_item_column_index(
+                    dataset,
+                    table.as_deref(),
+                    column,
+                )
+                .map(|source_index| (source_index, dataset.columns[source_index].clone())),
+                _ => None,
+            };
+            simple_column_plan.push(planned);
+        }
         let mut rows = Vec::with_capacity(dataset.rows.len());
         for (row_index, row) in dataset.rows.iter().enumerate() {
             let mut output = Vec::new();
@@ -732,28 +767,46 @@ impl EngineRuntime {
                                 })?,
                         ),
                         Expr::Column { table, column } if excluded.is_none() => {
-                            let binding = dataset
-                                .columns
-                                .iter()
-                                .find(|binding| {
-                                    identifiers_equal(&binding.name, column)
-                                        && match table {
-                                            Some(table) => binding
-                                                .table
-                                                .as_deref()
-                                                .is_some_and(|name| identifiers_equal(name, table)),
-                                            None => true,
-                                        }
-                                })
-                                .cloned()
-                                .unwrap_or_else(|| {
-                                    ColumnBinding::visible(table.clone(), column.clone())
-                                });
-                            let value =
-                                self.eval_expr(expr, dataset, row, params, ctes, excluded)?;
-                            output.push(self.masked_output_value(
-                                &binding, &value, dataset, row, params, ctes,
-                            )?);
+                            if let Some((source_index, binding)) = &simple_column_plan[item_index] {
+                                let value = row.get(*source_index).cloned().ok_or_else(|| {
+                                    DbError::internal("row is shorter than its bindings")
+                                })?;
+                                if masks_active {
+                                    output.push(self.masked_output_value(
+                                        binding, &value, dataset, row, params, ctes,
+                                    )?);
+                                } else {
+                                    output.push(value);
+                                }
+                            } else {
+                                let binding = dataset
+                                    .columns
+                                    .iter()
+                                    .find(|binding| {
+                                        identifiers_equal(&binding.name, column)
+                                            && match table {
+                                                Some(table) => {
+                                                    binding.table.as_deref().is_some_and(|name| {
+                                                        identifiers_equal(name, table)
+                                                    })
+                                                }
+                                                None => true,
+                                            }
+                                    })
+                                    .cloned()
+                                    .unwrap_or_else(|| {
+                                        ColumnBinding::visible(table.clone(), column.clone())
+                                    });
+                                let value =
+                                    self.eval_expr(expr, dataset, row, params, ctes, excluded)?;
+                                if masks_active {
+                                    output.push(self.masked_output_value(
+                                        &binding, &value, dataset, row, params, ctes,
+                                    )?);
+                                } else {
+                                    output.push(value);
+                                }
+                            }
                         }
                         _ => {
                             output.push(self.eval_expr(expr, dataset, row, params, ctes, excluded)?)
@@ -761,19 +814,29 @@ impl EngineRuntime {
                     },
                     SelectItem::Wildcard => {
                         for (binding, value) in dataset.columns.iter().zip(row) {
-                            if !binding.hidden {
+                            if binding.hidden {
+                                continue;
+                            }
+                            if masks_active {
                                 output.push(self.masked_output_value(
                                     binding, value, dataset, row, params, ctes,
                                 )?);
+                            } else {
+                                output.push(value.clone());
                             }
                         }
                     }
                     SelectItem::QualifiedWildcard(table) => {
                         for (binding, value) in dataset.columns.iter().zip(row) {
-                            if binding.visible_in_qualified_wildcard(table.as_str()) {
+                            if !binding.visible_in_qualified_wildcard(table.as_str()) {
+                                continue;
+                            }
+                            if masks_active {
                                 output.push(self.masked_output_value(
                                     binding, value, dataset, row, params, ctes,
                                 )?);
+                            } else {
+                                output.push(value.clone());
                             }
                         }
                     }
@@ -1155,12 +1218,15 @@ impl EngineRuntime {
         params: &[Value],
         ctes: &BTreeMap<String, Dataset>,
     ) -> Result<BTreeMap<Vec<u8>, Vec<usize>>> {
+        if partition_by.is_empty() {
+            let mut partitions = BTreeMap::<Vec<u8>, Vec<usize>>::new();
+            partitions.insert(vec![0], (0..dataset.rows.len()).collect());
+            return Ok(partitions);
+        }
         let mut partitions = BTreeMap::<Vec<u8>, Vec<usize>>::new();
         let simple_positions = simple_window_column_positions(dataset, partition_by)?;
         for (row_index, row) in dataset.rows.iter().enumerate() {
-            let key = if partition_by.is_empty() {
-                vec![0]
-            } else if let Some(positions) = simple_positions.as_ref() {
+            let key = if let Some(positions) = simple_positions.as_ref() {
                 window_key_from_positions(row, positions)?
             } else {
                 let values = partition_by
@@ -1189,14 +1255,21 @@ impl EngineRuntime {
                 .get(row_index)
                 .map(Vec::as_slice)
                 .ok_or_else(|| DbError::internal("window row index is invalid"))?;
-            let order_keys = if let Some(positions) = simple_order_positions.as_ref() {
-                values_from_positions(row, positions)?
-            } else {
-                order_by
-                    .iter()
-                    .map(|order| self.eval_expr(&order.expr, dataset, row, params, ctes, None))
-                    .collect::<Result<Vec<_>>>()?
-            };
+            let order_keys: SmallVec<[Value; 2]> =
+                if let Some(positions) = simple_order_positions.as_ref() {
+                    let mut keys = SmallVec::with_capacity(positions.len());
+                    for position in positions {
+                        keys.push(row.get(*position).cloned().ok_or_else(|| {
+                            DbError::internal("window row is shorter than its bindings")
+                        })?);
+                    }
+                    keys
+                } else {
+                    order_by
+                        .iter()
+                        .map(|order| self.eval_expr(&order.expr, dataset, row, params, ctes, None))
+                        .collect::<Result<SmallVec<[Value; 2]>>>()?
+                };
             sorted.push(WindowSortedRow {
                 row_index,
                 order_keys,
@@ -1402,10 +1475,6 @@ impl EngineRuntime {
                 .iter()
                 .map(|row| row.row_index)
                 .collect::<Vec<_>>();
-            let order_keys = sorted_rows
-                .iter()
-                .map(|row| row.order_keys.clone())
-                .collect::<Vec<_>>();
             if name == "avg"
                 && !_distinct
                 && !_star
@@ -1425,6 +1494,10 @@ impl EngineRuntime {
                 )?;
                 continue;
             }
+            let order_keys = sorted_rows
+                .iter()
+                .map(|row| row.order_keys.clone())
+                .collect::<Vec<SmallVec<[Value; 2]>>>();
             let (peer_starts, peer_ends) = compute_window_peer_bounds(&order_keys)?;
 
             match name {
@@ -3124,6 +3197,30 @@ impl EngineRuntime {
             }
         }
     }
+    fn try_eval_strftime_year_cast(
+        &self,
+        expr: &Expr,
+        dataset: &Dataset,
+        row: &[Value],
+        params: &[Value],
+        ctes: &BTreeMap<String, Dataset>,
+        excluded: Option<&Dataset>,
+    ) -> Result<Option<i64>> {
+        let Expr::Function { name, args } = expr else {
+            return Ok(None);
+        };
+        if !name.eq_ignore_ascii_case("strftime") || args.len() != 2 {
+            return Ok(None);
+        }
+        let Expr::Literal(Value::Text(format)) = &args[0] else {
+            return Ok(None);
+        };
+        if format != "%Y" {
+            return Ok(None);
+        }
+        let value = self.eval_expr(&args[1], dataset, row, params, ctes, excluded)?;
+        Ok(super::expressions::strftime_year_int64(&value))
+    }
     pub(crate) fn eval_expr(
         &self,
         expr: &Expr,
@@ -3423,10 +3520,18 @@ impl EngineRuntime {
                     .transpose()?
                     .map_or(Ok(Value::Null), Ok)
             }
-            Expr::Cast { expr, target_type } => cast_value(
-                self.eval_expr(expr, dataset, row, params, ctes, excluded)?,
-                *target_type,
-            ),
+            Expr::Cast { expr, target_type } => {
+                if *target_type == crate::catalog::ColumnType::Int64
+                    && let Some(year) = self
+                        .try_eval_strftime_year_cast(expr, dataset, row, params, ctes, excluded)?
+                {
+                    return Ok(Value::Int64(year));
+                }
+                cast_value(
+                    self.eval_expr(expr, dataset, row, params, ctes, excluded)?,
+                    *target_type,
+                )
+            }
             Expr::Collate { expr, .. } => {
                 self.eval_expr(expr, dataset, row, params, ctes, excluded)
             }

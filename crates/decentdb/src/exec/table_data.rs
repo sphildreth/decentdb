@@ -591,6 +591,28 @@ impl ExactSizeIterator for TablePageRowIter<'_> {
     }
 }
 
+fn fill_projected_values_from_row(
+    values: &[Value],
+    projection_indexes: &[usize],
+    column_count: usize,
+    scratch: &mut Vec<Value>,
+) -> Result<()> {
+    scratch.clear();
+    scratch.resize(column_count, Value::Null);
+    for &index in projection_indexes {
+        let Some(value) = values.get(index) else {
+            continue;
+        };
+        let Some(slot) = scratch.get_mut(index) else {
+            return Err(DbError::internal(
+                "projected row scan column index exceeds column count",
+            ));
+        };
+        *slot = value.clone();
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum VisibleTableRowSource<'a> {
     Temp(&'a TableData),
@@ -616,6 +638,15 @@ impl<'a> VisibleTableRowSource<'a> {
         match self {
             Self::Temp(data) => data.has_tombstoned_rows(),
             Self::Base(source) => source.has_tombstoned_rows(),
+        }
+    }
+
+    /// True when row iteration is guaranteed to be in ascending row-id order.
+    pub(crate) fn rows_are_sorted_by_row_id(&self) -> bool {
+        match self {
+            Self::Temp(data) => data.rows_sorted_by_id,
+            Self::Base(TableRowSource::Resident(data)) => data.rows_sorted_by_id,
+            Self::Base(TableRowSource::Paged(_)) => true,
         }
     }
 
@@ -667,6 +698,29 @@ impl<'a> VisibleTableRowSource<'a> {
         }
     }
 
+    /// Fetches a row by id with only the requested columns decoded, placed at
+    /// their original schema positions (other positions are `Value::Null`).
+    pub(crate) fn projected_row_values_by_id(
+        &self,
+        row_id: i64,
+        projection_indexes: &[usize],
+    ) -> Result<Option<Vec<Value>>> {
+        let Some(compact) = self.projected_values_by_id(row_id, projection_indexes)? else {
+            return Ok(None);
+        };
+        let column_count = projection_indexes.last().map_or(0, |index| index + 1);
+        let mut values = vec![Value::Null; column_count];
+        for (&index, value) in projection_indexes.iter().zip(compact) {
+            let Some(slot) = values.get_mut(index) else {
+                return Err(DbError::internal(
+                    "projected row column index exceeds projected width",
+                ));
+            };
+            *slot = value;
+        }
+        Ok(Some(values))
+    }
+
     pub(crate) fn projected_query_row_by_id(
         &self,
         row_id: i64,
@@ -715,6 +769,88 @@ impl<'a> VisibleTableRowSource<'a> {
         match self {
             Self::Temp(data) => Ok(data.visible_rows().nth(position).map(TableRowRef::Resident)),
             Self::Base(source) => source.row_at_position(position),
+        }
+    }
+
+    /// Visits each live row with only the requested columns decoded.
+    ///
+    /// The visitor receives a full-width value slice where cells outside
+    /// `projection_indexes` are `Value::Null`. For paged row sources the
+    /// stored row bytes are decoded through the projection-aware scanner, so
+    /// unreferenced columns (often large text fields) are skipped entirely.
+    pub(crate) fn visit_row_ids<F>(&self, mut visitor: F) -> Result<()>
+    where
+        F: FnMut(i64) -> Result<()>,
+    {
+        match self {
+            Self::Temp(data) => {
+                for row in data.visible_rows() {
+                    visitor(row.row_id)?;
+                }
+            }
+            Self::Base(TableRowSource::Resident(data)) => {
+                for row in data.visible_rows() {
+                    visitor(row.row_id)?;
+                }
+            }
+            Self::Base(TableRowSource::Paged(manifest)) => manifest.visit_row_ids(visitor)?,
+        }
+        Ok(())
+    }
+
+    pub(crate) fn visit_projected_rows<F>(
+        &self,
+        column_count: usize,
+        projection_indexes: &[usize],
+        mut visitor: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&[Value]) -> Result<()>,
+    {
+        self.visit_projected_rows_with_ids(column_count, projection_indexes, |_, values| {
+            visitor(values)
+        })
+    }
+
+    /// Same as [`visit_projected_rows`], but also yields the row id so callers
+    /// can lazily fetch additional projected columns only for rows they retain.
+    pub(crate) fn visit_projected_rows_with_ids<F>(
+        &self,
+        column_count: usize,
+        projection_indexes: &[usize],
+        mut visitor: F,
+    ) -> Result<()>
+    where
+        F: FnMut(i64, &[Value]) -> Result<()>,
+    {
+        let mut scratch = Vec::with_capacity(column_count);
+        let mut visit_resident = |data: &TableData, visitor: &mut F| -> Result<()> {
+            for row in data.visible_rows() {
+                fill_projected_values_from_row(
+                    &row.values,
+                    projection_indexes,
+                    column_count,
+                    &mut scratch,
+                )?;
+                visitor(row.row_id, &scratch)?;
+            }
+            Ok(())
+        };
+        match self {
+            Self::Temp(data) => visit_resident(data, &mut visitor),
+            Self::Base(TableRowSource::Resident(data)) => visit_resident(data, &mut visitor),
+            Self::Base(TableRowSource::Paged(manifest)) => {
+                manifest.visit_row_bytes(|row_id, row_bytes| {
+                    Row::decode_projection_scatter_into::<crate::storage::page::InMemoryPageStore>(
+                        row_bytes,
+                        None,
+                        projection_indexes,
+                        column_count,
+                        &mut scratch,
+                    )?;
+                    visitor(row_id, &scratch)
+                })
+            }
         }
     }
 

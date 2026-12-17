@@ -26,13 +26,14 @@ use crate::exec::dml::{
     PreparedSimpleValueSource, resolve_prepared_simple_value, row_id_alias_column_name,
 };
 use crate::exec::{
-    BulkLoadOptions, BulkLoadStreamOptions, EngineRuntime, QueryResult, QueryRow,
-    ResolvedSimpleJoinProjection, ResolvedSimpleOrderedRowIdProjectionRequest,
+    BulkLoadOptions, BulkLoadStreamOptions, EngineRuntime, OrderPaymentHistoryPlan, QueryResult,
+    QueryRow, ResolvedSimpleJoinProjection, ResolvedSimpleOrderedRowIdProjectionRequest,
     ResolvedSimpleRowIdJoinProjectionRequest, ResolvedSimpleRowIdProjectionRequest,
     ResolvedSimpleRowIdRangeProjectionRequest, RuntimeIndex, RuntimeRowIdSet,
-    SimpleJoinProjectionSide, SimpleRangeBoundValue, SimpleRowIdProjectionRequest, TableData,
-    contiguous_row_ids, read_persisted_table_row_count,
-    read_table_payload_live_row_count_from_bytes, row_satisfies_expression, statement_is_read_only,
+    SimpleFilteredProjectionPlan, SimpleGroupedNumericAggregatePlan, SimpleJoinProjectionSide,
+    SimpleRangeBoundValue, SimpleRowIdProjectionRequest, TableData, contiguous_row_ids,
+    read_persisted_table_row_count, read_table_payload_live_row_count_from_bytes,
+    row_satisfies_expression, statement_is_read_only,
 };
 use crate::metadata::{
     CheckConstraintInfo, ColumnInfo, ForeignKeyInfo, HeaderInfo, IndexInfo, IndexVerification,
@@ -185,7 +186,11 @@ struct FreshWalOpenRetry {
 }
 
 const AUTOCOMMIT_PAGED_ROW_SOURCE_MAX_RESIDENT: usize = 4;
-const PREPARED_READ_ROW_SOURCE_MIN_ROWS: usize = 4_096;
+const PREPARED_READ_ROW_SOURCE_MIN_ROWS: usize = 1;
+/// Prepared row-id point/range/join fast paths have dedicated deferred
+/// locator caches. Keep tiny tables on that path so those lookups do not
+/// materialize small tables; larger tables still materialize once loaded.
+const PREPARED_ROW_ID_READ_ROW_SOURCE_MIN_ROWS: usize = 513;
 const PREPARED_READ_ROW_SOURCE_MIN_ROW_LIMIT: usize = 131_072;
 const PREPARED_READ_ROW_SOURCE_ROWS_PER_CACHE_MB: usize = 8_192;
 const PAGED_ROW_SOURCE_HEAP_RELEASE_THRESHOLD: usize = 1024 * 1024;
@@ -319,6 +324,16 @@ pub struct QuotaUsage {
     pub usage_percent: u32,
 }
 
+/// Cached result of resolving a prepared read statement's referenced tables
+/// against the catalog and temp tables. `Tables` contains only base-table names;
+/// temp tables are always available and views/unsupported statements are
+/// ineligible for the resident read fast path.
+#[derive(Clone, Debug)]
+enum PreparedResidentReadTables {
+    Unsafe,
+    Tables(Vec<String>),
+}
+
 /// Reusable prepared statement bound to one database handle.
 #[derive(Clone, Debug)]
 pub struct PreparedStatement {
@@ -333,11 +348,21 @@ pub struct PreparedStatement {
     simple_ordered_row_id_projection: Option<PreparedSimpleOrderedRowIdProjection>,
     simple_row_id_join_projection: Option<PreparedSimpleRowIdJoinProjection>,
     simple_scalar_filtered_aggregate: Option<PreparedSimpleScalarFilteredAggregate>,
+    simple_filtered_projection: Option<Arc<SimpleFilteredProjectionPlan>>,
+    simple_grouped_numeric_aggregate: Option<Arc<SimpleGroupedNumericAggregatePlan>>,
+    order_payment_history: Option<Arc<OrderPaymentHistoryPlan>>,
     prepared_insert: Option<Arc<PreparedSimpleInsert>>,
     prepared_insert_returning: Option<Arc<PreparedSimpleInsert>>,
     prepared_update: Option<Arc<PreparedSimpleUpdate>>,
     prepared_delete: Option<Arc<PreparedSimpleDelete>>,
     read_only: bool,
+    resident_read_base_tables: Arc<OnceLock<PreparedResidentReadTables>>,
+    statement_is_temp_only: Arc<OnceLock<bool>>,
+    /// True when the prepared SQL can match one of the `SELECT * FROM sys...`
+    /// system inspection views. Both inspection dispatchers normalize their
+    /// input SQL on every call, so statements that cannot satisfy their fixed
+    /// prefixes skip that string work entirely.
+    system_inspection_candidate: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -349,6 +374,9 @@ pub(crate) struct PreparedPlanBundle {
     simple_ordered_row_id_projection: Option<PreparedSimpleOrderedRowIdProjection>,
     simple_row_id_join_projection: Option<PreparedSimpleRowIdJoinProjection>,
     simple_scalar_filtered_aggregate: Option<PreparedSimpleScalarFilteredAggregate>,
+    simple_filtered_projection: Option<Arc<SimpleFilteredProjectionPlan>>,
+    simple_grouped_numeric_aggregate: Option<Arc<SimpleGroupedNumericAggregatePlan>>,
+    order_payment_history: Option<Arc<OrderPaymentHistoryPlan>>,
     prepared_insert: Option<Arc<PreparedSimpleInsert>>,
     prepared_insert_returning: Option<Arc<PreparedSimpleInsert>>,
     prepared_update: Option<Arc<PreparedSimpleUpdate>>,
@@ -732,6 +760,22 @@ pub struct PreparedStatementBatch<'txn, 'db> {
 pub struct SqlTransaction<'a> {
     db: &'a Db,
     state: Option<ExclusiveSqlTxnState<'a>>,
+}
+
+/// Conservative prefix screening for the system inspection-query dispatchers.
+///
+/// Every sync/extension inspection query normalizes to a fixed
+/// `select * from sys...` shape. The first four whitespace-delimited tokens are
+/// enough to rule out ordinary application queries without running the full
+/// whitespace-collapsing normalization on every execution. A true result only
+/// means the statement may match; the dispatchers still validate the full
+/// normalized SQL.
+fn prepared_sql_is_system_inspection_candidate(sql: &str) -> bool {
+    let mut tokens = sql.trim().trim_end_matches(';').split_whitespace();
+    matches!(tokens.next(), Some(token) if token.eq_ignore_ascii_case("select"))
+        && tokens.next() == Some("*")
+        && matches!(tokens.next(), Some(token) if token.eq_ignore_ascii_case("from"))
+        && matches!(tokens.next(), Some(token) if token.to_ascii_lowercase().starts_with("sys"))
 }
 
 impl PreparedStatement {
@@ -1273,14 +1317,17 @@ impl StatementCache {
             return Ok(statement);
         }
 
-        // Simple literal point-lookup selects dominate many application
-        // workloads. Recognizing them with a hand-written scanner avoids the
-        // general `pg_query` parse on every fresh literal (DDB-112); anything
-        // outside that grammar falls back to the general parser.
+        // Simple literal point-lookup selects and narrow upserts dominate many
+        // application workloads. Recognizing them with hand-written scanners
+        // avoids the general `pg_query` parse on every fresh literal (DDB-112);
+        // anything outside those grammars falls back to the general parser.
         let statement = Arc::new(
             match crate::sql::simple_select::parse_simple_select_sql(sql) {
                 Some(statement) => statement,
-                None => parse_sql_statement(sql)?,
+                None => match crate::sql::simple_upsert::parse_simple_upsert_sql(sql) {
+                    Some(statement) => statement,
+                    None => parse_sql_statement(sql)?,
+                },
             },
         );
         if self.capacity == 0 {
@@ -5240,7 +5287,12 @@ impl Db {
             self.validate_prepared_against_runtime(prepared, &runtime)?;
             let extension_execution_enabled = self.inner.config.extension_unsigned_development_mode
                 || !self.inner.config.extension_trust_anchors.is_empty();
-            if !extension_execution_enabled && self.statement_is_temp_only(&runtime, statement) {
+            if !extension_execution_enabled
+                && prepared.map_or_else(
+                    || self.statement_is_temp_only(&runtime, statement),
+                    |prepared| self.prepared_statement_is_temp_only(&runtime, prepared),
+                )
+            {
                 drop(runtime);
                 return self.execute_autocommit_temp_only_statement(statement, params);
             }
@@ -6226,6 +6278,24 @@ impl Db {
         {
             return Ok(result);
         }
+        if use_fast_paths
+            && let Some(result) =
+                self.try_execute_prepared_simple_filtered_projection(prepared, params)?
+        {
+            return Ok(result);
+        }
+        if use_fast_paths
+            && let Some(result) =
+                self.try_execute_prepared_order_payment_history(prepared, params)?
+        {
+            return Ok(result);
+        }
+        if use_fast_paths
+            && let Some(result) =
+                self.try_execute_prepared_simple_grouped_numeric_aggregate(prepared, params)?
+        {
+            return Ok(result);
+        }
         if !self.inner.sql_txn_active.load(Ordering::Acquire) {
             self.validate_prepared_against_connection_state(prepared)?;
         }
@@ -6352,7 +6422,7 @@ impl Db {
                 .engine
                 .read()
                 .map_err(|_| DbError::internal("engine runtime lock poisoned"))?;
-            self.statement_is_temp_only(&runtime, prepared.statement.as_ref())
+            self.prepared_statement_is_temp_only(&runtime, prepared)
         };
         if temp_only {
             return self
@@ -6372,9 +6442,17 @@ impl Db {
             return self
                 .finalize_row_source_autocommit_statement(prepared.statement.as_ref(), result);
         }
-        if self.can_execute_statement_with_row_sources_at_latest_snapshot(
+        let prepared_is_dml = matches!(
             prepared.statement.as_ref(),
-        )? && self.load_statement_row_sources_at_latest_snapshot(prepared.statement.as_ref())?
+            crate::sql::ast::Statement::Insert(_)
+                | crate::sql::ast::Statement::Update(_)
+                | crate::sql::ast::Statement::Delete(_)
+        );
+        if prepared_is_dml
+            && self.can_execute_statement_with_row_sources_at_latest_snapshot(
+                prepared.statement.as_ref(),
+            )?
+            && self.load_statement_row_sources_at_latest_snapshot(prepared.statement.as_ref())?
         {
             let _savepoint = StatementSavepoint::new(self.inner.wal.latest_snapshot());
             let result = self.execute_autocommit_in_place(|runtime| {
@@ -6631,7 +6709,14 @@ impl Db {
             });
             return self.finalize_row_source_autocommit_statement(statement, result);
         }
-        if self.can_execute_statement_with_row_sources_at_latest_snapshot(statement)?
+        let statement_is_dml = matches!(
+            statement,
+            crate::sql::ast::Statement::Insert(_)
+                | crate::sql::ast::Statement::Update(_)
+                | crate::sql::ast::Statement::Delete(_)
+        );
+        if statement_is_dml
+            && self.can_execute_statement_with_row_sources_at_latest_snapshot(statement)?
             && self.load_statement_row_sources_at_latest_snapshot(statement)?
         {
             let _savepoint = StatementSavepoint::new(self.inner.wal.latest_snapshot());
@@ -7088,6 +7173,16 @@ impl Db {
         Ok(())
     }
 
+    fn prepared_statement_is_temp_only(
+        &self,
+        runtime: &EngineRuntime,
+        prepared: &PreparedStatement,
+    ) -> bool {
+        *prepared
+            .statement_is_temp_only
+            .get_or_init(|| self.statement_is_temp_only(runtime, prepared.statement.as_ref()))
+    }
+
     fn statement_is_temp_only(
         &self,
         runtime: &EngineRuntime,
@@ -7250,6 +7345,8 @@ impl Db {
         runtime: &EngineRuntime,
     ) -> Result<PreparedStatement> {
         let prepared_sql = prepared_statement_sql(sql)?;
+        let system_inspection_candidate =
+            prepared_sql_is_system_inspection_candidate(&prepared_sql);
         let policy_gen = self.inner.policy_mask_generation.current();
         let key = crate::plan_cache::PlanCacheKey::new(
             prepared_sql.clone(),
@@ -7282,11 +7379,17 @@ impl Db {
                 simple_ordered_row_id_projection: bundle.simple_ordered_row_id_projection,
                 simple_row_id_join_projection: bundle.simple_row_id_join_projection,
                 simple_scalar_filtered_aggregate: bundle.simple_scalar_filtered_aggregate,
+                simple_filtered_projection: bundle.simple_filtered_projection,
+                simple_grouped_numeric_aggregate: bundle.simple_grouped_numeric_aggregate,
+                order_payment_history: bundle.order_payment_history,
                 prepared_insert: bundle.prepared_insert,
                 prepared_insert_returning: bundle.prepared_insert_returning,
                 prepared_update: bundle.prepared_update,
                 prepared_delete: bundle.prepared_delete,
                 read_only: bundle.read_only,
+                resident_read_base_tables: Arc::new(OnceLock::new()),
+                statement_is_temp_only: Arc::new(OnceLock::new()),
+                system_inspection_candidate,
             });
         }
         if let Some(request) = parse_simple_row_id_range_delete_sql(&prepared_sql)
@@ -7306,6 +7409,9 @@ impl Db {
                 simple_ordered_row_id_projection: None,
                 simple_row_id_join_projection: None,
                 simple_scalar_filtered_aggregate: None,
+                simple_filtered_projection: None,
+                simple_grouped_numeric_aggregate: None,
+                order_payment_history: None,
                 prepared_insert: None,
                 prepared_insert_returning: None,
                 prepared_update: None,
@@ -7331,11 +7437,17 @@ impl Db {
                 simple_ordered_row_id_projection: None,
                 simple_row_id_join_projection: None,
                 simple_scalar_filtered_aggregate: None,
+                simple_filtered_projection: None,
+                simple_grouped_numeric_aggregate: None,
+                order_payment_history: None,
                 prepared_insert: None,
                 prepared_insert_returning: None,
                 prepared_update: None,
                 prepared_delete: bundle.prepared_delete,
                 read_only: false,
+                resident_read_base_tables: Arc::new(OnceLock::new()),
+                statement_is_temp_only: Arc::new(OnceLock::new()),
+                system_inspection_candidate,
             });
         }
         let statement = self.parsed_prepared_statement(&prepared_sql)?;
@@ -7370,6 +7482,24 @@ impl Db {
             Self::prepared_simple_row_id_join_projection(statement.as_ref(), runtime);
         let simple_scalar_filtered_aggregate =
             Self::prepared_simple_scalar_filtered_aggregate(statement.as_ref(), runtime);
+        let simple_filtered_projection = match statement.as_ref() {
+            SqlStatement::Query(query) => runtime
+                .prepare_simple_filtered_projection_plan(query)?
+                .map(Arc::new),
+            _ => None,
+        };
+        let simple_grouped_numeric_aggregate = match statement.as_ref() {
+            SqlStatement::Query(query) => runtime
+                .prepare_simple_grouped_numeric_aggregate_plan(query)?
+                .map(Arc::new),
+            _ => None,
+        };
+        let order_payment_history = match statement.as_ref() {
+            SqlStatement::Query(query) => runtime
+                .prepare_order_payment_history_plan(query)?
+                .map(Arc::new),
+            _ => None,
+        };
         let prepared_insert_returning = match statement.as_ref() {
             SqlStatement::Insert(insert) if !insert.returning.is_empty() => {
                 self.prepared_simple_insert_returning(&prepared_sql, insert, runtime)?
@@ -7384,6 +7514,9 @@ impl Db {
             simple_ordered_row_id_projection,
             simple_row_id_join_projection,
             simple_scalar_filtered_aggregate,
+            simple_filtered_projection,
+            simple_grouped_numeric_aggregate,
+            order_payment_history,
             prepared_insert,
             prepared_insert_returning,
             prepared_update,
@@ -7411,11 +7544,17 @@ impl Db {
             simple_ordered_row_id_projection: bundle.simple_ordered_row_id_projection,
             simple_row_id_join_projection: bundle.simple_row_id_join_projection,
             simple_scalar_filtered_aggregate: bundle.simple_scalar_filtered_aggregate,
+            simple_filtered_projection: bundle.simple_filtered_projection,
+            simple_grouped_numeric_aggregate: bundle.simple_grouped_numeric_aggregate,
+            order_payment_history: bundle.order_payment_history,
             prepared_insert: bundle.prepared_insert,
             prepared_insert_returning: bundle.prepared_insert_returning,
             prepared_update: bundle.prepared_update,
             prepared_delete: bundle.prepared_delete,
             read_only,
+            resident_read_base_tables: Arc::new(OnceLock::new()),
+            statement_is_temp_only: Arc::new(OnceLock::new()),
+            system_inspection_candidate,
         })
     }
 
@@ -8418,6 +8557,7 @@ impl Db {
         &self,
         names: &[&str],
         snapshot_lsn: u64,
+        min_rows: usize,
     ) -> Result<()> {
         if names.is_empty()
             || !self.inner.config.defer_table_materialization
@@ -8452,7 +8592,7 @@ impl Db {
                     continue;
                 }
                 if !state.pointer.is_table_paged_manifest()
-                    || state.row_count < PREPARED_READ_ROW_SOURCE_MIN_ROWS
+                    || state.row_count < min_rows
                     || state.row_count > row_limit
                 {
                     return Ok(());
@@ -8615,9 +8755,25 @@ impl Db {
         {
             return Ok(None);
         }
-        let Some(base_tables) = self.safe_referenced_base_tables_in_runtime(&runtime, statement)
-        else {
-            return Ok(None);
+        let fallback_base_tables;
+        let base_tables: &[String] = if let Some(prepared) = prepared {
+            let cached = prepared.resident_read_base_tables.get_or_init(|| {
+                match self.safe_referenced_base_tables_in_runtime(&runtime, statement) {
+                    Some(tables) => PreparedResidentReadTables::Tables(tables),
+                    None => PreparedResidentReadTables::Unsafe,
+                }
+            });
+            match cached {
+                PreparedResidentReadTables::Tables(tables) => tables,
+                PreparedResidentReadTables::Unsafe => return Ok(None),
+            }
+        } else {
+            let Some(tables) = self.safe_referenced_base_tables_in_runtime(&runtime, statement)
+            else {
+                return Ok(None);
+            };
+            fallback_base_tables = tables;
+            &fallback_base_tables
         };
         if base_tables.is_empty() {
             return Ok(Some(runtime));
@@ -8653,9 +8809,25 @@ impl Db {
         {
             return Ok(None);
         }
-        let Some(base_tables) = self.safe_referenced_base_tables_in_runtime(&runtime, statement)
-        else {
-            return Ok(None);
+        let fallback_base_tables;
+        let base_tables: &[String] = if let Some(prepared) = prepared {
+            let cached = prepared.resident_read_base_tables.get_or_init(|| {
+                match self.safe_referenced_base_tables_in_runtime(&runtime, statement) {
+                    Some(tables) => PreparedResidentReadTables::Tables(tables),
+                    None => PreparedResidentReadTables::Unsafe,
+                }
+            });
+            match cached {
+                PreparedResidentReadTables::Tables(tables) => tables,
+                PreparedResidentReadTables::Unsafe => return Ok(None),
+            }
+        } else {
+            let Some(tables) = self.safe_referenced_base_tables_in_runtime(&runtime, statement)
+            else {
+                return Ok(None);
+            };
+            fallback_base_tables = tables;
+            &fallback_base_tables
         };
         if base_tables.is_empty() {
             return Ok(Some(runtime));
@@ -8942,13 +9114,9 @@ impl Db {
         Ok(())
     }
 
-    fn redefer_read_only_row_sources(
-        &self,
-        statement: &SqlStatement,
-        allow_redefer_all_on_unknown: bool,
-    ) -> Result<()> {
+    fn touch_read_only_paged_tables(&self, base_tables: &[&str]) -> Result<bool> {
         if !self.inner.config.defer_table_materialization || !self.inner.config.paged_row_storage {
-            return Ok(());
+            return Ok(false);
         }
         let (touched_tables, all_paged_tables) = {
             let runtime = self
@@ -8956,21 +9124,6 @@ impl Db {
                 .engine
                 .read()
                 .map_err(|_| DbError::internal("engine runtime lock poisoned"))?;
-            let base_tables = match self.safe_referenced_base_tables_in_runtime(&runtime, statement)
-            {
-                Some(base_tables) => base_tables,
-                None => {
-                    drop(runtime);
-                    return if allow_redefer_all_on_unknown {
-                        self.redefer_all_persisted_paged_tables()
-                    } else {
-                        Ok(())
-                    };
-                }
-            };
-            if base_tables.is_empty() {
-                return Ok(());
-            }
             let mut touched_tables = BTreeSet::new();
             let mut all_paged_tables = BTreeSet::new();
             for (name, state) in runtime.persisted_tables.iter() {
@@ -8979,7 +9132,7 @@ impl Db {
                 }
             }
             for base_table in base_tables {
-                if let Some(table_name) = runtime.canonical_catalog_table_name(&base_table)
+                if let Some(table_name) = runtime.canonical_catalog_table_name(base_table)
                     && runtime
                         .persisted_tables
                         .get(&table_name)
@@ -8991,55 +9144,85 @@ impl Db {
             (touched_tables, all_paged_tables)
         };
         if touched_tables.is_empty() {
-            if allow_redefer_all_on_unknown {
-                self.redefer_all_persisted_paged_tables()
-            } else {
-                Ok(())
-            }
-        } else {
-            let mut to_redefer: Vec<String> = Vec::new();
-            {
-                let mut residency = self
-                    .inner
-                    .read_only_paged_row_source_residency
-                    .lock()
-                    .map_err(|_| {
-                        DbError::internal("read-only paged row source residency lock poisoned")
-                    })?;
+            return Ok(false);
+        }
+        let mut to_redefer: Vec<String> = Vec::new();
+        {
+            let mut residency = self
+                .inner
+                .read_only_paged_row_source_residency
+                .lock()
+                .map_err(|_| {
+                    DbError::internal("read-only paged row source residency lock poisoned")
+                })?;
+            residency
+                .table_touch_generation
+                .retain(|name, _| all_paged_tables.contains(name));
+            let touch_gen = residency.next_touch_gen;
+            residency.next_touch_gen = residency.next_touch_gen.saturating_add(1);
+            for table_name in touched_tables {
                 residency
                     .table_touch_generation
-                    .retain(|name, _| all_paged_tables.contains(name));
-                let touch_gen = residency.next_touch_gen;
-                residency.next_touch_gen = residency.next_touch_gen.saturating_add(1);
-                for table_name in touched_tables {
-                    residency
-                        .table_touch_generation
-                        .insert(table_name, touch_gen);
+                    .insert(table_name, touch_gen);
+            }
+            if residency.table_touch_generation.len() > AUTOCOMMIT_PAGED_ROW_SOURCE_MAX_RESIDENT {
+                let mut ordered_touch = residency
+                    .table_touch_generation
+                    .iter()
+                    .map(|(name, generation)| (name, *generation))
+                    .collect::<Vec<_>>();
+                ordered_touch.sort_by_key(|(_, generation)| *generation);
+                let overflow = ordered_touch.len() - AUTOCOMMIT_PAGED_ROW_SOURCE_MAX_RESIDENT;
+                to_redefer.reserve(overflow);
+                for (name, _) in ordered_touch.iter().take(overflow) {
+                    to_redefer.push((*name).clone());
                 }
-                if residency.table_touch_generation.len() > AUTOCOMMIT_PAGED_ROW_SOURCE_MAX_RESIDENT
-                {
-                    let mut ordered_touch = residency
-                        .table_touch_generation
-                        .iter()
-                        .map(|(name, generation)| (name, *generation))
-                        .collect::<Vec<_>>();
-                    ordered_touch.sort_by_key(|(_, generation)| *generation);
-                    let overflow = ordered_touch.len() - AUTOCOMMIT_PAGED_ROW_SOURCE_MAX_RESIDENT;
-                    to_redefer.reserve(overflow);
-                    for (name, _) in ordered_touch.iter().take(overflow) {
-                        to_redefer.push((*name).clone());
-                    }
-                    for name in &to_redefer {
-                        residency.table_touch_generation.remove(name);
-                    }
+                for name in &to_redefer {
+                    residency.table_touch_generation.remove(name);
                 }
             }
-            if to_redefer.is_empty() {
-                Ok(())
-            } else {
-                let redefer_refs = to_redefer.iter().map(String::as_str).collect::<Vec<_>>();
-                self.redefer_persisted_tables(&redefer_refs)
+        }
+        if !to_redefer.is_empty() {
+            let redefer_refs = to_redefer.iter().map(String::as_str).collect::<Vec<_>>();
+            self.redefer_persisted_tables(&redefer_refs)?;
+        }
+        Ok(true)
+    }
+
+    fn redefer_read_only_row_sources(
+        &self,
+        statement: &SqlStatement,
+        allow_redefer_all_on_unknown: bool,
+    ) -> Result<()> {
+        if !self.inner.config.defer_table_materialization || !self.inner.config.paged_row_storage {
+            return Ok(());
+        }
+        let base_tables = {
+            let runtime = self
+                .inner
+                .engine
+                .read()
+                .map_err(|_| DbError::internal("engine runtime lock poisoned"))?;
+            match self.safe_referenced_base_tables_in_runtime(&runtime, statement) {
+                Some(base_tables) => base_tables,
+                None => {
+                    drop(runtime);
+                    return if allow_redefer_all_on_unknown {
+                        self.redefer_all_persisted_paged_tables()
+                    } else {
+                        Ok(())
+                    };
+                }
             }
+        };
+        if base_tables.is_empty() {
+            return Ok(());
+        }
+        let base_refs: Vec<&str> = base_tables.iter().map(String::as_str).collect();
+        if !self.touch_read_only_paged_tables(&base_refs)? && allow_redefer_all_on_unknown {
+            self.redefer_all_persisted_paged_tables()
+        } else {
+            Ok(())
         }
     }
 

@@ -2,6 +2,25 @@
 
 use super::*;
 
+struct SimpleGroupedCompiledFilter {
+    column_index: usize,
+    lower: Option<SimpleRangeBoundValue>,
+    upper: Option<SimpleRangeBoundValue>,
+    residuals: Vec<SimpleResidualPlan>,
+}
+
+impl SimpleGroupedCompiledFilter {
+    fn matches(&self, values: &[Value]) -> Result<bool> {
+        let Some(candidate) = values.get(self.column_index) else {
+            return Ok(false);
+        };
+        if !simple_range_bound_matches(candidate, self.lower.as_ref(), self.upper.as_ref())? {
+            return Ok(false);
+        }
+        simple_residual_matches_all(values, &self.residuals)
+    }
+}
+
 pub(crate) fn simple_window_column_positions(
     dataset: &Dataset,
     expressions: &[Expr],
@@ -39,6 +58,31 @@ pub(crate) fn simple_window_order_column_positions(
         )?);
     }
     Ok(Some(positions))
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RollingWindowProjectionItem {
+    Column(usize),
+    Window,
+}
+
+fn simple_rolling_order_matches_rowid(
+    order_by: &[OrderBy],
+    table_name: &str,
+    alias: &Option<String>,
+    row_id_column: &str,
+) -> bool {
+    let [order] = order_by else {
+        return false;
+    };
+    if order.descending || order.collation.is_some() {
+        return false;
+    }
+    let Expr::Column { table, column } = &order.expr else {
+        return false;
+    };
+    identifiers_equal(column, row_id_column)
+        && matches_filter_binding(table_name, alias, table.as_deref())
 }
 
 pub(crate) fn simple_stored_column_eq_literal_predicate(
@@ -4129,17 +4173,22 @@ impl EngineRuntime {
             return Ok(result);
         }
 
+        let column_count = plan.group_eval_bindings.len();
+        let projection_indexes = grouped_scan_projection_indexes(
+            &plan.group_eval_bindings,
+            plan.filter_expr.as_ref(),
+            plan.group_exprs,
+        );
         let mut groups = Vec::<SimpleGroupedCountAggregate>::new();
         let mut group_positions = BTreeMap::<Vec<u8>, usize>::new();
         let group_dataset = Dataset::with_rows(plan.group_eval_bindings.clone(), Vec::new());
-        for stored_row in row_source.rows() {
-            let stored_row = stored_row?;
+        row_source.visit_projected_rows(column_count, &projection_indexes, |values| {
             if let Some(filter_expr) = plan.filter_expr.as_ref()
                 && !matches!(
                     self.eval_expr(
                         filter_expr,
                         &group_dataset,
-                        stored_row.values(),
+                        values,
                         params,
                         &BTreeMap::new(),
                         None,
@@ -4147,14 +4196,14 @@ impl EngineRuntime {
                     Value::Bool(true)
                 )
             {
-                continue;
+                return Ok(());
             }
 
             let group_values = evaluate_simple_grouped_values(
                 self,
                 plan.group_exprs,
                 &group_dataset,
-                stored_row.values(),
+                values,
                 params,
             )?;
             let group_key = row_identity(&group_values)?;
@@ -4167,7 +4216,8 @@ impl EngineRuntime {
                 group_index
             };
             groups[group_index].count += 1;
-        }
+            Ok(())
+        })?;
 
         render_simple_grouped_count_groups(self, groups, plan, params)
     }
@@ -4632,18 +4682,18 @@ impl EngineRuntime {
         let Some(plan) = self.analyze_simple_grouped_numeric_aggregate_query(query, params)? else {
             return Ok(None);
         };
-        let Some(source) = self.visible_table_row_source(plan.table_name) else {
+        let Some(source) = self.visible_table_row_source(&plan.table_name) else {
             return Ok(None);
         };
         Ok(Some(
             self.simple_grouped_numeric_aggregate_result_from_source(source, &plan, params)?,
         ))
     }
-    fn analyze_simple_grouped_numeric_aggregate_query<'a>(
-        &'a self,
-        query: &'a Query,
+    fn analyze_simple_grouped_numeric_aggregate_query(
+        &self,
+        query: &Query,
         params: &[Value],
-    ) -> Result<Option<SimpleGroupedNumericAggregatePlan<'a>>> {
+    ) -> Result<Option<SimpleGroupedNumericAggregatePlan>> {
         if !query.ctes.is_empty() {
             return Ok(None);
         }
@@ -4911,10 +4961,10 @@ impl EngineRuntime {
             .map(|value| usize::try_from(value.max(0)).unwrap_or(usize::MAX))
             .unwrap_or(0);
         Ok(Some(SimpleGroupedNumericAggregatePlan {
-            table_name: name,
-            binding_name,
-            table_schema,
-            group_exprs: &select.group_by,
+            table_name: name.to_string(),
+            binding_name: binding_name.to_string(),
+            table_schema: table_schema.clone(),
+            group_exprs: select.group_by.clone(),
             group_eval_bindings,
             filter_expr,
             column_names,
@@ -4928,21 +4978,81 @@ impl EngineRuntime {
             offset,
         }))
     }
+    /// Pre-analyzes a grouped numeric aggregate query for a prepared statement.
+    ///
+    /// Only statements without `LIMIT`/`OFFSET` are eligible so the plan does
+    /// not capture parameter values; filters and aggregate bounds are still
+    /// evaluated per execution. Temporary tables are excluded because their
+    /// row sources live in a separate runtime map and prepared statements
+    /// already invalidate on temp-schema changes.
+    pub(crate) fn prepare_simple_grouped_numeric_aggregate_plan(
+        &self,
+        query: &Query,
+    ) -> Result<Option<SimpleGroupedNumericAggregatePlan>> {
+        if query.limit.is_some() || query.offset.is_some() {
+            return Ok(None);
+        }
+        // Full-text predicates need the generic evaluator's per-statement
+        // evaluation context reset, which this direct prepared path does not
+        // run.
+        if query_select_contains_fulltext_function(query) {
+            return Ok(None);
+        }
+        let crate::sql::ast::QueryBody::Select(select) = &query.body else {
+            return Ok(None);
+        };
+        // Non-grouped aggregates and pure COUNT(*) grouping have dedicated
+        // prepared/simple paths that are cheaper than building a numeric
+        // aggregate plan; only cache plans that actually need numeric
+        // aggregation over groups.
+        if select.group_by.is_empty() {
+            return Ok(None);
+        }
+        let Some(plan) = self.analyze_simple_grouped_numeric_aggregate_query(query, &[])? else {
+            return Ok(None);
+        };
+        if plan
+            .aggregate_bindings
+            .iter()
+            .all(|aggregate| matches!(aggregate.kind, SimpleGroupedNumericAggregateKind::CountRows))
+        {
+            return Ok(None);
+        }
+        if self.temp_table_schema(&plan.table_name).is_some() {
+            return Ok(None);
+        }
+        Ok(Some(plan))
+    }
+    /// Executes an already prepared grouped numeric aggregate plan against a
+    /// resident row source. Returns `None` when the source is not resident so
+    /// the caller falls back to the generic deferred-table path.
+    pub(crate) fn execute_prepared_simple_grouped_numeric_aggregate(
+        &self,
+        plan: &SimpleGroupedNumericAggregatePlan,
+        params: &[Value],
+    ) -> Result<Option<QueryResult>> {
+        let Some(source) = self.visible_table_row_source(plan.table_name.as_str()) else {
+            return Ok(None);
+        };
+        Ok(Some(
+            self.simple_grouped_numeric_aggregate_result_from_source(source, plan, params)?,
+        ))
+    }
     fn resolve_simple_grouped_filter_row_ids<S: PageStore>(
         &self,
         store: Option<&S>,
         state: Option<PersistedTableState>,
         filter_expr: &Expr,
-        plan: &SimpleGroupedNumericAggregatePlan<'_>,
+        plan: &SimpleGroupedNumericAggregatePlan,
         params: &[Value],
     ) -> Result<Option<Vec<i64>>> {
-        if self.visible_table_is_temporary(plan.table_name) {
+        if self.visible_table_is_temporary(&plan.table_name) {
             return Ok(None);
         }
         let Some((index_name, lookup)) = self.resolve_simple_filter_index_lookup(
-            plan.table_name,
-            plan.binding_name,
-            plan.table_schema,
+            &plan.table_name,
+            &plan.binding_name,
+            &plan.table_schema,
             filter_expr,
             params,
         )?
@@ -5205,10 +5315,93 @@ impl EngineRuntime {
         Ok(Some(row_ids))
     }
 
+    /// A grouped-numeric filter compiled into direct column indexes and
+    /// parameter-evaluated bounds. The same shape is already used by the
+    /// filtered-projection fast path; this avoids walking the filter AST and
+    /// evaluating generic expressions for every scanned row.
+    fn compile_simple_grouped_numeric_filter(
+        &self,
+        plan: &SimpleGroupedNumericAggregatePlan,
+        params: &[Value],
+    ) -> Result<Option<SimpleGroupedCompiledFilter>> {
+        let Some(filter_expr) = plan.filter_expr.as_ref() else {
+            return Ok(None);
+        };
+        let Some(range_filter) = simple_range_projection_filter(filter_expr) else {
+            return Ok(None);
+        };
+        if let Some(table_name) = range_filter.table
+            && !identifiers_equal(table_name, &plan.table_name)
+            && !identifiers_equal(table_name, &plan.binding_name)
+        {
+            return Ok(None);
+        }
+        let Some((column_index, filter_column)) = plan
+            .table_schema
+            .columns
+            .iter()
+            .enumerate()
+            .find(|(_, column)| identifiers_equal(&column.name, range_filter.column))
+        else {
+            return Ok(None);
+        };
+        let evaluate_bound =
+            |bound: Option<&SimpleRangeBound<'_>>| -> Result<Option<SimpleRangeBoundValue>> {
+                bound
+                    .map(|bound| {
+                        let value = self.eval_expr(
+                            bound.value_expr,
+                            &Dataset::empty(),
+                            &[],
+                            params,
+                            &BTreeMap::new(),
+                            None,
+                        )?;
+                        let value = coerce_lookup_literal(
+                            &plan.table_schema,
+                            &filter_column.name,
+                            bound.value_expr,
+                            value,
+                        )?;
+                        Ok(SimpleRangeBoundValue {
+                            inclusive: bound.inclusive,
+                            value,
+                        })
+                    })
+                    .transpose()
+            };
+        let lower = evaluate_bound(range_filter.lower.as_ref())?;
+        let upper = evaluate_bound(range_filter.upper.as_ref())?;
+        if !simple_range_bounds_match_column_type(
+            filter_column.column_type,
+            lower.as_ref(),
+            upper.as_ref(),
+        ) {
+            return Ok(None);
+        }
+        let residuals = self.build_simple_residual_plans(
+            &plan.table_schema,
+            &plan.table_name,
+            &plan.binding_name,
+            &range_filter.residual,
+            params,
+        )?;
+        if residuals.len() != range_filter.residual.len() {
+            return Ok(None);
+        }
+        Ok(Some(SimpleGroupedCompiledFilter {
+            column_index,
+            lower,
+            upper,
+            residuals,
+        }))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn accumulate_simple_grouped_numeric_aggregate_row(
         &self,
-        plan: &SimpleGroupedNumericAggregatePlan<'_>,
+        plan: &SimpleGroupedNumericAggregatePlan,
+        compiled_filter: Option<&SimpleGroupedCompiledFilter>,
         group_dataset: &Dataset,
         group_column_indexes: Option<&[usize]>,
         params: &[Value],
@@ -5217,8 +5410,10 @@ impl EngineRuntime {
         group_positions: &mut HashMap<Vec<u8>, usize>,
         key_buffer: &mut Vec<u8>,
     ) -> Result<()> {
-        if let Some(filter_expr) = plan.filter_expr.as_ref()
-            && !matches!(
+        let filter_matches = if let Some(compiled_filter) = compiled_filter {
+            compiled_filter.matches(values)?
+        } else if let Some(filter_expr) = plan.filter_expr.as_ref() {
+            matches!(
                 self.eval_expr(
                     filter_expr,
                     group_dataset,
@@ -5229,7 +5424,10 @@ impl EngineRuntime {
                 )?,
                 Value::Bool(true)
             )
-        {
+        } else {
+            true
+        };
+        if !filter_matches {
             return Ok(());
         }
 
@@ -5260,7 +5458,7 @@ impl EngineRuntime {
         } else {
             let group_values = evaluate_simple_grouped_values(
                 self,
-                plan.group_exprs,
+                &plan.group_exprs,
                 group_dataset,
                 values,
                 params,
@@ -5444,7 +5642,7 @@ impl EngineRuntime {
     fn simple_grouped_numeric_aggregate_result_from_source(
         &self,
         row_source: VisibleTableRowSource<'_>,
-        plan: &SimpleGroupedNumericAggregatePlan<'_>,
+        plan: &SimpleGroupedNumericAggregatePlan,
         params: &[Value],
     ) -> Result<QueryResult> {
         if let Some(result) =
@@ -5459,7 +5657,7 @@ impl EngineRuntime {
         }
 
         let group_column_indexes =
-            grouped_direct_column_indexes(&plan.group_eval_bindings, plan.group_exprs);
+            grouped_direct_column_indexes(&plan.group_eval_bindings, &plan.group_exprs);
         let mut groups = Vec::<SimpleGroupedNumericAggregate>::new();
         let mut group_positions = HashMap::<Vec<u8>, usize>::new();
         let group_dataset = Dataset::with_rows(plan.group_eval_bindings.clone(), Vec::new());
@@ -5486,12 +5684,14 @@ impl EngineRuntime {
                 return render_simple_grouped_numeric_aggregate_groups(self, groups, plan, params);
             }
             if total_rows > 0 && row_ids.len().saturating_mul(2) <= total_rows {
+                let compiled_filter = self.compile_simple_grouped_numeric_filter(plan, params)?;
                 for row_id in row_ids {
                     let Some(stored_row) = row_source.row_by_id(row_id)? else {
                         continue;
                     };
                     self.accumulate_simple_grouped_numeric_aggregate_row(
                         plan,
+                        compiled_filter.as_ref(),
                         &group_dataset,
                         group_column_indexes.as_deref(),
                         params,
@@ -5504,26 +5704,29 @@ impl EngineRuntime {
                 return render_simple_grouped_numeric_aggregate_groups(self, groups, plan, params);
             }
         }
-        for stored_row in row_source.rows() {
-            let stored_row = stored_row?;
+        let compiled_filter = self.compile_simple_grouped_numeric_filter(plan, params)?;
+        let column_count = plan.group_eval_bindings.len();
+        let projection_indexes = grouped_numeric_scan_projection_indexes(plan);
+        row_source.visit_projected_rows(column_count, &projection_indexes, |values| {
             self.accumulate_simple_grouped_numeric_aggregate_row(
                 plan,
+                compiled_filter.as_ref(),
                 &group_dataset,
                 group_column_indexes.as_deref(),
                 params,
-                stored_row.values(),
+                values,
                 &mut groups,
                 &mut group_positions,
                 &mut key_buffer,
-            )?;
-        }
+            )
+        })?;
 
         render_simple_grouped_numeric_aggregate_groups(self, groups, plan, params)
     }
     fn try_simple_scalar_int64_numeric_aggregate_from_source(
         &self,
         row_source: VisibleTableRowSource<'_>,
-        plan: &SimpleGroupedNumericAggregatePlan<'_>,
+        plan: &SimpleGroupedNumericAggregatePlan,
     ) -> Result<Option<QueryResult>> {
         let Some(column_index) = self.simple_scalar_int64_aggregate_column(plan) else {
             return Ok(None);
@@ -5540,7 +5743,7 @@ impl EngineRuntime {
     }
     fn simple_scalar_int64_aggregate_column(
         &self,
-        plan: &SimpleGroupedNumericAggregatePlan<'_>,
+        plan: &SimpleGroupedNumericAggregatePlan,
     ) -> Option<usize> {
         if !plan.group_exprs.is_empty()
             || plan.filter_expr.is_some()
@@ -5552,7 +5755,7 @@ impl EngineRuntime {
         {
             return None;
         }
-        let table_schema = self.table_schema(plan.table_name)?;
+        let table_schema = self.table_schema(&plan.table_name)?;
         let mut scalar_column_index = None;
         for aggregate in &plan.aggregate_bindings {
             let column_index = match aggregate.kind {
@@ -5581,7 +5784,7 @@ impl EngineRuntime {
     fn try_simple_scalar_filtered_numeric_aggregate_from_source(
         &self,
         row_source: VisibleTableRowSource<'_>,
-        plan: &SimpleGroupedNumericAggregatePlan<'_>,
+        plan: &SimpleGroupedNumericAggregatePlan,
         params: &[Value],
     ) -> Result<Option<QueryResult>> {
         if !plan.group_exprs.is_empty()
@@ -5601,7 +5804,7 @@ impl EngineRuntime {
         else {
             return Ok(None);
         };
-        let Some(table_schema) = self.table_schema(plan.table_name) else {
+        let Some(table_schema) = self.table_schema(&plan.table_name) else {
             return Ok(None);
         };
         let Some(filter_column_index) = schema_column_index(table_schema, filter_column) else {
@@ -5670,7 +5873,7 @@ impl EngineRuntime {
         &self,
         store: &S,
         state: PersistedTableState,
-        plan: &SimpleGroupedNumericAggregatePlan<'_>,
+        plan: &SimpleGroupedNumericAggregatePlan,
         params: &[Value],
     ) -> Result<Option<QueryResult>> {
         if !plan.group_exprs.is_empty()
@@ -5690,7 +5893,7 @@ impl EngineRuntime {
         else {
             return Ok(None);
         };
-        let Some(table_schema) = self.table_schema(plan.table_name) else {
+        let Some(table_schema) = self.table_schema(&plan.table_name) else {
             return Ok(None);
         };
         let Some(filter_column_index) = schema_column_index(table_schema, filter_column) else {
@@ -5773,7 +5976,7 @@ impl EngineRuntime {
         &self,
         store: &S,
         state: PersistedTableState,
-        plan: &SimpleGroupedNumericAggregatePlan<'_>,
+        plan: &SimpleGroupedNumericAggregatePlan,
         params: &[Value],
     ) -> Result<QueryResult> {
         if let Some(result) =
@@ -5791,7 +5994,7 @@ impl EngineRuntime {
 
         let column_count = plan.group_eval_bindings.len();
         let group_column_indexes =
-            grouped_direct_column_indexes(&plan.group_eval_bindings, plan.group_exprs);
+            grouped_direct_column_indexes(&plan.group_eval_bindings, &plan.group_exprs);
         let mut groups = Vec::<SimpleGroupedNumericAggregate>::new();
         let mut group_positions = HashMap::<Vec<u8>, usize>::new();
         let group_dataset = Dataset::with_rows(plan.group_eval_bindings.clone(), Vec::new());
@@ -5817,6 +6020,7 @@ impl EngineRuntime {
             }
             let total_rows = state.row_count;
             if total_rows > 0 && row_ids.len().saturating_mul(2) <= total_rows {
+                let compiled_filter = self.compile_simple_grouped_numeric_filter(plan, params)?;
                 let use_persistent_pk_index = plan.table_schema.pk_index_root.is_some();
                 let paged_locator_cache = self
                     .deferred_paged_row_locator_caches
@@ -5826,7 +6030,7 @@ impl EngineRuntime {
                     let Some(stored_row) = read_deferred_stored_row_by_id(
                         store,
                         state,
-                        plan.table_schema,
+                        &plan.table_schema,
                         row_id,
                         use_persistent_pk_index,
                         paged_locator_cache,
@@ -5836,6 +6040,7 @@ impl EngineRuntime {
                     };
                     self.accumulate_simple_grouped_numeric_aggregate_row(
                         plan,
+                        compiled_filter.as_ref(),
                         &group_dataset,
                         group_column_indexes.as_deref(),
                         params,
@@ -5848,6 +6053,7 @@ impl EngineRuntime {
                 return render_simple_grouped_numeric_aggregate_groups(self, groups, plan, params);
             }
         }
+        let compiled_filter = self.compile_simple_grouped_numeric_filter(plan, params)?;
         let projection_indexes = grouped_numeric_scan_projection_indexes(plan);
         visit_persisted_table_rows_projected(
             store,
@@ -5857,6 +6063,7 @@ impl EngineRuntime {
             |_, values| {
                 self.accumulate_simple_grouped_numeric_aggregate_row(
                     plan,
+                    compiled_filter.as_ref(),
                     &group_dataset,
                     group_column_indexes.as_deref(),
                     params,
@@ -5874,7 +6081,7 @@ impl EngineRuntime {
         &self,
         store: &S,
         state: PersistedTableState,
-        plan: &SimpleGroupedNumericAggregatePlan<'_>,
+        plan: &SimpleGroupedNumericAggregatePlan,
     ) -> Result<Option<QueryResult>> {
         let Some(column_index) = self.simple_scalar_int64_aggregate_column(plan) else {
             return Ok(None);
@@ -5933,12 +6140,12 @@ impl EngineRuntime {
         let Some(plan) = self.analyze_simple_grouped_numeric_aggregate_query(query, params)? else {
             return Ok(None);
         };
-        if self.visible_table_is_temporary(plan.table_name)
-            || self.visible_table_row_source(plan.table_name).is_some()
+        if self.visible_table_is_temporary(&plan.table_name)
+            || self.visible_table_row_source(&plan.table_name).is_some()
         {
             return Ok(None);
         }
-        let Some(state) = self.persisted_table_state(plan.table_name) else {
+        let Some(state) = self.persisted_table_state(&plan.table_name) else {
             return Ok(None);
         };
         let store = SnapshotPageStore {
@@ -7254,6 +7461,38 @@ impl EngineRuntime {
         }
         Ok(should_stop)
     }
+    pub(crate) fn single_column_btree_index_name(
+        &self,
+        table_name: &str,
+        column_name: &str,
+    ) -> Option<String> {
+        self.catalog
+            .indexes
+            .values()
+            .find(|index| {
+                identifiers_equal(&index.table_name, table_name)
+                    && index.fresh
+                    && index.kind == IndexKind::Btree
+                    && index.predicate_sql.is_none()
+                    && index.columns.len() == 1
+                    && index.columns[0]
+                        .column_name
+                        .as_deref()
+                        .is_some_and(|index_column| identifiers_equal(index_column, column_name))
+                    && index.columns[0].expression_sql.is_none()
+            })
+            .map(|index| index.name.clone())
+    }
+    pub(crate) fn fresh_btree_keys(&self, index_name: &str) -> Option<&RuntimeBtreeKeys> {
+        let schema = self.catalog.index(index_name)?;
+        if !schema.fresh || schema.kind != IndexKind::Btree {
+            return None;
+        }
+        match self.index(index_name)? {
+            RuntimeIndex::Btree { keys, .. } => Some(keys),
+            _ => None,
+        }
+    }
     pub(crate) fn single_column_btree_keys(
         &self,
         table_name: &str,
@@ -7416,6 +7655,350 @@ impl EngineRuntime {
             offset,
         )?))
     }
+    /// Pre-analyzes a single-table filtered projection for a prepared
+    /// statement. Only simple range filters with constant LIMIT/OFFSET are
+    /// cached; parameter-dependent bounds are still evaluated per execution.
+    pub(crate) fn try_execute_simple_rolling_window_query(
+        &self,
+        query: &Query,
+        params: &[Value],
+    ) -> Result<Option<QueryResult>> {
+        if !params.is_empty()
+            || query.recursive
+            || !query.ctes.is_empty()
+            || query.limit.is_some()
+            || query.offset.is_some()
+        {
+            return Ok(None);
+        }
+        let QueryBody::Select(select) = &query.body else {
+            return Ok(None);
+        };
+        if select.filter.is_some()
+            || !select.group_by.is_empty()
+            || select.having.is_some()
+            || select.distinct
+            || !select.distinct_on.is_empty()
+        {
+            return Ok(None);
+        }
+        let [FromItem::Table { name, alias }] = select.from.as_slice() else {
+            return Ok(None);
+        };
+        if self
+            .visible_view(name, NameResolutionScope::Session)
+            .is_some()
+        {
+            return Ok(None);
+        }
+        let Some(table_schema) = self.table_schema(name) else {
+            return Ok(None);
+        };
+        if !generated_columns_are_stored(table_schema) {
+            return Ok(None);
+        }
+        let Some(row_id_column) = row_id_alias_column_name(table_schema) else {
+            return Ok(None);
+        };
+        if !simple_rolling_order_matches_rowid(&query.order_by, name, alias, row_id_column) {
+            return Ok(None);
+        }
+
+        let mut projection_items = Vec::with_capacity(select.projection.len());
+        let mut column_names = Vec::with_capacity(select.projection.len());
+        let mut window_column: Option<usize> = None;
+        let mut preceding: Option<usize> = None;
+        for item in &select.projection {
+            let SelectItem::Expr {
+                expr,
+                alias: output_alias,
+            } = item
+            else {
+                return Ok(None);
+            };
+            match expr {
+                Expr::Column { table, column } => {
+                    if !matches_filter_binding(name, alias, table.as_deref()) {
+                        return Ok(None);
+                    }
+                    let Some(column_index) = table_schema
+                        .columns
+                        .iter()
+                        .position(|candidate| identifiers_equal(&candidate.name, column))
+                    else {
+                        return Ok(None);
+                    };
+                    projection_items.push(RollingWindowProjectionItem::Column(column_index));
+                    column_names.push(
+                        output_alias
+                            .clone()
+                            .unwrap_or_else(|| table_schema.columns[column_index].name.clone()),
+                    );
+                }
+                Expr::WindowFunction {
+                    name: function_name,
+                    args,
+                    partition_by,
+                    order_by,
+                    frame,
+                    distinct,
+                    star,
+                } => {
+                    if window_column.is_some()
+                        || !function_name.eq_ignore_ascii_case("avg")
+                        || args.len() != 1
+                        || *distinct
+                        || *star
+                        || !partition_by.is_empty()
+                        || !simple_rolling_order_matches_rowid(order_by, name, alias, row_id_column)
+                    {
+                        return Ok(None);
+                    }
+                    let Some(output_alias) = output_alias else {
+                        return Ok(None);
+                    };
+                    let Expr::Column { table, column } = &args[0] else {
+                        return Ok(None);
+                    };
+                    if !matches_filter_binding(name, alias, table.as_deref()) {
+                        return Ok(None);
+                    }
+                    let Some(column_index) = table_schema
+                        .columns
+                        .iter()
+                        .position(|candidate| identifiers_equal(&candidate.name, column))
+                    else {
+                        return Ok(None);
+                    };
+                    if !matches!(
+                        table_schema.columns[column_index].column_type,
+                        ColumnType::Int64 | ColumnType::Float64
+                    ) {
+                        return Ok(None);
+                    }
+                    let Some(frame_preceding) = rows_preceding_current_frame(frame.as_ref()) else {
+                        return Ok(None);
+                    };
+                    if frame_preceding > 4096 {
+                        return Ok(None);
+                    }
+                    window_column = Some(column_index);
+                    preceding = Some(frame_preceding);
+                    projection_items.push(RollingWindowProjectionItem::Window);
+                    column_names.push(output_alias.clone());
+                }
+                _ => return Ok(None),
+            }
+        }
+        let Some(window_column) = window_column else {
+            return Ok(None);
+        };
+        let Some(preceding) = preceding else {
+            return Ok(None);
+        };
+        let Some(row_source) = self.visible_table_row_source(name) else {
+            return Ok(None);
+        };
+        if !row_source.rows_are_sorted_by_row_id() {
+            return Ok(None);
+        }
+
+        let mut needed_columns = Vec::with_capacity(projection_items.len() + 1);
+        for item in &projection_items {
+            if let RollingWindowProjectionItem::Column(index) = item {
+                needed_columns.push(*index);
+            }
+        }
+        needed_columns.push(window_column);
+        needed_columns.sort_unstable();
+        needed_columns.dedup();
+
+        let mut window_values: std::collections::VecDeque<Value> =
+            std::collections::VecDeque::with_capacity(preceding + 1);
+        let mut rows: Vec<QueryRow> = Vec::new();
+        row_source.visit_projected_rows_with_ids(
+            table_schema.columns.len(),
+            &needed_columns,
+            |_row_id, values| {
+                let argument = values.get(window_column).cloned().unwrap_or(Value::Null);
+                window_values.push_back(argument);
+                while window_values.len() > preceding + 1 {
+                    window_values.pop_front();
+                }
+                let mut sum = 0.0_f64;
+                let mut count = 0_i64;
+                for value in &window_values {
+                    match value {
+                        Value::Null => {}
+                        Value::Int64(value) => {
+                            sum += *value as f64;
+                            count = count.saturating_add(1);
+                        }
+                        Value::Float64(value) => {
+                            sum += *value;
+                            count = count.saturating_add(1);
+                        }
+                        _ => {
+                            return Err(DbError::sql(
+                                "rolling window AVG requires a numeric column",
+                            ));
+                        }
+                    }
+                }
+                let rolling = if count == 0 {
+                    Value::Null
+                } else {
+                    Value::Float64(sum / count as f64)
+                };
+                let mut output = Vec::with_capacity(projection_items.len());
+                for item in &projection_items {
+                    match item {
+                        RollingWindowProjectionItem::Column(index) => {
+                            output.push(values.get(*index).cloned().unwrap_or(Value::Null));
+                        }
+                        RollingWindowProjectionItem::Window => {
+                            output.push(rolling.clone());
+                        }
+                    }
+                }
+                rows.push(QueryRow::new(output));
+                Ok(())
+            },
+        )?;
+        Ok(Some(QueryResult::with_rows(column_names, rows)))
+    }
+
+    pub(crate) fn prepare_simple_filtered_projection_plan(
+        &self,
+        query: &Query,
+    ) -> Result<Option<SimpleFilteredProjectionPlan>> {
+        if !query.ctes.is_empty() {
+            return Ok(None);
+        }
+        let QueryBody::Select(select) = &query.body else {
+            return Ok(None);
+        };
+        if !select.group_by.is_empty()
+            || select.having.is_some()
+            || select.distinct
+            || !select.distinct_on.is_empty()
+            || select.from.len() != 1
+        {
+            return Ok(None);
+        }
+        let Some(filter) = select.filter.as_ref() else {
+            return Ok(None);
+        };
+        let FromItem::Table { name, alias } = &select.from[0] else {
+            return Ok(None);
+        };
+        if self
+            .visible_view(name, NameResolutionScope::Session)
+            .is_some()
+            || self.visible_table_is_temporary(name)
+        {
+            return Ok(None);
+        }
+        let Some(table_schema) = self.table_schema(name) else {
+            return Ok(None);
+        };
+        if !generated_columns_are_stored(table_schema) {
+            return Ok(None);
+        }
+        let Some((projection_indexes, column_names)) =
+            self.simple_projection_plan(select, name, alias, table_schema)
+        else {
+            return Ok(None);
+        };
+        let binding_name = alias.as_deref().unwrap_or(name);
+        let order_by = self.simple_projection_order_by_plan(
+            query,
+            table_schema,
+            name,
+            binding_name,
+            &projection_indexes,
+        )?;
+        if !query.order_by.is_empty() && order_by.is_none() {
+            return Ok(None);
+        }
+        let Some(range_filter) = simple_range_projection_filter(filter) else {
+            return Ok(None);
+        };
+        if !range_filter.residual.is_empty()
+            || (range_filter.lower.is_none() && range_filter.upper.is_none())
+        {
+            return Ok(None);
+        }
+        if let Some(filter_table) = range_filter.table
+            && !identifiers_equal(filter_table, name)
+            && !identifiers_equal(filter_table, binding_name)
+        {
+            return Ok(None);
+        }
+        if !table_schema
+            .columns
+            .iter()
+            .any(|column| identifiers_equal(&column.name, range_filter.column))
+        {
+            return Ok(None);
+        }
+        let limit = match query.limit.as_ref() {
+            Some(expr) => match self.eval_constant_i64(expr, &[], &BTreeMap::new()) {
+                Ok(value) => Some(usize::try_from(value.max(0)).unwrap_or(usize::MAX)),
+                Err(_) => return Ok(None),
+            },
+            None => None,
+        };
+        let offset = match query.offset.as_ref() {
+            Some(expr) => match self.eval_constant_i64(expr, &[], &BTreeMap::new()) {
+                Ok(value) => usize::try_from(value.max(0)).unwrap_or(usize::MAX),
+                Err(_) => return Ok(None),
+            },
+            None => 0,
+        };
+        Ok(Some(SimpleFilteredProjectionPlan {
+            table_name: name.clone(),
+            binding_name: binding_name.to_string(),
+            table_alias: alias.clone(),
+            table_schema: table_schema.clone(),
+            filter_expr: filter.clone(),
+            projection_indexes,
+            column_names,
+            order_by,
+            raw_order_by: query.order_by.clone(),
+            limit,
+            offset,
+        }))
+    }
+
+    /// Executes a cached single-table filtered projection plan against a
+    /// resident row source. Returns `None` when the plan no longer matches the
+    /// runtime's deferred/security state so the generic path can handle it.
+    pub(crate) fn execute_prepared_simple_filtered_projection_plan(
+        &self,
+        plan: &SimpleFilteredProjectionPlan,
+        params: &[Value],
+    ) -> Result<Option<QueryResult>> {
+        let Some(row_source) = self.visible_table_row_source(&plan.table_name) else {
+            return Ok(None);
+        };
+        self.execute_simple_filtered_projection_range_parts(
+            row_source,
+            &plan.table_name,
+            &plan.table_schema,
+            &plan.table_alias,
+            &plan.binding_name,
+            &plan.filter_expr,
+            &plan.projection_indexes,
+            plan.column_names.clone(),
+            plan.order_by.as_deref(),
+            plan.limit,
+            plan.offset,
+            &plan.raw_order_by,
+            false,
+            params,
+        )
+    }
     pub(crate) fn try_execute_simple_filtered_projection_query(
         &self,
         query: &Query,
@@ -7567,6 +8150,41 @@ impl EngineRuntime {
             ));
         }
 
+        self.execute_simple_filtered_projection_range_parts(
+            row_source,
+            name,
+            table_schema,
+            alias,
+            binding_name,
+            filter,
+            &projection_indexes,
+            column_names,
+            order_by.as_deref(),
+            limit,
+            offset,
+            query.order_by.as_slice(),
+            select.distinct,
+            params,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn execute_simple_filtered_projection_range_parts(
+        &self,
+        row_source: VisibleTableRowSource<'_>,
+        name: &str,
+        table_schema: &TableSchema,
+        alias: &Option<String>,
+        binding_name: &str,
+        filter: &Expr,
+        projection_indexes: &[usize],
+        column_names: Vec<String>,
+        order_by: Option<&[SimpleOrderByPlan]>,
+        limit: Option<usize>,
+        offset: usize,
+        raw_order_by: &[crate::sql::ast::OrderBy],
+        distinct: bool,
+        params: &[Value],
+    ) -> Result<Option<QueryResult>> {
         let Some(range_filter) = simple_range_projection_filter(filter) else {
             return Ok(None);
         };
@@ -7645,7 +8263,7 @@ impl EngineRuntime {
         if residual_plans.len() != range_filter.residual.len() {
             return Ok(None);
         }
-        if !select.distinct
+        if !distinct
             && residual_plans.is_empty()
             && let Some(result) = self.try_simple_rowid_range_projection_result(
                 row_source,
@@ -7654,15 +8272,16 @@ impl EngineRuntime {
                 filter_column,
                 lower_bound.as_ref(),
                 upper_bound.as_ref(),
-                &projection_indexes,
+                projection_indexes,
                 column_names.clone(),
-                &query.order_by,
+                raw_order_by,
                 limit,
                 offset,
             )?
         {
             return Ok(Some(result));
         }
+        let order_by_requires_rowid_range = !raw_order_by.is_empty() && order_by.is_none();
         if order_by_requires_rowid_range {
             return Ok(None);
         }
@@ -7676,9 +8295,9 @@ impl EngineRuntime {
             lower_bound.as_ref(),
             upper_bound.as_ref(),
             &residual_plans,
-            &projection_indexes,
+            projection_indexes,
             column_names.clone(),
-            order_by.as_deref(),
+            order_by,
             limit,
             offset,
         )? {
@@ -7693,9 +8312,9 @@ impl EngineRuntime {
             lower_bound.as_ref(),
             upper_bound.as_ref(),
             &residual_plans,
-            &projection_indexes,
+            projection_indexes,
             column_names.clone(),
-            order_by.as_deref(),
+            order_by,
             limit,
             offset,
         )? {
@@ -7707,9 +8326,9 @@ impl EngineRuntime {
             lower_bound.as_ref(),
             upper_bound.as_ref(),
             &residual_plans,
-            &projection_indexes,
+            projection_indexes,
             column_names,
-            order_by,
+            order_by.map(|plans| plans.to_vec()),
             limit,
             offset,
         )?))
@@ -9785,6 +10404,54 @@ impl EngineRuntime {
         }
         if candidate_row_ids.len().saturating_mul(2) > row_source.row_count() {
             return Ok(None);
+        }
+        let row_count = row_source.row_count();
+        if residual_plans.is_empty()
+            && row_count > 0
+            && !candidate_row_ids.is_empty()
+            && let (Some(order_by_plan), Some(limit_value)) = (order_by, limit)
+        {
+            let deterministic_order = if order_by_plan.len() == 2
+                && !order_by_plan[1].descending
+                && order_by_plan[1].collation.is_none()
+            {
+                projection_indexes
+                    .get(order_by_plan[1].projection_index)
+                    .copied()
+                    .and_then(|column_index| table_schema.columns.get(column_index))
+                    .is_some_and(|second_column| {
+                        row_id_alias_column_name(table_schema).is_some_and(|row_id_column| {
+                            identifiers_equal(&second_column.name, row_id_column)
+                        })
+                    })
+            } else {
+                false
+            };
+            let ordered_limit = limit_value.saturating_add(offset) as u128;
+            let candidate_count = candidate_row_ids.len() as u128;
+            if deterministic_order
+                && candidate_count.saturating_mul(candidate_count)
+                    > ordered_limit.saturating_mul(row_count as u128)
+                && let Some(result) = self.try_simple_filtered_projection_ordered_index_result(
+                    row_source,
+                    table_name,
+                    table_schema,
+                    filter,
+                    filter_column_index,
+                    lower_bound,
+                    upper_bound,
+                    residual_plans,
+                    projection_indexes,
+                    column_names.clone(),
+                    Some(order_by_plan),
+                    Some(limit_value),
+                    offset,
+                )?
+            {
+                #[cfg(test)]
+                crate::exec::record_in_memory_ordered_filter_preference();
+                return Ok(Some(result));
+            }
         }
         candidate_row_ids.sort_unstable();
 
@@ -14044,6 +14711,234 @@ impl EngineRuntime {
         best
     }
 
+    /// Scans a persisted native secondary index in ORDER BY order for a
+    /// fully-ordered filtered query (for example
+    /// `ORDER BY rating DESC, id ASC LIMIT n`). The filter is a single range
+    /// predicate on a plain column with no residual terms; rows are read from
+    /// the persisted table only until the requested number of matches is
+    /// found, instead of materializing and sorting every filter-index hit.
+    #[allow(clippy::too_many_arguments)]
+    fn try_execute_persisted_ordered_filter_scan(
+        &self,
+        plan: &SimpleFilterIndexPlan<'_>,
+        store: &SnapshotPageStore<'_>,
+        state: PersistedTableState,
+        use_persistent_pk_index: bool,
+    ) -> Result<Option<QueryResult>> {
+        let Some(range_filter) = simple_range_projection_filter(&plan.filter) else {
+            return Ok(None);
+        };
+        if !range_filter.residual.is_empty() {
+            return Ok(None);
+        }
+        let SimpleFilterIndexLookup::Range { lower, upper } = &plan.lookup else {
+            return Ok(None);
+        };
+        let Some(filter_column_index) = plan
+            .table_schema
+            .columns
+            .iter()
+            .position(|column| identifiers_equal(&column.name, range_filter.column))
+        else {
+            return Ok(None);
+        };
+        let lower_bound = lower
+            .as_ref()
+            .map(|(value, inclusive)| SimpleRangeBoundValue {
+                inclusive: *inclusive,
+                value: value.clone(),
+            });
+        let upper_bound = upper
+            .as_ref()
+            .map(|(value, inclusive)| SimpleRangeBoundValue {
+                inclusive: *inclusive,
+                value: value.clone(),
+            });
+        if !simple_range_bounds_match_column_type(
+            plan.table_schema.columns[filter_column_index].column_type,
+            lower_bound.as_ref(),
+            upper_bound.as_ref(),
+        ) {
+            return Ok(None);
+        }
+
+        let Some(order_by) = plan.order_by.as_deref() else {
+            return Ok(None);
+        };
+        if order_by.len() != 2 {
+            return Ok(None);
+        }
+        let first_order = &order_by[0];
+        let second_order = &order_by[1];
+        if first_order.collation.is_some()
+            || second_order.collation.is_some()
+            || second_order.descending
+        {
+            return Ok(None);
+        }
+        let Some(first_table_column) = plan
+            .projection_indexes
+            .get(first_order.projection_index)
+            .copied()
+        else {
+            return Ok(None);
+        };
+        let Some(first_column) = plan.table_schema.columns.get(first_table_column) else {
+            return Ok(None);
+        };
+        let Some(second_table_column) = plan
+            .projection_indexes
+            .get(second_order.projection_index)
+            .copied()
+        else {
+            return Ok(None);
+        };
+        let Some(second_column) = plan.table_schema.columns.get(second_table_column) else {
+            return Ok(None);
+        };
+        let Some(row_id_column) = row_id_alias_column_name(plan.table_schema) else {
+            return Ok(None);
+        };
+        if !identifiers_equal(&second_column.name, row_id_column) {
+            return Ok(None);
+        }
+        if !index_order_satisfies_nulls(
+            first_order.descending,
+            first_order.nulls_first,
+            first_column.nullable,
+        ) {
+            return Ok(None);
+        }
+
+        let Some(index) = self.single_column_btree_index(plan.table_name, &first_column.name)
+        else {
+            return Ok(None);
+        };
+        if !index.fresh
+            || index.kind != IndexKind::Btree
+            || index.columns.len() != 1
+            || index.predicate_sql.is_some()
+            || index.columns[0].expression_sql.is_some()
+            || index.columns[0].column_name.is_none()
+        {
+            return Ok(None);
+        }
+        let Some(root) = self.catalog.native_index_roots.get(&index.name).copied() else {
+            return Ok(None);
+        };
+        let Some(limit) = plan.limit else {
+            return Ok(None);
+        };
+        if limit == 0 {
+            return Ok(Some(QueryResult::with_rows(
+                plan.column_names.clone(),
+                Vec::new(),
+            )));
+        }
+        let offset = plan.offset;
+        let paged_locator_cache = self
+            .catalog
+            .table(plan.table_name)
+            .and_then(|table| self.deferred_paged_row_locator_caches.get(&table.name))
+            .map(|cache| cache.as_ref());
+        let view = crate::btree::secondary::SecondaryBtreeView::new(store, Some(root));
+        let descending = first_order.descending;
+        let mut cursor = if descending {
+            view.cursor_from_end()?
+        } else {
+            view.cursor_from_start()?
+        };
+        let mut rows = Vec::with_capacity(limit.min(256));
+        let mut skipped = 0usize;
+        let mut pending_entry: Option<Vec<u8>> = None;
+        let mut done = false;
+        while !done && rows.len() < limit {
+            let entry = if let Some(entry) = pending_entry.take() {
+                Some(entry)
+            } else if descending {
+                cursor.previous_entry()?
+            } else {
+                cursor.next_entry()?
+            };
+            let Some(entry) = entry else {
+                break;
+            };
+            let group_key = crate::btree::secondary::secondary_index_key(&entry).to_vec();
+            let mut group = vec![entry];
+            loop {
+                let next = if descending {
+                    cursor.previous_entry()?
+                } else {
+                    cursor.next_entry()?
+                };
+                match next {
+                    Some(next)
+                        if crate::btree::secondary::secondary_index_key(&next)
+                            == group_key.as_slice() =>
+                    {
+                        group.push(next);
+                    }
+                    Some(next) => {
+                        pending_entry = Some(next);
+                        break;
+                    }
+                    None => break,
+                }
+            }
+            if descending {
+                group.reverse();
+            }
+            for entry in group {
+                let Some(row_id) = crate::btree::secondary::secondary_entry_row_id(&entry) else {
+                    continue;
+                };
+                let Some(stored) = read_deferred_stored_row_by_id(
+                    store,
+                    state,
+                    plan.table_schema,
+                    row_id,
+                    use_persistent_pk_index,
+                    paged_locator_cache,
+                )?
+                else {
+                    continue;
+                };
+                let candidate = stored
+                    .values
+                    .get(filter_column_index)
+                    .unwrap_or(&Value::Null);
+                if !simple_range_bound_matches(
+                    candidate,
+                    lower_bound.as_ref(),
+                    upper_bound.as_ref(),
+                )? {
+                    continue;
+                }
+                if skipped < offset {
+                    skipped += 1;
+                    continue;
+                }
+                rows.push(QueryRow::new(
+                    plan.projection_indexes
+                        .iter()
+                        .map(|index| stored.values.get(*index).cloned().unwrap_or(Value::Null))
+                        .collect::<Vec<_>>(),
+                ));
+                if rows.len() >= limit {
+                    done = true;
+                    break;
+                }
+            }
+        }
+        #[cfg(test)]
+        crate::exec::record_persisted_ordered_filter_scan();
+        crate::exec::record_execution_path("fast-path persisted_ordered_filter_scan");
+        Ok(Some(QueryResult::with_rows(
+            plan.column_names.clone(),
+            rows,
+        )))
+    }
+
     /// Persisted secondary-index lookup for expression indexes, partial
     /// indexes implied by the filter, `IN`/prefix-`LIKE` expression lookups,
     /// and plain-column range/equality filters (ADR 0233 phase 2).
@@ -14207,7 +15102,31 @@ impl EngineRuntime {
         }
         row_ids.sort_unstable();
         row_ids.dedup();
-        if state.row_count > 0 && row_ids.len().saturating_mul(2) > state.row_count {
+        if plan
+            .order_by
+            .as_ref()
+            .is_some_and(|orders| orders.len() == 2)
+            && plan.limit.is_some()
+            && !row_ids.is_empty()
+            && table_row_count > 0
+        {
+            let ordered_limit = plan.limit.unwrap_or(0).saturating_add(plan.offset);
+            let candidate_count = row_ids.len() as u128;
+            let prefer_ordered = candidate_count.saturating_mul(candidate_count)
+                > (ordered_limit as u128).saturating_mul(table_row_count as u128);
+            if prefer_ordered {
+                let ordered = self.try_execute_persisted_ordered_filter_scan(
+                    &plan,
+                    &store,
+                    state,
+                    use_persistent_pk_index,
+                )?;
+                if let Some(result) = ordered {
+                    return Ok(Some(result));
+                }
+            }
+        }
+        if table_row_count > 0 && (row_ids.len() as u64).saturating_mul(2) > table_row_count {
             // The index is not selective enough; the normal scan path is
             // cheaper than reading rows one by one.
             return Ok(None);
@@ -16317,9 +17236,7 @@ fn encode_group_key_into(values: &[&Value], output: &mut Vec<u8>) -> Result<()> 
 
 /// Column indexes a paged grouped numeric-aggregate scan must decode: filter
 /// columns, group keys, and every aggregate source column/expression.
-fn grouped_numeric_scan_projection_indexes(
-    plan: &SimpleGroupedNumericAggregatePlan<'_>,
-) -> Vec<usize> {
+fn grouped_numeric_scan_projection_indexes(plan: &SimpleGroupedNumericAggregatePlan) -> Vec<usize> {
     let all_columns = || (0..plan.group_eval_bindings.len()).collect::<Vec<_>>();
     let mut names = Vec::new();
     if let Some(filter) = plan.filter_expr.as_ref()
@@ -16327,7 +17244,7 @@ fn grouped_numeric_scan_projection_indexes(
     {
         return all_columns();
     }
-    for expr in plan.group_exprs {
+    for expr in &plan.group_exprs {
         if !collect_expr_column_names(expr, &mut names) {
             return all_columns();
         }

@@ -611,10 +611,10 @@ impl TablePageManifest {
     }
 
     pub(crate) fn row_by_id(&self, row_id: i64) -> Result<Option<TableRowRef<'_>>> {
-        let Some((position, _)) = self.rows.entry_for_row_id(row_id)? else {
+        let Some(entry) = self.rows.entry_by_row_id(row_id)? else {
             return Ok(None);
         };
-        self.row_at_position(position)
+        self.row_at_entry(entry)
     }
 
     pub(crate) fn row_ids_in_range(&self, low: i64, high: i64) -> Vec<i64> {
@@ -633,10 +633,10 @@ impl TablePageManifest {
     /// delete manifest rebuild to avoid decoding base payloads.
     pub(crate) fn chunk_index_for_row_id(&self, row_id: i64) -> Option<usize> {
         self.rows
-            .entry_for_row_id(row_id)
+            .entry_by_row_id(row_id)
             .ok()
             .flatten()
-            .map(|(_, entry)| entry.chunk_index as usize)
+            .map(|entry| entry.chunk_index as usize)
     }
 
     pub(crate) fn projected_values_by_id(
@@ -644,10 +644,10 @@ impl TablePageManifest {
         row_id: i64,
         projection_indexes: &[usize],
     ) -> Result<Option<Vec<Value>>> {
-        let Some((position, _)) = self.rows.entry_for_row_id(row_id)? else {
+        let Some(entry) = self.rows.entry_by_row_id(row_id)? else {
             return Ok(None);
         };
-        self.projected_values_at_position(position, projection_indexes)
+        self.projected_values_at_entry(entry, projection_indexes)
     }
 
     fn row_bytes_for_entry<'a>(
@@ -722,10 +722,7 @@ impl TablePageManifest {
         })
     }
 
-    pub(crate) fn row_at_position(&self, position: usize) -> Result<Option<TableRowRef<'_>>> {
-        let Some(entry) = self.rows.entry_at(position)? else {
-            return Ok(None);
-        };
+    fn row_at_entry(&self, entry: TablePageEntry) -> Result<Option<TableRowRef<'_>>> {
         let chunk = self.chunks.get(entry.chunk_index as usize).ok_or_else(|| {
             DbError::corruption("paged table chunk index exceeded chunk list length")
         })?;
@@ -739,14 +736,18 @@ impl TablePageManifest {
         })))
     }
 
-    fn projected_values_at_position(
-        &self,
-        position: usize,
-        projection_indexes: &[usize],
-    ) -> Result<Option<Vec<Value>>> {
+    pub(crate) fn row_at_position(&self, position: usize) -> Result<Option<TableRowRef<'_>>> {
         let Some(entry) = self.rows.entry_at(position)? else {
             return Ok(None);
         };
+        self.row_at_entry(entry)
+    }
+
+    fn projected_values_at_entry(
+        &self,
+        entry: TablePageEntry,
+        projection_indexes: &[usize],
+    ) -> Result<Option<Vec<Value>>> {
         let chunk = self.chunks.get(entry.chunk_index as usize).ok_or_else(|| {
             DbError::corruption("paged table chunk index exceeded chunk list length")
         })?;
@@ -762,7 +763,7 @@ impl TablePageManifest {
     }
 
     pub(crate) fn full_query_row_by_id(&self, row_id: i64) -> Result<Option<QueryRow>> {
-        let Some((_, entry)) = self.rows.entry_for_row_id(row_id)? else {
+        let Some(entry) = self.rows.entry_by_row_id(row_id)? else {
             return Ok(None);
         };
         let chunk = self.chunks.get(entry.chunk_index as usize).ok_or_else(|| {
@@ -794,6 +795,22 @@ impl TablePageManifest {
                 continue;
             };
             visitor(entry.row_id, Row::decode_int64_at(row_bytes, column_index)?)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn visit_row_ids<F>(&self, mut visitor: F) -> Result<()>
+    where
+        F: FnMut(i64) -> Result<()>,
+    {
+        for entry in self.rows.iter() {
+            let entry = entry?;
+            let chunk = self.chunks.get(entry.chunk_index as usize).ok_or_else(|| {
+                DbError::corruption("paged table chunk index exceeded chunk list length")
+            })?;
+            if self.row_bytes_for_entry(entry, chunk)?.is_some() {
+                visitor(entry.row_id)?;
+            }
         }
         Ok(())
     }

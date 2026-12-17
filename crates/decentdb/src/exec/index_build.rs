@@ -84,34 +84,30 @@ pub(crate) fn build_native_secondary_btree_from_persisted_state<S: PageStore>(
         },
     )?;
     let mut tree = crate::btree::secondary::SecondaryBtree::new(store);
-    let mut previous_index_key: Option<Vec<u8>> = None;
+    let mut previous_key: Option<Vec<u8>> = None;
     let mut entry_count = 0_i64;
     let mut distinct_key_count = 0_i64;
-    let mut previous_statistics_key: Option<Vec<u8>> = None;
     let mut checked = |index: &IndexSchema, entry: Result<(Vec<u8>, i64)>| -> Result<Vec<u8>> {
         let (key, row_id) = entry?;
         entry_count = entry_count.saturating_add(1);
-        if previous_statistics_key.as_deref() != Some(key.as_slice()) {
+        let repeated_key = previous_key.as_deref() == Some(key.as_slice());
+        if !repeated_key {
             distinct_key_count = distinct_key_count.saturating_add(1);
-            previous_statistics_key = Some(key.clone());
         }
-        if index.unique {
-            if let Some(previous) = &previous_index_key
-                && previous == &key
-            {
-                return Err(DbError::corruption(format!(
-                    "unique index {} contains duplicate keys",
-                    index.name
-                )));
-            }
-            previous_index_key = Some(key.clone());
+        if index.unique && repeated_key {
+            return Err(DbError::corruption(format!(
+                "unique index {} contains duplicate keys",
+                index.name
+            )));
         }
         if !crate::btree::secondary::secondary_row_id_supported(row_id) {
             return Err(DbError::constraint(
                 "row id exceeds the native secondary B+Tree row-id range",
             ));
         }
-        Ok(crate::btree::secondary::secondary_entry_key(&key, row_id))
+        let entry_key = crate::btree::secondary::secondary_entry_key(&key, row_id);
+        previous_key = Some(key);
+        Ok(entry_key)
     };
     if runs.is_empty() {
         buffer.sort_unstable_by(|left, right| {

@@ -1394,9 +1394,26 @@ fn is_safe_statement(
             Statement::Query(query) => is_safe_query(query, tables, inherited_ctes),
             _ => false,
         },
-        // DDL / metadata: we conservatively report unsafe so the all-loader
-        // runs (CREATE INDEX, ALTER TABLE, etc. need the target table data
-        // to rebuild structures, and may touch related catalog tables).
+        // CREATE INDEX needs the target table's row source to build the index,
+        // but no other user tables. Resolve it like a single-table statement so
+        // the targeted row-source loader is used instead of materializing every
+        // deferred table in the database.
+        Statement::CreateIndex(create) => {
+            tables.insert(create.table_name.clone());
+            let mut safe = true;
+            for column in &create.columns {
+                if let IndexExpression::Expr(expr) = column {
+                    safe = safe && is_safe_expr(expr, tables, inherited_ctes, &BTreeSet::new());
+                }
+            }
+            if let Some(predicate) = &create.predicate {
+                safe = safe && is_safe_expr(predicate, tables, inherited_ctes, &BTreeSet::new());
+            }
+            safe
+        }
+        // Other DDL / metadata: we conservatively report unsafe so the
+        // all-loader runs (ALTER TABLE etc. may need the target table data to
+        // rebuild structures, and may touch related catalog tables).
         _ => false,
     }
 }

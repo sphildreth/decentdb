@@ -1735,8 +1735,52 @@ impl RuntimeBtreeKeys {
 
 impl UniqueInt64Keys {
     pub(crate) fn remove_row_ids(&mut self, deleted: &BTreeSet<i64>) {
-        for row_id in deleted {
-            self.remove_row_id_mapping(*row_id);
+        if deleted.is_empty() {
+            return;
+        }
+        match self {
+            Self::DenseIdentity { start, len } => {
+                let len_value = *len;
+                if len_value == 0 {
+                    return;
+                }
+                let start_value = *start;
+                let Some(end) = i64::try_from(len_value)
+                    .ok()
+                    .and_then(|len| start_value.checked_add(len))
+                else {
+                    self.materialize_sparse();
+                    if let Self::Sparse(keys) = self {
+                        keys.retain(|_, row_id| !deleted.contains(row_id));
+                    }
+                    return;
+                };
+                let mut new_start = start_value;
+                while new_start < end && deleted.contains(&new_start) {
+                    new_start = new_start.saturating_add(1);
+                }
+                let mut new_end = end;
+                while new_end > new_start {
+                    let last = new_end - 1;
+                    if deleted.contains(&last) {
+                        new_end -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                if deleted.range(new_start..new_end).next().is_some() {
+                    self.materialize_sparse();
+                    if let Self::Sparse(keys) = self {
+                        keys.retain(|_, row_id| !deleted.contains(row_id));
+                    }
+                } else {
+                    *start = new_start;
+                    *len = usize::try_from(new_end - new_start).unwrap_or(0);
+                }
+            }
+            Self::Sparse(keys) => {
+                keys.retain(|_, row_id| !deleted.contains(row_id));
+            }
         }
     }
 

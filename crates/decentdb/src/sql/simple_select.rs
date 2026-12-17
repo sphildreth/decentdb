@@ -134,20 +134,20 @@ pub(crate) fn parse_simple_select_sql(sql: &str) -> Option<Statement> {
     }))
 }
 
-struct Cursor<'a> {
+pub(super) struct Cursor<'a> {
     bytes: &'a [u8],
     offset: usize,
 }
 
 impl<'a> Cursor<'a> {
-    fn new(text: &'a str) -> Self {
+    pub(super) fn new(text: &'a str) -> Self {
         Self {
             bytes: text.as_bytes(),
             offset: 0,
         }
     }
 
-    fn skip_whitespace(&mut self) {
+    pub(super) fn skip_whitespace(&mut self) {
         while let Some(byte) = self.bytes.get(self.offset) {
             if byte.is_ascii_whitespace() {
                 self.offset += 1;
@@ -157,7 +157,7 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    fn consume_char(&mut self, expected: char) -> bool {
+    pub(super) fn consume_char(&mut self, expected: char) -> bool {
         debug_assert!(expected.is_ascii());
         match self.bytes.get(self.offset) {
             Some(byte) if *byte == expected as u8 => {
@@ -170,7 +170,7 @@ impl<'a> Cursor<'a> {
 
     /// Consumes `keyword` when it appears as a whole word, regardless of case.
     /// Leading whitespace is skipped on a successful match only.
-    fn consume_keyword(&mut self, keyword: &str) -> bool {
+    pub(super) fn consume_keyword(&mut self, keyword: &str) -> bool {
         let start = self.offset;
         self.skip_whitespace();
         let keyword_bytes = keyword.as_bytes();
@@ -197,7 +197,7 @@ impl<'a> Cursor<'a> {
 
     /// Parses an unquoted SQL identifier and folds it to lowercase, matching
     /// PostgreSQL's handling of unquoted identifiers.
-    fn identifier(&mut self) -> Option<String> {
+    pub(super) fn identifier(&mut self) -> Option<String> {
         self.skip_whitespace();
         let start = self.offset;
         let first = *self.bytes.get(self.offset)?;
@@ -216,7 +216,7 @@ impl<'a> Cursor<'a> {
         Some(text.to_ascii_lowercase())
     }
 
-    fn literal(&mut self) -> Option<Value> {
+    pub(super) fn literal(&mut self) -> Option<Value> {
         self.skip_whitespace();
         let start = self.offset;
         if self.consume_keyword("null") {
@@ -311,7 +311,7 @@ impl<'a> Cursor<'a> {
     }
 
     /// True when only whitespace and at most one trailing semicolon remain.
-    fn is_at_end(&mut self) -> bool {
+    pub(super) fn is_at_end(&mut self) -> bool {
         self.skip_whitespace();
         if self.bytes.get(self.offset) == Some(&b';') {
             self.offset += 1;

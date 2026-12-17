@@ -1,6 +1,62 @@
 //! Schema-agnostic executor fast paths.
 
 use super::*;
+fn is_column_free_constant(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(_) | Expr::Parameter(_) => true,
+        Expr::Cast { expr, .. } | Expr::Unary { expr, .. } => is_column_free_constant(expr),
+        _ => false,
+    }
+}
+
+fn flip_comparison_op(op: BinaryOp) -> Option<BinaryOp> {
+    match op {
+        BinaryOp::Eq => Some(BinaryOp::Eq),
+        BinaryOp::NotEq => Some(BinaryOp::NotEq),
+        BinaryOp::Lt => Some(BinaryOp::Gt),
+        BinaryOp::LtEq => Some(BinaryOp::GtEq),
+        BinaryOp::Gt => Some(BinaryOp::Lt),
+        BinaryOp::GtEq => Some(BinaryOp::LtEq),
+        _ => None,
+    }
+}
+
+fn parse_left_join_aggregate_having<'a>(
+    having: &'a Expr,
+    binding: TableBindingRef<'_>,
+    schema: &TableSchema,
+    aggregate_kinds: &[IndexedJoinAggregateKind],
+) -> Option<(usize, BinaryOp, &'a Expr)> {
+    let Expr::Binary { left, op, right } = having else {
+        return None;
+    };
+    let op = *op;
+    if !matches!(
+        op,
+        BinaryOp::Eq
+            | BinaryOp::NotEq
+            | BinaryOp::Lt
+            | BinaryOp::LtEq
+            | BinaryOp::Gt
+            | BinaryOp::GtEq
+    ) {
+        return None;
+    }
+    let left_kind = classify_indexed_join_aggregate(left.as_ref(), binding, schema);
+    let right_kind = classify_indexed_join_aggregate(right.as_ref(), binding, schema);
+    let (kind, value_expr, op) = match (left_kind, right_kind) {
+        (Some(kind), None) if is_column_free_constant(right.as_ref()) => (kind, right.as_ref(), op),
+        (None, Some(kind)) if is_column_free_constant(left.as_ref()) => {
+            (kind, left.as_ref(), flip_comparison_op(op)?)
+        }
+        _ => return None,
+    };
+    let aggregate_index = aggregate_kinds
+        .iter()
+        .position(|candidate| *candidate == kind)?;
+    Some((aggregate_index, op, value_expr))
+}
+
 impl EngineRuntime {
     pub(crate) fn try_execute_left_join_status_aggregate_query(
         &self,
@@ -226,8 +282,6 @@ impl EngineRuntime {
         };
         if select.distinct
             || !select.distinct_on.is_empty()
-            || select.filter.is_some()
-            || select.having.is_some()
             || select.group_by.is_empty()
             || select.from.len() != 1
         {
@@ -341,16 +395,60 @@ impl EngineRuntime {
             }
         }
 
+        let primary_key_is_grouped = !parent_schema.primary_key_columns.is_empty()
+            && parent_schema.primary_key_columns.iter().all(|primary_key| {
+                schema_column_index(parent_schema, primary_key)
+                    .is_some_and(|index| group_column_indexes.contains(&index))
+            });
+        let mut parent_projection_indexes = group_column_indexes.clone();
+        let mut has_extra_parent_columns = false;
         let mut aggregate_kinds = Vec::with_capacity(select.projection.len() - num_group_cols);
+        let mut seen_aggregate = false;
         for projection_item in select.projection.iter().skip(num_group_cols) {
             let SelectItem::Expr { expr, .. } = projection_item else {
                 return Ok(None);
             };
+            if !seen_aggregate
+                && let Some(parent_column_index) =
+                    three_table_grouped_column_index(expr, parent_binding, parent_schema)
+            {
+                if !primary_key_is_grouped {
+                    return Ok(None);
+                }
+                parent_projection_indexes.push(parent_column_index);
+                has_extra_parent_columns = true;
+                continue;
+            }
             let Some(kind) = classify_indexed_join_aggregate(expr, child_binding, child_schema)
             else {
                 return Ok(None);
             };
+            seen_aggregate = true;
             aggregate_kinds.push(kind);
+        }
+        if aggregate_kinds.is_empty() {
+            return Ok(None);
+        }
+        // Pure-COUNT inner joins with extra parent columns are handled by the
+        // more specialized indexed join grouped-count path. Defer so that path
+        // keeps its faster tie handling and result ordering; the left join
+        // aggregate path covers filters, HAVING, and non-COUNT aggregates.
+        if has_extra_parent_columns
+            && select.filter.is_none()
+            && select.having.is_none()
+            && aggregate_kinds.iter().all(|kind| {
+                matches!(
+                    kind,
+                    IndexedJoinAggregateKind::CountRows
+                        | IndexedJoinAggregateKind::CountNonNull(_)
+                        | IndexedJoinAggregateKind::CountDistinct(_)
+                )
+            })
+            && self
+                .analyze_indexed_join_grouped_count_query(query, params)?
+                .is_some()
+        {
+            return Ok(None);
         }
 
         let mut column_names = Vec::with_capacity(select.projection.len());
@@ -364,6 +462,138 @@ impl EngineRuntime {
                     .unwrap_or_else(|| infer_expr_name(expr, index + 1)),
             );
         }
+
+        let parent_binding_name = parent_binding
+            .alias
+            .as_deref()
+            .unwrap_or(parent_binding.name);
+        let mut filter_expr = None;
+        let mut filter_bindings = Vec::new();
+        let mut filter_column_index = None;
+        let mut filter_lower_bound = None;
+        let mut filter_upper_bound = None;
+        if let Some(filter) = select.filter.as_ref() {
+            if expr_contains_recursive_unsupported_feature(filter)
+                || expr_contains_aggregate(filter)
+                || !expr_references_only_binding(filter, parent_binding)
+            {
+                return Ok(None);
+            }
+            let mut simple_filter = false;
+            if let Some(range_filter) =
+                super::simple_queries::simple_range_projection_filter(filter)
+            {
+                let table_matches = range_filter.table.is_none_or(|table| {
+                    identifiers_equal(table, parent_name)
+                        || identifiers_equal(table, parent_binding_name)
+                });
+                let bounds_are_constant = range_filter
+                    .lower
+                    .as_ref()
+                    .is_none_or(|bound| is_column_free_constant(bound.value_expr))
+                    && range_filter
+                        .upper
+                        .as_ref()
+                        .is_none_or(|bound| is_column_free_constant(bound.value_expr));
+                if table_matches
+                    && bounds_are_constant
+                    && range_filter.residual.is_empty()
+                    && let Some(column_index) = parent_schema.columns.iter().position(|candidate| {
+                        identifiers_equal(&candidate.name, range_filter.column)
+                    })
+                {
+                    let lower = if let Some(bound) = range_filter.lower {
+                        let value = self.eval_expr(
+                            bound.value_expr,
+                            &Dataset::empty(),
+                            &[],
+                            params,
+                            &BTreeMap::new(),
+                            None,
+                        )?;
+                        Some(SimpleRangeBoundValue {
+                            inclusive: bound.inclusive,
+                            value: super::simple_queries::coerce_lookup_literal(
+                                parent_schema,
+                                range_filter.column,
+                                bound.value_expr,
+                                value,
+                            )?,
+                        })
+                    } else {
+                        None
+                    };
+                    let upper = if let Some(bound) = range_filter.upper {
+                        let value = self.eval_expr(
+                            bound.value_expr,
+                            &Dataset::empty(),
+                            &[],
+                            params,
+                            &BTreeMap::new(),
+                            None,
+                        )?;
+                        Some(SimpleRangeBoundValue {
+                            inclusive: bound.inclusive,
+                            value: super::simple_queries::coerce_lookup_literal(
+                                parent_schema,
+                                range_filter.column,
+                                bound.value_expr,
+                                value,
+                            )?,
+                        })
+                    } else {
+                        None
+                    };
+                    if lower.is_some() || upper.is_some() {
+                        simple_filter = true;
+                        filter_column_index = Some(column_index);
+                        filter_lower_bound = lower;
+                        filter_upper_bound = upper;
+                    }
+                }
+            }
+            if !simple_filter {
+                filter_bindings = parent_schema
+                    .columns
+                    .iter()
+                    .map(|column| {
+                        ColumnBinding::visible(
+                            Some(parent_binding_name.to_string()),
+                            column.name.clone(),
+                        )
+                        .with_type(column.column_type)
+                    })
+                    .collect();
+                filter_expr = Some(filter.clone());
+            }
+        }
+        let having = match select.having.as_ref() {
+            Some(having) => {
+                let Some((aggregate_index, op, value_expr)) = parse_left_join_aggregate_having(
+                    having,
+                    child_binding,
+                    child_schema,
+                    &aggregate_kinds,
+                ) else {
+                    return Ok(None);
+                };
+                let empty_dataset = Dataset::with_rows(Vec::new(), Vec::new());
+                let value = self.eval_expr(
+                    value_expr,
+                    &empty_dataset,
+                    &[],
+                    params,
+                    &BTreeMap::new(),
+                    None,
+                )?;
+                Some(LeftJoinAggregateHaving {
+                    aggregate_index,
+                    op,
+                    value,
+                })
+            }
+            None => None,
+        };
 
         let Some(join_equalities) = simple_indexed_join_constraint_equalities(
             constraint,
@@ -439,9 +669,15 @@ impl EngineRuntime {
             child_table_name: child_name,
             child_join_index,
             child_index_name,
-            group_column_indexes,
+            parent_projection_indexes,
             aggregate_kinds,
             column_names,
+            filter_expr,
+            filter_bindings,
+            filter_column_index,
+            filter_lower_bound,
+            filter_upper_bound,
+            having,
             order_by,
             limit,
             offset,
@@ -800,7 +1036,7 @@ impl EngineRuntime {
             .zip(plan.limit)
             .filter(|(_, _)| plan.offset == 0);
         let scalar_count_top_n_limit = plan.scalar_count_top_n_limit();
-        let mut scalar_count_top_n_rows: Vec<(i64, QueryRow)> = Vec::new();
+        let mut scalar_count_top_n_rows: Vec<(i64, Vec<u8>, QueryRow)> = Vec::new();
         let mut rows = Vec::new();
         for parent_row in parent_source.rows() {
             let parent_row = parent_row?;
@@ -827,6 +1063,16 @@ impl EngineRuntime {
                 ))
             })?;
 
+            let group_key = if scalar_count_top_n_limit.is_some() {
+                let group_values = plan.parent_projection_indexes[..plan.group_column_count]
+                    .iter()
+                    .map(|index| parent_values[*index].clone())
+                    .collect::<Vec<_>>();
+                row_identity(&group_values)?
+            } else {
+                Vec::new()
+            };
+
             let scalar_count_top_n_slot = if let Some(limit) = scalar_count_top_n_limit {
                 if limit == 0 {
                     continue;
@@ -836,12 +1082,18 @@ impl EngineRuntime {
                 } else {
                     let mut worst_index = 0;
                     for index in 1..scalar_count_top_n_rows.len() {
-                        if scalar_count_top_n_rows[index].0 < scalar_count_top_n_rows[worst_index].0
+                        let candidate = &scalar_count_top_n_rows[index];
+                        let worst = &scalar_count_top_n_rows[worst_index];
+                        if candidate.0 < worst.0
+                            || (candidate.0 == worst.0 && candidate.1 > worst.1)
                         {
                             worst_index = index;
                         }
                     }
-                    if child_count <= scalar_count_top_n_rows[worst_index].0 {
+                    let worst = &scalar_count_top_n_rows[worst_index];
+                    if child_count < worst.0
+                        || (child_count == worst.0 && group_key.as_slice() >= worst.1.as_slice())
+                    {
                         continue;
                     }
                     Some(worst_index)
@@ -850,17 +1102,17 @@ impl EngineRuntime {
                 None
             };
 
-            let mut output = Vec::with_capacity(plan.group_column_indexes.len() + 1);
-            for index in &plan.group_column_indexes {
+            let mut output = Vec::with_capacity(plan.parent_projection_indexes.len() + 1);
+            for index in &plan.parent_projection_indexes {
                 output.push(parent_values[*index].clone());
             }
             output.push(Value::Int64(child_count));
             let row = QueryRow::new(output);
             if let Some(slot) = scalar_count_top_n_slot {
                 if slot == scalar_count_top_n_rows.len() {
-                    scalar_count_top_n_rows.push((child_count, row));
+                    scalar_count_top_n_rows.push((child_count, group_key, row));
                 } else {
-                    scalar_count_top_n_rows[slot] = (child_count, row);
+                    scalar_count_top_n_rows[slot] = (child_count, group_key, row);
                 }
             } else if let Some((order_by, limit)) = bounded_order {
                 push_bounded_projection_ordered_query_row(
@@ -876,10 +1128,11 @@ impl EngineRuntime {
         }
 
         if scalar_count_top_n_limit.is_some() {
-            scalar_count_top_n_rows.sort_by_key(|row| std::cmp::Reverse(row.0));
+            scalar_count_top_n_rows
+                .sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
             let rows = scalar_count_top_n_rows
                 .into_iter()
-                .map(|(_, row)| row)
+                .map(|(_, _, row)| row)
                 .collect();
             return Ok(Some(QueryResult::with_rows(plan.column_names, rows)));
         }
@@ -924,7 +1177,7 @@ impl EngineRuntime {
             || select.having.is_some()
             || select.group_by.is_empty()
             || select.from.len() != 1
-            || select.projection.len() != select.group_by.len() + 1
+            || select.projection.len() < select.group_by.len() + 1
         {
             return Ok(None);
         }
@@ -1012,10 +1265,11 @@ impl EngineRuntime {
             _ => return Ok(None),
         };
 
+        let projection_count = select.projection.len();
         let SelectItem::Expr {
             expr: count_expr,
             alias: count_alias,
-        } = &select.projection[select.group_by.len()]
+        } = &select.projection[projection_count - 1]
         else {
             return Ok(None);
         };
@@ -1023,7 +1277,20 @@ impl EngineRuntime {
             return Ok(None);
         }
 
-        let mut column_names = Vec::with_capacity(select.projection.len());
+        // Each parent row must be its own group, and bare parent columns are
+        // only safe when grouping by the parent primary key makes them
+        // functionally dependent.
+        let primary_key_is_grouped = !parent_schema.primary_key_columns.is_empty()
+            && parent_schema.primary_key_columns.iter().all(|primary_key| {
+                schema_column_index(parent_schema, primary_key)
+                    .is_some_and(|index| group_column_indexes.contains(&index))
+            });
+        if !primary_key_is_grouped {
+            return Ok(None);
+        }
+
+        let mut parent_projection_indexes = group_column_indexes.clone();
+        let mut column_names = Vec::with_capacity(projection_count);
         for (projection_item, group_expr) in select
             .projection
             .iter()
@@ -1050,10 +1317,35 @@ impl EngineRuntime {
                     .unwrap_or_else(|| infer_expr_name(projection_expr, column_names.len() + 1)),
             );
         }
+        for projection_item in select
+            .projection
+            .iter()
+            .take(projection_count - 1)
+            .skip(select.group_by.len())
+        {
+            let SelectItem::Expr {
+                expr: projection_expr,
+                alias,
+            } = projection_item
+            else {
+                return Ok(None);
+            };
+            let Some(parent_column_index) =
+                three_table_grouped_column_index(projection_expr, parent_binding, parent_schema)
+            else {
+                return Ok(None);
+            };
+            parent_projection_indexes.push(parent_column_index);
+            column_names.push(
+                alias
+                    .clone()
+                    .unwrap_or_else(|| infer_expr_name(projection_expr, column_names.len() + 1)),
+            );
+        }
         column_names.push(
             count_alias
                 .clone()
-                .unwrap_or_else(|| infer_expr_name(count_expr, select.group_by.len() + 1)),
+                .unwrap_or_else(|| infer_expr_name(count_expr, projection_count)),
         );
 
         let Some(join_equalities) = simple_indexed_join_constraint_equalities(
@@ -1125,7 +1417,8 @@ impl EngineRuntime {
             parent_table_name: parent_name,
             parent_join_column,
             child_index_name,
-            group_column_indexes,
+            parent_projection_indexes,
+            group_column_count: select.group_by.len(),
             column_names,
             order_by,
             limit,
@@ -1890,11 +2183,10 @@ impl EngineRuntime {
             offset: query.offset.as_ref(),
         })
     }
-    pub(crate) fn try_execute_order_payment_history_query(
+    pub(crate) fn prepare_order_payment_history_plan(
         &self,
         query: &Query,
-        params: &[Value],
-    ) -> Result<Option<QueryResult>> {
+    ) -> Result<Option<OrderPaymentHistoryPlan>> {
         if !query.ctes.is_empty()
             || query.limit.is_some()
             || query.offset.is_some()
@@ -2090,35 +2382,6 @@ impl EngineRuntime {
             return Ok(None);
         }
 
-        let Some(order_source) = self.visible_table_row_source(order_name) else {
-            return Ok(None);
-        };
-        let Some(payment_source) = self.visible_table_row_source(payment_name) else {
-            return Ok(None);
-        };
-        let Some(order_item_source) = self.visible_table_row_source(order_item_name) else {
-            return Ok(None);
-        };
-        let Some(item_source) = self.visible_table_row_source(item_name) else {
-            return Ok(None);
-        };
-
-        let Some(order_user_keys) = self.single_column_btree_keys(order_name, "user_id") else {
-            return Ok(None);
-        };
-        let Some(payment_order_keys) = self.single_column_btree_keys(payment_name, "order_id")
-        else {
-            return Ok(None);
-        };
-        let Some(order_item_order_keys) =
-            self.single_column_btree_keys(order_item_name, "order_id")
-        else {
-            return Ok(None);
-        };
-        let Some(item_id_keys) = self.single_column_btree_keys(item_name, "id") else {
-            return Ok(None);
-        };
-
         let Some(order_id_index) = schema_column_index(order_schema, "id") else {
             return Ok(None);
         };
@@ -2156,8 +2419,107 @@ impl EngineRuntime {
             return Ok(None);
         }
 
+        let Some(order_user_index) = self.single_column_btree_index_name(order_name, "user_id")
+        else {
+            return Ok(None);
+        };
+        let Some(payment_order_index) =
+            self.single_column_btree_index_name(payment_name, "order_id")
+        else {
+            return Ok(None);
+        };
+        let Some(order_item_order_index) =
+            self.single_column_btree_index_name(order_item_name, "order_id")
+        else {
+            return Ok(None);
+        };
+        let Some(item_id_index) = self.single_column_btree_index_name(item_name, "id") else {
+            return Ok(None);
+        };
+
+        let mut column_names = Vec::with_capacity(select.projection.len());
+        for (index, item) in select.projection.iter().enumerate() {
+            let SelectItem::Expr { expr, alias } = item else {
+                return Ok(None);
+            };
+            column_names.push(
+                alias
+                    .clone()
+                    .unwrap_or_else(|| infer_expr_name(expr, index + 1)),
+            );
+        }
+
+        Ok(Some(OrderPaymentHistoryPlan {
+            order_table: order_name.clone(),
+            payment_table: payment_name.clone(),
+            order_item_table: order_item_name.clone(),
+            item_table: item_name.clone(),
+            order_user_index,
+            payment_order_index,
+            order_item_order_index,
+            item_id_index,
+            order_id_index,
+            order_total_amount_index,
+            payment_status_index,
+            order_item_item_id_index,
+            order_item_quantity_index,
+            order_item_price_index,
+            item_name_index,
+            filter_value_expr: value_expr.clone(),
+            column_names,
+        }))
+    }
+
+    pub(crate) fn try_execute_order_payment_history_query(
+        &self,
+        query: &Query,
+        params: &[Value],
+    ) -> Result<Option<QueryResult>> {
+        let Some(plan) = self.prepare_order_payment_history_plan(query)? else {
+            return Ok(None);
+        };
+        self.execute_order_payment_history_plan(&plan, params)
+    }
+
+    pub(crate) fn execute_order_payment_history_plan(
+        &self,
+        plan: &OrderPaymentHistoryPlan,
+        params: &[Value],
+    ) -> Result<Option<QueryResult>> {
+        let Some(order_source) = self.visible_table_row_source(&plan.order_table) else {
+            return Ok(None);
+        };
+        let Some(payment_source) = self.visible_table_row_source(&plan.payment_table) else {
+            return Ok(None);
+        };
+        let Some(order_item_source) = self.visible_table_row_source(&plan.order_item_table) else {
+            return Ok(None);
+        };
+        let Some(item_source) = self.visible_table_row_source(&plan.item_table) else {
+            return Ok(None);
+        };
+        let Some(order_user_keys) = self.fresh_btree_keys(&plan.order_user_index) else {
+            return Ok(None);
+        };
+        let Some(payment_order_keys) = self.fresh_btree_keys(&plan.payment_order_index) else {
+            return Ok(None);
+        };
+        let Some(order_item_order_keys) = self.fresh_btree_keys(&plan.order_item_order_index)
+        else {
+            return Ok(None);
+        };
+        let Some(item_id_keys) = self.fresh_btree_keys(&plan.item_id_index) else {
+            return Ok(None);
+        };
+        let order_id_index = plan.order_id_index;
+        let order_total_amount_index = plan.order_total_amount_index;
+        let payment_status_index = plan.payment_status_index;
+        let order_item_item_id_index = plan.order_item_item_id_index;
+        let order_item_quantity_index = plan.order_item_quantity_index;
+        let order_item_price_index = plan.order_item_price_index;
+        let item_name_index = plan.item_name_index;
         let filter_value = self.eval_expr(
-            value_expr,
+            &plan.filter_value_expr,
             &Dataset::empty(),
             &[],
             params,
@@ -2183,24 +2545,6 @@ impl EngineRuntime {
             ));
         }
         matching_orders.sort_by(|(_, left_id, _), (_, right_id, _)| right_id.cmp(left_id));
-
-        let mut column_names = Vec::with_capacity(select.projection.len());
-        for (index, item) in select.projection.iter().enumerate() {
-            match item {
-                SelectItem::Expr { expr, alias } => {
-                    column_names.push(
-                        alias
-                            .clone()
-                            .unwrap_or_else(|| infer_expr_name(expr, index + 1)),
-                    );
-                }
-                SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
-                    return Err(DbError::internal(
-                        "internal: history fast path expects explicit projection expressions",
-                    ));
-                }
-            }
-        }
 
         let mut rows = Vec::new();
         for (_order_row_id, order_id, order_total_amount) in matching_orders {
@@ -2265,7 +2609,10 @@ impl EngineRuntime {
             }
         }
 
-        Ok(Some(QueryResult::with_rows(column_names, rows)))
+        Ok(Some(QueryResult::with_rows(
+            plan.column_names.clone(),
+            rows,
+        )))
     }
     pub(crate) fn try_execute_order_item_report_query(
         &self,
@@ -2861,10 +3208,11 @@ impl EngineRuntime {
                 .entry(key)
                 .or_insert_with(|| ThreeTableGroupedState::new(group_value.clone()));
             for mid_row_id in row_ids {
-                let Some(mid_row) = mid_source.row_by_id(mid_row_id)? else {
+                let Some(mid_values) = mid_source
+                    .projected_row_values_by_id(mid_row_id, &[plan.mid_second_join_column_index])?
+                else {
                     continue;
                 };
-                let mid_values = mid_row.values();
                 let Some(Value::Int64(fact_row_id)) =
                     mid_values.get(plan.mid_second_join_column_index)
                 else {
@@ -2872,12 +3220,13 @@ impl EngineRuntime {
                         "grouped join key column is not an INT64 row id",
                     ));
                 };
-                let Some(fact_row) = fact_source.row_by_id(*fact_row_id)? else {
-                    continue;
-                };
-                state.count = state.count.saturating_add(1);
                 if let Some(average_column_index) = plan.average_column_index {
-                    let fact_values = fact_row.values();
+                    let Some(fact_values) = fact_source
+                        .projected_row_values_by_id(*fact_row_id, &[average_column_index])?
+                    else {
+                        continue;
+                    };
+                    state.count = state.count.saturating_add(1);
                     let Some(value) = fact_values.get(average_column_index) else {
                         continue;
                     };
@@ -2885,6 +3234,11 @@ impl EngineRuntime {
                         state.average_sum += value;
                         state.average_count = state.average_count.saturating_add(1);
                     }
+                } else if fact_source
+                    .projected_row_values_by_id(*fact_row_id, &[])?
+                    .is_some()
+                {
+                    state.count = state.count.saturating_add(1);
                 }
             }
         }

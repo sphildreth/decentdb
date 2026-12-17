@@ -790,41 +790,22 @@ impl<S: PageStore> SecondaryBtree<S> {
         let mut current_keys: Vec<Vec<u8>> = Vec::new();
         let mut current_bytes = HEADER_SIZE;
         let mut leaf_children: Vec<(Vec<u8>, PageId)> = Vec::new();
-        let mut previous_leaf: Option<PageId> = None;
-        let mut last_key: Option<Vec<u8>> = None;
-        let flush_leaf = |keys: &mut Vec<Vec<u8>>,
-                          leaf_children: &mut Vec<(Vec<u8>, PageId)>,
-                          previous_leaf: &mut Option<PageId>,
-                          store: &mut S|
-         -> Result<()> {
-            if keys.is_empty() {
-                return Ok(());
-            }
-            let leaf = LeafPage {
-                next_sibling: 0,
-                previous_sibling: previous_leaf.unwrap_or(0),
-                keys: std::mem::take(keys),
-            };
-            let page_id = store.allocate_page()?;
-            let bytes = encode_page(&SecondaryNode::Leaf(leaf), store.page_size() as usize)?;
+        // Keep the previous leaf in memory until the next leaf's page id is
+        // known, so each leaf is written exactly once. The previous
+        // implementation wrote a leaf, then read/decode/re-encoded and wrote
+        // it again to patch `next_sibling`. That doubled leaf page writes and
+        // added a read for every leaf in every bulk index build.
+        let mut pending_leaf: Option<(PageId, LeafPage)> = None;
+        let mut current_previous_sibling: PageId = 0;
+        let write_leaf = |page_id: PageId, leaf: LeafPage, store: &mut S| -> Result<Vec<u8>> {
+            let bytes = encode_page(&SecondaryNode::Leaf(leaf), page_size)?;
             store.write_page(page_id, &bytes)?;
-            if let Some(previous) = *previous_leaf {
-                let bytes = store.read_page(previous)?;
-                let mut node = decode_page(previous, &bytes)?;
-                if let SecondaryNode::Leaf(ref mut leaf) = node {
-                    leaf.next_sibling = page_id;
-                }
-                let encoded = encode_page(&node, store.page_size() as usize)?;
-                store.write_page(previous, &encoded)?;
-            }
-            leaf_children.push((decode_first_key(&bytes)?, page_id));
-            *previous_leaf = Some(page_id);
-            Ok(())
+            decode_first_key(&bytes)
         };
 
         for entry in entries {
             let entry = entry?;
-            if let Some(previous) = &last_key
+            if let Some(previous) = current_keys.last()
                 && previous >= &entry
             {
                 return Err(DbError::constraint(
@@ -838,25 +819,40 @@ impl<S: PageStore> SecondaryBtree<S> {
             if !current_keys.is_empty()
                 && (projected > leaf_budget || current_keys.len() >= MAX_CELL_COUNT)
             {
-                flush_leaf(
-                    &mut current_keys,
-                    &mut leaf_children,
-                    &mut previous_leaf,
-                    &mut self.store,
-                )?;
+                let leaf_id = self.store.allocate_page()?;
+                if let Some((pending_id, mut pending)) = pending_leaf.take() {
+                    pending.next_sibling = leaf_id;
+                    let first_key = write_leaf(pending_id, pending, &mut self.store)?;
+                    leaf_children.push((first_key, pending_id));
+                }
+                let leaf = LeafPage {
+                    next_sibling: 0,
+                    previous_sibling: current_previous_sibling,
+                    keys: std::mem::take(&mut current_keys),
+                };
+                pending_leaf = Some((leaf_id, leaf));
+                current_previous_sibling = leaf_id;
                 current_bytes = HEADER_SIZE + varint_len(0) + entry.len() + SLOT_SIZE;
             } else {
                 current_bytes = projected;
             }
-            last_key = Some(entry.clone());
             current_keys.push(entry);
         }
-        flush_leaf(
-            &mut current_keys,
-            &mut leaf_children,
-            &mut previous_leaf,
-            &mut self.store,
-        )?;
+        if !current_keys.is_empty() {
+            let leaf_id = self.store.allocate_page()?;
+            if let Some((pending_id, mut pending)) = pending_leaf.take() {
+                pending.next_sibling = leaf_id;
+                let first_key = write_leaf(pending_id, pending, &mut self.store)?;
+                leaf_children.push((first_key, pending_id));
+            }
+            let leaf = LeafPage {
+                next_sibling: 0,
+                previous_sibling: current_previous_sibling,
+                keys: current_keys,
+            };
+            let first_key = write_leaf(leaf_id, leaf, &mut self.store)?;
+            leaf_children.push((first_key, leaf_id));
+        }
         if leaf_children.is_empty() {
             self.root_page_id = None;
             return Ok(());
