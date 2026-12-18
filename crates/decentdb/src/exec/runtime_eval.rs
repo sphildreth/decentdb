@@ -1,6 +1,7 @@
 //! Thematic extraction (mechanical split; no behavior change).
 
 use super::*;
+use crate::record::row::{Row, RowFieldSpan, TAG_NULL};
 
 pub(crate) fn window_key_from_positions(row: &[Value], positions: &[usize]) -> Result<Vec<u8>> {
     if let [position] = positions {
@@ -105,8 +106,9 @@ pub(super) fn compute_index_key_with_predicate(
         if index.unique && values.iter().any(|value| matches!(value, Value::Null)) {
             return Ok(None);
         }
+        let encoded = encode_composite_index_key_for_index(index, &values)?;
         return Ok(Some(RuntimeBtreeKey::Encoded(RuntimeEncodedKey::from_vec(
-            Row::new(values).encode()?,
+            encoded,
         ))));
     }
     let values = compute_index_values(runtime, index, table, row_values)?;
@@ -116,7 +118,7 @@ pub(super) fn compute_index_key_with_predicate(
     let key = if values.len() == 1 {
         encode_runtime_index_key(&values[0])?
     } else {
-        RuntimeEncodedKey::from_vec(Row::new(values).encode()?)
+        RuntimeEncodedKey::from_vec(encode_composite_index_key_for_index(index, &values)?)
     };
     Ok(Some(RuntimeBtreeKey::Encoded(key)))
 }
@@ -259,6 +261,17 @@ impl<'a> PreparedIndexKeyEval<'a> {
         &self.needed_columns
     }
 
+    /// Stored column positions in index-key order when every index column is
+    /// a plain stored column (no expressions, no INCLUDE columns).
+    pub(crate) fn plain_positions(&self) -> Option<&[usize]> {
+        self.plain_positions.as_deref()
+    }
+
+    /// Whether this index carries a partial-index predicate.
+    pub(crate) fn has_predicate(&self) -> bool {
+        self.predicate.is_some()
+    }
+
     pub(crate) fn row_satisfies(
         &self,
         runtime: &EngineRuntime,
@@ -268,6 +281,28 @@ impl<'a> PreparedIndexKeyEval<'a> {
             return Ok(true);
         };
         evaluate_compiled_index_predicate(runtime, &self.dataset, predicate, row_values)
+    }
+
+    /// Whether this index predicate can be evaluated directly from raw row
+    /// field spans without going through the generic expression evaluator.
+    pub(crate) fn raw_predicate_supported(&self) -> bool {
+        self.predicate
+            .as_ref()
+            .is_none_or(compiled_index_predicate_supported)
+    }
+
+    /// Evaluates a simple partial-index predicate from pre-extracted field
+    /// spans. `None` means the caller must decode the row values instead.
+    pub(crate) fn row_satisfies_raw_spans(
+        &self,
+        row_bytes: &[u8],
+        spans: &[RowFieldSpan],
+        needed_positions: &[usize],
+    ) -> Result<Option<bool>> {
+        let Some(predicate) = self.predicate.as_ref() else {
+            return Ok(Some(true));
+        };
+        evaluate_compiled_index_predicate_raw(row_bytes, spans, needed_positions, predicate)
     }
 
     pub(crate) fn key(
@@ -281,10 +316,19 @@ impl<'a> PreparedIndexKeyEval<'a> {
                     "typed INT64 runtime indexes require exactly one indexed column",
                 ));
             };
-            let position = column
-                .column_name
+            let position = self
+                .plain_positions
                 .as_ref()
-                .and_then(|name| column_position(self.table, name))
+                .and_then(|positions| match positions.as_slice() {
+                    [position] => Some(*position),
+                    _ => None,
+                })
+                .or_else(|| {
+                    column
+                        .column_name
+                        .as_ref()
+                        .and_then(|name| column_position(self.table, name))
+                })
                 .ok_or_else(|| DbError::constraint("index column does not exist"))?;
             let Value::Int64(value) = row_values
                 .get(position)
@@ -302,10 +346,19 @@ impl<'a> PreparedIndexKeyEval<'a> {
                     "typed UUID runtime indexes require exactly one indexed column",
                 ));
             };
-            let position = column
-                .column_name
+            let position = self
+                .plain_positions
                 .as_ref()
-                .and_then(|name| column_position(self.table, name))
+                .and_then(|positions| match positions.as_slice() {
+                    [position] => Some(*position),
+                    _ => None,
+                })
+                .or_else(|| {
+                    column
+                        .column_name
+                        .as_ref()
+                        .and_then(|name| column_position(self.table, name))
+                })
                 .ok_or_else(|| DbError::constraint("index column does not exist"))?;
             let Value::Uuid(value) = row_values
                 .get(position)
@@ -342,7 +395,7 @@ impl<'a> PreparedIndexKeyEval<'a> {
                 return Ok(None);
             }
             return Ok(Some(RuntimeBtreeKey::Encoded(RuntimeEncodedKey::from_vec(
-                Row::new(values).encode()?,
+                encode_composite_index_key_for_index(self.index, &values)?,
             ))));
         }
 
@@ -376,7 +429,7 @@ impl<'a> PreparedIndexKeyEval<'a> {
         let key = if values.len() == 1 {
             encode_runtime_index_key(&values[0])?
         } else {
-            RuntimeEncodedKey::from_vec(Row::new(values).encode()?)
+            RuntimeEncodedKey::from_vec(encode_composite_index_key_for_index(self.index, &values)?)
         };
         Ok(Some(RuntimeBtreeKey::Encoded(key)))
     }
@@ -452,6 +505,78 @@ fn compile_index_predicate(expr: &Expr, table: &TableSchema) -> CompiledIndexPre
         _ => {}
     }
     CompiledIndexPredicate::Expr(expr.clone())
+}
+
+fn compiled_index_predicate_supported(predicate: &CompiledIndexPredicate) -> bool {
+    match predicate {
+        CompiledIndexPredicate::IsNotNull(_)
+        | CompiledIndexPredicate::EqualLiteral(_, _)
+        | CompiledIndexPredicate::NotEqualLiteral(_, _) => true,
+        CompiledIndexPredicate::And(terms) => terms.iter().all(compiled_index_predicate_supported),
+        CompiledIndexPredicate::Expr(_) => false,
+    }
+}
+
+fn evaluate_compiled_index_predicate_raw(
+    row_bytes: &[u8],
+    spans: &[RowFieldSpan],
+    needed_positions: &[usize],
+    predicate: &CompiledIndexPredicate,
+) -> Result<Option<bool>> {
+    let span_for = |position: usize| -> Option<&RowFieldSpan> {
+        let index = needed_positions.binary_search(&position).ok()?;
+        spans.get(index)
+    };
+    match predicate {
+        CompiledIndexPredicate::IsNotNull(position) => {
+            let Some(span) = span_for(*position) else {
+                return Ok(None);
+            };
+            Ok(Some(span.tag != TAG_NULL))
+        }
+        CompiledIndexPredicate::EqualLiteral(position, literal)
+        | CompiledIndexPredicate::NotEqualLiteral(position, literal) => {
+            if matches!(literal, Value::Null) {
+                return Ok(Some(false));
+            }
+            let Some(span) = span_for(*position) else {
+                return Ok(None);
+            };
+            if span.tag == TAG_NULL {
+                return Ok(Some(false));
+            }
+            let Some(value) = Row::decode_span_value(row_bytes, span)? else {
+                return Ok(None);
+            };
+            if matches!(value, Value::Null) {
+                return Ok(Some(false));
+            }
+            let equal = compare_values(&value, literal)? == std::cmp::Ordering::Equal;
+            let result = if matches!(predicate, CompiledIndexPredicate::EqualLiteral(..)) {
+                equal
+            } else {
+                !equal
+            };
+            Ok(Some(result))
+        }
+        CompiledIndexPredicate::And(terms) => {
+            let mut all_true = true;
+            for term in terms {
+                match evaluate_compiled_index_predicate_raw(
+                    row_bytes,
+                    spans,
+                    needed_positions,
+                    term,
+                )? {
+                    Some(true) => {}
+                    Some(false) => return Ok(Some(false)),
+                    None => all_true = false,
+                }
+            }
+            Ok(if all_true { Some(true) } else { None })
+        }
+        CompiledIndexPredicate::Expr(_) => Ok(None),
+    }
 }
 
 fn evaluate_compiled_index_predicate(
@@ -681,9 +806,8 @@ impl EngineRuntime {
         ctes: &BTreeMap<String, Dataset>,
         excluded: Option<&Dataset>,
     ) -> Result<Dataset> {
-        if !self.security_masks_active()?
-            && let Some(projected) = try_project_simple_select_items(dataset, items)?
-        {
+        let masks_active = self.security_masks_active()?;
+        if !masks_active && let Some(projected) = try_project_simple_select_items(dataset, items)? {
             return Ok(projected);
         }
         let window_values = self.compute_projection_window_values(dataset, items, params, ctes)?;
@@ -716,6 +840,24 @@ impl EngineRuntime {
                 ),
             }
         }
+        // Resolve direct-column projection targets once instead of re-running
+        // a case-insensitive binding search and `eval_expr` for every row.
+        let mut simple_column_plan = Vec::with_capacity(items.len());
+        for item in items {
+            let planned = match item {
+                SelectItem::Expr {
+                    expr: Expr::Column { table, column },
+                    ..
+                } if excluded.is_none() => super::simple_queries::simple_select_item_column_index(
+                    dataset,
+                    table.as_deref(),
+                    column,
+                )
+                .map(|source_index| (source_index, dataset.columns[source_index].clone())),
+                _ => None,
+            };
+            simple_column_plan.push(planned);
+        }
         let mut rows = Vec::with_capacity(dataset.rows.len());
         for (row_index, row) in dataset.rows.iter().enumerate() {
             let mut output = Vec::new();
@@ -732,28 +874,46 @@ impl EngineRuntime {
                                 })?,
                         ),
                         Expr::Column { table, column } if excluded.is_none() => {
-                            let binding = dataset
-                                .columns
-                                .iter()
-                                .find(|binding| {
-                                    identifiers_equal(&binding.name, column)
-                                        && match table {
-                                            Some(table) => binding
-                                                .table
-                                                .as_deref()
-                                                .is_some_and(|name| identifiers_equal(name, table)),
-                                            None => true,
-                                        }
-                                })
-                                .cloned()
-                                .unwrap_or_else(|| {
-                                    ColumnBinding::visible(table.clone(), column.clone())
-                                });
-                            let value =
-                                self.eval_expr(expr, dataset, row, params, ctes, excluded)?;
-                            output.push(self.masked_output_value(
-                                &binding, &value, dataset, row, params, ctes,
-                            )?);
+                            if let Some((source_index, binding)) = &simple_column_plan[item_index] {
+                                let value = row.get(*source_index).cloned().ok_or_else(|| {
+                                    DbError::internal("row is shorter than its bindings")
+                                })?;
+                                if masks_active {
+                                    output.push(self.masked_output_value(
+                                        binding, &value, dataset, row, params, ctes,
+                                    )?);
+                                } else {
+                                    output.push(value);
+                                }
+                            } else {
+                                let binding = dataset
+                                    .columns
+                                    .iter()
+                                    .find(|binding| {
+                                        identifiers_equal(&binding.name, column)
+                                            && match table {
+                                                Some(table) => {
+                                                    binding.table.as_deref().is_some_and(|name| {
+                                                        identifiers_equal(name, table)
+                                                    })
+                                                }
+                                                None => true,
+                                            }
+                                    })
+                                    .cloned()
+                                    .unwrap_or_else(|| {
+                                        ColumnBinding::visible(table.clone(), column.clone())
+                                    });
+                                let value =
+                                    self.eval_expr(expr, dataset, row, params, ctes, excluded)?;
+                                if masks_active {
+                                    output.push(self.masked_output_value(
+                                        &binding, &value, dataset, row, params, ctes,
+                                    )?);
+                                } else {
+                                    output.push(value);
+                                }
+                            }
                         }
                         _ => {
                             output.push(self.eval_expr(expr, dataset, row, params, ctes, excluded)?)
@@ -761,19 +921,29 @@ impl EngineRuntime {
                     },
                     SelectItem::Wildcard => {
                         for (binding, value) in dataset.columns.iter().zip(row) {
-                            if !binding.hidden {
+                            if binding.hidden {
+                                continue;
+                            }
+                            if masks_active {
                                 output.push(self.masked_output_value(
                                     binding, value, dataset, row, params, ctes,
                                 )?);
+                            } else {
+                                output.push(value.clone());
                             }
                         }
                     }
                     SelectItem::QualifiedWildcard(table) => {
                         for (binding, value) in dataset.columns.iter().zip(row) {
-                            if binding.visible_in_qualified_wildcard(table.as_str()) {
+                            if !binding.visible_in_qualified_wildcard(table.as_str()) {
+                                continue;
+                            }
+                            if masks_active {
                                 output.push(self.masked_output_value(
                                     binding, value, dataset, row, params, ctes,
                                 )?);
+                            } else {
+                                output.push(value.clone());
                             }
                         }
                     }
@@ -1155,12 +1325,15 @@ impl EngineRuntime {
         params: &[Value],
         ctes: &BTreeMap<String, Dataset>,
     ) -> Result<BTreeMap<Vec<u8>, Vec<usize>>> {
+        if partition_by.is_empty() {
+            let mut partitions = BTreeMap::<Vec<u8>, Vec<usize>>::new();
+            partitions.insert(vec![0], (0..dataset.rows.len()).collect());
+            return Ok(partitions);
+        }
         let mut partitions = BTreeMap::<Vec<u8>, Vec<usize>>::new();
         let simple_positions = simple_window_column_positions(dataset, partition_by)?;
         for (row_index, row) in dataset.rows.iter().enumerate() {
-            let key = if partition_by.is_empty() {
-                vec![0]
-            } else if let Some(positions) = simple_positions.as_ref() {
+            let key = if let Some(positions) = simple_positions.as_ref() {
                 window_key_from_positions(row, positions)?
             } else {
                 let values = partition_by
@@ -1189,14 +1362,21 @@ impl EngineRuntime {
                 .get(row_index)
                 .map(Vec::as_slice)
                 .ok_or_else(|| DbError::internal("window row index is invalid"))?;
-            let order_keys = if let Some(positions) = simple_order_positions.as_ref() {
-                values_from_positions(row, positions)?
-            } else {
-                order_by
-                    .iter()
-                    .map(|order| self.eval_expr(&order.expr, dataset, row, params, ctes, None))
-                    .collect::<Result<Vec<_>>>()?
-            };
+            let order_keys: SmallVec<[Value; 2]> =
+                if let Some(positions) = simple_order_positions.as_ref() {
+                    let mut keys = SmallVec::with_capacity(positions.len());
+                    for position in positions {
+                        keys.push(row.get(*position).cloned().ok_or_else(|| {
+                            DbError::internal("window row is shorter than its bindings")
+                        })?);
+                    }
+                    keys
+                } else {
+                    order_by
+                        .iter()
+                        .map(|order| self.eval_expr(&order.expr, dataset, row, params, ctes, None))
+                        .collect::<Result<SmallVec<[Value; 2]>>>()?
+                };
             sorted.push(WindowSortedRow {
                 row_index,
                 order_keys,
@@ -1402,10 +1582,6 @@ impl EngineRuntime {
                 .iter()
                 .map(|row| row.row_index)
                 .collect::<Vec<_>>();
-            let order_keys = sorted_rows
-                .iter()
-                .map(|row| row.order_keys.clone())
-                .collect::<Vec<_>>();
             if name == "avg"
                 && !_distinct
                 && !_star
@@ -1425,6 +1601,10 @@ impl EngineRuntime {
                 )?;
                 continue;
             }
+            let order_keys = sorted_rows
+                .iter()
+                .map(|row| row.order_keys.clone())
+                .collect::<Vec<SmallVec<[Value; 2]>>>();
             let (peer_starts, peer_ends) = compute_window_peer_bounds(&order_keys)?;
 
             match name {
@@ -3124,6 +3304,30 @@ impl EngineRuntime {
             }
         }
     }
+    fn try_eval_strftime_year_cast(
+        &self,
+        expr: &Expr,
+        dataset: &Dataset,
+        row: &[Value],
+        params: &[Value],
+        ctes: &BTreeMap<String, Dataset>,
+        excluded: Option<&Dataset>,
+    ) -> Result<Option<i64>> {
+        let Expr::Function { name, args } = expr else {
+            return Ok(None);
+        };
+        if !name.eq_ignore_ascii_case("strftime") || args.len() != 2 {
+            return Ok(None);
+        }
+        let Expr::Literal(Value::Text(format)) = &args[0] else {
+            return Ok(None);
+        };
+        if format != "%Y" {
+            return Ok(None);
+        }
+        let value = self.eval_expr(&args[1], dataset, row, params, ctes, excluded)?;
+        Ok(super::expressions::strftime_year_int64(&value))
+    }
     pub(crate) fn eval_expr(
         &self,
         expr: &Expr,
@@ -3423,10 +3627,18 @@ impl EngineRuntime {
                     .transpose()?
                     .map_or(Ok(Value::Null), Ok)
             }
-            Expr::Cast { expr, target_type } => cast_value(
-                self.eval_expr(expr, dataset, row, params, ctes, excluded)?,
-                *target_type,
-            ),
+            Expr::Cast { expr, target_type } => {
+                if *target_type == crate::catalog::ColumnType::Int64
+                    && let Some(year) = self
+                        .try_eval_strftime_year_cast(expr, dataset, row, params, ctes, excluded)?
+                {
+                    return Ok(Value::Int64(year));
+                }
+                cast_value(
+                    self.eval_expr(expr, dataset, row, params, ctes, excluded)?,
+                    *target_type,
+                )
+            }
             Expr::Collate { expr, .. } => {
                 self.eval_expr(expr, dataset, row, params, ctes, excluded)
             }
@@ -3573,5 +3785,184 @@ impl EngineRuntime {
             base_values[index] = cast_value;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PreparedIndexKeyEval;
+    use crate::catalog::{
+        ColumnSchema, ColumnType, IndexColumn, IndexKind, IndexSchema, TableSchema,
+    };
+    use crate::record::row::{Row, RowFieldSpan};
+    use crate::record::value::Value;
+    use smallvec::SmallVec;
+
+    fn column(name: &str, column_type: ColumnType) -> ColumnSchema {
+        ColumnSchema {
+            name: name.to_string(),
+            column_type,
+            spatial_type: None,
+            enum_type: None,
+            nullable: true,
+            default_sql: None,
+            generated_sql: None,
+            generated_stored: false,
+            primary_key: false,
+            unique: false,
+            auto_increment: false,
+            checks: Vec::new(),
+            foreign_key: None,
+        }
+    }
+
+    fn table() -> TableSchema {
+        TableSchema {
+            name: "t".to_string(),
+            temporary: false,
+            columns: vec![
+                column("id", ColumnType::Int64),
+                column("a", ColumnType::Int64),
+                column("b", ColumnType::Text),
+            ],
+            checks: Vec::new(),
+            foreign_keys: Vec::new(),
+            primary_key_columns: Vec::new(),
+            next_row_id: 1,
+            pk_index_root: None,
+        }
+    }
+
+    fn index(predicate_sql: &str) -> IndexSchema {
+        IndexSchema {
+            name: "ix".to_string(),
+            table_name: "t".to_string(),
+            kind: IndexKind::Btree,
+            unique: false,
+            columns: vec![IndexColumn {
+                column_name: Some("b".to_string()),
+                expression_sql: None,
+            }],
+            include_columns: Vec::new(),
+            predicate_sql: Some(predicate_sql.to_string()),
+            full_text: None,
+            fresh: true,
+            composite_key_v2: true,
+        }
+    }
+
+    fn raw_satisfies(index: &IndexSchema, table: &TableSchema, values: &[Value]) -> Option<bool> {
+        let evaluator = PreparedIndexKeyEval::new(index, table)
+            .expect("prepare evaluator")
+            .expect("supported index shape");
+        let needed = evaluator.needed_columns().to_vec();
+        let bytes = Row::new(values.to_vec()).encode().expect("encode row");
+        let mut spans = SmallVec::<[RowFieldSpan; 8]>::new();
+        Row::row_field_spans(&bytes, &needed, &mut spans).expect("extract spans");
+        evaluator
+            .row_satisfies_raw_spans(&bytes, &spans, &needed)
+            .expect("evaluate raw predicate")
+    }
+
+    #[test]
+    fn raw_predicate_matches_simple_comparisons() {
+        let table = table();
+        let not_empty = index("b <> ''");
+        assert_eq!(
+            raw_satisfies(
+                &not_empty,
+                &table,
+                &[
+                    Value::Int64(1),
+                    Value::Int64(7),
+                    Value::Text("x".to_string()),
+                ],
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            raw_satisfies(
+                &not_empty,
+                &table,
+                &[Value::Int64(1), Value::Int64(7), Value::Text(String::new()),],
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            raw_satisfies(
+                &not_empty,
+                &table,
+                &[Value::Int64(1), Value::Int64(7), Value::Null],
+            ),
+            Some(false)
+        );
+
+        let not_null = index("b IS NOT NULL");
+        assert_eq!(
+            raw_satisfies(
+                &not_null,
+                &table,
+                &[Value::Int64(1), Value::Int64(7), Value::Text(String::new()),],
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            raw_satisfies(
+                &not_null,
+                &table,
+                &[Value::Int64(1), Value::Int64(7), Value::Null],
+            ),
+            Some(false)
+        );
+
+        let combined = index("a = 7 AND b <> ''");
+        assert_eq!(
+            raw_satisfies(
+                &combined,
+                &table,
+                &[
+                    Value::Int64(1),
+                    Value::Int64(7),
+                    Value::Text("x".to_string()),
+                ],
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            raw_satisfies(
+                &combined,
+                &table,
+                &[
+                    Value::Int64(1),
+                    Value::Int64(8),
+                    Value::Text("x".to_string()),
+                ],
+            ),
+            Some(false)
+        );
+
+        let comparison = index("a > 0");
+        let evaluator = PreparedIndexKeyEval::new(&comparison, &table)
+            .expect("prepare comparison evaluator")
+            .expect("comparison serves a supported index");
+        assert!(!evaluator.raw_predicate_supported());
+    }
+
+    #[test]
+    fn span_decode_matches_encoded_values() {
+        let values = vec![
+            Value::Int64(1),
+            Value::Int64(7),
+            Value::Text("x".to_string()),
+        ];
+        let bytes = Row::new(values.clone()).encode().expect("encode row");
+        let mut spans = SmallVec::<[RowFieldSpan; 8]>::new();
+        Row::row_field_spans(&bytes, &[0, 1, 2], &mut spans).expect("extract spans");
+        for (position, expected) in values.iter().enumerate() {
+            let actual = Row::decode_span_value(&bytes, &spans[position])
+                .expect("decode span")
+                .expect("inline value");
+            assert_eq!(&actual, expected, "field {position}");
+        }
     }
 }

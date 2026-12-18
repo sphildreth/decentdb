@@ -132,6 +132,46 @@ typedef struct ddb_value_view_t {
   int64_t interval_micros;
 } ddb_value_view_t;
 
+typedef struct ddb_compact_bytes_t {
+  const uint8_t *data;
+  size_t len;
+} ddb_compact_bytes_t;
+
+typedef struct ddb_compact_pair_t {
+  uint64_t first;
+  uint64_t second;
+} ddb_compact_pair_t;
+
+typedef struct ddb_compact_interval_t {
+  int32_t months;
+  int32_t days;
+  int64_t micros;
+} ddb_compact_interval_t;
+
+typedef union ddb_compact_value_data_t {
+  int64_t int64_value;
+  double float64_value;
+  ddb_compact_bytes_t bytes;
+  uint8_t uuid_bytes[16];
+  ddb_compact_pair_t pair;
+  ddb_compact_interval_t interval;
+  uint8_t network[16];
+} ddb_compact_value_data_t;
+
+/*
+ * Compact row-view cell. Equivalent to the corresponding fields of
+ * ddb_value_view_t, but 24 bytes instead of the wide generic view. The
+ * semantic tag values are the same as ddb_value_view_t.
+ */
+typedef struct ddb_compact_value_t {
+  uint32_t tag;
+  uint8_t bool_value;
+  uint8_t decimal_scale;
+  uint8_t ip_family_or_mac_len;
+  uint8_t cidr_prefix_len;
+  ddb_compact_value_data_t value;
+} ddb_compact_value_t;
+
 typedef struct ddb_row_i64_text_f64_view_t {
   int64_t int64_value;
   const uint8_t *text_data;
@@ -425,6 +465,30 @@ ddb_status_t ddb_stmt_fetch_row_views(
     uint8_t include_current_row,
     size_t max_rows,
     const ddb_value_view_t **out_values,
+    size_t *out_rows,
+    size_t *out_columns);
+ddb_status_t ddb_stmt_reset_step_fetch_row_views(
+    ddb_stmt_t *stmt,
+    const ddb_value_view_t **out_values,
+    size_t *out_rows,
+    size_t *out_columns);
+ddb_status_t ddb_stmt_rebind_values_fetch_row_views(
+    ddb_stmt_t *stmt,
+    const ddb_value_t *values,
+    size_t value_count,
+    const ddb_value_view_t **out_values,
+    size_t *out_rows,
+    size_t *out_columns);
+ddb_status_t ddb_stmt_reset_step_fetch_compact_row_views(
+    ddb_stmt_t *stmt,
+    const ddb_compact_value_t **out_values,
+    size_t *out_rows,
+    size_t *out_columns);
+ddb_status_t ddb_stmt_rebind_values_fetch_compact_row_views(
+    ddb_stmt_t *stmt,
+    const ddb_value_t *values,
+    size_t value_count,
+    const ddb_compact_value_t **out_values,
     size_t *out_rows,
     size_t *out_columns);
 ddb_status_t ddb_stmt_fetch_rows_i64_text_f64(

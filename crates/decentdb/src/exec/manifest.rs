@@ -611,14 +611,146 @@ impl TablePageManifest {
     }
 
     pub(crate) fn row_by_id(&self, row_id: i64) -> Result<Option<TableRowRef<'_>>> {
-        let Some((position, _)) = self.rows.entry_for_row_id(row_id)? else {
+        let Some(entry) = self.rows.entry_by_row_id(row_id)? else {
             return Ok(None);
         };
-        self.row_at_position(position)
+        self.row_at_entry(entry)
+    }
+
+    pub(crate) fn row_matches_resolved_assignments(
+        &self,
+        row_id: i64,
+        assignments: &[(usize, Value)],
+    ) -> Result<Option<bool>> {
+        let Some(entry) = self.rows.entry_by_row_id(row_id)? else {
+            return Ok(None);
+        };
+        let chunk = self.chunks.get(entry.chunk_index as usize).ok_or_else(|| {
+            DbError::corruption("paged table chunk index exceeded chunk list length")
+        })?;
+        let Some(row_bytes) = self.row_bytes_for_entry(entry, chunk)? else {
+            return Ok(None);
+        };
+        for &(column_index, ref expected) in assignments {
+            let Some((_, _, span)) = Row::locate_field_span(row_bytes, column_index)? else {
+                return Ok(Some(false));
+            };
+            let payload = &row_bytes[span.start..span.end];
+            let matched = match expected {
+                Value::Null => span.tag == crate::record::row::TAG_NULL,
+                Value::Int64(v) => {
+                    span.tag == crate::record::row::TAG_INT64
+                        && Row::decode_int64_span_payload(payload) == Some(*v)
+                }
+                Value::Float64(v) => {
+                    if span.tag == crate::record::row::TAG_FLOAT64 && payload.len() == 8 {
+                        let bits = u64::from_le_bytes(payload.try_into().unwrap_or_default());
+                        Value::Float64(f64::from_bits(bits)) == Value::Float64(*v)
+                    } else {
+                        false
+                    }
+                }
+                Value::Bool(b) => {
+                    span.tag == crate::record::row::TAG_BOOL
+                        && payload.len() == 1
+                        && (payload[0] != 0) == *b
+                }
+                Value::Text(s) => {
+                    span.tag == crate::record::row::TAG_TEXT && payload == s.as_bytes()
+                }
+                _ => false,
+            };
+            if !matched {
+                return Ok(Some(false));
+            }
+        }
+        Ok(Some(true))
+    }
+
+    pub(crate) fn contains_live_row_id(&self, row_id: i64) -> Result<bool> {
+        let Some(entry) = self.rows.entry_by_row_id(row_id)? else {
+            return Ok(false);
+        };
+        let chunk = self.chunks.get(entry.chunk_index as usize).ok_or_else(|| {
+            DbError::corruption("paged table chunk index exceeded chunk list length")
+        })?;
+        Ok(self.row_bytes_for_entry(entry, chunk)?.is_some())
+    }
+
+    pub(crate) fn projected_query_rows_in_id_range(
+        &self,
+        low: i64,
+        high_exclusive: i64,
+        limit: usize,
+        offset: usize,
+        projection_indexes: &[usize],
+    ) -> Option<Vec<QueryRow>> {
+        if high_exclusive <= low || limit == 0 {
+            return Some(Vec::new());
+        }
+        let mut position = self.rows.first_position_at_or_after(low);
+        let mut skipped = 0usize;
+        let mut projected = Vec::with_capacity(limit.min(64));
+        while let Some(entry) = self.rows.entry_at(position).ok().flatten() {
+            if entry.row_id >= high_exclusive {
+                break;
+            }
+            position = position.saturating_add(1);
+            let chunk = self.chunks.get(entry.chunk_index as usize)?;
+            let Some(row_bytes) = self.row_bytes_for_entry(entry, chunk).ok()? else {
+                continue;
+            };
+            if skipped < offset {
+                skipped += 1;
+                continue;
+            }
+            if projected.len() >= limit {
+                break;
+            }
+            let values = Row::decode_projection_sorted_unique_with_overflow::<
+                page::InMemoryPageStore,
+            >(row_bytes, None, projection_indexes)
+            .ok()?;
+            projected.push(QueryRow::new(values));
+        }
+        Some(projected)
     }
 
     pub(crate) fn row_ids_in_range(&self, low: i64, high: i64) -> Vec<i64> {
         self.rows.row_ids_in_range(low, high)
+    }
+
+    pub(crate) fn projected_query_rows_window(
+        &self,
+        offset: usize,
+        take: usize,
+        descending: bool,
+        projection_indexes: &[usize],
+    ) -> Option<Vec<QueryRow>> {
+        if !self.tombstoned_row_ids.is_empty() {
+            return None;
+        }
+        let total = self.rows.len();
+        if offset >= total || take == 0 {
+            return Some(Vec::new());
+        }
+        let count = (total - offset).min(take);
+        let mut projected = Vec::with_capacity(count.min(64));
+        for index in 0..count {
+            let pos = if descending {
+                total - 1 - offset - index
+            } else {
+                offset + index
+            };
+            let entry = self.rows.entry_at(pos).ok().flatten()?;
+            let values = match self.projected_values_for_entry(entry, projection_indexes) {
+                Ok(Some(values)) => values,
+                Ok(None) => return None,
+                Err(_) => return None,
+            };
+            projected.push(QueryRow::new(values));
+        }
+        Some(projected)
     }
 
     pub(crate) fn row_ids_window(&self, offset: usize, take: usize, descending: bool) -> Vec<i64> {
@@ -633,10 +765,10 @@ impl TablePageManifest {
     /// delete manifest rebuild to avoid decoding base payloads.
     pub(crate) fn chunk_index_for_row_id(&self, row_id: i64) -> Option<usize> {
         self.rows
-            .entry_for_row_id(row_id)
+            .entry_by_row_id(row_id)
             .ok()
             .flatten()
-            .map(|(_, entry)| entry.chunk_index as usize)
+            .map(|entry| entry.chunk_index as usize)
     }
 
     pub(crate) fn projected_values_by_id(
@@ -644,13 +776,13 @@ impl TablePageManifest {
         row_id: i64,
         projection_indexes: &[usize],
     ) -> Result<Option<Vec<Value>>> {
-        let Some((position, _)) = self.rows.entry_for_row_id(row_id)? else {
+        let Some(entry) = self.rows.entry_by_row_id(row_id)? else {
             return Ok(None);
         };
-        self.projected_values_at_position(position, projection_indexes)
+        self.projected_values_for_entry(entry, projection_indexes)
     }
 
-    fn row_bytes_for_entry<'a>(
+    pub(crate) fn row_bytes_for_entry<'a>(
         &'a self,
         entry: TablePageEntry,
         chunk: &'a TablePageManifestChunk,
@@ -722,10 +854,7 @@ impl TablePageManifest {
         })
     }
 
-    pub(crate) fn row_at_position(&self, position: usize) -> Result<Option<TableRowRef<'_>>> {
-        let Some(entry) = self.rows.entry_at(position)? else {
-            return Ok(None);
-        };
+    fn row_at_entry(&self, entry: TablePageEntry) -> Result<Option<TableRowRef<'_>>> {
         let chunk = self.chunks.get(entry.chunk_index as usize).ok_or_else(|| {
             DbError::corruption("paged table chunk index exceeded chunk list length")
         })?;
@@ -739,14 +868,18 @@ impl TablePageManifest {
         })))
     }
 
-    fn projected_values_at_position(
-        &self,
-        position: usize,
-        projection_indexes: &[usize],
-    ) -> Result<Option<Vec<Value>>> {
+    pub(crate) fn row_at_position(&self, position: usize) -> Result<Option<TableRowRef<'_>>> {
         let Some(entry) = self.rows.entry_at(position)? else {
             return Ok(None);
         };
+        self.row_at_entry(entry)
+    }
+
+    fn projected_values_for_entry(
+        &self,
+        entry: TablePageEntry,
+        projection_indexes: &[usize],
+    ) -> Result<Option<Vec<Value>>> {
         let chunk = self.chunks.get(entry.chunk_index as usize).ok_or_else(|| {
             DbError::corruption("paged table chunk index exceeded chunk list length")
         })?;
@@ -761,8 +894,84 @@ impl TablePageManifest {
         .map(Some)
     }
 
+    /// Visits visible rows in manifest order, decoding only the projected
+    /// columns. This avoids a row-id directory lookup per row for cache builds
+    /// and projected scans.
+    pub(crate) fn visit_projected_rows<F>(
+        &self,
+        projection_indexes: &[usize],
+        mut visitor: F,
+    ) -> Result<()>
+    where
+        F: FnMut(i64, Vec<Value>) -> Result<bool>,
+    {
+        for position in 0..self.rows.len() {
+            let Some(entry) = self.rows.entry_at(position)? else {
+                continue;
+            };
+            let Some(values) = self.projected_values_for_entry(entry, projection_indexes)? else {
+                continue;
+            };
+            if !visitor(entry.row_id, values)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn visit_rows_matching_text_eq<F>(
+        &self,
+        column_index: usize,
+        expected_bytes: &[u8],
+        mut visitor: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&[Value]) -> Result<bool>,
+    {
+        for position in 0..self.rows.len() {
+            let Some(entry) = self.rows.entry_at(position)? else {
+                continue;
+            };
+            let Some(chunk) = self.chunks.get(entry.chunk_index as usize) else {
+                return Err(DbError::corruption(
+                    "paged table chunk index exceeded chunk list length",
+                ));
+            };
+            let Some(row_bytes) = self.row_bytes_for_entry(entry, chunk)? else {
+                continue;
+            };
+            let Some((_, _, span)) = Row::locate_field_span(row_bytes, column_index)? else {
+                continue;
+            };
+            if span.tag == crate::record::row::TAG_TEXT {
+                if &row_bytes[span.start..span.end] != expected_bytes {
+                    continue;
+                }
+            } else if span.tag == crate::record::row::TAG_TEXT_OVERFLOW {
+                let row = Row::decode(row_bytes)?;
+                let values = row.into_values();
+                let matches = matches!(
+                    values.get(column_index),
+                    Some(Value::Text(text)) if text.as_bytes() == expected_bytes
+                );
+                if matches && !visitor(&values)? {
+                    break;
+                }
+                continue;
+            } else {
+                continue;
+            }
+            let row = Row::decode(row_bytes)?;
+            let values = row.into_values();
+            if !visitor(&values)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn full_query_row_by_id(&self, row_id: i64) -> Result<Option<QueryRow>> {
-        let Some((_, entry)) = self.rows.entry_for_row_id(row_id)? else {
+        let Some(entry) = self.rows.entry_by_row_id(row_id)? else {
             return Ok(None);
         };
         let chunk = self.chunks.get(entry.chunk_index as usize).ok_or_else(|| {
@@ -796,6 +1005,32 @@ impl TablePageManifest {
             visitor(entry.row_id, Row::decode_int64_at(row_bytes, column_index)?)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn visit_row_ids<F>(&self, mut visitor: F) -> Result<()>
+    where
+        F: FnMut(i64) -> Result<()>,
+    {
+        for entry in self.rows.iter() {
+            let entry = entry?;
+            let chunk = self.chunks.get(entry.chunk_index as usize).ok_or_else(|| {
+                DbError::corruption("paged table chunk index exceeded chunk list length")
+            })?;
+            if self.row_bytes_for_entry(entry, chunk)?.is_some() {
+                visitor(entry.row_id)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn row_bytes_by_id(&self, row_id: i64) -> Result<Option<&[u8]>> {
+        let Some(entry) = self.rows.entry_by_row_id(row_id)? else {
+            return Ok(None);
+        };
+        let chunk = self.chunks.get(entry.chunk_index as usize).ok_or_else(|| {
+            DbError::corruption("paged table chunk index exceeded chunk list length")
+        })?;
+        self.row_bytes_for_entry(entry, chunk)
     }
 
     pub(crate) fn visit_row_bytes<F>(&self, mut visitor: F) -> Result<()>

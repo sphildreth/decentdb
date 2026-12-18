@@ -197,6 +197,13 @@ paged_row_storage=false
 `retain_paged_row_sources_after_commit=true` keeps decoded row sources available
 after commit so repeated statements avoid reloading the same table data.
 
+Even with the low-memory default, the engine keeps a single write-hot decoded
+paged manifest so a sequence of single-row writes on the same handle does not
+re-decode the whole table between commits. This is a bounded write path cache,
+not a change to the row-source retention contract; set
+`retain_paged_row_sources_after_commit=true` when the whole table should stay
+resident across reads as well.
+
 `paged_row_storage=false` favors resident in-memory table data. This improves
 many hot read/write paths and avoids deferred-table reload cost, but it uses
 more memory. Keep paged row storage enabled for very large cold tables or when

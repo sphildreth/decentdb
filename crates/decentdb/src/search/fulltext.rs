@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
+use smallvec::SmallVec;
+
 pub(crate) const FTS_DDL_ERROR_PREFIX: &str = "FTS DDL error:";
 pub(crate) const FTS_QUERY_ERROR_PREFIX: &str = "FTS query error:";
 pub(crate) const FTS_SEMANTIC_ERROR_PREFIX: &str = "FTS semantic error:";
@@ -32,7 +34,7 @@ pub(crate) struct FullTextSearchHit {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct TermDocumentInfo {
     frequency: u32,
-    positions: Vec<u32>,
+    positions: SmallVec<[u32; 4]>,
 }
 
 #[derive(Clone, Default)]
@@ -40,7 +42,7 @@ struct FullTextHasher(u64);
 
 type FullTextBuildHasher = BuildHasherDefault<FullTextHasher>;
 type TermMap<V> = HashMap<String, V, FullTextBuildHasher>;
-type RowIdList = Vec<u64>;
+type RowIdList = Vec<FullTextPosting>;
 type DocumentMap = HashMap<u64, FullTextDocument, FullTextBuildHasher>;
 
 fn term_map_with_capacity<V>(capacity: usize) -> TermMap<V> {
@@ -137,8 +139,14 @@ impl FullTextIndexBuilder {
             self.non_empty_document_count += 1;
             self.total_document_len += u64::from(document.doc_len);
         }
-        for term in document.terms.keys() {
-            insert_posting_row(&mut self.postings, term, row_id);
+        for (term, info) in &document.terms {
+            insert_posting_row(
+                &mut self.postings,
+                term,
+                row_id,
+                info.frequency,
+                document.doc_len,
+            );
         }
         self.documents.insert(row_id, document);
     }
@@ -211,8 +219,14 @@ impl FullTextIndex {
             self.non_empty_document_count += 1;
             self.total_document_len += u64::from(document.doc_len);
         }
-        for term in document.terms.keys() {
-            insert_posting_row(Arc::make_mut(&mut self.postings), term, row_id);
+        for (term, info) in &document.terms {
+            insert_posting_row(
+                Arc::make_mut(&mut self.postings),
+                term,
+                row_id,
+                info.frequency,
+                document.doc_len,
+            );
         }
         Arc::make_mut(&mut self.documents).insert(row_id, document);
     }
@@ -244,23 +258,41 @@ impl FullTextIndex {
     where
         I: IntoIterator<Item = u64>,
     {
+        let FullTextIndex {
+            documents,
+            deleted_row_ids,
+            deleted_term_counts,
+            non_empty_document_count,
+            total_document_len,
+            ..
+        } = self;
+        // Accumulate term increments across the whole batch so repeated terms
+        // share one ordered-map lookup and one owned key allocation.
+        let mut term_increments: HashMap<&str, usize, FullTextBuildHasher> =
+            HashMap::with_hasher(FullTextBuildHasher::default());
         for row_id in row_ids {
-            if self.deleted_row_ids.contains(&row_id) {
+            if deleted_row_ids.contains(&row_id) {
                 continue;
             }
-            let Some(document) = self.documents.get(&row_id) else {
+            let Some(document) = documents.get(&row_id) else {
                 continue;
             };
             if document.doc_len > 0 {
-                self.non_empty_document_count = self.non_empty_document_count.saturating_sub(1);
-                self.total_document_len = self
-                    .total_document_len
-                    .saturating_sub(u64::from(document.doc_len));
+                *non_empty_document_count = non_empty_document_count.saturating_sub(1);
+                *total_document_len =
+                    total_document_len.saturating_sub(u64::from(document.doc_len));
             }
             for term in document.terms.keys() {
-                *self.deleted_term_counts.entry(term.clone()).or_default() += 1;
+                *term_increments.entry(term.as_str()).or_insert(0) += 1;
             }
-            self.deleted_row_ids.insert(row_id);
+            deleted_row_ids.insert(row_id);
+        }
+        for (term, increment) in term_increments {
+            if let Some(deleted_count) = deleted_term_counts.get_mut(term) {
+                *deleted_count = deleted_count.saturating_add(increment);
+            } else {
+                deleted_term_counts.insert(term.to_string(), increment);
+            }
         }
     }
 
@@ -296,6 +328,35 @@ impl FullTextIndex {
         query_text: &str,
     ) -> Result<Vec<FullTextSearchHit>, FullTextIndexError> {
         self.search_top_k(query_text, usize::MAX)
+    }
+    /// Returns the ids of live documents matching the query, in ascending
+    /// row-id order and without computing BM25 scores.
+    ///
+    /// A caller that only projects the row id does not need document scoring;
+    /// avoiding it lets full-text filtering use the postings lists instead of
+    /// scanning the base table.
+    pub(crate) fn matching_row_ids(
+        &self,
+        query_text: &str,
+    ) -> Result<Vec<u64>, FullTextIndexError> {
+        let query = parse_runtime_query(&self.config, query_text)?;
+        let mut row_ids = if query_is_postings_resolvable(&query) {
+            candidate_row_ids_for_query(self, &query)
+        } else {
+            let mut matched = Vec::new();
+            for (row_id, document) in self.documents.iter() {
+                if !self.deleted_row_ids.contains(row_id)
+                    && query_matches_document(self, document, &query)
+                {
+                    matched.push(*row_id);
+                }
+            }
+            matched
+        };
+        row_ids.retain(|row_id| !self.deleted_row_ids.contains(row_id));
+        row_ids.sort_unstable();
+        row_ids.dedup();
+        Ok(row_ids)
     }
 
     pub(crate) fn search_top_k(
@@ -399,23 +460,32 @@ impl FullTextIndex {
     /// cold BM25 query score its candidates from the query terms' posting
     /// lists alone, without reading a document-length section (ADR 0235).
     pub(crate) fn snapshot_term_frequencies(&self) -> Vec<FullTextTermPostings> {
-        let mut terms = BTreeMap::<String, Vec<FullTextPosting>>::new();
-        for (row_id, document) in self.documents.iter() {
-            if self.deleted_row_ids.contains(row_id) {
+        let has_deleted = !self.deleted_row_ids.is_empty();
+        let mut entries = Vec::with_capacity(self.postings.len());
+        for (term, rows) in self.postings.iter() {
+            let mut postings = Vec::with_capacity(rows.len());
+            let mut sorted = true;
+            let mut previous_row_id = None;
+            for &(row_id, frequency, doc_len) in rows {
+                if has_deleted && self.deleted_row_ids.contains(&row_id) {
+                    continue;
+                }
+                if previous_row_id.is_some_and(|previous| previous >= row_id) {
+                    sorted = false;
+                }
+                previous_row_id = Some(row_id);
+                postings.push((row_id, frequency, doc_len));
+            }
+            if postings.is_empty() {
                 continue;
             }
-            for (term, info) in &document.terms {
-                terms.entry(term.clone()).or_default().push((
-                    *row_id,
-                    info.frequency,
-                    document.doc_len,
-                ));
+            if !sorted {
+                postings.sort_unstable_by_key(|(row_id, _, _)| *row_id);
             }
+            entries.push((term.clone(), postings));
         }
-        for postings in terms.values_mut() {
-            postings.sort_unstable_by_key(|(row_id, _, _)| *row_id);
-        }
-        terms.into_iter().collect()
+        entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        entries
     }
 
     /// Live `(row id, document length)` pairs sorted by row id.
@@ -543,16 +613,22 @@ impl FullTextIndex {
     }
 }
 
-fn insert_posting_row(postings: &mut TermMap<RowIdList>, term: &str, row_id: u64) {
+fn insert_posting_row(
+    postings: &mut TermMap<RowIdList>,
+    term: &str,
+    row_id: u64,
+    frequency: u32,
+    doc_len: u32,
+) {
     if let Some(rows) = postings.get_mut(term) {
-        rows.push(row_id);
+        rows.push((row_id, frequency, doc_len));
         return;
     }
-    postings.insert(term.to_string(), vec![row_id]);
+    postings.insert(term.to_string(), vec![(row_id, frequency, doc_len)]);
 }
 
 fn remove_posting_row(rows: &mut RowIdList, row_id: u64) {
-    rows.retain(|existing| *existing != row_id);
+    rows.retain(|entry| entry.0 != row_id);
 }
 
 fn decrement_deleted_term_count(counts: &mut BTreeMap<String, usize>, term: &str) {
@@ -748,7 +824,7 @@ fn candidate_row_ids_for_query(index: &FullTextIndex, query: &FtsQuery) -> Vec<u
             let analyzed = index.config.analyze(&clause[0].text);
             if analyzed.len() == 1 {
                 if let Some(rows) = index.postings.get(analyzed[0].as_str()) {
-                    candidates.extend(rows.iter().copied());
+                    candidates.extend(rows.iter().map(|entry| entry.0));
                 }
                 continue;
             }
@@ -759,7 +835,7 @@ fn candidate_row_ids_for_query(index: &FullTextIndex, query: &FtsQuery) -> Vec<u
             let mut term_rows: BTreeSet<u64> = BTreeSet::new();
             for token in analyzed {
                 if let Some(rows) = index.postings.get(token.as_str()) {
-                    term_rows.extend(rows.iter().copied());
+                    term_rows.extend(rows.iter().map(|entry| entry.0));
                 }
             }
             clause_rows = Some(match clause_rows {

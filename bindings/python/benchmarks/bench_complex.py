@@ -508,7 +508,15 @@ def storage_size_bytes(db_path):
 
 def setup_decentdb(db_path, *, options="", stmt_cache_size=128, initialize_complex=True):
     _cleanup_db_files(db_path)
-    conn = decentdb.connect(db_path, options=options, stmt_cache_size=stmt_cache_size)
+    # bench_complex runs in a single OS process with one connection (no
+    # multiprocessing/threads), so single_process_unsafe coordination is safe.
+    # It skips the per-read coordination-sidecar check that Auto mode pays.
+    conn = decentdb.connect(
+        db_path,
+        options=options,
+        stmt_cache_size=stmt_cache_size,
+        process_coordination="single_process_unsafe",
+    )
     if initialize_complex:
         setup_schema(conn, "decentdb")
     return conn
@@ -3267,7 +3275,7 @@ def run_showdown_benchmark(
             FROM top_dirs d
             JOIN directed dir ON dir.person_id = d.person_id
             GROUP BY d.person_id, d.films, d.avg_rating
-            ORDER BY d.avg_rating DESC
+            ORDER BY d.avg_rating DESC, d.person_id ASC
             LIMIT 20
             """,
             (),

@@ -7,7 +7,7 @@ pub(crate) fn paged_row_append_plan_count() -> u64 {
     PAGED_ROW_APPEND_PLAN_COUNT.with(std::cell::Cell::get)
 }
 
-const OVERLAY_COMPACT_MAX_BYTES: usize = 16_384;
+const OVERLAY_COMPACT_MAX_BYTES: usize = 65_536;
 const OVERLAY_COMPACT_MAX_ROWS: usize = 128;
 const SMALL_PAGED_DELETE_INPLACE_LIMIT: usize = 64;
 
@@ -235,6 +235,18 @@ pub(crate) fn apply_paged_chunk_row_update(
     entry: TablePageEntry,
     next_values: &[Value],
 ) -> Result<bool> {
+    let mut encoded_values = Vec::with_capacity(128);
+    Row::encode_values_into(next_values, &mut encoded_values)?;
+    apply_paged_chunk_encoded_row_update(sparse, chunks, tombstoned_row_ids, entry, &encoded_values)
+}
+
+pub(crate) fn apply_paged_chunk_encoded_row_update(
+    sparse: &mut SparsePagedRows,
+    chunks: &mut [TablePageManifestChunk],
+    tombstoned_row_ids: &mut BTreeSet<i64>,
+    entry: TablePageEntry,
+    encoded_values: &[u8],
+) -> Result<bool> {
     let chunk_index = usize::try_from(entry.chunk_index)
         .map_err(|_| DbError::corruption("paged table chunk index exceeded chunk list length"))?;
     let Some(chunk) = chunks.get_mut(chunk_index) else {
@@ -242,9 +254,6 @@ pub(crate) fn apply_paged_chunk_row_update(
             "paged table chunk index exceeded chunk list length",
         ));
     };
-
-    let mut encoded_values = Vec::with_capacity(128);
-    Row::encode_values_into(next_values, &mut encoded_values)?;
 
     if !entry.is_overlay && !chunk.tombstoned_row_ids.contains(&entry.row_id) {
         let overlay_payload = chunk.overlay_payload.get_or_insert_with(|| {
@@ -256,7 +265,7 @@ pub(crate) fn apply_paged_chunk_row_update(
         let locator = append_encoded_table_payload_row(
             Arc::make_mut(overlay_payload),
             entry.row_id,
-            &encoded_values,
+            encoded_values,
         )?;
         Arc::make_mut(&mut chunk.tombstoned_row_ids).insert(entry.row_id);
         tombstoned_row_ids.insert(entry.row_id);
@@ -267,26 +276,56 @@ pub(crate) fn apply_paged_chunk_row_update(
             locator,
         });
     } else {
-        let existing_overlay = chunk
-            .overlay_payload
-            .as_deref()
-            .map_or(&[][..], |payload| payload.as_slice());
-        let empty_skip = BTreeSet::new();
-        let rewritten = rewrite_overlay_payload_raw(
-            existing_overlay,
-            &empty_skip,
-            Some((entry.row_id, &encoded_values)),
-        )?;
-        chunk.overlay_payload = rewritten.payload.map(Arc::new);
-        tombstoned_row_ids.insert(entry.row_id);
-        for (updated_row_id, locator) in rewritten.locators {
-            sparse.update_entry(TablePageEntry {
-                row_id: updated_row_id,
-                chunk_index: entry.chunk_index,
-                is_overlay: true,
-                locator,
-            });
+        // Repeated updates usually rewrite a row already stored in the chunk's
+        // overlay with an encoded value of the same width. Overwrite those
+        // bytes in place instead of re-encoding every overlay row; the locator
+        // and all other rows' offsets stay valid.
+        let in_place = {
+            let existing_overlay = chunk
+                .overlay_payload
+                .as_deref()
+                .map_or(&[][..], |payload| payload.as_slice());
+            entry.is_overlay
+                && entry.locator.byte_len as usize == encoded_values.len()
+                && usize::try_from(entry.locator.byte_offset)
+                    .ok()
+                    .and_then(|offset| offset.checked_add(encoded_values.len()))
+                    .is_some_and(|end| end <= existing_overlay.len())
+        };
+        if in_place {
+            if let Some(payload) = chunk.overlay_payload.as_mut() {
+                let payload = Arc::make_mut(payload);
+                let offset = entry.locator.byte_offset as usize;
+                let end = offset.saturating_add(encoded_values.len());
+                let Some(slot) = payload.get_mut(offset..end) else {
+                    return Err(DbError::corruption(
+                        "paged row overlay locator is outside the overlay payload",
+                    ));
+                };
+                slot.copy_from_slice(encoded_values);
+            }
+        } else {
+            let existing_overlay = chunk
+                .overlay_payload
+                .as_deref()
+                .map_or(&[][..], |payload| payload.as_slice());
+            let empty_skip = BTreeSet::new();
+            let rewritten = rewrite_overlay_payload_raw(
+                existing_overlay,
+                &empty_skip,
+                Some((entry.row_id, encoded_values)),
+            )?;
+            chunk.overlay_payload = rewritten.payload.map(Arc::new);
+            for (updated_row_id, locator) in rewritten.locators {
+                sparse.update_entry(TablePageEntry {
+                    row_id: updated_row_id,
+                    chunk_index: entry.chunk_index,
+                    is_overlay: true,
+                    locator,
+                });
+            }
         }
+        tombstoned_row_ids.insert(entry.row_id);
     }
 
     chunk.overlay_pointer = None;
@@ -302,6 +341,646 @@ pub(crate) fn apply_paged_chunk_row_update(
     }
 
     Ok(true)
+}
+
+pub(crate) struct PagedRawArithmeticUpdateSpec<'a> {
+    pub(crate) column_index: usize,
+    pub(crate) column_type: ColumnType,
+    pub(crate) nullable: bool,
+    pub(crate) op: crate::sql::ast::BinaryOp,
+    pub(crate) delta: &'a Value,
+    pub(crate) collect_index_changes: bool,
+    pub(crate) returning_projection_indexes: Option<&'a [usize]>,
+}
+
+pub(crate) struct PagedRawArithmeticUpdateOutcome {
+    pub(crate) affected_rows: u64,
+    pub(crate) changed_rows: u64,
+    pub(crate) index_changes: Vec<(i64, Value, Value)>,
+    pub(crate) returning_rows: Vec<(i64, Vec<Value>)>,
+    pub(crate) pk_locators_preserved: bool,
+}
+
+#[derive(Clone, Copy)]
+enum RawArithmeticDelta {
+    Int64 { op_add: bool, delta: i64 },
+    Float64 { op_add: bool, delta: f64 },
+}
+
+fn prepare_raw_arithmetic_delta(
+    column_type: ColumnType,
+    op: crate::sql::ast::BinaryOp,
+    delta: &Value,
+) -> Option<RawArithmeticDelta> {
+    let op_add = match op {
+        crate::sql::ast::BinaryOp::Add => true,
+        crate::sql::ast::BinaryOp::Sub => false,
+        _ => return None,
+    };
+    match (column_type, delta) {
+        (ColumnType::Int64, Value::Int64(d)) => {
+            Some(RawArithmeticDelta::Int64 { op_add, delta: *d })
+        }
+        (ColumnType::Float64, Value::Float64(d)) => {
+            Some(RawArithmeticDelta::Float64 { op_add, delta: *d })
+        }
+        (ColumnType::Float64, Value::Int64(d)) => Some(RawArithmeticDelta::Float64 {
+            op_add,
+            delta: *d as f64,
+        }),
+        _ => None,
+    }
+}
+
+type RawArithmeticCellResult = (usize, usize, Value, Value, usize, bool);
+
+fn compute_raw_arithmetic_cell(
+    row_bytes: &[u8],
+    column_index: usize,
+    nullable: bool,
+    raw_delta: RawArithmeticDelta,
+    encoded_buf: &mut [u8; 16],
+) -> Result<Option<RawArithmeticCellResult>> {
+    let Some((field_start, field_end, span)) = Row::locate_field_span(row_bytes, column_index)?
+    else {
+        return Ok(None);
+    };
+    let payload = &row_bytes[span.start..span.end];
+    match raw_delta {
+        RawArithmeticDelta::Int64 { op_add, delta } => match span.tag {
+            crate::record::row::TAG_NULL => {
+                if !payload.is_empty() {
+                    return Err(DbError::corruption("NULL field must have empty payload"));
+                }
+                if !nullable {
+                    return Err(DbError::constraint("column may not be NULL"));
+                }
+                Ok(Some((
+                    field_start,
+                    field_end,
+                    Value::Null,
+                    Value::Null,
+                    0,
+                    true,
+                )))
+            }
+            crate::record::row::TAG_INT64 => {
+                let Some(old_val) = Row::decode_int64_span_payload(payload) else {
+                    return Ok(None);
+                };
+                let Some(next_val) = (if op_add {
+                    old_val.checked_add(delta)
+                } else {
+                    old_val.checked_sub(delta)
+                }) else {
+                    return Ok(None);
+                };
+                let no_op = next_val == old_val;
+                let encoded_len = if no_op {
+                    0
+                } else {
+                    Row::encode_int64_field_into_buf(next_val, encoded_buf)
+                };
+                Ok(Some((
+                    field_start,
+                    field_end,
+                    Value::Int64(old_val),
+                    Value::Int64(next_val),
+                    encoded_len,
+                    no_op,
+                )))
+            }
+            _ => Ok(None),
+        },
+        RawArithmeticDelta::Float64 { op_add, delta } => match span.tag {
+            crate::record::row::TAG_NULL => {
+                if !payload.is_empty() {
+                    return Err(DbError::corruption("NULL field must have empty payload"));
+                }
+                if !nullable {
+                    return Err(DbError::constraint("column may not be NULL"));
+                }
+                Ok(Some((
+                    field_start,
+                    field_end,
+                    Value::Null,
+                    Value::Null,
+                    0,
+                    true,
+                )))
+            }
+            crate::record::row::TAG_FLOAT64 => {
+                let Ok(bytes) = <[u8; 8]>::try_from(payload) else {
+                    return Err(DbError::corruption("FLOAT64 payload length is invalid"));
+                };
+                let old_val = f64::from_le_bytes(bytes);
+                let next_val = if op_add {
+                    old_val + delta
+                } else {
+                    old_val - delta
+                };
+                let no_op = next_val == old_val;
+                let encoded_len = if no_op {
+                    0
+                } else {
+                    let mut float_buf = [0_u8; 10];
+                    Row::encode_float64_field_into_buf(next_val, &mut float_buf);
+                    encoded_buf[..10].copy_from_slice(&float_buf);
+                    10
+                };
+                Ok(Some((
+                    field_start,
+                    field_end,
+                    Value::Float64(old_val),
+                    Value::Float64(next_val),
+                    encoded_len,
+                    no_op,
+                )))
+            }
+            _ => Ok(None),
+        },
+    }
+}
+
+fn project_raw_returning_row(
+    row_bytes: &[u8],
+    projection_indexes: &[usize],
+    updated_column_index: usize,
+    updated_value: &Value,
+) -> Result<Option<Vec<Value>>> {
+    let mut values = match Row::decode_projection_with_overflow::<
+        crate::storage::page::InMemoryPageStore,
+    >(row_bytes, None, projection_indexes)
+    {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    for (slot, &col_idx) in projection_indexes.iter().enumerate() {
+        if col_idx == updated_column_index {
+            values[slot] = updated_value.clone();
+        }
+    }
+    Ok(Some(values))
+}
+
+fn update_chunk_directory_locators(
+    directory: &mut TablePageDirectory,
+    chunk_index: usize,
+    row_locators: &[(i64, RowLocatorV1)],
+) -> Result<()> {
+    match directory {
+        TablePageDirectory::Dense(dense) => {
+            let chunk_start = if chunk_index == 0 {
+                0
+            } else {
+                dense.chunk_ends.get(chunk_index - 1).copied().unwrap_or(0)
+            };
+            let chunk_end = dense.chunk_ends.get(chunk_index).copied().unwrap_or(0);
+            if chunk_end.saturating_sub(chunk_start) != row_locators.len() {
+                return Err(DbError::corruption(
+                    "dense paged chunk row count diverged during arithmetic update",
+                ));
+            }
+            for (offset, &(_, locator)) in row_locators.iter().enumerate() {
+                dense.locators[chunk_start + offset] = locator;
+            }
+            Ok(())
+        }
+        TablePageDirectory::Sparse(sparse) => {
+            let chunk_u32 = u32::try_from(chunk_index)
+                .map_err(|_| DbError::constraint("table chunk index exceeds u32"))?;
+            for &(row_id, locator) in row_locators {
+                sparse.update_entry(TablePageEntry {
+                    row_id,
+                    chunk_index: chunk_u32,
+                    is_overlay: false,
+                    locator,
+                });
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Attempts a chunk-streaming raw-byte numeric (`+`/`-`) arithmetic update directly on
+/// an owned `TablePageManifest`, updating only touched chunks and leaving untouched chunks'
+/// `Arc`, `pointer`, and `checksum` completely intact.
+///
+/// Returns `(manifest, None)` cleanly before any mutation if a row requires the full
+/// value-decoded path.
+pub(crate) fn apply_raw_paged_numeric_arithmetic_update(
+    mut manifest: TablePageManifest,
+    matching_row_ids: &[i64],
+    spec: PagedRawArithmeticUpdateSpec<'_>,
+) -> Result<(TablePageManifest, Option<PagedRawArithmeticUpdateOutcome>)> {
+    let Some(raw_delta) = prepare_raw_arithmetic_delta(spec.column_type, spec.op, spec.delta)
+    else {
+        return Ok((manifest, None));
+    };
+    if matching_row_ids.is_empty() {
+        return Ok((
+            manifest,
+            Some(PagedRawArithmeticUpdateOutcome {
+                affected_rows: 0,
+                changed_rows: 0,
+                index_changes: Vec::new(),
+                returning_rows: Vec::new(),
+                pk_locators_preserved: true,
+            }),
+        ));
+    }
+    if spec.returning_projection_indexes.is_some() && matching_row_ids.len() > 512 {
+        return Ok((manifest, None));
+    }
+
+    const TARGETED_LIMIT: usize = 512;
+    let is_targeted = matching_row_ids.len() <= TARGETED_LIMIT;
+
+    let mut targeted_entries: Vec<(usize, i64, usize)> = Vec::new();
+    let mut touched_chunks: Vec<usize> = Vec::new();
+    let mut sorted_ids_owned: Vec<i64>;
+    let sorted_ids_slice: &[i64] = if is_targeted {
+        targeted_entries.reserve(matching_row_ids.len());
+        for (order_pos, &row_id) in matching_row_ids.iter().enumerate() {
+            let Some(entry) = manifest.rows.entry_for_row_id(row_id)? else {
+                return Err(DbError::internal(format!(
+                    "row {row_id} vanished during UPDATE"
+                )));
+            };
+            targeted_entries.push((entry.1.chunk_index as usize, row_id, order_pos));
+        }
+        targeted_entries.sort_unstable_by_key(|&(c, r, _)| (c, r));
+        for &(c, _, _) in &targeted_entries {
+            if touched_chunks.last().copied() != Some(c) {
+                touched_chunks.push(c);
+            }
+        }
+        &[]
+    } else {
+        let already_sorted = matching_row_ids.windows(2).all(|w| w[0] < w[1]);
+        if already_sorted {
+            matching_row_ids
+        } else {
+            sorted_ids_owned = matching_row_ids.to_vec();
+            sorted_ids_owned.sort_unstable();
+            sorted_ids_owned.dedup();
+            &sorted_ids_owned
+        }
+    };
+
+    // Fold overlays/tombstones only on chunks we will actually modify so raw base payload
+    // rewriting never diverges from chunk overlay state.
+    let need_overlay_fold = if is_targeted {
+        touched_chunks.iter().any(|&c| {
+            manifest.chunks.get(c).is_some_and(|chunk| {
+                chunk.overlay_payload.is_some() || !chunk.tombstoned_row_ids.is_empty()
+            })
+        })
+    } else {
+        manifest
+            .chunks
+            .iter()
+            .any(|chunk| chunk.overlay_payload.is_some() || !chunk.tombstoned_row_ids.is_empty())
+    };
+    if need_overlay_fold {
+        let sparse = Arc::make_mut(&mut manifest.rows).sparse_rows_mut()?;
+        let chunks = Arc::make_mut(&mut manifest.chunks);
+        let tombstoned_row_ids = Arc::make_mut(&mut manifest.tombstoned_row_ids);
+        if is_targeted {
+            for &chunk_index in &touched_chunks {
+                if chunks[chunk_index].overlay_payload.is_some()
+                    || !chunks[chunk_index].tombstoned_row_ids.is_empty()
+                {
+                    let c_u32 = u32::try_from(chunk_index)
+                        .map_err(|_| DbError::constraint("table chunk index exceeds u32"))?;
+                    compact_paged_chunk_with_directory(
+                        sparse,
+                        &mut chunks[chunk_index],
+                        tombstoned_row_ids,
+                        c_u32,
+                    )?;
+                }
+            }
+        } else {
+            for (chunk_index, chunk) in chunks.iter_mut().enumerate() {
+                if chunk.overlay_payload.is_some() || !chunk.tombstoned_row_ids.is_empty() {
+                    let c_u32 = u32::try_from(chunk_index)
+                        .map_err(|_| DbError::constraint("table chunk index exceeds u32"))?;
+                    compact_paged_chunk_with_directory(sparse, chunk, tombstoned_row_ids, c_u32)?;
+                }
+            }
+        }
+    }
+
+    let mut affected_rows = 0_u64;
+    let mut changed_rows = 0_u64;
+    let mut index_changes = Vec::new();
+    let mut ordered_returning: Vec<Option<(i64, Vec<Value>)>> =
+        if spec.returning_projection_indexes.is_some() {
+            vec![None; matching_row_ids.len()]
+        } else {
+            Vec::new()
+        };
+
+    // Pass 1: fast validate rows when returning or overflow/width-change is possible before
+    // mutating any chunk if there could be a fallback, OR track `any_manifest_mutated` so
+    // non-first-chunk fallback would only trigger on unsupported column/row encoding.
+    let mut any_manifest_mutated = false;
+    let mut all_same_width = !need_overlay_fold;
+    let chunks_len = manifest.chunks.len();
+
+    let mut target_cursor = 0usize;
+    let all_chunk_indices: Vec<usize>;
+    let chunk_indices: &[usize] = if is_targeted {
+        &touched_chunks
+    } else {
+        all_chunk_indices = (0..chunks_len).collect();
+        &all_chunk_indices
+    };
+
+    for &chunk_index in chunk_indices {
+        let chunk_targets_range = if is_targeted {
+            let start = target_cursor;
+            while target_cursor < targeted_entries.len()
+                && targeted_entries[target_cursor].0 == chunk_index
+            {
+                target_cursor += 1;
+            }
+            Some(&targeted_entries[start..target_cursor])
+        } else {
+            None
+        };
+
+        // Read-only scan of chunk header + rows to plan same-width patches vs variable-width
+        // rebuild BEFORE mutating chunk bytes.
+        enum PlannedChunkWrite {
+            NoChange,
+            InPlaceSameWidth {
+                patches: Vec<(usize, usize, [u8; 16])>,
+            },
+            Rebuild {
+                payload: Vec<u8>,
+                locators: Vec<(i64, RowLocatorV1)>,
+            },
+        }
+
+        let plan = {
+            let chunk = &manifest.chunks[chunk_index];
+            let payload_slice = chunk.payload.as_slice();
+            if payload_slice.is_empty() {
+                PlannedChunkWrite::NoChange
+            } else {
+                let mut cursor = Cursor::new(payload_slice);
+                let magic = cursor.read_slice(TABLE_PAYLOAD_MAGIC.len())?;
+                if magic != TABLE_PAYLOAD_MAGIC {
+                    return Err(DbError::corruption("table payload magic is invalid"));
+                }
+                let physical_row_count = cursor.read_u32()? as usize;
+
+                let mut same_width_patches: Vec<(usize, usize, [u8; 16])> = Vec::new();
+                let mut rebuild_buf: Option<Vec<u8>> = None;
+                let mut rebuild_locators: Vec<(i64, RowLocatorV1)> = Vec::new();
+                let mut copied_up_to = 0usize;
+                let mut chunk_row_start_offsets: Vec<(i64, usize, usize)> = Vec::new();
+                let mut enc_buf = [0_u8; 16];
+
+                for _ in 0..physical_row_count {
+                    let entry_start = cursor.offset;
+                    let row_id = cursor.read_i64()?;
+                    let (is_tombstone, row_bytes_len) =
+                        split_table_payload_row_len(cursor.read_u32()?);
+                    let row_bytes_offset = cursor.offset;
+                    let row_bytes = cursor.read_slice(row_bytes_len)?;
+                    if is_tombstone {
+                        if !any_manifest_mutated {
+                            return Ok((manifest, None));
+                        }
+                        return Err(DbError::internal(
+                            "unexpected tombstone in clean paged chunk during arithmetic update",
+                        ));
+                    }
+
+                    let matched_order_pos = if let Some(targets) = chunk_targets_range {
+                        targets
+                            .binary_search_by_key(&row_id, |t| t.1)
+                            .ok()
+                            .map(|idx| targets[idx].2)
+                    } else if sorted_ids_slice.binary_search(&row_id).is_ok() {
+                        Some(0)
+                    } else {
+                        None
+                    };
+
+                    if let Some(order_pos) = matched_order_pos {
+                        let Some((field_start, field_end, old_val, next_val, new_len, no_op)) =
+                            compute_raw_arithmetic_cell(
+                                row_bytes,
+                                spec.column_index,
+                                spec.nullable,
+                                raw_delta,
+                                &mut enc_buf,
+                            )?
+                        else {
+                            if !any_manifest_mutated {
+                                return Ok((manifest, None));
+                            }
+                            return Err(DbError::internal(
+                                "raw arithmetic update encountered non-inline cell after mutation started",
+                            ));
+                        };
+
+                        if let Some(proj_cols) = spec.returning_projection_indexes {
+                            let Some(projected) = project_raw_returning_row(
+                                row_bytes,
+                                proj_cols,
+                                spec.column_index,
+                                &next_val,
+                            )?
+                            else {
+                                if !any_manifest_mutated {
+                                    return Ok((manifest, None));
+                                }
+                                return Err(DbError::internal(
+                                    "raw returning projection encountered overflow cell",
+                                ));
+                            };
+                            ordered_returning[order_pos] = Some((row_id, projected));
+                        }
+
+                        affected_rows += 1;
+                        if !no_op {
+                            changed_rows += 1;
+                            if spec.collect_index_changes {
+                                index_changes.push((row_id, old_val, next_val));
+                            }
+                            let old_field_len = field_end - field_start;
+                            if rebuild_buf.is_none() && old_field_len == new_len {
+                                let abs_start = row_bytes_offset + field_start;
+                                same_width_patches.push((abs_start, new_len, enc_buf));
+                            } else {
+                                if rebuild_buf.is_none() {
+                                    let mut out = Vec::with_capacity(payload_slice.len() + 64);
+                                    out.extend_from_slice(&payload_slice[..entry_start]);
+                                    // Replay any prior same-width patches that belong to earlier rows.
+                                    for &(abs_start, len, ref patch) in &same_width_patches {
+                                        out[abs_start..abs_start + len]
+                                            .copy_from_slice(&patch[..len]);
+                                    }
+                                    same_width_patches.clear();
+                                    rebuild_locators.reserve(physical_row_count);
+                                    for &(prior_id, prior_off, prior_len) in
+                                        &chunk_row_start_offsets
+                                    {
+                                        rebuild_locators.push((
+                                            prior_id,
+                                            RowLocatorV1 {
+                                                byte_offset: u32::try_from(prior_off).map_err(
+                                                    |_| {
+                                                        DbError::constraint(
+                                                            "row locator offset exceeds u32",
+                                                        )
+                                                    },
+                                                )?,
+                                                byte_len: u32::try_from(prior_len).map_err(
+                                                    |_| {
+                                                        DbError::constraint(
+                                                            "row locator length exceeds u32",
+                                                        )
+                                                    },
+                                                )?,
+                                            },
+                                        ));
+                                    }
+                                    copied_up_to = entry_start;
+                                    rebuild_buf = Some(out);
+                                }
+                                let out = rebuild_buf.as_mut().expect("rebuild buffer initialized");
+                                if entry_start > copied_up_to {
+                                    out.extend_from_slice(
+                                        &payload_slice[copied_up_to..entry_start],
+                                    );
+                                }
+                                let new_row_bytes_len = row_bytes_len - old_field_len + new_len;
+                                encode_i64(out, row_id);
+                                encode_u32(
+                                    out,
+                                    u32::try_from(new_row_bytes_len).map_err(|_| {
+                                        DbError::constraint("row payload length exceeds u32")
+                                    })?,
+                                );
+                                let out_row_bytes_offset = out.len();
+                                out.extend_from_slice(&row_bytes[..field_start]);
+                                out.extend_from_slice(&enc_buf[..new_len]);
+                                out.extend_from_slice(&row_bytes[field_end..]);
+                                copied_up_to = row_bytes_offset + row_bytes_len;
+                                rebuild_locators.push((
+                                    row_id,
+                                    RowLocatorV1 {
+                                        byte_offset: u32::try_from(out_row_bytes_offset).map_err(
+                                            |_| {
+                                                DbError::constraint(
+                                                    "row locator offset exceeds u32",
+                                                )
+                                            },
+                                        )?,
+                                        byte_len: u32::try_from(new_row_bytes_len).map_err(
+                                            |_| {
+                                                DbError::constraint(
+                                                    "row locator length exceeds u32",
+                                                )
+                                            },
+                                        )?,
+                                    },
+                                ));
+                                continue;
+                            }
+                        }
+                    }
+
+                    if let Some(out) = rebuild_buf.as_mut() {
+                        if entry_start > copied_up_to {
+                            out.extend_from_slice(&payload_slice[copied_up_to..entry_start]);
+                        }
+                        let locator = write_raw_payload_row(out, row_id, row_bytes)?;
+                        copied_up_to = row_bytes_offset + row_bytes_len;
+                        rebuild_locators.push((row_id, locator));
+                    } else {
+                        chunk_row_start_offsets.push((row_id, row_bytes_offset, row_bytes_len));
+                    }
+                }
+
+                if let Some(mut out) = rebuild_buf {
+                    if copied_up_to < payload_slice.len() {
+                        out.extend_from_slice(&payload_slice[copied_up_to..]);
+                    }
+                    PlannedChunkWrite::Rebuild {
+                        payload: out,
+                        locators: rebuild_locators,
+                    }
+                } else if !same_width_patches.is_empty() {
+                    PlannedChunkWrite::InPlaceSameWidth {
+                        patches: same_width_patches,
+                    }
+                } else {
+                    PlannedChunkWrite::NoChange
+                }
+            }
+        };
+
+        match plan {
+            PlannedChunkWrite::NoChange => {}
+            PlannedChunkWrite::InPlaceSameWidth { patches } => {
+                any_manifest_mutated = true;
+                let chunks = Arc::make_mut(&mut manifest.chunks);
+                let chunk = &mut chunks[chunk_index];
+                let payload_mut = Arc::make_mut(&mut chunk.payload);
+                for (abs_start, len, patch) in patches {
+                    payload_mut[abs_start..abs_start + len].copy_from_slice(&patch[..len]);
+                }
+                chunk.pointer = OverflowPointer {
+                    head_page_id: 0,
+                    logical_len: 0,
+                    flags: 0,
+                };
+                chunk.checksum = 0;
+            }
+            PlannedChunkWrite::Rebuild { payload, locators } => {
+                any_manifest_mutated = true;
+                all_same_width = false;
+                let chunks = Arc::make_mut(&mut manifest.chunks);
+                let chunk = &mut chunks[chunk_index];
+                chunk.payload = Arc::new(payload);
+                chunk.pointer = OverflowPointer {
+                    head_page_id: 0,
+                    logical_len: 0,
+                    flags: 0,
+                };
+                chunk.checksum = 0;
+                update_chunk_directory_locators(
+                    Arc::make_mut(&mut manifest.rows),
+                    chunk_index,
+                    &locators,
+                )?;
+            }
+        }
+    }
+
+    let returning_rows = if spec.returning_projection_indexes.is_some() {
+        ordered_returning.into_iter().flatten().collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+
+    Ok((
+        manifest,
+        Some(PagedRawArithmeticUpdateOutcome {
+            affected_rows,
+            changed_rows,
+            index_changes,
+            returning_rows,
+            pk_locators_preserved: all_same_width,
+        }),
+    ))
 }
 
 /// Applies row changes to a manifest the caller owns.
@@ -557,17 +1236,46 @@ pub(crate) fn apply_paged_row_deletions_to_owned_manifest(
     )
 }
 
+pub(crate) fn apply_paged_row_id_slice_deletions_to_owned_manifest(
+    mut manifest: TablePageManifest,
+    deleted_row_ids: &[i64],
+) -> Result<TablePageManifest> {
+    if deleted_row_ids.is_empty() {
+        return Ok(manifest);
+    }
+    if deleted_row_ids.len() <= SMALL_PAGED_DELETE_INPLACE_LIMIT
+        && manifest.rows.is_sparse()
+        && try_apply_paged_row_deletions_in_place_from_iter(
+            &mut manifest,
+            deleted_row_ids.len(),
+            deleted_row_ids.iter().copied(),
+        )?
+    {
+        return Ok(manifest);
+    }
+    let deleted_set = deleted_row_ids.iter().copied().collect::<BTreeSet<_>>();
+    apply_paged_row_deletions_to_owned_manifest(manifest, &deleted_set)
+}
+
 fn try_apply_paged_row_deletions_in_place(
     manifest: &mut TablePageManifest,
     deleted_row_ids: &BTreeSet<i64>,
 ) -> Result<bool> {
-    let mut planned_deletions = Vec::new();
-    try_reserve_paged_directory(
-        &mut planned_deletions,
+    try_apply_paged_row_deletions_in_place_from_iter(
+        manifest,
         deleted_row_ids.len(),
-        "paged row deletions",
-    )?;
-    for &row_id in deleted_row_ids {
+        deleted_row_ids.iter().copied(),
+    )
+}
+
+fn try_apply_paged_row_deletions_in_place_from_iter(
+    manifest: &mut TablePageManifest,
+    count_hint: usize,
+    deleted_row_ids: impl Iterator<Item = i64>,
+) -> Result<bool> {
+    let mut planned_deletions = Vec::new();
+    try_reserve_paged_directory(&mut planned_deletions, count_hint, "paged row deletions")?;
+    for row_id in deleted_row_ids {
         let Some((entry_index, entry)) = manifest.rows.entry_for_row_id(row_id)? else {
             continue;
         };
@@ -582,6 +1290,7 @@ fn try_apply_paged_row_deletions_in_place(
     }
 
     planned_deletions.sort_unstable_by_key(|(entry_index, _, _, _)| *entry_index);
+    planned_deletions.dedup_by_key(|(entry_index, _, _, _)| *entry_index);
 
     if planned_deletions.len() <= SMALL_PAGED_DELETE_INPLACE_LIMIT && manifest.rows.is_sparse() {
         let sparse = Arc::make_mut(&mut manifest.rows).sparse_rows_mut()?;
@@ -1187,8 +1896,17 @@ pub(crate) fn table_page_manifest_with_persisted_chunks(
     current: &TablePageManifest,
     persisted_chunks: &[TablePageManifestChunk],
 ) -> TablePageManifest {
-    let mut rows = Arc::clone(&current.rows);
-    Arc::make_mut(&mut rows).flush_pending_rows();
+    let rows = match current.rows.as_ref() {
+        // Dense directories have no pending overlay state to flush. Keep the
+        // Arc so its amortized spare capacity survives the commit instead of
+        // cloning a million-entry locator vector into an exact-capacity copy.
+        TablePageDirectory::Dense(_) => Arc::clone(&current.rows),
+        TablePageDirectory::Sparse(_) => {
+            let mut rows = Arc::clone(&current.rows);
+            Arc::make_mut(&mut rows).flush_pending_rows();
+            rows
+        }
+    };
     TablePageManifest {
         chunks: Arc::new(persisted_chunks.to_vec()),
         rows,
@@ -1229,23 +1947,41 @@ pub(crate) fn try_append_only_paged_table_from_manifest<S: PageStore>(
     let previous_tail_index = previous_manifest.chunks.len() - 1;
     let mut first_changed_index = None;
     let mut current_checksums = Vec::with_capacity(manifest.chunks.len());
+    let mut current_unchanged = Vec::with_capacity(manifest.chunks.len());
     for (index, current_chunk) in manifest.chunks.iter().enumerate() {
-        if !table_page_manifest_chunk_is_plain(current_chunk) {
-            return Ok(None);
-        }
-        let checksum = crc32c_parts(&[current_chunk.payload.as_slice()]);
-        current_checksums.push(checksum);
         let Some(previous_chunk) = previous_manifest.chunks.get(index) else {
+            current_checksums.push(crc32c_parts(&[current_chunk.payload.as_slice()]));
+            current_unchanged.push(false);
             continue;
         };
-        if !persisted_paged_chunk_is_plain(previous_chunk) {
-            return Ok(None);
-        }
-        if previous_chunk.checksum == checksum
+        let tombstones_unchanged = previous_chunk.tombstoned_row_ids.len()
+            == current_chunk.tombstoned_row_ids.len()
+            && previous_chunk
+                .tombstoned_row_ids
+                .iter()
+                .copied()
+                .eq(current_chunk.tombstoned_row_ids.iter().copied());
+        let overlay_unchanged = previous_chunk.overlay_pointer == current_chunk.overlay_pointer
+            && previous_chunk.overlay_checksum == current_chunk.overlay_checksum;
+        let base_unchanged = previous_chunk.pointer == current_chunk.pointer
+            && previous_chunk.checksum == current_chunk.checksum;
+        let unchanged = base_unchanged
             && previous_chunk.row_count == current_chunk.row_count
-        {
+            && tombstones_unchanged
+            && overlay_unchanged;
+        let checksum = if base_unchanged {
+            previous_chunk.checksum
+        } else {
+            crc32c_parts(&[current_chunk.payload.as_slice()])
+        };
+        current_checksums.push(checksum);
+        current_unchanged.push(unchanged);
+        if unchanged {
             continue;
         }
+        // Changed rows may live in the previous tail chunk or in newly added
+        // tail chunks. A change in an older chunk still falls back to the full
+        // rewrite path.
         if index != previous_tail_index {
             return Ok(None);
         }
@@ -1260,63 +1996,96 @@ pub(crate) fn try_append_only_paged_table_from_manifest<S: PageStore>(
     let mut persisted_chunks = Vec::with_capacity(manifest.chunks.len());
 
     for (index, current_chunk) in manifest.chunks.iter().enumerate() {
-        let checksum = current_checksums[index];
-        if let Some(previous_chunk) = previous_manifest.chunks.get(index) {
-            if previous_chunk.checksum == checksum
-                && previous_chunk.row_count == current_chunk.row_count
-            {
-                new_chunks.push(previous_chunk.clone());
-                persisted_chunks.push(persisted_chunk_from_current(
-                    previous_chunk.pointer,
-                    previous_chunk.checksum,
-                    previous_chunk.row_count,
-                    current_chunk,
-                ));
-                continue;
-            }
-
-            let pointer = rewrite_overflow(
-                store,
-                previous_chunk.pointer,
-                current_chunk.payload.as_slice(),
-                CompressionMode::Never,
-            )?;
-            new_chunks.push(PersistedTableChunkState {
-                pointer,
-                checksum,
-                row_count: current_chunk.row_count,
-                tombstoned_row_ids: Vec::new(),
-                overlay_pointer: None,
-                overlay_checksum: None,
+        let previous_chunk = previous_manifest.chunks.get(index);
+        if current_unchanged[index]
+            && let Some(previous_chunk) = previous_chunk
+        {
+            new_chunks.push(previous_chunk.clone());
+            persisted_chunks.push(TablePageManifestChunk {
+                pointer: previous_chunk.pointer,
+                checksum: previous_chunk.checksum,
+                row_count: previous_chunk.row_count,
+                payload: Arc::clone(&current_chunk.payload),
+                tombstoned_row_ids: Arc::clone(&current_chunk.tombstoned_row_ids),
+                overlay_pointer: previous_chunk.overlay_pointer,
+                overlay_checksum: previous_chunk.overlay_checksum,
+                overlay_payload: current_chunk.overlay_payload.clone(),
             });
-            persisted_chunks.push(persisted_chunk_from_current(
-                pointer,
-                checksum,
-                current_chunk.row_count,
-                current_chunk,
-            ));
             continue;
         }
 
-        let pointer = write_overflow(
-            store,
-            current_chunk.payload.as_slice(),
-            CompressionMode::Never,
-        )?;
+        let base_unchanged = previous_chunk.is_some_and(|previous_chunk| {
+            previous_chunk.pointer == current_chunk.pointer
+                && previous_chunk.checksum == current_chunk.checksum
+        });
+        let (pointer, base_checksum) = if base_unchanged {
+            let previous_chunk = previous_chunk.expect("base_unchanged requires a previous chunk");
+            (previous_chunk.pointer, previous_chunk.checksum)
+        } else {
+            let checksum = current_checksums[index];
+            let pointer = if let Some(previous_chunk) = previous_chunk {
+                rewrite_overflow(
+                    store,
+                    previous_chunk.pointer,
+                    current_chunk.payload.as_slice(),
+                    CompressionMode::Never,
+                )?
+            } else {
+                write_overflow(
+                    store,
+                    current_chunk.payload.as_slice(),
+                    CompressionMode::Never,
+                )?
+            };
+            (pointer, checksum)
+        };
+
+        let (overlay_pointer, overlay_checksum) =
+            if let Some(overlay_payload) = current_chunk.overlay_payload.as_ref() {
+                let pointer = if let Some(previous_overlay) =
+                    previous_chunk.and_then(|previous_chunk| previous_chunk.overlay_pointer)
+                {
+                    rewrite_overflow(
+                        store,
+                        previous_overlay,
+                        overlay_payload.as_slice(),
+                        CompressionMode::Never,
+                    )?
+                } else {
+                    write_overflow(store, overlay_payload.as_slice(), CompressionMode::Never)?
+                };
+                (
+                    Some(pointer),
+                    Some(crc32c_parts(&[overlay_payload.as_slice()])),
+                )
+            } else {
+                if let Some(previous_overlay) =
+                    previous_chunk.and_then(|previous_chunk| previous_chunk.overlay_pointer)
+                {
+                    let _ = rewrite_overflow(store, previous_overlay, &[], CompressionMode::Never)?;
+                }
+                (None, None)
+            };
+
+        let tombstoned_row_ids = current_chunk.tombstoned_row_ids.iter().copied().collect();
         new_chunks.push(PersistedTableChunkState {
             pointer,
-            checksum,
+            checksum: base_checksum,
             row_count: current_chunk.row_count,
-            tombstoned_row_ids: Vec::new(),
-            overlay_pointer: None,
-            overlay_checksum: None,
+            tombstoned_row_ids,
+            overlay_pointer,
+            overlay_checksum,
         });
-        persisted_chunks.push(persisted_chunk_from_current(
+        persisted_chunks.push(TablePageManifestChunk {
             pointer,
-            checksum,
-            current_chunk.row_count,
-            current_chunk,
-        ));
+            checksum: base_checksum,
+            row_count: current_chunk.row_count,
+            payload: Arc::clone(&current_chunk.payload),
+            tombstoned_row_ids: Arc::clone(&current_chunk.tombstoned_row_ids),
+            overlay_pointer,
+            overlay_checksum,
+            overlay_payload: current_chunk.overlay_payload.clone(),
+        });
     }
 
     let updated_manifest_payload =
@@ -1694,149 +2463,27 @@ pub(crate) fn rewrite_paged_table_from_manifest<S: PageStore>(
     } else {
         Vec::new()
     };
-    let mut previous_payloads = None;
     let mut reused_previous = vec![false; previous_chunks.len()];
     let mut replaced_overlay_pointers = Vec::new();
+    let active_chunks: Vec<(usize, &TablePageManifestChunk)> = manifest
+        .chunks
+        .iter()
+        .enumerate()
+        .filter(|(_, chunk)| !table_page_manifest_chunk_is_empty_entry(chunk))
+        .collect();
+    let mut slots: Vec<Option<(PersistedTableChunkState, TablePageManifestChunk)>> =
+        vec![None; active_chunks.len()];
 
-    let mut new_chunks = Vec::with_capacity(manifest.chunks.len());
-    let mut persisted_chunks = Vec::with_capacity(manifest.chunks.len());
-
-    for (current_index, current_chunk) in manifest.chunks.iter().enumerate() {
-        if table_page_manifest_chunk_is_empty_entry(current_chunk) {
-            // Legacy manifests may contain zero-row chunk entries produced by
-            // an older checkpoint compactor. Drop them rather than persisting
-            // an undecodable empty payload again.
+    // Pass 1 (zero I/O): reuse same-index chunks whose metadata or overflow
+    // pointer + checksum match the previously persisted chunk state before
+    // computing checksums or touching disk payloads for any changed chunks.
+    for (slot_idx, &(current_index, current_chunk)) in active_chunks.iter().enumerate() {
+        let Some(chunk_state) = previous_chunks.get(current_index) else {
             continue;
-        }
-        if let Some(chunk_state) = previous_chunks.get(current_index) {
-            if persisted_chunk_metadata_matches_current(chunk_state, current_chunk) {
-                reused_previous[current_index] = true;
-                persisted_chunks.push(TablePageManifestChunk {
-                    pointer: chunk_state.pointer,
-                    checksum: chunk_state.checksum,
-                    row_count: chunk_state.row_count,
-                    payload: Arc::clone(&current_chunk.payload),
-                    tombstoned_row_ids: Arc::clone(&current_chunk.tombstoned_row_ids),
-                    overlay_pointer: chunk_state.overlay_pointer,
-                    overlay_checksum: chunk_state.overlay_checksum,
-                    overlay_payload: current_chunk.overlay_payload.clone(),
-                });
-                new_chunks.push(chunk_state.clone());
-                continue;
-            }
-            if chunk_state.pointer.head_page_id != 0
-                && chunk_state.pointer == current_chunk.pointer
-                && chunk_state.checksum == current_chunk.checksum
-            {
-                reused_previous[current_index] = true;
-                let current_overlay_checksum = current_chunk
-                    .overlay_payload
-                    .as_ref()
-                    .map(|payload| crc32c_parts(&[payload.as_slice()]));
-                let (overlay_pointer, overlay_checksum) = match (
-                    &current_chunk.overlay_payload,
-                    current_chunk.overlay_pointer,
-                    current_chunk.overlay_checksum,
-                ) {
-                    (Some(_), Some(pointer), Some(checksum))
-                        if Some(pointer) == chunk_state.overlay_pointer
-                            && Some(checksum) == chunk_state.overlay_checksum =>
-                    {
-                        (Some(pointer), Some(checksum))
-                    }
-                    (Some(overlay_payload), _, _) => {
-                        let pointer = write_overflow(
-                            store,
-                            overlay_payload.as_slice(),
-                            CompressionMode::Never,
-                        )?;
-                        let checksum = current_overlay_checksum.ok_or_else(|| {
-                            DbError::internal("overlay checksum missing for paged table chunk")
-                        })?;
-                        (Some(pointer), Some(checksum))
-                    }
-                    (None, _, _) => (None, None),
-                };
-                if let Some(previous_overlay_pointer) = chunk_state.overlay_pointer
-                    && Some(previous_overlay_pointer) != overlay_pointer
-                    && previous_overlay_pointer.head_page_id != 0
-                {
-                    replaced_overlay_pointers.push(previous_overlay_pointer);
-                }
-                let visible = table_page_manifest_chunk_visible_row_count(current_chunk)?;
-                new_chunks.push(PersistedTableChunkState {
-                    pointer: chunk_state.pointer,
-                    checksum: chunk_state.checksum,
-                    row_count: visible,
-                    tombstoned_row_ids: current_chunk.tombstoned_row_ids.iter().copied().collect(),
-                    overlay_pointer,
-                    overlay_checksum,
-                });
-                persisted_chunks.push(TablePageManifestChunk {
-                    pointer: chunk_state.pointer,
-                    checksum: chunk_state.checksum,
-                    row_count: visible,
-                    payload: Arc::clone(&current_chunk.payload),
-                    tombstoned_row_ids: Arc::clone(&current_chunk.tombstoned_row_ids),
-                    overlay_pointer,
-                    overlay_checksum,
-                    overlay_payload: current_chunk.overlay_payload.clone(),
-                });
-                continue;
-            }
-        }
-
-        if previous_payloads.is_none() {
-            if previous_state.pointer.head_page_id != 0
-                && previous_state.pointer.is_table_paged_manifest()
-            {
-                previous_payloads = Some(read_paged_table_chunk_payloads(store, previous_state)?);
-            } else {
-                previous_payloads = Some(Vec::new());
-            }
-        }
-        let reusable_previous = previous_payloads
-            .as_ref()
-            .expect("previous payloads loaded");
-        let checksum = crc32c_parts(&[current_chunk.payload.as_slice()]);
-        let current_overlay_checksum = current_chunk
-            .overlay_payload
-            .as_ref()
-            .map(|payload| crc32c_parts(&[payload.as_slice()]));
-        let reused_index = reusable_previous
-            .iter()
-            .enumerate()
-            .find_map(|(index, payload)| {
-                let chunk_state = previous_chunks.get(index)?;
-                let overlay_match = match (
-                    &payload.overlay_payload,
-                    &current_chunk.overlay_payload,
-                    chunk_state.overlay_checksum,
-                    current_overlay_checksum,
-                ) {
-                    (None, None, None, None) => true,
-                    (Some(previous), Some(current), Some(previous_checksum), Some(checksum)) => {
-                        previous_checksum == checksum && previous.as_slice() == current.as_slice()
-                    }
-                    _ => false,
-                };
-                (!reused_previous[index]
-                    && chunk_state.checksum == checksum
-                    && payload.payload.as_slice() == current_chunk.payload.as_slice()
-                    && chunk_state.row_count == current_chunk.row_count
-                    && chunk_state.tombstoned_row_ids.len()
-                        == current_chunk.tombstoned_row_ids.len()
-                    && chunk_state
-                        .tombstoned_row_ids
-                        .iter()
-                        .all(|id| current_chunk.tombstoned_row_ids.contains(id))
-                    && overlay_match)
-                    .then_some(index)
-            });
-        if let Some(index) = reused_index {
-            reused_previous[index] = true;
-            let chunk_state = previous_chunks[index].clone();
-            persisted_chunks.push(TablePageManifestChunk {
+        };
+        if persisted_chunk_metadata_matches_current(chunk_state, current_chunk) {
+            reused_previous[current_index] = true;
+            let persisted = TablePageManifestChunk {
                 pointer: chunk_state.pointer,
                 checksum: chunk_state.checksum,
                 row_count: chunk_state.row_count,
@@ -1845,8 +2492,170 @@ pub(crate) fn rewrite_paged_table_from_manifest<S: PageStore>(
                 overlay_pointer: chunk_state.overlay_pointer,
                 overlay_checksum: chunk_state.overlay_checksum,
                 overlay_payload: current_chunk.overlay_payload.clone(),
-            });
-            new_chunks.push(chunk_state);
+            };
+            slots[slot_idx] = Some((chunk_state.clone(), persisted));
+            continue;
+        }
+        if chunk_state.pointer.head_page_id != 0
+            && chunk_state.pointer == current_chunk.pointer
+            && chunk_state.checksum == current_chunk.checksum
+        {
+            reused_previous[current_index] = true;
+            let current_overlay_checksum = current_chunk
+                .overlay_payload
+                .as_ref()
+                .map(|payload| crc32c_parts(&[payload.as_slice()]));
+            let (overlay_pointer, overlay_checksum) = match (
+                &current_chunk.overlay_payload,
+                current_chunk.overlay_pointer,
+                current_chunk.overlay_checksum,
+            ) {
+                (Some(_), Some(pointer), Some(checksum))
+                    if Some(pointer) == chunk_state.overlay_pointer
+                        && Some(checksum) == chunk_state.overlay_checksum =>
+                {
+                    (Some(pointer), Some(checksum))
+                }
+                (Some(overlay_payload), _, _) => {
+                    let pointer =
+                        write_overflow(store, overlay_payload.as_slice(), CompressionMode::Never)?;
+                    let checksum = current_overlay_checksum.ok_or_else(|| {
+                        DbError::internal("overlay checksum missing for paged table chunk")
+                    })?;
+                    (Some(pointer), Some(checksum))
+                }
+                (None, _, _) => (None, None),
+            };
+            if let Some(previous_overlay_pointer) = chunk_state.overlay_pointer
+                && Some(previous_overlay_pointer) != overlay_pointer
+                && previous_overlay_pointer.head_page_id != 0
+            {
+                replaced_overlay_pointers.push(previous_overlay_pointer);
+            }
+            let visible = table_page_manifest_chunk_visible_row_count(current_chunk)?;
+            let next_state = PersistedTableChunkState {
+                pointer: chunk_state.pointer,
+                checksum: chunk_state.checksum,
+                row_count: visible,
+                tombstoned_row_ids: current_chunk.tombstoned_row_ids.iter().copied().collect(),
+                overlay_pointer,
+                overlay_checksum,
+            };
+            let persisted = TablePageManifestChunk {
+                pointer: chunk_state.pointer,
+                checksum: chunk_state.checksum,
+                row_count: visible,
+                payload: Arc::clone(&current_chunk.payload),
+                tombstoned_row_ids: Arc::clone(&current_chunk.tombstoned_row_ids),
+                overlay_pointer,
+                overlay_checksum,
+                overlay_payload: current_chunk.overlay_payload.clone(),
+            };
+            slots[slot_idx] = Some((next_state, persisted));
+        }
+    }
+
+    // Pass 2: for changed/unmatched chunks only, lazily read un-reused previous
+    // chunks only when checksum and metadata match (e.g. reverted chunk content).
+    let can_reuse_previous_bytes = !previous_chunks.is_empty()
+        && previous_state.pointer.head_page_id != 0
+        && previous_state.pointer.is_table_paged_manifest();
+    type DecodedPreviousChunk = (Vec<u8>, Option<Vec<u8>>);
+    let mut decoded_previous_cache: Vec<Option<DecodedPreviousChunk>> = Vec::new();
+
+    for (slot_idx, &(_, current_chunk)) in active_chunks.iter().enumerate() {
+        if slots[slot_idx].is_some() {
+            continue;
+        }
+        let checksum = crc32c_parts(&[current_chunk.payload.as_slice()]);
+        let current_overlay_checksum = current_chunk
+            .overlay_payload
+            .as_ref()
+            .map(|payload| crc32c_parts(&[payload.as_slice()]));
+        let reused_index = if can_reuse_previous_bytes {
+            let mut found = None;
+            for (prev_idx, chunk_state) in previous_chunks.iter().enumerate() {
+                if reused_previous[prev_idx]
+                    || chunk_state.pointer.head_page_id == 0
+                    || chunk_state.checksum != checksum
+                    || chunk_state.row_count != current_chunk.row_count
+                    || chunk_state.tombstoned_row_ids.len()
+                        != current_chunk.tombstoned_row_ids.len()
+                    || !chunk_state
+                        .tombstoned_row_ids
+                        .iter()
+                        .all(|id| current_chunk.tombstoned_row_ids.contains(id))
+                {
+                    continue;
+                }
+                let overlay_shape_matches =
+                    match (chunk_state.overlay_checksum, current_overlay_checksum) {
+                        (None, None) => chunk_state.overlay_pointer.is_none(),
+                        (Some(prev_oc), Some(cur_oc)) => {
+                            prev_oc == cur_oc && chunk_state.overlay_pointer.is_some()
+                        }
+                        _ => false,
+                    };
+                if !overlay_shape_matches {
+                    continue;
+                }
+                if decoded_previous_cache.is_empty() {
+                    decoded_previous_cache.resize_with(previous_chunks.len(), || None);
+                }
+                if decoded_previous_cache[prev_idx].is_none() {
+                    let prev_payload = read_overflow(store, chunk_state.pointer)?;
+                    if crc32c_parts(&[prev_payload.as_slice()]) != chunk_state.checksum {
+                        return Err(DbError::corruption("paged table chunk checksum mismatch"));
+                    }
+                    let prev_overlay = if let Some(overlay_ptr) = chunk_state.overlay_pointer {
+                        let p = read_overflow(store, overlay_ptr)?;
+                        if Some(crc32c_parts(&[p.as_slice()])) != chunk_state.overlay_checksum {
+                            return Err(DbError::corruption(
+                                "paged table overlay chunk checksum mismatch",
+                            ));
+                        }
+                        Some(p)
+                    } else {
+                        None
+                    };
+                    decoded_previous_cache[prev_idx] = Some((prev_payload, prev_overlay));
+                }
+                let (prev_payload, prev_overlay) = decoded_previous_cache[prev_idx]
+                    .as_ref()
+                    .expect("decoded previous chunk populated");
+                let overlay_bytes_match = match (
+                    prev_overlay.as_deref(),
+                    current_chunk.overlay_payload.as_deref(),
+                ) {
+                    (None, None) => true,
+                    (Some(prev), Some(cur)) => prev == cur,
+                    _ => false,
+                };
+                if prev_payload.as_slice() == current_chunk.payload.as_slice()
+                    && overlay_bytes_match
+                {
+                    found = Some(prev_idx);
+                    break;
+                }
+            }
+            found
+        } else {
+            None
+        };
+        if let Some(index) = reused_index {
+            reused_previous[index] = true;
+            let chunk_state = previous_chunks[index].clone();
+            let persisted = TablePageManifestChunk {
+                pointer: chunk_state.pointer,
+                checksum: chunk_state.checksum,
+                row_count: chunk_state.row_count,
+                payload: Arc::clone(&current_chunk.payload),
+                tombstoned_row_ids: Arc::clone(&current_chunk.tombstoned_row_ids),
+                overlay_pointer: chunk_state.overlay_pointer,
+                overlay_checksum: chunk_state.overlay_checksum,
+                overlay_payload: current_chunk.overlay_payload.clone(),
+            };
+            slots[slot_idx] = Some((chunk_state, persisted));
             continue;
         }
 
@@ -1861,15 +2670,15 @@ pub(crate) fn rewrite_paged_table_from_manifest<S: PageStore>(
                 (None, None)
             };
         let visible = table_page_manifest_chunk_visible_row_count(current_chunk)?;
-        new_chunks.push(PersistedTableChunkState {
+        let next_state = PersistedTableChunkState {
             pointer,
             checksum,
             row_count: visible,
             tombstoned_row_ids: current_chunk.tombstoned_row_ids.iter().copied().collect(),
             overlay_pointer,
             overlay_checksum,
-        });
-        persisted_chunks.push(TablePageManifestChunk {
+        };
+        let persisted = TablePageManifestChunk {
             pointer,
             checksum,
             row_count: visible,
@@ -1878,7 +2687,17 @@ pub(crate) fn rewrite_paged_table_from_manifest<S: PageStore>(
             overlay_pointer,
             overlay_checksum,
             overlay_payload: current_chunk.overlay_payload.clone(),
-        });
+        };
+        slots[slot_idx] = Some((next_state, persisted));
+    }
+
+    let mut new_chunks = Vec::with_capacity(slots.len());
+    let mut persisted_chunks = Vec::with_capacity(slots.len());
+    for slot in slots {
+        let (next_state, persisted) =
+            slot.ok_or_else(|| DbError::internal("paged table rewrite slot missing"))?;
+        new_chunks.push(next_state);
+        persisted_chunks.push(persisted);
     }
 
     if new_chunks == previous_chunks {

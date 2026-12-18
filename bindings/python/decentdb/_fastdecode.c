@@ -2,8 +2,14 @@
 #include <Python.h>
 #include <datetime.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include "decentdb.h"
+
+
+static PyObject *decode_timestamp_micros_value(int64_t micros);
+static PyObject *decode_decimal_value(int64_t scaled, unsigned int scale);
+static PyObject *decode_time_micros_value(int64_t micros);
 
 static PyObject *decode_i64_text_f64_values(
     int64_t id_value,
@@ -71,6 +77,14 @@ static PyObject *decode_i64_text_text_text_text_i64_values(
     size_t text4_len,
     int64_t int2_value);
 static PyObject *raise_decentdb_error(ddb_status_t code, const char *context);
+static PyObject *raise_via_cursor(
+    PyObject *cursor,
+    ddb_status_t code,
+    const char *context);
+static PyObject *execute_fetchall_generic_core(
+    ddb_stmt_t *stmt,
+    PyObject *params,
+    PyObject *cursor);
 static PyObject *decode_row_generic_values(
     const ddb_value_view_t *values,
     size_t columns);
@@ -139,6 +153,33 @@ static PyObject *decode_i64_text_f64_values(
         return NULL;
     }
     PyTuple_SET_ITEM(tuple, 2, float_obj);
+    return tuple;
+}
+
+static PyObject *decode_uuid_text_row(const ddb_value_view_t *row) {
+    if (row[0].tag != DDB_VALUE_UUID || row[1].tag != DDB_VALUE_TEXT) {
+        PyErr_SetString(PyExc_ValueError, "row tags are not UUID/TEXT");
+        return NULL;
+    }
+    PyObject *tuple = PyTuple_New(2);
+    if (tuple == NULL) {
+        return NULL;
+    }
+
+    PyObject *uuid_obj = PyBytes_FromStringAndSize(
+        (const char *)row[0].uuid_bytes, 16);
+    if (uuid_obj == NULL) {
+        Py_DECREF(tuple);
+        return NULL;
+    }
+    PyTuple_SET_ITEM(tuple, 0, uuid_obj);
+
+    PyObject *text_obj = decode_utf8_text_value(row[1].data, row[1].len);
+    if (text_obj == NULL) {
+        Py_DECREF(tuple);
+        return NULL;
+    }
+    PyTuple_SET_ITEM(tuple, 1, text_obj);
     return tuple;
 }
 
@@ -800,6 +841,9 @@ static PyObject *decode_known_fast_row(const ddb_value_view_t *row, size_t colum
         if (row[0].tag == DDB_VALUE_INT64 && row[1].tag == DDB_VALUE_TEXT) {
             return decode_i64_text_row(row);
         }
+        if (row[0].tag == DDB_VALUE_UUID && row[1].tag == DDB_VALUE_TEXT) {
+            return decode_uuid_text_row(row);
+        }
         if (row[0].tag == DDB_VALUE_INT64 && row[1].tag == DDB_VALUE_FLOAT64) {
             return decode_i64_f64_row(row);
         }
@@ -890,6 +934,399 @@ static PyObject *decode_known_fast_matrix(
             return NULL;
         }
         PyList_SET_ITEM(rows, (Py_ssize_t)i, tuple);
+    }
+    return rows;
+}
+
+static PyObject *decode_compact_i64_row(const ddb_compact_value_t *row) {
+    if (row[0].tag != DDB_VALUE_INT64) {
+        PyErr_SetString(PyExc_ValueError, "row tag is not INT64");
+        return NULL;
+    }
+    PyObject *tuple = PyTuple_New(1);
+    if (tuple == NULL) {
+        return NULL;
+    }
+    PyObject *value = PyLong_FromLongLong(row[0].value.int64_value);
+    if (value == NULL) {
+        Py_DECREF(tuple);
+        return NULL;
+    }
+    PyTuple_SET_ITEM(tuple, 0, value);
+    return tuple;
+}
+
+static PyObject *decode_compact_uuid_text_row(const ddb_compact_value_t *row) {
+    if (row[0].tag != DDB_VALUE_UUID || row[1].tag != DDB_VALUE_TEXT) {
+        PyErr_SetString(PyExc_ValueError, "row tags are not UUID/TEXT");
+        return NULL;
+    }
+    PyObject *tuple = PyTuple_New(2);
+    if (tuple == NULL) {
+        return NULL;
+    }
+    PyObject *uuid_obj = PyBytes_FromStringAndSize(
+        (const char *)row[0].value.uuid_bytes, 16);
+    if (uuid_obj == NULL) {
+        Py_DECREF(tuple);
+        return NULL;
+    }
+    PyTuple_SET_ITEM(tuple, 0, uuid_obj);
+    PyObject *text_obj = decode_utf8_text_value(
+        row[1].value.bytes.data, row[1].value.bytes.len);
+    if (text_obj == NULL) {
+        Py_DECREF(tuple);
+        return NULL;
+    }
+    PyTuple_SET_ITEM(tuple, 1, text_obj);
+    return tuple;
+}
+
+static PyObject *decode_compact_i64_text_row(const ddb_compact_value_t *row) {
+    if (row[0].tag != DDB_VALUE_INT64 || row[1].tag != DDB_VALUE_TEXT) {
+        PyErr_SetString(PyExc_ValueError, "row tags are not INT64/TEXT");
+        return NULL;
+    }
+    PyObject *tuple = PyTuple_New(2);
+    if (tuple == NULL) {
+        return NULL;
+    }
+    PyObject *id_obj = PyLong_FromLongLong(row[0].value.int64_value);
+    if (id_obj == NULL) {
+        Py_DECREF(tuple);
+        return NULL;
+    }
+    PyTuple_SET_ITEM(tuple, 0, id_obj);
+    PyObject *text_obj = decode_utf8_text_value(
+        row[1].value.bytes.data, row[1].value.bytes.len);
+    if (text_obj == NULL) {
+        Py_DECREF(tuple);
+        return NULL;
+    }
+    PyTuple_SET_ITEM(tuple, 1, text_obj);
+    return tuple;
+}
+
+static PyObject *decode_compact_i64_f64_row(const ddb_compact_value_t *row) {
+    if (row[0].tag != DDB_VALUE_INT64 || row[1].tag != DDB_VALUE_FLOAT64) {
+        PyErr_SetString(PyExc_ValueError, "row tags are not INT64/FLOAT64");
+        return NULL;
+    }
+    PyObject *tuple = PyTuple_New(2);
+    if (tuple == NULL) {
+        return NULL;
+    }
+    PyObject *id_obj = PyLong_FromLongLong(row[0].value.int64_value);
+    if (id_obj == NULL) {
+        Py_DECREF(tuple);
+        return NULL;
+    }
+    PyTuple_SET_ITEM(tuple, 0, id_obj);
+    PyObject *float_obj = PyFloat_FromDouble(row[1].value.float64_value);
+    if (float_obj == NULL) {
+        Py_DECREF(tuple);
+        return NULL;
+    }
+    PyTuple_SET_ITEM(tuple, 1, float_obj);
+    return tuple;
+}
+
+static PyObject *decode_compact_i64_text_f64_row(const ddb_compact_value_t *row) {
+    if (row[0].tag != DDB_VALUE_INT64 || row[1].tag != DDB_VALUE_TEXT ||
+        row[2].tag != DDB_VALUE_FLOAT64) {
+        PyErr_SetString(PyExc_ValueError, "row tags are not INT64/TEXT/FLOAT64");
+        return NULL;
+    }
+    PyObject *tuple = PyTuple_New(3);
+    if (tuple == NULL) {
+        return NULL;
+    }
+    PyObject *id_obj = PyLong_FromLongLong(row[0].value.int64_value);
+    if (id_obj == NULL) {
+        Py_DECREF(tuple);
+        return NULL;
+    }
+    PyTuple_SET_ITEM(tuple, 0, id_obj);
+    PyObject *text_obj = decode_utf8_text_value(
+        row[1].value.bytes.data, row[1].value.bytes.len);
+    if (text_obj == NULL) {
+        Py_DECREF(tuple);
+        return NULL;
+    }
+    PyTuple_SET_ITEM(tuple, 1, text_obj);
+    PyObject *float_obj = PyFloat_FromDouble(row[2].value.float64_value);
+    if (float_obj == NULL) {
+        Py_DECREF(tuple);
+        return NULL;
+    }
+    PyTuple_SET_ITEM(tuple, 2, float_obj);
+    return tuple;
+}
+
+static PyObject *decode_compact_uuid_text_i64_f64_row(
+    const ddb_compact_value_t *row) {
+    if (row[0].tag != DDB_VALUE_UUID || row[1].tag != DDB_VALUE_TEXT ||
+        row[2].tag != DDB_VALUE_INT64 || row[3].tag != DDB_VALUE_FLOAT64) {
+        PyErr_SetString(
+            PyExc_ValueError, "row tags are not UUID/TEXT/INT64/FLOAT64");
+        return NULL;
+    }
+    PyObject *tuple = PyTuple_New(4);
+    if (tuple == NULL) {
+        return NULL;
+    }
+    PyObject *uuid_obj = PyBytes_FromStringAndSize(
+        (const char *)row[0].value.uuid_bytes, 16);
+    if (uuid_obj == NULL) {
+        Py_DECREF(tuple);
+        return NULL;
+    }
+    PyTuple_SET_ITEM(tuple, 0, uuid_obj);
+    PyObject *text_obj = decode_utf8_text_value(
+        row[1].value.bytes.data, row[1].value.bytes.len);
+    if (text_obj == NULL) {
+        Py_DECREF(tuple);
+        return NULL;
+    }
+    PyTuple_SET_ITEM(tuple, 1, text_obj);
+    PyObject *priority_obj = PyLong_FromLongLong(row[2].value.int64_value);
+    if (priority_obj == NULL) {
+        Py_DECREF(tuple);
+        return NULL;
+    }
+    PyTuple_SET_ITEM(tuple, 2, priority_obj);
+    PyObject *score_obj = PyFloat_FromDouble(row[3].value.float64_value);
+    if (score_obj == NULL) {
+        Py_DECREF(tuple);
+        return NULL;
+    }
+    PyTuple_SET_ITEM(tuple, 3, score_obj);
+    return tuple;
+}
+
+static PyObject *decode_compact_uuid_text_i64_text_f64_nullable_f64_text_i64_text_row(
+    const ddb_compact_value_t *row) {
+    if (row[0].tag != DDB_VALUE_UUID || row[1].tag != DDB_VALUE_TEXT ||
+        row[2].tag != DDB_VALUE_INT64 || row[3].tag != DDB_VALUE_TEXT ||
+        row[4].tag != DDB_VALUE_FLOAT64 ||
+        (row[5].tag != DDB_VALUE_NULL && row[5].tag != DDB_VALUE_FLOAT64) ||
+        row[6].tag != DDB_VALUE_TEXT || row[7].tag != DDB_VALUE_INT64 ||
+        row[8].tag != DDB_VALUE_TEXT) {
+        PyErr_SetString(
+            PyExc_ValueError,
+            "row tags are not UUID/TEXT/INT64/TEXT/FLOAT64/(NULL|FLOAT64)/TEXT/INT64/TEXT");
+        return NULL;
+    }
+    PyObject *tuple = PyTuple_New(9);
+    if (tuple == NULL) {
+        return NULL;
+    }
+    PyObject *uuid_obj = PyBytes_FromStringAndSize(
+        (const char *)row[0].value.uuid_bytes, 16);
+    if (uuid_obj == NULL) {
+        Py_DECREF(tuple);
+        return NULL;
+    }
+    PyTuple_SET_ITEM(tuple, 0, uuid_obj);
+    PyObject *title_obj = decode_utf8_text_value(
+        row[1].value.bytes.data, row[1].value.bytes.len);
+    if (title_obj == NULL) {
+        Py_DECREF(tuple);
+        return NULL;
+    }
+    PyTuple_SET_ITEM(tuple, 1, title_obj);
+    PyObject *year_obj = PyLong_FromLongLong(row[2].value.int64_value);
+    if (year_obj == NULL) {
+        Py_DECREF(tuple);
+        return NULL;
+    }
+    PyTuple_SET_ITEM(tuple, 2, year_obj);
+    PyObject *synopsis_obj = decode_utf8_text_value(
+        row[3].value.bytes.data, row[3].value.bytes.len);
+    if (synopsis_obj == NULL) {
+        Py_DECREF(tuple);
+        return NULL;
+    }
+    PyTuple_SET_ITEM(tuple, 3, synopsis_obj);
+    PyObject *budget_obj = PyFloat_FromDouble(row[4].value.float64_value);
+    if (budget_obj == NULL) {
+        Py_DECREF(tuple);
+        return NULL;
+    }
+    PyTuple_SET_ITEM(tuple, 4, budget_obj);
+    PyObject *box_office_obj = NULL;
+    if (row[5].tag == DDB_VALUE_NULL) {
+        box_office_obj = Py_None;
+        Py_INCREF(box_office_obj);
+    } else {
+        box_office_obj = PyFloat_FromDouble(row[5].value.float64_value);
+        if (box_office_obj == NULL) {
+            Py_DECREF(tuple);
+            return NULL;
+        }
+    }
+    PyTuple_SET_ITEM(tuple, 5, box_office_obj);
+    PyObject *rating_obj = decode_utf8_text_value(
+        row[6].value.bytes.data, row[6].value.bytes.len);
+    if (rating_obj == NULL) {
+        Py_DECREF(tuple);
+        return NULL;
+    }
+    PyTuple_SET_ITEM(tuple, 6, rating_obj);
+    PyObject *runtime_obj = PyLong_FromLongLong(row[7].value.int64_value);
+    if (runtime_obj == NULL) {
+        Py_DECREF(tuple);
+        return NULL;
+    }
+    PyTuple_SET_ITEM(tuple, 7, runtime_obj);
+    PyObject *added_at_obj = decode_utf8_text_value(
+        row[8].value.bytes.data, row[8].value.bytes.len);
+    if (added_at_obj == NULL) {
+        Py_DECREF(tuple);
+        return NULL;
+    }
+    PyTuple_SET_ITEM(tuple, 8, added_at_obj);
+    return tuple;
+}
+
+static PyObject *decode_compact_value(const ddb_compact_value_t *value) {
+    switch (value->tag) {
+        case DDB_VALUE_NULL:
+            Py_RETURN_NONE;
+        case DDB_VALUE_INT64:
+            return PyLong_FromLongLong(value->value.int64_value);
+        case DDB_VALUE_FLOAT64:
+            return PyFloat_FromDouble(value->value.float64_value);
+        case DDB_VALUE_BOOL:
+            return PyBool_FromLong(value->bool_value != 0);
+        case DDB_VALUE_TEXT:
+            return decode_utf8_text_value(
+                value->value.bytes.data, value->value.bytes.len);
+        case DDB_VALUE_BLOB:
+        case DDB_VALUE_GEOMETRY:
+        case DDB_VALUE_GEOGRAPHY:
+            if (value->value.bytes.data == NULL || value->value.bytes.len == 0) {
+                return PyBytes_FromStringAndSize("", 0);
+            }
+            return PyBytes_FromStringAndSize(
+                (const char *)value->value.bytes.data,
+                (Py_ssize_t)value->value.bytes.len);
+        case DDB_VALUE_DECIMAL:
+            return decode_decimal_value(
+                value->value.int64_value, value->decimal_scale);
+        case DDB_VALUE_UUID:
+            return PyBytes_FromStringAndSize(
+                (const char *)value->value.uuid_bytes, 16);
+        case DDB_VALUE_TIMESTAMP_MICROS:
+        case DDB_VALUE_TIMESTAMPTZ_MICROS:
+            return decode_timestamp_micros_value(value->value.int64_value);
+        case DDB_VALUE_DATE:
+            return decode_date_days_value((int32_t)value->value.int64_value);
+        case DDB_VALUE_TIME:
+            return decode_time_micros_value(value->value.int64_value);
+        default:
+            PyErr_Format(
+                PyExc_ValueError,
+                "generic decoder does not support DecentDB value tag %u",
+                (unsigned int)value->tag);
+            return NULL;
+    }
+}
+
+static PyObject *decode_compact_row_generic(
+    const ddb_compact_value_t *row,
+    size_t columns) {
+    PyObject *tuple = PyTuple_New((Py_ssize_t)columns);
+    if (tuple == NULL) {
+        return NULL;
+    }
+    for (size_t column = 0; column < columns; column++) {
+        PyObject *item = decode_compact_value(row + column);
+        if (item == NULL) {
+            Py_DECREF(tuple);
+            return NULL;
+        }
+        PyTuple_SET_ITEM(tuple, (Py_ssize_t)column, item);
+    }
+    return tuple;
+}
+
+static PyObject *decode_compact_known_fast_row(
+    const ddb_compact_value_t *row,
+    size_t columns) {
+    if (row == NULL) {
+        PyErr_SetString(PyExc_RuntimeError, "row view pointer is null");
+        return NULL;
+    }
+    if (columns == 1) {
+        if (row[0].tag == DDB_VALUE_INT64) {
+            return decode_compact_i64_row(row);
+        }
+        return decode_compact_row_generic(row, columns);
+    }
+    if (columns == 2) {
+        if (row[0].tag == DDB_VALUE_INT64 && row[1].tag == DDB_VALUE_TEXT) {
+            return decode_compact_i64_text_row(row);
+        }
+        if (row[0].tag == DDB_VALUE_UUID && row[1].tag == DDB_VALUE_TEXT) {
+            return decode_compact_uuid_text_row(row);
+        }
+        if (row[0].tag == DDB_VALUE_INT64 && row[1].tag == DDB_VALUE_FLOAT64) {
+            return decode_compact_i64_f64_row(row);
+        }
+        return decode_compact_row_generic(row, columns);
+    }
+    if (columns == 3) {
+        if (row[0].tag == DDB_VALUE_INT64 && row[1].tag == DDB_VALUE_TEXT &&
+            row[2].tag == DDB_VALUE_FLOAT64) {
+            return decode_compact_i64_text_f64_row(row);
+        }
+        return decode_compact_row_generic(row, columns);
+    }
+    if (columns == 4) {
+        if (row[0].tag == DDB_VALUE_UUID && row[1].tag == DDB_VALUE_TEXT &&
+            row[2].tag == DDB_VALUE_INT64 && row[3].tag == DDB_VALUE_FLOAT64) {
+            return decode_compact_uuid_text_i64_f64_row(row);
+        }
+        return decode_compact_row_generic(row, columns);
+    }
+    if (columns == 9) {
+        if (row[0].tag == DDB_VALUE_UUID && row[1].tag == DDB_VALUE_TEXT &&
+            row[2].tag == DDB_VALUE_INT64 && row[3].tag == DDB_VALUE_TEXT &&
+            row[4].tag == DDB_VALUE_FLOAT64 &&
+            (row[5].tag == DDB_VALUE_NULL || row[5].tag == DDB_VALUE_FLOAT64) &&
+            row[6].tag == DDB_VALUE_TEXT && row[7].tag == DDB_VALUE_INT64 &&
+            row[8].tag == DDB_VALUE_TEXT) {
+            return decode_compact_uuid_text_i64_text_f64_nullable_f64_text_i64_text_row(row);
+        }
+        return decode_compact_row_generic(row, columns);
+    }
+    return decode_compact_row_generic(row, columns);
+}
+
+static PyObject *decode_compact_matrix_values(
+    const ddb_compact_value_t *values,
+    size_t row_count,
+    size_t columns) {
+    if (row_count == 0) {
+        return PyList_New(0);
+    }
+    if (values == NULL) {
+        PyErr_SetString(PyExc_ValueError, "matrix pointer is null");
+        return NULL;
+    }
+    PyObject *rows = PyList_New((Py_ssize_t)row_count);
+    if (rows == NULL) {
+        return NULL;
+    }
+    for (size_t row = 0; row < row_count; row++) {
+        PyObject *tuple = decode_compact_known_fast_row(
+            values + row * columns, columns);
+        if (tuple == NULL) {
+            Py_DECREF(rows);
+            return NULL;
+        }
+        PyList_SET_ITEM(rows, (Py_ssize_t)row, tuple);
     }
     return rows;
 }
@@ -2450,6 +2887,31 @@ static PyObject *bind_int64_fetch_all_row_views(PyObject *self, PyObject *args) 
     return decode_known_fast_matrix(values, row_count, column_count);
 }
 
+static PyObject *reset_step_fetch_all_row_views_core(
+    ddb_stmt_t *stmt,
+    PyObject *cursor) {
+    const ddb_compact_value_t *values = NULL;
+    size_t row_count = 0;
+    size_t column_count = 0;
+    ddb_status_t code;
+    Py_BEGIN_ALLOW_THREADS
+    code = ddb_stmt_reset_step_fetch_compact_row_views(
+        stmt, &values, &row_count, &column_count);
+    Py_END_ALLOW_THREADS
+    if (code != DDB_OK) {
+        if (cursor != NULL) {
+            return raise_via_cursor(
+                cursor, code, "ddb_stmt_reset_step_fetch_compact_row_views");
+        }
+        return raise_decentdb_error(
+            code, "ddb_stmt_reset_step_fetch_compact_row_views");
+    }
+    if (row_count == 0) {
+        return PyList_New(0);
+    }
+    return decode_compact_matrix_values(values, row_count, column_count);
+}
+
 static PyObject *reset_step_fetch_all_row_views(PyObject *self, PyObject *args) {
     unsigned long long stmt_addr = 0;
     if (!PyArg_ParseTuple(args, "K", &stmt_addr)) {
@@ -2459,35 +2921,1082 @@ static PyObject *reset_step_fetch_all_row_views(PyObject *self, PyObject *args) 
         PyErr_SetString(PyExc_ValueError, "statement pointer is null");
         return NULL;
     }
+    return reset_step_fetch_all_row_views_core(
+        (ddb_stmt_t *)(uintptr_t)stmt_addr, NULL);
+}
+static PyObject *attr_select_fast_info = NULL;
+static PyObject *attr_last_sql = NULL;
+static PyObject *attr_cursor_stmt_slots = NULL;
+static PyObject *attr_bound_param_count = NULL;
+static PyObject *attr_metadata_cache = NULL;
+static PyObject *attr_last_column_batch = NULL;
+static PyObject *attr_last_operation = NULL;
+static PyObject *attr_last_fast_zero_params = NULL;
+static PyObject *attr_db = NULL;
+static PyObject *attr_stats = NULL;
+static PyObject *attr_prepare_count = NULL;
+static PyObject *attr_stmt_cache = NULL;
+static PyObject *attr_stmt_cache_size = NULL;
+static PyObject *attr_stmt = NULL;
+static PyObject *attr_stmt_value = NULL;
+static PyObject *attr_connection = NULL;
+static PyObject *attr_connection_closed = NULL;
+static PyObject *attr_in_explicit_txn = NULL;
+static PyObject *attr_fast_repeat_cache = NULL;
+static PyObject *attr_has_buffered_row = NULL;
+static PyObject *attr_buffered_row = NULL;
+static PyObject *attr_prefetched_rows = NULL;
+static PyObject *attr_query_active = NULL;
+static PyObject *attr_description = NULL;
+static PyObject *attr_col_count = NULL;
+static PyObject *attr_rowcount = NULL;
+static PyObject *py_minus_one = NULL;
+static PyObject *py_zero = NULL;
+static PyObject *py_one = NULL;
+static PyObject *py_eight = NULL;
+static PyObject *py_nonquery_metadata = NULL;
+static PyObject *ctypes_c_void_p_type = NULL;
+
+static int set_cursor_attr_if_different(
+    PyObject *cursor,
+    PyObject *attr,
+    PyObject *wanted) {
+    PyObject *current = PyObject_GetAttr(cursor, attr);
+    if (current == NULL) {
+        if (PyErr_ExceptionMatches(PyExc_AttributeError)) {
+            PyErr_Clear();
+            return PyObject_SetAttr(cursor, attr, wanted);
+        }
+        return -1;
+    }
+    int same = (current == wanted);
+    Py_DECREF(current);
+    if (same) {
+        return 0;
+    }
+    return PyObject_SetAttr(cursor, attr, wanted);
+}
+
+static int set_fast_repeat_cursor_state(PyObject *cursor, PyObject *rows) {
+    if (set_cursor_attr_if_different(
+            cursor, attr_has_buffered_row, Py_False) < 0) {
+        return -1;
+    }
+    if (set_cursor_attr_if_different(cursor, attr_buffered_row, Py_None) < 0) {
+        return -1;
+    }
+    if (PyObject_SetAttr(cursor, attr_prefetched_rows, rows) < 0) {
+        return -1;
+    }
+    if (set_cursor_attr_if_different(cursor, attr_query_active, Py_True) < 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static int set_fast_repeat_dml_cursor_state(PyObject *cursor, uint64_t affected) {
+    if (set_cursor_attr_if_different(
+            cursor, attr_has_buffered_row, Py_False) < 0) {
+        return -1;
+    }
+    if (set_cursor_attr_if_different(cursor, attr_query_active, Py_False) < 0) {
+        return -1;
+    }
+    PyObject *rowcount_obj = NULL;
+    if (affected == 1) {
+        Py_INCREF(py_one);
+        rowcount_obj = py_one;
+    } else if (affected == 0) {
+        Py_INCREF(py_zero);
+        rowcount_obj = py_zero;
+    } else {
+        rowcount_obj = PyLong_FromUnsignedLongLong((unsigned long long)affected);
+        if (rowcount_obj == NULL) {
+            return -1;
+        }
+    }
+    int rc = PyObject_SetAttr(cursor, attr_rowcount, rowcount_obj);
+    Py_DECREF(rowcount_obj);
+    return rc;
+}
+
+static int ddb_ascii_space(unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+        c == '\f' || c == '\v';
+}
+
+static int ddb_prefix_keyword(const char *text, const char *keyword) {
+    size_t index = 0;
+    for (; keyword[index] != '\0'; index++) {
+        if (text[index] == '\0') {
+            return 0;
+        }
+        unsigned char actual = (unsigned char)text[index];
+        if (actual >= 'A' && actual <= 'Z') {
+            actual = (unsigned char)(actual - 'A' + 'a');
+        }
+        if (actual != (unsigned char)keyword[index]) {
+            return 0;
+        }
+    }
+    return ddb_ascii_space((unsigned char)text[index]);
+}
+
+static int ddb_contains_ci(const char *haystack, const char *needle) {
+    size_t needle_len = strlen(needle);
+    if (needle_len == 0) {
+        return 1;
+    }
+    for (const char *candidate = haystack; *candidate != '\0'; candidate++) {
+        size_t index = 0;
+        for (; index < needle_len; index++) {
+            unsigned char actual = (unsigned char)candidate[index];
+            if (actual == '\0') {
+                break;
+            }
+            if (actual >= 'A' && actual <= 'Z') {
+                actual = (unsigned char)(actual - 'A' + 'a');
+            }
+            if (actual != (unsigned char)needle[index]) {
+                break;
+            }
+        }
+        if (index == needle_len) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int ddb_simple_dml_sql_safe(const char *sql) {
+    if (sql == NULL || strchr(sql, '?') != NULL || strchr(sql, ';') != NULL) {
+        return 0;
+    }
+    const char *start = sql;
+    while (*start != '\0' && ddb_ascii_space((unsigned char)*start)) {
+        start++;
+    }
+    if (!ddb_prefix_keyword(start, "insert") &&
+        !ddb_prefix_keyword(start, "update") &&
+        !ddb_prefix_keyword(start, "delete")) {
+        return 0;
+    }
+    if (ddb_contains_ci(start, "returning")) {
+        return 0;
+    }
+    return 1;
+}
+
+static int ddb_attr_truthy(PyObject *obj, PyObject *attribute, int *out) {
+    PyObject *value = PyObject_GetAttr(obj, attribute);
+    if (value == NULL) {
+        return -1;
+    }
+    int truthy = PyObject_IsTrue(value);
+    Py_DECREF(value);
+    if (truthy < 0) {
+        return -1;
+    }
+    *out = truthy;
+    return 0;
+}
+
+static PyObject *ddb_make_stmt_wrapper(ddb_stmt_t *stmt) {
+    PyObject *address = PyLong_FromVoidPtr((void *)stmt);
+    if (address == NULL) {
+        return NULL;
+    }
+    PyObject *wrapper = PyObject_CallFunctionObjArgs(
+        ctypes_c_void_p_type, address, NULL);
+    Py_DECREF(address);
+    return wrapper;
+}
+
+static unsigned long long ddb_stmt_object_pointer(PyObject *stmt_obj) {
+    if (stmt_obj == NULL || stmt_obj == Py_None) {
+        return 0;
+    }
+    PyObject *value = PyObject_GetAttr(stmt_obj, attr_stmt_value);
+    if (value == NULL) {
+        PyErr_Clear();
+        return 0;
+    }
+    if (value == Py_None) {
+        Py_DECREF(value);
+        return 0;
+    }
+    unsigned long long address = PyLong_AsUnsignedLongLong(value);
+    Py_DECREF(value);
+    if (PyErr_Occurred()) {
+        PyErr_Clear();
+        return 0;
+    }
+    return address;
+}
+
+static void ddb_free_stmt_object(PyObject *stmt_obj) {
+    unsigned long long address = ddb_stmt_object_pointer(stmt_obj);
+    if (address == 0) {
+        return;
+    }
+    ddb_stmt_t *stmt = (ddb_stmt_t *)(uintptr_t)address;
+    ddb_stmt_free(&stmt);
+}
+
+/* Mirrors Connection._recycle_statement for the hot statement-switch path.
+ * Cleanup failures are deliberately swallowed: a failed cache insertion must
+ * not turn a successful user statement into an error. */
+static void ddb_recycle_statement_native(
+    PyObject *connection,
+    PyObject *sql,
+    PyObject *stmt_obj) {
+    int closed = 0;
+    if (ddb_attr_truthy(connection, attr_connection_closed, &closed) < 0) {
+        PyErr_Clear();
+        return;
+    }
+    if (closed) {
+        return;
+    }
+    unsigned long long address = ddb_stmt_object_pointer(stmt_obj);
+    if (address == 0) {
+        return;
+    }
+    ddb_stmt_t *stmt = (ddb_stmt_t *)(uintptr_t)address;
+    if (ddb_stmt_reset(stmt) != DDB_OK) {
+        ddb_stmt_free(&stmt);
+        return;
+    }
+    if (ddb_stmt_clear_bindings(stmt) != DDB_OK) {
+        ddb_stmt_free(&stmt);
+        return;
+    }
+    PyObject *cache_size_obj = PyObject_GetAttr(connection, attr_stmt_cache_size);
+    if (cache_size_obj == NULL) {
+        PyErr_Clear();
+        ddb_stmt_free(&stmt);
+        return;
+    }
+    long cache_size = PyLong_AsLong(cache_size_obj);
+    Py_DECREF(cache_size_obj);
+    if (cache_size == -1 && PyErr_Occurred()) {
+        PyErr_Clear();
+        ddb_stmt_free(&stmt);
+        return;
+    }
+    if (cache_size <= 0) {
+        ddb_stmt_free(&stmt);
+        return;
+    }
+    PyObject *cache = PyObject_GetAttr(connection, attr_stmt_cache);
+    if (cache == NULL || !PyDict_Check(cache)) {
+        Py_XDECREF(cache);
+        PyErr_Clear();
+        ddb_stmt_free(&stmt);
+        return;
+    }
+    PyObject *existing = PyDict_GetItemWithError(cache, sql);
+    if (existing == NULL && PyErr_Occurred()) {
+        PyErr_Clear();
+        Py_DECREF(cache);
+        ddb_stmt_free(&stmt);
+        return;
+    }
+    if (existing != NULL) {
+        Py_INCREF(existing);
+        if (PyDict_DelItem(cache, sql) < 0) {
+            PyErr_Clear();
+            Py_DECREF(existing);
+            Py_DECREF(cache);
+            ddb_stmt_free(&stmt);
+            return;
+        }
+        ddb_free_stmt_object(existing);
+        Py_DECREF(existing);
+    }
+    if (PyDict_SetItem(cache, sql, stmt_obj) < 0) {
+        PyErr_Clear();
+        Py_DECREF(cache);
+        ddb_stmt_free(&stmt);
+        return;
+    }
+    while (PyDict_Size(cache) > cache_size) {
+        PyObject *item = PyObject_CallMethod(cache, "popitem", "i", 0);
+        if (item == NULL) {
+            PyErr_Clear();
+            break;
+        }
+        if (PyTuple_Check(item) && PyTuple_GET_SIZE(item) == 2) {
+            PyObject *old = PyTuple_GET_ITEM(item, 1);
+            Py_INCREF(old);
+            ddb_free_stmt_object(old);
+            Py_DECREF(old);
+        }
+        Py_DECREF(item);
+    }
+    Py_DECREF(cache);
+}
+
+static int ddb_move_current_statement_to_slots(
+    PyObject *cursor,
+    PyObject *connection) {
+    PyObject *stmt = PyObject_GetAttr(cursor, attr_stmt);
+    if (stmt == NULL) {
+        return -1;
+    }
+    if (stmt == Py_None) {
+        Py_DECREF(stmt);
+        return 0;
+    }
+    PyObject *last_sql = PyObject_GetAttr(cursor, attr_last_sql);
+    if (last_sql == NULL) {
+        Py_DECREF(stmt);
+        return -1;
+    }
+    PyObject *slots = PyObject_GetAttr(cursor, attr_cursor_stmt_slots);
+    if (slots == NULL) {
+        Py_DECREF(last_sql);
+        Py_DECREF(stmt);
+        return -1;
+    }
+    if (!PyList_Check(slots)) {
+        PyErr_SetString(PyExc_TypeError, "_cursor_stmt_slots must be a list");
+        Py_DECREF(slots);
+        Py_DECREF(last_sql);
+        Py_DECREF(stmt);
+        return -1;
+    }
+    PyObject *entry = PyTuple_Pack(2, last_sql, stmt);
+    if (entry == NULL) {
+        Py_DECREF(slots);
+        Py_DECREF(last_sql);
+        Py_DECREF(stmt);
+        return -1;
+    }
+    int result = -1;
+    PyObject *evicted = NULL;
+    if (PyList_GET_SIZE(slots) < 4) {
+        if (PyList_Append(slots, entry) < 0) {
+            goto cleanup;
+        }
+    } else {
+        evicted = PySequence_GetItem(slots, 0);
+        if (evicted == NULL) {
+            goto cleanup;
+        }
+        if (PySequence_DelItem(slots, 0) < 0) {
+            goto cleanup;
+        }
+        if (!PyTuple_Check(evicted) || PyTuple_GET_SIZE(evicted) != 2) {
+            PyErr_SetString(PyExc_TypeError, "invalid cursor statement slot");
+            goto cleanup;
+        }
+        PyObject *evicted_sql = PyTuple_GET_ITEM(evicted, 0);
+        ddb_recycle_statement_native(
+            connection,
+            evicted_sql,
+            PyTuple_GET_ITEM(evicted, 1));
+        PyObject *repeat_cache = PyObject_GetAttr(cursor, attr_fast_repeat_cache);
+        if (repeat_cache != NULL) {
+            if (PyDict_Check(repeat_cache) && PyDict_Size(repeat_cache) > 0) {
+                PyObject *stale_keys = PyList_New(0);
+                if (stale_keys != NULL) {
+                    PyObject *k = NULL;
+                    PyObject *v = NULL;
+                    Py_ssize_t pos = 0;
+                    int clear_all = 0;
+                    while (PyDict_Next(repeat_cache, &pos, &k, &v)) {
+                        if (!PyTuple_CheckExact(v) || PyTuple_GET_SIZE(v) < 3) {
+                            clear_all = 1;
+                            break;
+                        }
+                        PyObject *entry_sql = PyTuple_GET_ITEM(v, 2);
+                        int eq = (entry_sql == evicted_sql)
+                            ? 1
+                            : PyObject_RichCompareBool(entry_sql, evicted_sql, Py_EQ);
+                        if (eq < 0) {
+                            PyErr_Clear();
+                            clear_all = 1;
+                            break;
+                        }
+                        if (eq && PyList_Append(stale_keys, k) < 0) {
+                            PyErr_Clear();
+                            clear_all = 1;
+                            break;
+                        }
+                    }
+                    if (clear_all) {
+                        PyDict_Clear(repeat_cache);
+                    } else {
+                        Py_ssize_t n_stale = PyList_GET_SIZE(stale_keys);
+                        for (Py_ssize_t si = 0; si < n_stale; si++) {
+                            if (PyDict_DelItem(
+                                    repeat_cache, PyList_GET_ITEM(stale_keys, si)) < 0) {
+                                PyErr_Clear();
+                            }
+                        }
+                    }
+                    Py_DECREF(stale_keys);
+                } else {
+                    PyErr_Clear();
+                    PyDict_Clear(repeat_cache);
+                }
+            }
+            Py_DECREF(repeat_cache);
+        } else {
+            PyErr_Clear();
+        }
+        if (PyList_Append(slots, entry) < 0) {
+            goto cleanup;
+        }
+    }
+    result = 0;
+cleanup:
+    Py_XDECREF(evicted);
+    Py_XDECREF(entry);
+    Py_XDECREF(slots);
+    Py_XDECREF(last_sql);
+    Py_XDECREF(stmt);
+    if (result != 0) {
+        return -1;
+    }
+    if (PyObject_SetAttr(cursor, attr_stmt, Py_None) < 0) {
+        return -1;
+    }
+    if (PyObject_SetAttr(cursor, attr_last_sql, Py_None) < 0) {
+        return -1;
+    }
+    if (PyObject_SetAttr(cursor, attr_bound_param_count, Py_None) < 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static int ddb_increment_prepare_count(PyObject *stats) {
+    PyObject *current = PyDict_GetItemWithError(stats, attr_prepare_count);
+    if (current == NULL) {
+        if (PyErr_Occurred()) {
+            return -1;
+        }
+        return PyDict_SetItem(stats, attr_prepare_count, py_one);
+    }
+    PyObject *next = PyNumber_Add(current, py_one);
+    if (next == NULL) {
+        return -1;
+    }
+    int result = PyDict_SetItem(stats, attr_prepare_count, next);
+    Py_DECREF(next);
+    return result;
+}
+
+static int ddb_set_early_dml_state(
+    PyObject *cursor,
+    PyObject *operation,
+    PyObject *metadata_cache,
+    PyObject *stats,
+    unsigned long long affected) {
+    if (PyDict_SetItem(metadata_cache, operation, py_nonquery_metadata) < 0) {
+        return -1;
+    }
+    if (ddb_increment_prepare_count(stats) < 0) {
+        return -1;
+    }
+    if (PyObject_SetAttr(cursor, attr_bound_param_count, py_zero) < 0) {
+        return -1;
+    }
+    if (PyObject_SetAttr(cursor, attr_last_sql, operation) < 0) {
+        return -1;
+    }
+    if (PyObject_SetAttr(cursor, attr_col_count, py_zero) < 0) {
+        return -1;
+    }
+    if (PyObject_SetAttr(cursor, attr_description, Py_None) < 0) {
+        return -1;
+    }
+    if (PyObject_SetAttr(cursor, attr_query_active, Py_False) < 0) {
+        return -1;
+    }
+    if (PyObject_SetAttr(cursor, attr_has_buffered_row, Py_False) < 0) {
+        return -1;
+    }
+    if (PyObject_SetAttr(cursor, attr_buffered_row, Py_None) < 0) {
+        return -1;
+    }
+    if (PyObject_SetAttr(cursor, attr_prefetched_rows, Py_None) < 0) {
+        return -1;
+    }
+    if (PyObject_SetAttr(cursor, attr_last_column_batch, Py_None) < 0) {
+        return -1;
+    }
+    if (PyObject_SetAttr(cursor, attr_last_operation, Py_None) < 0) {
+        return -1;
+    }
+    if (PyObject_SetAttr(cursor, attr_last_fast_zero_params, Py_False) < 0) {
+        return -1;
+    }
+    PyObject *rowcount = PyLong_FromUnsignedLongLong(affected);
+    if (rowcount == NULL) {
+        return -1;
+    }
+    int result = PyObject_SetAttr(cursor, attr_rowcount, rowcount);
+    Py_DECREF(rowcount);
+    return result;
+}
+
+static PyObject *execute_first_simple_dml(PyObject *self, PyObject *args) {
+    (void)self;
+    PyObject *cursor = NULL;
+    PyObject *operation = NULL;
+    PyObject *parameters = NULL;
+    PyObject *cache = NULL;
+    if (!PyArg_ParseTuple(args, "OOOO", &cursor, &operation, &parameters, &cache)) {
+        return NULL;
+    }
+    if (!PyDict_Check(cache) || !PyUnicode_Check(operation) ||
+        !(PyTuple_Check(parameters) || PyList_Check(parameters))) {
+        Py_RETURN_FALSE;
+    }
+    Py_ssize_t parameter_count = PyTuple_Check(parameters)
+        ? PyTuple_GET_SIZE(parameters)
+        : PyList_GET_SIZE(parameters);
+    if (parameter_count != 0) {
+        Py_RETURN_FALSE;
+    }
+    const char *sql = PyUnicode_AsUTF8(operation);
+    if (sql == NULL) {
+        return NULL;
+    }
+    if (!ddb_simple_dml_sql_safe(sql)) {
+        Py_RETURN_FALSE;
+    }
+    PyObject *op_id = PyLong_FromVoidPtr(operation);
+    if (op_id == NULL) {
+        return NULL;
+    }
+    int in_cache = PyDict_Contains(cache, op_id);
+    if (in_cache < 0) {
+        Py_DECREF(op_id);
+        return NULL;
+    }
+    if (in_cache) {
+        Py_DECREF(op_id);
+        Py_RETURN_FALSE;
+    }
+
+    int outcome = 0;
+    int adopted = 0;
+    PyObject *connection = NULL;
+    PyObject *metadata_cache = NULL;
+    PyObject *stats = NULL;
+    PyObject *stmt_wrapper = NULL;
+    ddb_stmt_t *stmt_handle = NULL;
+
+    int cursor_closed = 0;
+    if (ddb_attr_truthy(cursor, attr_connection_closed, &cursor_closed) < 0) {
+        goto fail;
+    }
+    if (cursor_closed) {
+        goto cleanup;
+    }
+    connection = PyObject_GetAttr(cursor, attr_connection);
+    if (connection == NULL) {
+        goto fail;
+    }
+    int connection_closed = 0;
+    if (ddb_attr_truthy(connection, attr_connection_closed, &connection_closed) < 0) {
+        goto fail;
+    }
+    if (connection_closed) {
+        goto cleanup;
+    }
+    PyObject *db_obj = PyObject_GetAttr(connection, attr_db);
+    if (db_obj == NULL) {
+        goto fail;
+    }
+    PyObject *db_value_obj = PyObject_GetAttr(db_obj, attr_stmt_value);
+    Py_DECREF(db_obj);
+    if (db_value_obj == NULL) {
+        goto fail;
+    }
+    if (db_value_obj == Py_None) {
+        Py_DECREF(db_value_obj);
+        goto cleanup;
+    }
+    unsigned long long db_addr = PyLong_AsUnsignedLongLong(db_value_obj);
+    Py_DECREF(db_value_obj);
+    if (db_addr == 0) {
+        if (PyErr_Occurred()) {
+            PyErr_Clear();
+        }
+        goto cleanup;
+    }
+    metadata_cache = PyObject_GetAttr(cursor, attr_metadata_cache);
+    if (metadata_cache == NULL) {
+        goto fail;
+    }
+    if (!PyDict_Check(metadata_cache)) {
+        PyErr_SetString(PyExc_TypeError, "_metadata_cache must be a dict");
+        goto fail;
+    }
+    stats = PyObject_GetAttr(connection, attr_stats);
+    if (stats == NULL) {
+        goto fail;
+    }
+    if (!PyDict_Check(stats)) {
+        PyErr_SetString(PyExc_TypeError, "_stats must be a dict");
+        goto fail;
+    }
+    if (ddb_move_current_statement_to_slots(cursor, connection) < 0) {
+        goto fail;
+    }
+    ddb_status_t code = ddb_db_prepare(
+        (ddb_db_t *)(uintptr_t)db_addr, sql, &stmt_handle);
+    if (code != DDB_OK) {
+        raise_via_cursor(cursor, code, "ddb_db_prepare");
+        goto fail;
+    }
+    uint64_t affected = 0;
+    code = ddb_stmt_rebind_values_execute(stmt_handle, NULL, 0, &affected);
+    if (code != DDB_OK) {
+        raise_via_cursor(cursor, code, "ddb_stmt_rebind_values_execute");
+        goto fail;
+    }
+    stmt_wrapper = ddb_make_stmt_wrapper(stmt_handle);
+    if (stmt_wrapper == NULL) {
+        goto fail;
+    }
+    if (ddb_set_early_dml_state(
+            cursor, operation, metadata_cache, stats, affected) < 0) {
+        goto fail;
+    }
+    if (PyObject_SetAttr(cursor, attr_stmt, stmt_wrapper) < 0) {
+        goto fail;
+    }
+    adopted = 1;
+    PyObject *entry = PyTuple_Pack(3, py_eight, operation, operation);
+    if (entry == NULL) {
+        goto fail;
+    }
+    if (PyDict_SetItem(cache, op_id, entry) < 0) {
+        Py_DECREF(entry);
+        goto fail;
+    }
+    Py_DECREF(entry);
+    outcome = 1;
+    goto cleanup;
+
+fail:
+    outcome = -1;
+cleanup:
+    if (!adopted && stmt_handle != NULL) {
+        ddb_stmt_free(&stmt_handle);
+    }
+    Py_XDECREF(stmt_wrapper);
+    Py_XDECREF(stats);
+    Py_XDECREF(metadata_cache);
+    Py_XDECREF(connection);
+    Py_DECREF(op_id);
+    if (outcome > 0) {
+        Py_RETURN_TRUE;
+    }
+    if (outcome == 0) {
+        Py_RETURN_FALSE;
+    }
+    return NULL;
+}
+
+
+static int fill_core_param_array(
+    PyObject *params,
+    ddb_value_t *stack_values,
+    size_t stack_capacity,
+    ddb_value_t **out_values,
+    size_t *out_count,
+    int *out_heap);
+
+static PyObject *execute_fast_repeat_with_entry(
+    PyObject *cursor,
+    PyObject *operation,
+    PyObject *parameters,
+    PyObject *cache,
+    PyObject *entry) {
+    if (!PyTuple_Check(entry)) {
+        Py_RETURN_FALSE;
+    }
+    Py_ssize_t entry_len = PyTuple_GET_SIZE(entry);
+    if (entry_len != 3 && entry_len != 4) {
+        Py_RETURN_FALSE;
+    }
+    PyObject *frc_obj = PyTuple_GET_ITEM(entry, 0);
+    PyObject *op_ref = PyTuple_GET_ITEM(entry, 1);
+    PyObject *cached_sql = PyTuple_GET_ITEM(entry, 2);
+    if (op_ref != operation) {
+        Py_RETURN_FALSE;
+    }
+    long frc = PyLong_AsLong(frc_obj);
+    if (frc == -1 && PyErr_Occurred()) {
+        return NULL;
+    }
+    if (frc != 1 && frc != 2 && frc != 3 && frc != 5 && frc != 8 && frc != 10) {
+        Py_RETURN_FALSE;
+    }
+    if (frc == 5) {
+        int zero_parameters = 0;
+        if (parameters == Py_None) {
+            zero_parameters = 1;
+        } else if (PyTuple_Check(parameters)) {
+            zero_parameters = (PyTuple_GET_SIZE(parameters) == 0);
+        } else if (PyList_Check(parameters)) {
+            zero_parameters = (PyList_GET_SIZE(parameters) == 0);
+        }
+        if (!zero_parameters) {
+            Py_RETURN_FALSE;
+        }
+    } else if (!PyTuple_Check(parameters) && !PyList_Check(parameters)) {
+        Py_RETURN_FALSE;
+    }
+
+    PyObject *connection = PyObject_GetAttr(cursor, attr_connection);
+    if (connection == NULL) {
+        return NULL;
+    }
+    PyObject *closed = PyObject_GetAttr(connection, attr_connection_closed);
+    if (closed == NULL) {
+        Py_DECREF(connection);
+        return NULL;
+    }
+    int is_closed = (closed == Py_True)
+        ? 1
+        : (closed == Py_False ? 0 : PyObject_IsTrue(closed));
+    Py_DECREF(closed);
+    if (is_closed < 0) {
+        Py_DECREF(connection);
+        return NULL;
+    }
+    if (is_closed) {
+        Py_DECREF(connection);
+        Py_RETURN_FALSE;
+    }
+    int in_explicit_txn = 0;
+    PyObject *in_txn_obj = PyObject_GetAttr(connection, attr_in_explicit_txn);
+    Py_DECREF(connection);
+    if (in_txn_obj == NULL) {
+        PyErr_Clear();
+    } else {
+        if (in_txn_obj == Py_True) {
+            in_explicit_txn = 1;
+        } else if (in_txn_obj != Py_False) {
+            int t = PyObject_IsTrue(in_txn_obj);
+            if (t < 0) {
+                PyErr_Clear();
+            } else {
+                in_explicit_txn = t;
+            }
+        }
+        Py_DECREF(in_txn_obj);
+    }
+
+    unsigned long long stmt_addr = 0;
+    if (entry_len == 4) {
+        stmt_addr = PyLong_AsUnsignedLongLong(PyTuple_GET_ITEM(entry, 3));
+        if (stmt_addr == 0) {
+            if (PyErr_Occurred()) {
+                PyErr_Clear();
+            }
+            Py_RETURN_FALSE;
+        }
+    } else {
+        PyObject *last_sql = PyObject_GetAttr(cursor, attr_last_sql);
+        if (last_sql == NULL) {
+            return NULL;
+        }
+        int sql_matches = (last_sql == cached_sql)
+            ? 1
+            : PyObject_RichCompareBool(last_sql, cached_sql, Py_EQ);
+        Py_DECREF(last_sql);
+        if (sql_matches < 0) {
+            return NULL;
+        }
+        PyObject *stmt_obj = NULL;
+        if (sql_matches) {
+            stmt_obj = PyObject_GetAttr(cursor, attr_stmt);
+            if (stmt_obj == NULL) {
+                return NULL;
+            }
+        } else {
+            PyObject *slots = PyObject_GetAttr(cursor, attr_cursor_stmt_slots);
+            if (slots == NULL) {
+                return NULL;
+            }
+            if (PyList_CheckExact(slots)) {
+                Py_ssize_t n_slots = PyList_GET_SIZE(slots);
+                for (Py_ssize_t i = 0; i < n_slots; i++) {
+                    PyObject *slot = PyList_GET_ITEM(slots, i);
+                    if (!PyTuple_CheckExact(slot) || PyTuple_GET_SIZE(slot) != 2) {
+                        continue;
+                    }
+                    PyObject *slot_sql = PyTuple_GET_ITEM(slot, 0);
+                    int slot_match = (slot_sql == cached_sql)
+                        ? 1
+                        : PyObject_RichCompareBool(slot_sql, cached_sql, Py_EQ);
+                    if (slot_match < 0) {
+                        Py_DECREF(slots);
+                        return NULL;
+                    }
+                    if (slot_match) {
+                        stmt_obj = PyTuple_GET_ITEM(slot, 1);
+                        Py_INCREF(stmt_obj);
+                        break;
+                    }
+                }
+            }
+            Py_DECREF(slots);
+            if (stmt_obj == NULL) {
+                Py_RETURN_FALSE;
+            }
+        }
+        if (stmt_obj == Py_None) {
+            Py_DECREF(stmt_obj);
+            Py_RETURN_FALSE;
+        }
+        PyObject *stmt_value_obj = PyObject_GetAttr(stmt_obj, attr_stmt_value);
+        Py_DECREF(stmt_obj);
+        if (stmt_value_obj == NULL) {
+            return NULL;
+        }
+        if (stmt_value_obj == Py_None) {
+            Py_DECREF(stmt_value_obj);
+            Py_RETURN_FALSE;
+        }
+        stmt_addr = PyLong_AsUnsignedLongLong(stmt_value_obj);
+        Py_DECREF(stmt_value_obj);
+        if (stmt_addr == 0) {
+            if (PyErr_Occurred()) {
+                PyErr_Clear();
+            }
+            Py_RETURN_FALSE;
+        }
+    }
 
     ddb_stmt_t *stmt = (ddb_stmt_t *)(uintptr_t)stmt_addr;
-    ddb_status_t code = ddb_stmt_reset(stmt);
-    if (code != DDB_OK) {
-        return raise_decentdb_error(code, "ddb_stmt_reset");
-    }
-    uint8_t has_row = 0;
-    Py_BEGIN_ALLOW_THREADS
-    code = ddb_stmt_step(stmt, &has_row);
-    Py_END_ALLOW_THREADS
-    if (code != DDB_OK) {
-        return raise_decentdb_error(code, "ddb_stmt_step");
-    }
-    if (has_row == 0) {
-        return PyList_New(0);
+    if (frc == 1 || frc == 2 || frc == 3 || frc == 8) {
+        Py_ssize_t param_count = PyTuple_Check(parameters)
+            ? PyTuple_GET_SIZE(parameters)
+            : PyList_GET_SIZE(parameters);
+        uint64_t affected = 0;
+        ddb_status_t code = DDB_OK;
+        const char *op_name = NULL;
+        if (frc == 1) {
+            if (param_count != 1) {
+                Py_RETURN_FALSE;
+            }
+            PyObject *p0 = PyTuple_Check(parameters)
+                ? PyTuple_GET_ITEM(parameters, 0)
+                : PyList_GET_ITEM(parameters, 0);
+            if (!PyLong_CheckExact(p0)) {
+                Py_RETURN_FALSE;
+            }
+            int overflow = 0;
+            long long v0 = PyLong_AsLongLongAndOverflow(p0, &overflow);
+            if (overflow != 0 || (v0 == -1 && PyErr_Occurred())) {
+                if (PyErr_Occurred()) {
+                    PyErr_Clear();
+                }
+                Py_RETURN_FALSE;
+            }
+            if (!in_explicit_txn) {
+                Py_BEGIN_ALLOW_THREADS
+                code = ddb_stmt_rebind_int64_execute(stmt, (int64_t)v0, &affected);
+                Py_END_ALLOW_THREADS
+            } else {
+                code = ddb_stmt_rebind_int64_execute(stmt, (int64_t)v0, &affected);
+            }
+            op_name = "ddb_stmt_rebind_int64_execute";
+        } else if (frc == 2) {
+            if (param_count != 2) {
+                Py_RETURN_FALSE;
+            }
+            PyObject *p0 = PyTuple_Check(parameters)
+                ? PyTuple_GET_ITEM(parameters, 0)
+                : PyList_GET_ITEM(parameters, 0);
+            PyObject *p1 = PyTuple_Check(parameters)
+                ? PyTuple_GET_ITEM(parameters, 1)
+                : PyList_GET_ITEM(parameters, 1);
+            if (!PyUnicode_CheckExact(p0) || !PyLong_CheckExact(p1)) {
+                Py_RETURN_FALSE;
+            }
+            Py_ssize_t text_len = 0;
+            const char *text_ptr = PyUnicode_AsUTF8AndSize(p0, &text_len);
+            if (text_ptr == NULL) {
+                PyErr_Clear();
+                Py_RETURN_FALSE;
+            }
+            int overflow = 0;
+            long long v1 = PyLong_AsLongLongAndOverflow(p1, &overflow);
+            if (overflow != 0 || (v1 == -1 && PyErr_Occurred())) {
+                if (PyErr_Occurred()) {
+                    PyErr_Clear();
+                }
+                Py_RETURN_FALSE;
+            }
+            if (!in_explicit_txn) {
+                Py_BEGIN_ALLOW_THREADS
+                code = ddb_stmt_rebind_text_int64_execute(
+                    stmt, text_ptr, (size_t)text_len, (int64_t)v1, &affected);
+                Py_END_ALLOW_THREADS
+            } else {
+                code = ddb_stmt_rebind_text_int64_execute(
+                    stmt, text_ptr, (size_t)text_len, (int64_t)v1, &affected);
+            }
+            op_name = "ddb_stmt_rebind_text_int64_execute";
+        } else if (frc == 3) {
+            if (param_count != 2) {
+                Py_RETURN_FALSE;
+            }
+            PyObject *p0 = PyTuple_Check(parameters)
+                ? PyTuple_GET_ITEM(parameters, 0)
+                : PyList_GET_ITEM(parameters, 0);
+            PyObject *p1 = PyTuple_Check(parameters)
+                ? PyTuple_GET_ITEM(parameters, 1)
+                : PyList_GET_ITEM(parameters, 1);
+            if (!PyLong_CheckExact(p0) || !PyUnicode_CheckExact(p1)) {
+                Py_RETURN_FALSE;
+            }
+            int overflow = 0;
+            long long v0 = PyLong_AsLongLongAndOverflow(p0, &overflow);
+            if (overflow != 0 || (v0 == -1 && PyErr_Occurred())) {
+                if (PyErr_Occurred()) {
+                    PyErr_Clear();
+                }
+                Py_RETURN_FALSE;
+            }
+            Py_ssize_t text_len = 0;
+            const char *text_ptr = PyUnicode_AsUTF8AndSize(p1, &text_len);
+            if (text_ptr == NULL) {
+                PyErr_Clear();
+                Py_RETURN_FALSE;
+            }
+            if (!in_explicit_txn) {
+                Py_BEGIN_ALLOW_THREADS
+                code = ddb_stmt_rebind_int64_text_execute(
+                    stmt, (int64_t)v0, text_ptr, (size_t)text_len, &affected);
+                Py_END_ALLOW_THREADS
+            } else {
+                code = ddb_stmt_rebind_int64_text_execute(
+                    stmt, (int64_t)v0, text_ptr, (size_t)text_len, &affected);
+            }
+            op_name = "ddb_stmt_rebind_int64_text_execute";
+        } else {
+            if (!PyTuple_CheckExact(parameters) && !PyList_CheckExact(parameters)) {
+                Py_RETURN_FALSE;
+            }
+            ddb_value_t stack_values[32];
+            ddb_value_t *values = NULL;
+            size_t value_count = 0;
+            int heap = 0;
+            int filled = fill_core_param_array(
+                parameters,
+                stack_values,
+                sizeof(stack_values) / sizeof(stack_values[0]),
+                &values,
+                &value_count,
+                &heap);
+            if (filled < 0) {
+                PyDict_Clear(cache);
+                return NULL;
+            }
+            if (!filled) {
+                Py_RETURN_FALSE;
+            }
+            if (!in_explicit_txn) {
+                Py_BEGIN_ALLOW_THREADS
+                code = ddb_stmt_rebind_values_execute(stmt, values, value_count, &affected);
+                Py_END_ALLOW_THREADS
+            } else {
+                code = ddb_stmt_rebind_values_execute(stmt, values, value_count, &affected);
+            }
+            if (heap) {
+                PyMem_Free(values);
+            }
+            op_name = "ddb_stmt_rebind_values_execute";
+        }
+        if (code != DDB_OK) {
+            PyDict_Clear(cache);
+            return raise_via_cursor(cursor, code, op_name);
+        }
+        if (set_fast_repeat_dml_cursor_state(cursor, affected) < 0) {
+            PyDict_Clear(cache);
+            return NULL;
+        }
+        Py_RETURN_TRUE;
     }
 
-    const ddb_value_view_t *values = NULL;
-    size_t row_count = 0;
-    size_t column_count = 0;
-    Py_BEGIN_ALLOW_THREADS
-    code = ddb_stmt_fetch_row_views(
-        stmt, 1, 0, &values, &row_count, &column_count);
-    Py_END_ALLOW_THREADS
-    if (code != DDB_OK) {
-        return raise_decentdb_error(code, "ddb_stmt_fetch_row_views");
+    PyObject *rows = NULL;
+    if (frc == 5) {
+        rows = reset_step_fetch_all_row_views_core(stmt, cursor);
+    } else {
+        rows = execute_fetchall_generic_core(stmt, parameters, cursor);
     }
-    return decode_known_fast_matrix(values, row_count, column_count);
+    if (rows == NULL) {
+        PyDict_Clear(cache);
+        return NULL;
+    }
+    if (rows == Py_None) {
+        Py_DECREF(rows);
+        PyDict_Clear(cache);
+        Py_RETURN_FALSE;
+    }
+    if (set_fast_repeat_cursor_state(cursor, rows) < 0) {
+        Py_DECREF(rows);
+        PyDict_Clear(cache);
+        return NULL;
+    }
+    Py_DECREF(rows);
+    Py_RETURN_TRUE;
 }
+static PyObject *execute_fast_repeat(PyObject *self, PyObject *args) {
+    (void)self;
+    PyObject *cursor = NULL;
+    PyObject *operation = NULL;
+    PyObject *parameters = NULL;
+    PyObject *cache = NULL;
+    if (!PyArg_ParseTuple(args, "OOOO", &cursor, &operation, &parameters, &cache)) {
+        return NULL;
+    }
+    if (!PyDict_Check(cache)) {
+        Py_RETURN_FALSE;
+    }
+    PyObject *op_id = PyLong_FromVoidPtr(operation);
+    if (op_id == NULL) {
+        return NULL;
+    }
+    PyObject *entry = PyDict_GetItem(cache, op_id);
+    Py_DECREF(op_id);
+    if (entry == NULL) {
+        Py_RETURN_FALSE;
+    }
+    return execute_fast_repeat_with_entry(
+        cursor, operation, parameters, cache, entry);
+}
+
+static PyObject *execute_fast_repeat_entry(PyObject *self, PyObject *args) {
+    (void)self;
+    PyObject *cursor = NULL;
+    PyObject *operation = NULL;
+    PyObject *parameters = NULL;
+    PyObject *cache = NULL;
+    PyObject *entry = NULL;
+    if (!PyArg_ParseTuple(
+            args, "OOOOO", &cursor, &operation, &parameters, &cache, &entry)) {
+        return NULL;
+    }
+    if (!PyDict_Check(cache)) {
+        Py_RETURN_FALSE;
+    }
+    return execute_fast_repeat_with_entry(
+        cursor, operation, parameters, cache, entry);
+}
+
 
 static PyObject *step_fetch_all_row_views(PyObject *self, PyObject *args) {
     unsigned long long stmt_addr = 0;
@@ -3694,6 +5203,134 @@ static PyObject *execute_fetchone_generic(PyObject *self, PyObject *args) {
     return decode_row_generic_values(out_values, columns);
 }
 
+static PyObject *execute_fetchall_generic_core(
+    ddb_stmt_t *stmt,
+    PyObject *params,
+    PyObject *cursor) {
+    ddb_value_t stack_values[32];
+    ddb_value_t *bind_values = NULL;
+    size_t value_count = 0;
+    int heap = 0;
+    int filled = fill_core_param_array(
+        params,
+        stack_values,
+        sizeof(stack_values) / sizeof(stack_values[0]),
+        &bind_values,
+        &value_count,
+        &heap);
+    if (filled < 0) {
+        return NULL;
+    }
+    if (filled == 0) {
+        /* Non-core parameter types take the Python fallback binder. */
+        Py_RETURN_NONE;
+    }
+
+    const ddb_compact_value_t *rows_values = NULL;
+    size_t row_count = 0;
+    size_t column_count = 0;
+    ddb_status_t code;
+    Py_BEGIN_ALLOW_THREADS
+    code = ddb_stmt_rebind_values_fetch_compact_row_views(
+        stmt,
+        bind_values,
+        value_count,
+        &rows_values,
+        &row_count,
+        &column_count);
+    Py_END_ALLOW_THREADS
+    if (heap) {
+        PyMem_Free(bind_values);
+    }
+    if (code != DDB_OK) {
+        return raise_via_cursor(
+            cursor, code, "ddb_stmt_rebind_values_fetch_compact_row_views");
+    }
+    if (row_count == 0) {
+        return PyList_New(0);
+    }
+    return decode_compact_matrix_values(rows_values, row_count, column_count);
+}
+
+static PyObject *execute_fetchall_generic(PyObject *self, PyObject *args) {
+    (void)self;
+    unsigned long long stmt_addr = 0;
+    PyObject *params = NULL;
+    PyObject *cursor = NULL;
+    if (!PyArg_ParseTuple(args, "KOO", &stmt_addr, &params, &cursor)) {
+        return NULL;
+    }
+    if (stmt_addr == 0) {
+        PyErr_SetString(PyExc_ValueError, "statement pointer is null");
+        return NULL;
+    }
+    return execute_fetchall_generic_core(
+        (ddb_stmt_t *)(uintptr_t)stmt_addr, params, cursor);
+}
+static PyObject *prepare_execute_simple_dml(PyObject *self, PyObject *args) {
+    (void)self;
+    unsigned long long db_addr = 0;
+    PyObject *sql_obj = NULL;
+    PyObject *params = NULL;
+    PyObject *cursor = NULL;
+    if (!PyArg_ParseTuple(args, "KOOO", &db_addr, &sql_obj, &params, &cursor)) {
+        return NULL;
+    }
+    if (db_addr == 0) {
+        PyErr_SetString(PyExc_ValueError, "database pointer is null");
+        return NULL;
+    }
+    const char *sql = PyUnicode_AsUTF8(sql_obj);
+    if (sql == NULL) {
+        return NULL;
+    }
+    ddb_value_t stack_values[32];
+    ddb_value_t *values = NULL;
+    size_t value_count = 0;
+    int heap = 0;
+    int filled = fill_core_param_array(
+        params,
+        stack_values,
+        sizeof(stack_values) / sizeof(stack_values[0]),
+        &values,
+        &value_count,
+        &heap);
+    if (filled < 0) {
+        return NULL;
+    }
+    if (!filled) {
+        PyErr_SetString(PyExc_TypeError, "unsupported parameter type");
+        return NULL;
+    }
+    ddb_stmt_t *stmt = NULL;
+    ddb_status_t code = ddb_db_prepare(
+        (ddb_db_t *)(uintptr_t)db_addr, sql, &stmt);
+    if (code != DDB_OK) {
+        if (heap) {
+            PyMem_Free(values);
+        }
+        return raise_via_cursor(cursor, code, "ddb_db_prepare");
+    }
+    uint64_t affected = 0;
+    code = ddb_stmt_rebind_values_execute(
+        stmt, values, value_count, &affected);
+    if (heap) {
+        PyMem_Free(values);
+    }
+    if (code != DDB_OK) {
+        PyObject *error = raise_via_cursor(
+            cursor, code, "ddb_stmt_rebind_values_execute");
+        ddb_stmt_free(&stmt);
+        return error;
+    }
+    return Py_BuildValue(
+        "(KK)",
+        (unsigned long long)(uintptr_t)stmt,
+        (unsigned long long)affected);
+}
+
+
+
 static PyObject *fetch_one_generic(PyObject *self, PyObject *args) {
     (void)self;
     unsigned long long stmt_addr = 0;
@@ -3781,7 +5418,9 @@ static int row_length(PyObject *row, Py_ssize_t *out_length, int *out_is_fast) {
     return 0;
 }
 
-#define GENERIC_BATCH_ROWS 2048
+#define GENERIC_BATCH_ROWS 1024
+#define GENERIC_STACK_SLOTS 64
+#define GENERIC_MAX_BATCH_BYTES (256 * 1024)
 
 static int flush_generic_batch(
     ddb_stmt_t *stmt,
@@ -3790,21 +5429,31 @@ static int flush_generic_batch(
     size_t *buffered,
     size_t expected_count,
     PyObject *cursor,
-    uint64_t *total_affected) {
+    uint64_t *total_affected,
+    int release_gil) {
     size_t count = *buffered;
     if (count == 0) {
         return 0;
     }
     uint64_t affected = 0;
     ddb_status_t code;
-    Py_BEGIN_ALLOW_THREADS
-    code = ddb_stmt_execute_batch_values(
-        stmt,
-        flat_values,
-        count,
-        expected_count,
-        &affected);
-    Py_END_ALLOW_THREADS
+    if (release_gil) {
+        Py_BEGIN_ALLOW_THREADS
+        code = ddb_stmt_execute_batch_values(
+            stmt,
+            flat_values,
+            count,
+            expected_count,
+            &affected);
+        Py_END_ALLOW_THREADS
+    } else {
+        code = ddb_stmt_execute_batch_values(
+            stmt,
+            flat_values,
+            count,
+            expected_count,
+            &affected);
+    }
     for (size_t i = 0; i < count; i++) {
         Py_DECREF(kept_rows[i]);
     }
@@ -3821,11 +5470,11 @@ static PyObject *executemany_generic(PyObject *self, PyObject *args) {
     (void)self;
     unsigned long long stmt_addr = 0;
     PyObject *first_row = NULL;
-    PyObject *iterator = NULL;
+    PyObject *seq_or_iter = NULL;
     Py_ssize_t expected_count = 0;
     PyObject *cursor = NULL;
     if (!PyArg_ParseTuple(
-            args, "KOOnO", &stmt_addr, &first_row, &iterator, &expected_count, &cursor)) {
+            args, "KOOnO", &stmt_addr, &first_row, &seq_or_iter, &expected_count, &cursor)) {
         return NULL;
     }
     if (stmt_addr == 0) {
@@ -3837,21 +5486,83 @@ static PyObject *executemany_generic(PyObject *self, PyObject *args) {
         return NULL;
     }
     ddb_stmt_t *stmt = (ddb_stmt_t *)(uintptr_t)stmt_addr;
-
-    size_t batch_cap = (expected_count <= 4096) ? GENERIC_BATCH_ROWS : 1;
-    PyObject **kept_rows = (PyObject **)PyMem_Malloc(batch_cap * sizeof(PyObject *));
-    ddb_value_t *flat_values = NULL;
-    if (kept_rows == NULL) {
-        PyErr_NoMemory();
-        return NULL;
+    int release_gil = 1;
+    {
+        PyObject *connection = PyObject_GetAttr(cursor, attr_connection);
+        if (connection != NULL) {
+            PyObject *in_txn_obj = PyObject_GetAttr(connection, attr_in_explicit_txn);
+            Py_DECREF(connection);
+            if (in_txn_obj != NULL) {
+                if (in_txn_obj == Py_True) {
+                    release_gil = 0;
+                } else if (in_txn_obj != Py_False) {
+                    int t = PyObject_IsTrue(in_txn_obj);
+                    if (t < 0) {
+                        PyErr_Clear();
+                    } else if (t) {
+                        release_gil = 0;
+                    }
+                }
+                Py_DECREF(in_txn_obj);
+            } else {
+                PyErr_Clear();
+            }
+        } else {
+            PyErr_Clear();
+        }
     }
-    if (expected_count > 0) {
-        flat_values = (ddb_value_t *)PyMem_Malloc(
-            batch_cap * (size_t)expected_count * sizeof(ddb_value_t));
-        if (flat_values == NULL) {
-            PyMem_Free(kept_rows);
+
+    int is_list = PyList_CheckExact(seq_or_iter);
+    int is_seq = is_list || PyTuple_CheckExact(seq_or_iter);
+    Py_ssize_t seq_idx = 1;
+    size_t batch_cap = (expected_count <= 4096) ? GENERIC_BATCH_ROWS : 1;
+    if (expected_count > 0 && batch_cap > 1) {
+        size_t row_bytes = (size_t)expected_count * sizeof(ddb_value_t);
+        size_t by_bytes = GENERIC_MAX_BATCH_BYTES / row_bytes;
+        if (by_bytes < 1) {
+            by_bytes = 1;
+        }
+        if (by_bytes < batch_cap) {
+            batch_cap = by_bytes;
+        }
+    }
+    if (is_seq) {
+        Py_ssize_t seq_len = Py_SIZE(seq_or_iter);
+        if (seq_len > 0 && (size_t)seq_len < batch_cap) {
+            batch_cap = (size_t)seq_len;
+        }
+    }
+
+    PyObject *stack_kept[GENERIC_STACK_SLOTS];
+    ddb_value_t stack_flat_values[GENERIC_STACK_SLOTS];
+    PyObject **kept_rows = NULL;
+    ddb_value_t *flat_values = NULL;
+    int kept_heap = 0;
+    int flat_heap = 0;
+    if (batch_cap <= GENERIC_STACK_SLOTS) {
+        kept_rows = stack_kept;
+    } else {
+        kept_rows = (PyObject **)PyMem_Malloc(batch_cap * sizeof(PyObject *));
+        if (kept_rows == NULL) {
             PyErr_NoMemory();
             return NULL;
+        }
+        kept_heap = 1;
+    }
+    if (expected_count > 0) {
+        size_t total_slots = batch_cap * (size_t)expected_count;
+        if (total_slots <= GENERIC_STACK_SLOTS) {
+            flat_values = stack_flat_values;
+        } else {
+            flat_values = (ddb_value_t *)PyMem_Malloc(total_slots * sizeof(ddb_value_t));
+            if (flat_values == NULL) {
+                if (kept_heap) {
+                    PyMem_Free(kept_rows);
+                }
+                PyErr_NoMemory();
+                return NULL;
+            }
+            flat_heap = 1;
         }
     }
 
@@ -3899,7 +5610,8 @@ static PyObject *executemany_generic(PyObject *self, PyObject *args) {
                             &buffered,
                             (size_t)expected_count,
                             cursor,
-                            &total_affected) < 0) {
+                            &total_affected,
+                            release_gil) < 0) {
                         goto error;
                     }
                 }
@@ -3914,7 +5626,8 @@ static PyObject *executemany_generic(PyObject *self, PyObject *args) {
                     &buffered,
                     (size_t)expected_count,
                     cursor,
-                    &total_affected) < 0) {
+                    &total_affected,
+                    release_gil) < 0) {
                 Py_DECREF(row);
                 goto error;
             }
@@ -3996,9 +5709,21 @@ static PyObject *executemany_generic(PyObject *self, PyObject *args) {
             }
         }
 
-        row = PyIter_Next(iterator);
-        if (row == NULL && PyErr_Occurred()) {
-            goto error;
+        if (is_seq) {
+            Py_ssize_t cur_len = Py_SIZE(seq_or_iter);
+            if (seq_idx < cur_len) {
+                row = is_list ? PyList_GET_ITEM(seq_or_iter, seq_idx)
+                              : PyTuple_GET_ITEM(seq_or_iter, seq_idx);
+                Py_INCREF(row);
+                seq_idx++;
+            } else {
+                row = NULL;
+            }
+        } else {
+            row = PyIter_Next(seq_or_iter);
+            if (row == NULL && PyErr_Occurred()) {
+                goto error;
+            }
         }
     }
 
@@ -4009,20 +5734,29 @@ static PyObject *executemany_generic(PyObject *self, PyObject *args) {
             &buffered,
             (size_t)expected_count,
             cursor,
-            &total_affected) < 0) {
+            &total_affected,
+            release_gil) < 0) {
         goto error;
     }
 
-    PyMem_Free(flat_values);
-    PyMem_Free(kept_rows);
+    if (flat_heap) {
+        PyMem_Free(flat_values);
+    }
+    if (kept_heap) {
+        PyMem_Free(kept_rows);
+    }
     return PyLong_FromUnsignedLongLong((unsigned long long)total_affected);
 
 error:
     for (size_t i = 0; i < buffered; i++) {
         Py_DECREF(kept_rows[i]);
     }
-    PyMem_Free(flat_values);
-    PyMem_Free(kept_rows);
+    if (flat_heap) {
+        PyMem_Free(flat_values);
+    }
+    if (kept_heap) {
+        PyMem_Free(kept_rows);
+    }
     return NULL;
 }
 
@@ -4103,6 +5837,12 @@ static PyMethodDef methods[] = {
      "Bind INT64 parameter, execute, fetch all row views, and decode supported shapes."},
     {"reset_step_fetch_all_row_views", reset_step_fetch_all_row_views, METH_VARARGS,
      "Reset, step, fetch all row views, and decode."},
+    {"execute_fast_repeat", execute_fast_repeat, METH_VARARGS,
+     "Execute a cached zero-parameter or parameterized fetch-all repeat."},
+    {"execute_fast_repeat_entry", execute_fast_repeat_entry, METH_VARARGS,
+     "Execute a cached repeat from an already-resolved cache entry."},
+    {"execute_first_simple_dml", execute_first_simple_dml, METH_VARARGS,
+     "Prepare and execute a first-use literal simple DML statement."},
     {"step_fetch_all_row_views", step_fetch_all_row_views, METH_VARARGS,
      "Execute a zero-parameter statement, fetch all row views, and decode supported shapes."},
     {"bind_float64_float64_fetch_all_row_views", bind_float64_float64_fetch_all_row_views, METH_VARARGS,
@@ -4131,6 +5871,10 @@ static PyMethodDef methods[] = {
      "Repeated-DML fast path for immutable scalar parameter rows."},
     {"execute_fetchone_generic", execute_fetchone_generic, METH_VARARGS,
      "Reset, bind any parameters, step, and decode at most one row."},
+    {"execute_fetchall_generic", execute_fetchall_generic, METH_VARARGS,
+     "Reset, bind any parameters, and decode every result row."},
+    {"prepare_execute_simple_dml", prepare_execute_simple_dml, METH_VARARGS,
+     "Prepare and execute a simple DML statement in one native call."},
     {"fetch_one_generic", fetch_one_generic, METH_VARARGS,
      "Step the statement and decode at most one row of any schema."},
     {"fetch_rows_generic", fetch_rows_generic, METH_VARARGS,
@@ -4162,6 +5906,71 @@ PyMODINIT_FUNC PyInit__fastdecode(void) {
     PyDateTime_IMPORT;
     if (PyDateTimeAPI == NULL) {
         return NULL;
+    }
+#define INIT_FAST_ATTR(name, value) \
+    do { \
+        name = PyUnicode_InternFromString(value); \
+        if (name == NULL) { \
+            return NULL; \
+        } \
+    } while (0)
+    INIT_FAST_ATTR(attr_select_fast_info, "_select_fast_info");
+    INIT_FAST_ATTR(attr_last_sql, "_last_sql");
+    INIT_FAST_ATTR(attr_cursor_stmt_slots, "_cursor_stmt_slots");
+    INIT_FAST_ATTR(attr_bound_param_count, "_bound_param_count");
+    INIT_FAST_ATTR(attr_metadata_cache, "_metadata_cache");
+    INIT_FAST_ATTR(attr_last_column_batch, "_last_column_batch");
+    INIT_FAST_ATTR(attr_last_operation, "_last_operation");
+    INIT_FAST_ATTR(attr_last_fast_zero_params, "_last_fast_zero_params");
+    INIT_FAST_ATTR(attr_db, "_db");
+    INIT_FAST_ATTR(attr_stats, "_stats");
+    INIT_FAST_ATTR(attr_prepare_count, "prepare_count");
+    INIT_FAST_ATTR(attr_stmt_cache, "_stmt_cache");
+    INIT_FAST_ATTR(attr_stmt_cache_size, "_stmt_cache_size");
+    INIT_FAST_ATTR(attr_stmt, "_stmt");
+    INIT_FAST_ATTR(attr_stmt_value, "value");
+    INIT_FAST_ATTR(attr_connection, "_connection");
+    INIT_FAST_ATTR(attr_connection_closed, "_closed");
+    INIT_FAST_ATTR(attr_in_explicit_txn, "_in_explicit_txn");
+    INIT_FAST_ATTR(attr_fast_repeat_cache, "_fast_repeat_cache");
+    INIT_FAST_ATTR(attr_has_buffered_row, "_has_buffered_row");
+    INIT_FAST_ATTR(attr_buffered_row, "_buffered_row");
+    INIT_FAST_ATTR(attr_prefetched_rows, "_prefetched_rows");
+    INIT_FAST_ATTR(attr_query_active, "_query_active");
+    INIT_FAST_ATTR(attr_description, "description");
+    INIT_FAST_ATTR(attr_col_count, "_col_count");
+    INIT_FAST_ATTR(attr_rowcount, "rowcount");
+#undef INIT_FAST_ATTR
+    py_minus_one = PyLong_FromLong(-1);
+    if (py_minus_one == NULL) {
+        return NULL;
+    }
+    py_zero = PyLong_FromLong(0);
+    if (py_zero == NULL) {
+        return NULL;
+    }
+    py_one = PyLong_FromLong(1);
+    if (py_one == NULL) {
+        return NULL;
+    }
+    py_eight = PyLong_FromLong(8);
+    if (py_eight == NULL) {
+        return NULL;
+    }
+    py_nonquery_metadata = PyTuple_Pack(2, py_zero, Py_None);
+    if (py_nonquery_metadata == NULL) {
+        return NULL;
+    }
+    {
+        PyObject *ctypes_module = PyImport_ImportModule("ctypes");
+        if (ctypes_module == NULL) {
+            return NULL;
+        }
+        ctypes_c_void_p_type = PyObject_GetAttrString(ctypes_module, "c_void_p");
+        Py_DECREF(ctypes_module);
+        if (ctypes_c_void_p_type == NULL) {
+            return NULL;
+        }
     }
     if (PyType_Ready(&DdbColumnBufferType) < 0) {
         return NULL;

@@ -2,6 +2,25 @@
 
 use super::*;
 
+struct SimpleGroupedCompiledFilter {
+    column_index: usize,
+    lower: Option<SimpleRangeBoundValue>,
+    upper: Option<SimpleRangeBoundValue>,
+    residuals: Vec<SimpleResidualPlan>,
+}
+
+impl SimpleGroupedCompiledFilter {
+    fn matches(&self, values: &[Value]) -> Result<bool> {
+        let Some(candidate) = values.get(self.column_index) else {
+            return Ok(false);
+        };
+        if !simple_range_bound_matches(candidate, self.lower.as_ref(), self.upper.as_ref())? {
+            return Ok(false);
+        }
+        simple_residual_matches_all(values, &self.residuals)
+    }
+}
+
 pub(crate) fn simple_window_column_positions(
     dataset: &Dataset,
     expressions: &[Expr],
@@ -41,6 +60,31 @@ pub(crate) fn simple_window_order_column_positions(
     Ok(Some(positions))
 }
 
+#[derive(Clone, Copy, Debug)]
+enum RollingWindowProjectionItem {
+    Column(usize),
+    Window,
+}
+
+fn simple_rolling_order_matches_rowid(
+    order_by: &[OrderBy],
+    table_name: &str,
+    alias: &Option<String>,
+    row_id_column: &str,
+) -> bool {
+    let [order] = order_by else {
+        return false;
+    };
+    if order.descending || order.collation.is_some() {
+        return false;
+    }
+    let Expr::Column { table, column } = &order.expr else {
+        return false;
+    };
+    identifiers_equal(column, row_id_column)
+        && matches_filter_binding(table_name, alias, table.as_deref())
+}
+
 pub(crate) fn simple_stored_column_eq_literal_predicate(
     table: &TableSchema,
     row_values: &[Value],
@@ -49,14 +93,12 @@ pub(crate) fn simple_stored_column_eq_literal_predicate(
     if !generated_columns_are_stored(table) {
         return Ok(None);
     }
-    let Expr::Binary {
-        left,
-        op: BinaryOp::Eq,
-        right,
-    } = expr
-    else {
+    let Expr::Binary { left, op, right } = expr else {
         return Ok(None);
     };
+    if !matches!(op, BinaryOp::Eq | BinaryOp::NotEq) {
+        return Ok(None);
+    }
     let Some((table_qualifier, column_name, literal_value)) =
         simple_column_literal_eq(left, right).or_else(|| simple_column_literal_eq(right, left))
     else {
@@ -78,9 +120,12 @@ pub(crate) fn simple_stored_column_eq_literal_predicate(
         return Ok(Some(false));
     }
     let literal_value = constraints::coerce_column_value(column, literal_value.clone())?;
-    Ok(Some(
-        compare_values(row_value, &literal_value)? == std::cmp::Ordering::Equal,
-    ))
+    let equal = compare_values(row_value, &literal_value)? == std::cmp::Ordering::Equal;
+    Ok(Some(if *op == BinaryOp::NotEq {
+        !equal
+    } else {
+        equal
+    }))
 }
 
 pub(crate) fn simple_column_literal_eq<'a>(
@@ -1307,6 +1352,12 @@ pub(crate) fn simple_range_bound_matches(
     lower_bound: Option<&SimpleRangeBoundValue>,
     upper_bound: Option<&SimpleRangeBoundValue>,
 ) -> Result<bool> {
+    // SQL comparison with NULL is UNKNOWN, which a WHERE treats as false.
+    // Index bounds may include NULL keys (e.g. an upper-only range over a
+    // nullable trailing column), so reject them explicitly.
+    if matches!(candidate, Value::Null) {
+        return Ok(false);
+    }
     if let Some(lower_bound) = lower_bound {
         let ordering = simple_fast_compare_values(candidate, &lower_bound.value)
             .map(Ok)
@@ -2768,6 +2819,7 @@ pub(crate) fn simple_trigram_lookup(filter: &Expr) -> Option<SimpleTrigramLookup
             pattern,
             escape,
             negated,
+            case_insensitive,
             ..
         } if !negated && escape.is_none() => match (&**expr, &**pattern) {
             (Expr::Column { table, column }, pattern @ (Expr::Literal(_) | Expr::Parameter(_))) => {
@@ -2776,6 +2828,7 @@ pub(crate) fn simple_trigram_lookup(filter: &Expr) -> Option<SimpleTrigramLookup
                     column_name: column.as_str(),
                     pattern_expr: pattern,
                     has_additional_filter: false,
+                    case_insensitive: *case_insensitive,
                 })
             }
             _ => None,
@@ -2918,31 +2971,6 @@ pub(crate) fn simple_spatial_column_value_pair<'a>(
         }
         _ => None,
     }
-}
-
-fn composite_index_key(values: &[Value]) -> Result<Vec<u8>> {
-    Row::new(values.to_vec()).encode()
-}
-
-/// Encodes the leading `values.len()` fields of a composite index key for a
-/// prefix range scan. Composite keys are `Row::encode(index_columns)`, whose
-/// field count is followed by prefix-free per-field encodings, so a key prefix
-/// covers exactly the rows whose leading columns equal `values`.
-fn composite_index_key_prefix(column_count: usize, values: &[Value]) -> Result<Vec<u8>> {
-    let mut prefix = Vec::new();
-    crate::record::encode_varint_u64_into(
-        u64::try_from(column_count)
-            .map_err(|_| DbError::constraint("composite index column count exceeds u64"))?,
-        &mut prefix,
-    );
-    for value in values {
-        let encoded = Row::new(vec![value.clone()]).encode()?;
-        let field = encoded.get(1..).ok_or_else(|| {
-            DbError::internal("composite index field encoding is missing its header")
-        })?;
-        prefix.extend_from_slice(field);
-    }
-    Ok(prefix)
 }
 
 fn is_primary_key_btree_index(index: &IndexSchema, table: &TableSchema) -> bool {
@@ -3378,15 +3406,19 @@ impl EngineRuntime {
             let table = self
                 .table_schema(plan.table_name)
                 .ok_or_else(|| DbError::sql(format!("unknown table {}", plan.table_name)))?;
-            dml::matching_row_ids(
-                self,
-                plan.table_name,
-                plan.table_ref,
-                table,
-                Some(filter),
-                params,
-            )?
-            .len()
+            if let Some(count) = self.try_simple_count_json_filter(&plan, table, filter, params)? {
+                count
+            } else {
+                dml::matching_row_ids(
+                    self,
+                    plan.table_name,
+                    plan.table_ref,
+                    table,
+                    Some(filter),
+                    params,
+                )?
+                .len()
+            }
         } else {
             self.visible_table_row_source(plan.table_name).map_or_else(
                 || {
@@ -3554,6 +3586,74 @@ impl EngineRuntime {
             vec![plan.column_name.clone()],
             vec![QueryRow::new(vec![best])],
         ))
+    }
+    /// Catalog-free shape gate for the prepared COUNT(*) fast path. Returns
+    /// true only when the query could be a simple unfiltered
+    /// `SELECT COUNT(*) FROM <table>`, letting the caller skip runtime
+    /// acquisition (and the WAL snapshot read) for every other prepared read.
+    /// This mirrors the AST-only half of
+    /// [`EngineRuntime::analyze_simple_count_query`]; over-inclusion is safe
+    /// because the full validation still rejects non-COUNT queries, and
+    /// over-exclusion would only forfeit a fast path, never change results.
+    pub(crate) fn query_is_simple_count_candidate(query: &Query) -> bool {
+        if !query.ctes.is_empty()
+            || !query.order_by.is_empty()
+            || query.limit.is_some()
+            || query.offset.is_some()
+        {
+            return false;
+        }
+        let QueryBody::Select(select) = &query.body else {
+            return false;
+        };
+        if !select.group_by.is_empty()
+            || select.having.is_some()
+            || select.distinct
+            || !select.distinct_on.is_empty()
+            || select.from.len() != 1
+            || select.projection.len() != 1
+        {
+            return false;
+        }
+        let FromItem::Table { .. } = &select.from[0] else {
+            return false;
+        };
+        let SelectItem::Expr { expr, .. } = &select.projection[0] else {
+            return false;
+        };
+        let Expr::Aggregate {
+            name: aggregate_name,
+            args,
+            distinct,
+            star,
+            order_by,
+            within_group,
+        } = expr
+        else {
+            return false;
+        };
+        aggregate_name.eq_ignore_ascii_case("count")
+            && args.is_empty()
+            && !*distinct
+            && *star
+            && order_by.is_empty()
+            && !*within_group
+    }
+
+    /// Returns `(table_name, column_name)` for a simple unfiltered
+    /// `SELECT COUNT(*) FROM <table>` query, or `None` when the query is not
+    /// that shape. Lets the prepared-statement read path answer `COUNT(*)`
+    /// from current-runtime row-count metadata without acquiring a
+    /// coordinated reader (see
+    /// `Db::try_execute_prepared_simple_count_observed_current`).
+    pub(crate) fn simple_count_star_plan(&self, query: &Query) -> Result<Option<(String, String)>> {
+        let Some(plan) = self.analyze_simple_count_query(query)? else {
+            return Ok(None);
+        };
+        if plan.filter.is_some() {
+            return Ok(None);
+        }
+        Ok(Some((plan.table_name.to_string(), plan.column_name)))
     }
     pub(crate) fn try_execute_simple_deferred_count_query(
         &self,
@@ -4129,17 +4229,22 @@ impl EngineRuntime {
             return Ok(result);
         }
 
+        let column_count = plan.group_eval_bindings.len();
+        let projection_indexes = grouped_scan_projection_indexes(
+            &plan.group_eval_bindings,
+            plan.filter_expr.as_ref(),
+            plan.group_exprs,
+        );
         let mut groups = Vec::<SimpleGroupedCountAggregate>::new();
         let mut group_positions = BTreeMap::<Vec<u8>, usize>::new();
         let group_dataset = Dataset::with_rows(plan.group_eval_bindings.clone(), Vec::new());
-        for stored_row in row_source.rows() {
-            let stored_row = stored_row?;
+        row_source.visit_projected_rows_padded(column_count, &projection_indexes, |values| {
             if let Some(filter_expr) = plan.filter_expr.as_ref()
                 && !matches!(
                     self.eval_expr(
                         filter_expr,
                         &group_dataset,
-                        stored_row.values(),
+                        values,
                         params,
                         &BTreeMap::new(),
                         None,
@@ -4147,14 +4252,14 @@ impl EngineRuntime {
                     Value::Bool(true)
                 )
             {
-                continue;
+                return Ok(());
             }
 
             let group_values = evaluate_simple_grouped_values(
                 self,
                 plan.group_exprs,
                 &group_dataset,
-                stored_row.values(),
+                values,
                 params,
             )?;
             let group_key = row_identity(&group_values)?;
@@ -4167,7 +4272,8 @@ impl EngineRuntime {
                 group_index
             };
             groups[group_index].count += 1;
-        }
+            Ok(())
+        })?;
 
         render_simple_grouped_count_groups(self, groups, plan, params)
     }
@@ -4632,18 +4738,18 @@ impl EngineRuntime {
         let Some(plan) = self.analyze_simple_grouped_numeric_aggregate_query(query, params)? else {
             return Ok(None);
         };
-        let Some(source) = self.visible_table_row_source(plan.table_name) else {
+        let Some(source) = self.visible_table_row_source(&plan.table_name) else {
             return Ok(None);
         };
         Ok(Some(
             self.simple_grouped_numeric_aggregate_result_from_source(source, &plan, params)?,
         ))
     }
-    fn analyze_simple_grouped_numeric_aggregate_query<'a>(
-        &'a self,
-        query: &'a Query,
+    fn analyze_simple_grouped_numeric_aggregate_query(
+        &self,
+        query: &Query,
         params: &[Value],
-    ) -> Result<Option<SimpleGroupedNumericAggregatePlan<'a>>> {
+    ) -> Result<Option<SimpleGroupedNumericAggregatePlan>> {
         if !query.ctes.is_empty() {
             return Ok(None);
         }
@@ -4911,10 +5017,10 @@ impl EngineRuntime {
             .map(|value| usize::try_from(value.max(0)).unwrap_or(usize::MAX))
             .unwrap_or(0);
         Ok(Some(SimpleGroupedNumericAggregatePlan {
-            table_name: name,
-            binding_name,
-            table_schema,
-            group_exprs: &select.group_by,
+            table_name: name.to_string(),
+            binding_name: binding_name.to_string(),
+            table_schema: table_schema.clone(),
+            group_exprs: select.group_by.clone(),
             group_eval_bindings,
             filter_expr,
             column_names,
@@ -4928,21 +5034,81 @@ impl EngineRuntime {
             offset,
         }))
     }
+    /// Pre-analyzes a grouped numeric aggregate query for a prepared statement.
+    ///
+    /// Only statements without `LIMIT`/`OFFSET` are eligible so the plan does
+    /// not capture parameter values; filters and aggregate bounds are still
+    /// evaluated per execution. Temporary tables are excluded because their
+    /// row sources live in a separate runtime map and prepared statements
+    /// already invalidate on temp-schema changes.
+    pub(crate) fn prepare_simple_grouped_numeric_aggregate_plan(
+        &self,
+        query: &Query,
+    ) -> Result<Option<SimpleGroupedNumericAggregatePlan>> {
+        if query.limit.is_some() || query.offset.is_some() {
+            return Ok(None);
+        }
+        // Full-text predicates need the generic evaluator's per-statement
+        // evaluation context reset, which this direct prepared path does not
+        // run.
+        if query_select_contains_fulltext_function(query) {
+            return Ok(None);
+        }
+        let crate::sql::ast::QueryBody::Select(select) = &query.body else {
+            return Ok(None);
+        };
+        // Non-grouped aggregates and pure COUNT(*) grouping have dedicated
+        // prepared/simple paths that are cheaper than building a numeric
+        // aggregate plan; only cache plans that actually need numeric
+        // aggregation over groups.
+        if select.group_by.is_empty() {
+            return Ok(None);
+        }
+        let Some(plan) = self.analyze_simple_grouped_numeric_aggregate_query(query, &[])? else {
+            return Ok(None);
+        };
+        if plan
+            .aggregate_bindings
+            .iter()
+            .all(|aggregate| matches!(aggregate.kind, SimpleGroupedNumericAggregateKind::CountRows))
+        {
+            return Ok(None);
+        }
+        if self.temp_table_schema(&plan.table_name).is_some() {
+            return Ok(None);
+        }
+        Ok(Some(plan))
+    }
+    /// Executes an already prepared grouped numeric aggregate plan against a
+    /// resident row source. Returns `None` when the source is not resident so
+    /// the caller falls back to the generic deferred-table path.
+    pub(crate) fn execute_prepared_simple_grouped_numeric_aggregate(
+        &self,
+        plan: &SimpleGroupedNumericAggregatePlan,
+        params: &[Value],
+    ) -> Result<Option<QueryResult>> {
+        let Some(source) = self.visible_table_row_source(plan.table_name.as_str()) else {
+            return Ok(None);
+        };
+        Ok(Some(
+            self.simple_grouped_numeric_aggregate_result_from_source(source, plan, params)?,
+        ))
+    }
     fn resolve_simple_grouped_filter_row_ids<S: PageStore>(
         &self,
         store: Option<&S>,
         state: Option<PersistedTableState>,
         filter_expr: &Expr,
-        plan: &SimpleGroupedNumericAggregatePlan<'_>,
+        plan: &SimpleGroupedNumericAggregatePlan,
         params: &[Value],
     ) -> Result<Option<Vec<i64>>> {
-        if self.visible_table_is_temporary(plan.table_name) {
+        if self.visible_table_is_temporary(&plan.table_name) {
             return Ok(None);
         }
         let Some((index_name, lookup)) = self.resolve_simple_filter_index_lookup(
-            plan.table_name,
-            plan.binding_name,
-            plan.table_schema,
+            &plan.table_name,
+            &plan.binding_name,
+            &plan.table_schema,
             filter_expr,
             params,
         )?
@@ -5205,10 +5371,93 @@ impl EngineRuntime {
         Ok(Some(row_ids))
     }
 
+    /// A grouped-numeric filter compiled into direct column indexes and
+    /// parameter-evaluated bounds. The same shape is already used by the
+    /// filtered-projection fast path; this avoids walking the filter AST and
+    /// evaluating generic expressions for every scanned row.
+    fn compile_simple_grouped_numeric_filter(
+        &self,
+        plan: &SimpleGroupedNumericAggregatePlan,
+        params: &[Value],
+    ) -> Result<Option<SimpleGroupedCompiledFilter>> {
+        let Some(filter_expr) = plan.filter_expr.as_ref() else {
+            return Ok(None);
+        };
+        let Some(range_filter) = simple_range_projection_filter(filter_expr) else {
+            return Ok(None);
+        };
+        if let Some(table_name) = range_filter.table
+            && !identifiers_equal(table_name, &plan.table_name)
+            && !identifiers_equal(table_name, &plan.binding_name)
+        {
+            return Ok(None);
+        }
+        let Some((column_index, filter_column)) = plan
+            .table_schema
+            .columns
+            .iter()
+            .enumerate()
+            .find(|(_, column)| identifiers_equal(&column.name, range_filter.column))
+        else {
+            return Ok(None);
+        };
+        let evaluate_bound =
+            |bound: Option<&SimpleRangeBound<'_>>| -> Result<Option<SimpleRangeBoundValue>> {
+                bound
+                    .map(|bound| {
+                        let value = self.eval_expr(
+                            bound.value_expr,
+                            &Dataset::empty(),
+                            &[],
+                            params,
+                            &BTreeMap::new(),
+                            None,
+                        )?;
+                        let value = coerce_lookup_literal(
+                            &plan.table_schema,
+                            &filter_column.name,
+                            bound.value_expr,
+                            value,
+                        )?;
+                        Ok(SimpleRangeBoundValue {
+                            inclusive: bound.inclusive,
+                            value,
+                        })
+                    })
+                    .transpose()
+            };
+        let lower = evaluate_bound(range_filter.lower.as_ref())?;
+        let upper = evaluate_bound(range_filter.upper.as_ref())?;
+        if !simple_range_bounds_match_column_type(
+            filter_column.column_type,
+            lower.as_ref(),
+            upper.as_ref(),
+        ) {
+            return Ok(None);
+        }
+        let residuals = self.build_simple_residual_plans(
+            &plan.table_schema,
+            &plan.table_name,
+            &plan.binding_name,
+            &range_filter.residual,
+            params,
+        )?;
+        if residuals.len() != range_filter.residual.len() {
+            return Ok(None);
+        }
+        Ok(Some(SimpleGroupedCompiledFilter {
+            column_index,
+            lower,
+            upper,
+            residuals,
+        }))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn accumulate_simple_grouped_numeric_aggregate_row(
         &self,
-        plan: &SimpleGroupedNumericAggregatePlan<'_>,
+        plan: &SimpleGroupedNumericAggregatePlan,
+        compiled_filter: Option<&SimpleGroupedCompiledFilter>,
         group_dataset: &Dataset,
         group_column_indexes: Option<&[usize]>,
         params: &[Value],
@@ -5217,8 +5466,10 @@ impl EngineRuntime {
         group_positions: &mut HashMap<Vec<u8>, usize>,
         key_buffer: &mut Vec<u8>,
     ) -> Result<()> {
-        if let Some(filter_expr) = plan.filter_expr.as_ref()
-            && !matches!(
+        let filter_matches = if let Some(compiled_filter) = compiled_filter {
+            compiled_filter.matches(values)?
+        } else if let Some(filter_expr) = plan.filter_expr.as_ref() {
+            matches!(
                 self.eval_expr(
                     filter_expr,
                     group_dataset,
@@ -5229,7 +5480,10 @@ impl EngineRuntime {
                 )?,
                 Value::Bool(true)
             )
-        {
+        } else {
+            true
+        };
+        if !filter_matches {
             return Ok(());
         }
 
@@ -5260,7 +5514,7 @@ impl EngineRuntime {
         } else {
             let group_values = evaluate_simple_grouped_values(
                 self,
-                plan.group_exprs,
+                &plan.group_exprs,
                 group_dataset,
                 values,
                 params,
@@ -5444,7 +5698,7 @@ impl EngineRuntime {
     fn simple_grouped_numeric_aggregate_result_from_source(
         &self,
         row_source: VisibleTableRowSource<'_>,
-        plan: &SimpleGroupedNumericAggregatePlan<'_>,
+        plan: &SimpleGroupedNumericAggregatePlan,
         params: &[Value],
     ) -> Result<QueryResult> {
         if let Some(result) =
@@ -5459,7 +5713,7 @@ impl EngineRuntime {
         }
 
         let group_column_indexes =
-            grouped_direct_column_indexes(&plan.group_eval_bindings, plan.group_exprs);
+            grouped_direct_column_indexes(&plan.group_eval_bindings, &plan.group_exprs);
         let mut groups = Vec::<SimpleGroupedNumericAggregate>::new();
         let mut group_positions = HashMap::<Vec<u8>, usize>::new();
         let group_dataset = Dataset::with_rows(plan.group_eval_bindings.clone(), Vec::new());
@@ -5486,12 +5740,14 @@ impl EngineRuntime {
                 return render_simple_grouped_numeric_aggregate_groups(self, groups, plan, params);
             }
             if total_rows > 0 && row_ids.len().saturating_mul(2) <= total_rows {
+                let compiled_filter = self.compile_simple_grouped_numeric_filter(plan, params)?;
                 for row_id in row_ids {
                     let Some(stored_row) = row_source.row_by_id(row_id)? else {
                         continue;
                     };
                     self.accumulate_simple_grouped_numeric_aggregate_row(
                         plan,
+                        compiled_filter.as_ref(),
                         &group_dataset,
                         group_column_indexes.as_deref(),
                         params,
@@ -5504,26 +5760,29 @@ impl EngineRuntime {
                 return render_simple_grouped_numeric_aggregate_groups(self, groups, plan, params);
             }
         }
-        for stored_row in row_source.rows() {
-            let stored_row = stored_row?;
+        let compiled_filter = self.compile_simple_grouped_numeric_filter(plan, params)?;
+        let column_count = plan.group_eval_bindings.len();
+        let projection_indexes = grouped_numeric_scan_projection_indexes(plan);
+        row_source.visit_projected_rows_padded(column_count, &projection_indexes, |values| {
             self.accumulate_simple_grouped_numeric_aggregate_row(
                 plan,
+                compiled_filter.as_ref(),
                 &group_dataset,
                 group_column_indexes.as_deref(),
                 params,
-                stored_row.values(),
+                values,
                 &mut groups,
                 &mut group_positions,
                 &mut key_buffer,
-            )?;
-        }
+            )
+        })?;
 
         render_simple_grouped_numeric_aggregate_groups(self, groups, plan, params)
     }
     fn try_simple_scalar_int64_numeric_aggregate_from_source(
         &self,
         row_source: VisibleTableRowSource<'_>,
-        plan: &SimpleGroupedNumericAggregatePlan<'_>,
+        plan: &SimpleGroupedNumericAggregatePlan,
     ) -> Result<Option<QueryResult>> {
         let Some(column_index) = self.simple_scalar_int64_aggregate_column(plan) else {
             return Ok(None);
@@ -5540,7 +5799,7 @@ impl EngineRuntime {
     }
     fn simple_scalar_int64_aggregate_column(
         &self,
-        plan: &SimpleGroupedNumericAggregatePlan<'_>,
+        plan: &SimpleGroupedNumericAggregatePlan,
     ) -> Option<usize> {
         if !plan.group_exprs.is_empty()
             || plan.filter_expr.is_some()
@@ -5552,7 +5811,7 @@ impl EngineRuntime {
         {
             return None;
         }
-        let table_schema = self.table_schema(plan.table_name)?;
+        let table_schema = self.table_schema(&plan.table_name)?;
         let mut scalar_column_index = None;
         for aggregate in &plan.aggregate_bindings {
             let column_index = match aggregate.kind {
@@ -5581,7 +5840,7 @@ impl EngineRuntime {
     fn try_simple_scalar_filtered_numeric_aggregate_from_source(
         &self,
         row_source: VisibleTableRowSource<'_>,
-        plan: &SimpleGroupedNumericAggregatePlan<'_>,
+        plan: &SimpleGroupedNumericAggregatePlan,
         params: &[Value],
     ) -> Result<Option<QueryResult>> {
         if !plan.group_exprs.is_empty()
@@ -5601,7 +5860,7 @@ impl EngineRuntime {
         else {
             return Ok(None);
         };
-        let Some(table_schema) = self.table_schema(plan.table_name) else {
+        let Some(table_schema) = self.table_schema(&plan.table_name) else {
             return Ok(None);
         };
         let Some(filter_column_index) = schema_column_index(table_schema, filter_column) else {
@@ -5670,7 +5929,7 @@ impl EngineRuntime {
         &self,
         store: &S,
         state: PersistedTableState,
-        plan: &SimpleGroupedNumericAggregatePlan<'_>,
+        plan: &SimpleGroupedNumericAggregatePlan,
         params: &[Value],
     ) -> Result<Option<QueryResult>> {
         if !plan.group_exprs.is_empty()
@@ -5690,7 +5949,7 @@ impl EngineRuntime {
         else {
             return Ok(None);
         };
-        let Some(table_schema) = self.table_schema(plan.table_name) else {
+        let Some(table_schema) = self.table_schema(&plan.table_name) else {
             return Ok(None);
         };
         let Some(filter_column_index) = schema_column_index(table_schema, filter_column) else {
@@ -5773,7 +6032,7 @@ impl EngineRuntime {
         &self,
         store: &S,
         state: PersistedTableState,
-        plan: &SimpleGroupedNumericAggregatePlan<'_>,
+        plan: &SimpleGroupedNumericAggregatePlan,
         params: &[Value],
     ) -> Result<QueryResult> {
         if let Some(result) =
@@ -5791,7 +6050,7 @@ impl EngineRuntime {
 
         let column_count = plan.group_eval_bindings.len();
         let group_column_indexes =
-            grouped_direct_column_indexes(&plan.group_eval_bindings, plan.group_exprs);
+            grouped_direct_column_indexes(&plan.group_eval_bindings, &plan.group_exprs);
         let mut groups = Vec::<SimpleGroupedNumericAggregate>::new();
         let mut group_positions = HashMap::<Vec<u8>, usize>::new();
         let group_dataset = Dataset::with_rows(plan.group_eval_bindings.clone(), Vec::new());
@@ -5817,6 +6076,7 @@ impl EngineRuntime {
             }
             let total_rows = state.row_count;
             if total_rows > 0 && row_ids.len().saturating_mul(2) <= total_rows {
+                let compiled_filter = self.compile_simple_grouped_numeric_filter(plan, params)?;
                 let use_persistent_pk_index = plan.table_schema.pk_index_root.is_some();
                 let paged_locator_cache = self
                     .deferred_paged_row_locator_caches
@@ -5826,7 +6086,7 @@ impl EngineRuntime {
                     let Some(stored_row) = read_deferred_stored_row_by_id(
                         store,
                         state,
-                        plan.table_schema,
+                        &plan.table_schema,
                         row_id,
                         use_persistent_pk_index,
                         paged_locator_cache,
@@ -5836,6 +6096,7 @@ impl EngineRuntime {
                     };
                     self.accumulate_simple_grouped_numeric_aggregate_row(
                         plan,
+                        compiled_filter.as_ref(),
                         &group_dataset,
                         group_column_indexes.as_deref(),
                         params,
@@ -5848,6 +6109,7 @@ impl EngineRuntime {
                 return render_simple_grouped_numeric_aggregate_groups(self, groups, plan, params);
             }
         }
+        let compiled_filter = self.compile_simple_grouped_numeric_filter(plan, params)?;
         let projection_indexes = grouped_numeric_scan_projection_indexes(plan);
         visit_persisted_table_rows_projected(
             store,
@@ -5857,6 +6119,7 @@ impl EngineRuntime {
             |_, values| {
                 self.accumulate_simple_grouped_numeric_aggregate_row(
                     plan,
+                    compiled_filter.as_ref(),
                     &group_dataset,
                     group_column_indexes.as_deref(),
                     params,
@@ -5874,7 +6137,7 @@ impl EngineRuntime {
         &self,
         store: &S,
         state: PersistedTableState,
-        plan: &SimpleGroupedNumericAggregatePlan<'_>,
+        plan: &SimpleGroupedNumericAggregatePlan,
     ) -> Result<Option<QueryResult>> {
         let Some(column_index) = self.simple_scalar_int64_aggregate_column(plan) else {
             return Ok(None);
@@ -5933,12 +6196,12 @@ impl EngineRuntime {
         let Some(plan) = self.analyze_simple_grouped_numeric_aggregate_query(query, params)? else {
             return Ok(None);
         };
-        if self.visible_table_is_temporary(plan.table_name)
-            || self.visible_table_row_source(plan.table_name).is_some()
+        if self.visible_table_is_temporary(&plan.table_name)
+            || self.visible_table_row_source(&plan.table_name).is_some()
         {
             return Ok(None);
         }
-        let Some(state) = self.persisted_table_state(plan.table_name) else {
+        let Some(state) = self.persisted_table_state(&plan.table_name) else {
             return Ok(None);
         };
         let store = SnapshotPageStore {
@@ -6131,6 +6394,7 @@ impl EngineRuntime {
             &pushed_projection,
             limit,
             offset,
+            false,
         )?
         else {
             return Ok(None);
@@ -6164,9 +6428,9 @@ impl EngineRuntime {
             return Ok(None);
         }
 
-        let root_table = plan.tables[0];
-        let root_binding = root_table.alias.as_deref().unwrap_or(root_table.name);
-        let Some(root_schema) = self.table_schema(root_table.name) else {
+        let root_table = &plan.tables[0];
+        let root_binding = root_table.alias.as_deref().unwrap_or(&root_table.name);
+        let Some(root_schema) = self.table_schema(&root_table.name) else {
             return Ok(None);
         };
         let Some(order_column_schema) = root_schema.columns.get(order_column_index) else {
@@ -6201,7 +6465,7 @@ impl EngineRuntime {
         };
 
         let Some(index) = self.ordered_view_root_btree_index(
-            root_table.name,
+            &root_table.name,
             &order_column_schema.name,
             view_select.filter.as_ref(),
             root_binding,
@@ -6549,6 +6813,7 @@ impl EngineRuntime {
                 None => (None, source_join_indexes),
             }
         };
+        let probe_composite_key_v2 = probe_index.is_some_and(|index| index.composite_key_v2);
         let keys = if let Some(index) = probe_index {
             let Some(RuntimeIndex::Btree { keys, .. }) = self.index(&index.name) else {
                 return Ok(None);
@@ -6697,6 +6962,7 @@ impl EngineRuntime {
                             probe_row_positions.as_ref(),
                             probe_required_columns.as_deref(),
                             keys,
+                            probe_composite_key_v2,
                             probe_hash_rows.as_ref(),
                             matched_probe_row_ids.as_mut(),
                             post_join_filter.as_ref(),
@@ -6727,6 +6993,7 @@ impl EngineRuntime {
                             probe_row_positions.as_ref(),
                             probe_required_columns.as_deref(),
                             keys,
+                            probe_composite_key_v2,
                             probe_hash_rows.as_ref(),
                             matched_probe_row_ids.as_mut(),
                             post_join_filter.as_ref(),
@@ -6757,6 +7024,7 @@ impl EngineRuntime {
                             probe_row_positions.as_ref(),
                             probe_required_columns.as_deref(),
                             keys,
+                            probe_composite_key_v2,
                             probe_hash_rows.as_ref(),
                             matched_probe_row_ids.as_mut(),
                             post_join_filter.as_ref(),
@@ -6787,6 +7055,7 @@ impl EngineRuntime {
                             probe_row_positions.as_ref(),
                             probe_required_columns.as_deref(),
                             keys,
+                            probe_composite_key_v2,
                             probe_hash_rows.as_ref(),
                             matched_probe_row_ids.as_mut(),
                             post_join_filter.as_ref(),
@@ -6801,6 +7070,40 @@ impl EngineRuntime {
                     }
                 }
             }
+        } else if let Some((filter_col_idx, Value::Text(expected_text))) =
+            source_scan_equality_filter.as_ref()
+            && let VisibleTableRowSource::Base(TableRowSource::Paged(manifest)) = source_source
+            && manifest.tombstoned_row_ids.is_empty()
+            && manifest.chunks.iter().all(|c| c.overlay_payload.is_none())
+        {
+            manifest.visit_rows_matching_text_eq(
+                *filter_col_idx,
+                expected_text.as_bytes(),
+                |row_values| {
+                    stop = self.process_simple_indexed_join_source_row(
+                        *kind,
+                        source_is_left,
+                        row_values,
+                        &ordered_source_join_indexes,
+                        probe_source,
+                        probe_row_positions.as_ref(),
+                        probe_required_columns.as_deref(),
+                        keys,
+                        probe_composite_key_v2,
+                        probe_hash_rows.as_ref(),
+                        matched_probe_row_ids.as_mut(),
+                        post_join_filter.as_ref(),
+                        &projection_plan,
+                        &join_eval_dataset,
+                        left_width,
+                        right_width,
+                        params,
+                        early_stop_limit,
+                        &mut rows,
+                    )?;
+                    Ok(!stop)
+                },
+            )?;
         } else {
             for source_row in source_source.rows() {
                 let source_row = source_row?;
@@ -6818,6 +7121,7 @@ impl EngineRuntime {
                     probe_row_positions.as_ref(),
                     probe_required_columns.as_deref(),
                     keys,
+                    probe_composite_key_v2,
                     probe_hash_rows.as_ref(),
                     matched_probe_row_ids.as_mut(),
                     post_join_filter.as_ref(),
@@ -6895,6 +7199,7 @@ impl EngineRuntime {
         probe_row_positions: Option<&Int64Map<usize>>,
         probe_required_columns: Option<&[usize]>,
         probe_keys: Option<&RuntimeBtreeKeys>,
+        probe_composite_key_v2: bool,
         probe_hash_rows: Option<&SimpleJoinHashRows>,
         mut matched_probe_row_ids: Option<&mut Int64Map<()>>,
         post_join_filter: Option<&Expr>,
@@ -6973,8 +7278,17 @@ impl EngineRuntime {
             if join_values.len() == 1 {
                 keys.row_ids_for_value_set(join_values[0])?
             } else {
+                let values = join_values
+                    .iter()
+                    .map(|value| (*value).clone())
+                    .collect::<Vec<_>>();
+                let encoded = if probe_composite_key_v2 {
+                    crate::record::key::encode_composite_index_key(&values)?
+                } else {
+                    Row::new(values).encode()?
+                };
                 keys.row_id_set_for_key(&RuntimeBtreeKey::Encoded(RuntimeEncodedKey::from_vec(
-                    Row::new(join_values.into_iter().cloned().collect()).encode()?,
+                    encoded,
                 )))
             }
         } else if join_values.len() == 1 {
@@ -7254,6 +7568,38 @@ impl EngineRuntime {
         }
         Ok(should_stop)
     }
+    pub(crate) fn single_column_btree_index_name(
+        &self,
+        table_name: &str,
+        column_name: &str,
+    ) -> Option<String> {
+        self.catalog
+            .indexes
+            .values()
+            .find(|index| {
+                identifiers_equal(&index.table_name, table_name)
+                    && index.fresh
+                    && index.kind == IndexKind::Btree
+                    && index.predicate_sql.is_none()
+                    && index.columns.len() == 1
+                    && index.columns[0]
+                        .column_name
+                        .as_deref()
+                        .is_some_and(|index_column| identifiers_equal(index_column, column_name))
+                    && index.columns[0].expression_sql.is_none()
+            })
+            .map(|index| index.name.clone())
+    }
+    pub(crate) fn fresh_btree_keys(&self, index_name: &str) -> Option<&RuntimeBtreeKeys> {
+        let schema = self.catalog.index(index_name)?;
+        if !schema.fresh || schema.kind != IndexKind::Btree {
+            return None;
+        }
+        match self.index(index_name)? {
+            RuntimeIndex::Btree { keys, .. } => Some(keys),
+            _ => None,
+        }
+    }
     pub(crate) fn single_column_btree_keys(
         &self,
         table_name: &str,
@@ -7416,6 +7762,350 @@ impl EngineRuntime {
             offset,
         )?))
     }
+    /// Pre-analyzes a single-table filtered projection for a prepared
+    /// statement. Only simple range filters with constant LIMIT/OFFSET are
+    /// cached; parameter-dependent bounds are still evaluated per execution.
+    pub(crate) fn try_execute_simple_rolling_window_query(
+        &self,
+        query: &Query,
+        params: &[Value],
+    ) -> Result<Option<QueryResult>> {
+        if !params.is_empty()
+            || query.recursive
+            || !query.ctes.is_empty()
+            || query.limit.is_some()
+            || query.offset.is_some()
+        {
+            return Ok(None);
+        }
+        let QueryBody::Select(select) = &query.body else {
+            return Ok(None);
+        };
+        if select.filter.is_some()
+            || !select.group_by.is_empty()
+            || select.having.is_some()
+            || select.distinct
+            || !select.distinct_on.is_empty()
+        {
+            return Ok(None);
+        }
+        let [FromItem::Table { name, alias }] = select.from.as_slice() else {
+            return Ok(None);
+        };
+        if self
+            .visible_view(name, NameResolutionScope::Session)
+            .is_some()
+        {
+            return Ok(None);
+        }
+        let Some(table_schema) = self.table_schema(name) else {
+            return Ok(None);
+        };
+        if !generated_columns_are_stored(table_schema) {
+            return Ok(None);
+        }
+        let Some(row_id_column) = row_id_alias_column_name(table_schema) else {
+            return Ok(None);
+        };
+        if !simple_rolling_order_matches_rowid(&query.order_by, name, alias, row_id_column) {
+            return Ok(None);
+        }
+
+        let mut projection_items = Vec::with_capacity(select.projection.len());
+        let mut column_names = Vec::with_capacity(select.projection.len());
+        let mut window_column: Option<usize> = None;
+        let mut preceding: Option<usize> = None;
+        for item in &select.projection {
+            let SelectItem::Expr {
+                expr,
+                alias: output_alias,
+            } = item
+            else {
+                return Ok(None);
+            };
+            match expr {
+                Expr::Column { table, column } => {
+                    if !matches_filter_binding(name, alias, table.as_deref()) {
+                        return Ok(None);
+                    }
+                    let Some(column_index) = table_schema
+                        .columns
+                        .iter()
+                        .position(|candidate| identifiers_equal(&candidate.name, column))
+                    else {
+                        return Ok(None);
+                    };
+                    projection_items.push(RollingWindowProjectionItem::Column(column_index));
+                    column_names.push(
+                        output_alias
+                            .clone()
+                            .unwrap_or_else(|| table_schema.columns[column_index].name.clone()),
+                    );
+                }
+                Expr::WindowFunction {
+                    name: function_name,
+                    args,
+                    partition_by,
+                    order_by,
+                    frame,
+                    distinct,
+                    star,
+                } => {
+                    if window_column.is_some()
+                        || !function_name.eq_ignore_ascii_case("avg")
+                        || args.len() != 1
+                        || *distinct
+                        || *star
+                        || !partition_by.is_empty()
+                        || !simple_rolling_order_matches_rowid(order_by, name, alias, row_id_column)
+                    {
+                        return Ok(None);
+                    }
+                    let Some(output_alias) = output_alias else {
+                        return Ok(None);
+                    };
+                    let Expr::Column { table, column } = &args[0] else {
+                        return Ok(None);
+                    };
+                    if !matches_filter_binding(name, alias, table.as_deref()) {
+                        return Ok(None);
+                    }
+                    let Some(column_index) = table_schema
+                        .columns
+                        .iter()
+                        .position(|candidate| identifiers_equal(&candidate.name, column))
+                    else {
+                        return Ok(None);
+                    };
+                    if !matches!(
+                        table_schema.columns[column_index].column_type,
+                        ColumnType::Int64 | ColumnType::Float64
+                    ) {
+                        return Ok(None);
+                    }
+                    let Some(frame_preceding) = rows_preceding_current_frame(frame.as_ref()) else {
+                        return Ok(None);
+                    };
+                    if frame_preceding > 4096 {
+                        return Ok(None);
+                    }
+                    window_column = Some(column_index);
+                    preceding = Some(frame_preceding);
+                    projection_items.push(RollingWindowProjectionItem::Window);
+                    column_names.push(output_alias.clone());
+                }
+                _ => return Ok(None),
+            }
+        }
+        let Some(window_column) = window_column else {
+            return Ok(None);
+        };
+        let Some(preceding) = preceding else {
+            return Ok(None);
+        };
+        let Some(row_source) = self.visible_table_row_source(name) else {
+            return Ok(None);
+        };
+        if !row_source.rows_are_sorted_by_row_id() {
+            return Ok(None);
+        }
+
+        let mut needed_columns = Vec::with_capacity(projection_items.len() + 1);
+        for item in &projection_items {
+            if let RollingWindowProjectionItem::Column(index) = item {
+                needed_columns.push(*index);
+            }
+        }
+        needed_columns.push(window_column);
+        needed_columns.sort_unstable();
+        needed_columns.dedup();
+
+        let mut window_values: std::collections::VecDeque<Value> =
+            std::collections::VecDeque::with_capacity(preceding + 1);
+        let mut rows: Vec<QueryRow> = Vec::new();
+        row_source.visit_projected_rows_with_ids(
+            table_schema.columns.len(),
+            &needed_columns,
+            |_row_id, values| {
+                let argument = values.get(window_column).cloned().unwrap_or(Value::Null);
+                window_values.push_back(argument);
+                while window_values.len() > preceding + 1 {
+                    window_values.pop_front();
+                }
+                let mut sum = 0.0_f64;
+                let mut count = 0_i64;
+                for value in &window_values {
+                    match value {
+                        Value::Null => {}
+                        Value::Int64(value) => {
+                            sum += *value as f64;
+                            count = count.saturating_add(1);
+                        }
+                        Value::Float64(value) => {
+                            sum += *value;
+                            count = count.saturating_add(1);
+                        }
+                        _ => {
+                            return Err(DbError::sql(
+                                "rolling window AVG requires a numeric column",
+                            ));
+                        }
+                    }
+                }
+                let rolling = if count == 0 {
+                    Value::Null
+                } else {
+                    Value::Float64(sum / count as f64)
+                };
+                let mut output = Vec::with_capacity(projection_items.len());
+                for item in &projection_items {
+                    match item {
+                        RollingWindowProjectionItem::Column(index) => {
+                            output.push(values.get(*index).cloned().unwrap_or(Value::Null));
+                        }
+                        RollingWindowProjectionItem::Window => {
+                            output.push(rolling.clone());
+                        }
+                    }
+                }
+                rows.push(QueryRow::new(output));
+                Ok(())
+            },
+        )?;
+        Ok(Some(QueryResult::with_rows(column_names, rows)))
+    }
+
+    pub(crate) fn prepare_simple_filtered_projection_plan(
+        &self,
+        query: &Query,
+    ) -> Result<Option<SimpleFilteredProjectionPlan>> {
+        if !query.ctes.is_empty() {
+            return Ok(None);
+        }
+        let QueryBody::Select(select) = &query.body else {
+            return Ok(None);
+        };
+        if !select.group_by.is_empty()
+            || select.having.is_some()
+            || select.distinct
+            || !select.distinct_on.is_empty()
+            || select.from.len() != 1
+        {
+            return Ok(None);
+        }
+        let Some(filter) = select.filter.as_ref() else {
+            return Ok(None);
+        };
+        let FromItem::Table { name, alias } = &select.from[0] else {
+            return Ok(None);
+        };
+        if self
+            .visible_view(name, NameResolutionScope::Session)
+            .is_some()
+            || self.visible_table_is_temporary(name)
+        {
+            return Ok(None);
+        }
+        let Some(table_schema) = self.table_schema(name) else {
+            return Ok(None);
+        };
+        if !generated_columns_are_stored(table_schema) {
+            return Ok(None);
+        }
+        let Some((projection_indexes, column_names)) =
+            self.simple_projection_plan(select, name, alias, table_schema)
+        else {
+            return Ok(None);
+        };
+        let binding_name = alias.as_deref().unwrap_or(name);
+        let order_by = self.simple_projection_order_by_plan(
+            query,
+            table_schema,
+            name,
+            binding_name,
+            &projection_indexes,
+        )?;
+        if !query.order_by.is_empty() && order_by.is_none() {
+            return Ok(None);
+        }
+        let Some(range_filter) = simple_range_projection_filter(filter) else {
+            return Ok(None);
+        };
+        if !range_filter.residual.is_empty()
+            || (range_filter.lower.is_none() && range_filter.upper.is_none())
+        {
+            return Ok(None);
+        }
+        if let Some(filter_table) = range_filter.table
+            && !identifiers_equal(filter_table, name)
+            && !identifiers_equal(filter_table, binding_name)
+        {
+            return Ok(None);
+        }
+        if !table_schema
+            .columns
+            .iter()
+            .any(|column| identifiers_equal(&column.name, range_filter.column))
+        {
+            return Ok(None);
+        }
+        let limit = match query.limit.as_ref() {
+            Some(expr) => match self.eval_constant_i64(expr, &[], &BTreeMap::new()) {
+                Ok(value) => Some(usize::try_from(value.max(0)).unwrap_or(usize::MAX)),
+                Err(_) => return Ok(None),
+            },
+            None => None,
+        };
+        let offset = match query.offset.as_ref() {
+            Some(expr) => match self.eval_constant_i64(expr, &[], &BTreeMap::new()) {
+                Ok(value) => usize::try_from(value.max(0)).unwrap_or(usize::MAX),
+                Err(_) => return Ok(None),
+            },
+            None => 0,
+        };
+        Ok(Some(SimpleFilteredProjectionPlan {
+            table_name: name.clone(),
+            binding_name: binding_name.to_string(),
+            table_alias: alias.clone(),
+            table_schema: table_schema.clone(),
+            filter_expr: filter.clone(),
+            projection_indexes,
+            column_names,
+            order_by,
+            raw_order_by: query.order_by.clone(),
+            limit,
+            offset,
+        }))
+    }
+
+    /// Executes a cached single-table filtered projection plan against a
+    /// resident row source. Returns `None` when the plan no longer matches the
+    /// runtime's deferred/security state so the generic path can handle it.
+    pub(crate) fn execute_prepared_simple_filtered_projection_plan(
+        &self,
+        plan: &SimpleFilteredProjectionPlan,
+        params: &[Value],
+    ) -> Result<Option<QueryResult>> {
+        let Some(row_source) = self.visible_table_row_source(&plan.table_name) else {
+            return Ok(None);
+        };
+        self.execute_simple_filtered_projection_range_parts(
+            row_source,
+            &plan.table_name,
+            &plan.table_schema,
+            &plan.table_alias,
+            &plan.binding_name,
+            &plan.filter_expr,
+            &plan.projection_indexes,
+            plan.column_names.clone(),
+            plan.order_by.as_deref(),
+            plan.limit,
+            plan.offset,
+            &plan.raw_order_by,
+            false,
+            params,
+        )
+    }
     pub(crate) fn try_execute_simple_filtered_projection_query(
         &self,
         query: &Query,
@@ -7532,6 +8222,32 @@ impl EngineRuntime {
         }
 
         if !select.distinct
+            && !order_by_requires_rowid_range
+            && let Some(seek) = self.analyze_simple_compound_range_seek(
+                table_schema,
+                name,
+                binding_name,
+                filter,
+                params,
+            )?
+            && let Some(result) = self.try_simple_compound_range_projection_result(
+                row_source,
+                table_schema,
+                name,
+                binding_name,
+                &seek,
+                &projection_indexes,
+                column_names.clone(),
+                order_by.as_deref(),
+                limit,
+                offset,
+                params,
+            )?
+        {
+            return Ok(Some(result));
+        }
+
+        if !select.distinct
             && query.order_by.is_empty()
             && limit.is_none()
             && offset == 0
@@ -7556,6 +8272,17 @@ impl EngineRuntime {
                         "simple LIKE projection column {filter_column} missing from {name}"
                     ))
                 })?;
+            if let Some(result) = self.try_simple_cached_contains_like_projection_result(
+                row_source,
+                table_schema,
+                name,
+                filter_column_index,
+                literal,
+                &projection_indexes,
+                &column_names,
+            )? {
+                return Ok(Some(result));
+            }
             return Ok(Some(
                 self.simple_contains_like_projection_result_from_source(
                     row_source,
@@ -7567,6 +8294,41 @@ impl EngineRuntime {
             ));
         }
 
+        self.execute_simple_filtered_projection_range_parts(
+            row_source,
+            name,
+            table_schema,
+            alias,
+            binding_name,
+            filter,
+            &projection_indexes,
+            column_names,
+            order_by.as_deref(),
+            limit,
+            offset,
+            query.order_by.as_slice(),
+            select.distinct,
+            params,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn execute_simple_filtered_projection_range_parts(
+        &self,
+        row_source: VisibleTableRowSource<'_>,
+        name: &str,
+        table_schema: &TableSchema,
+        alias: &Option<String>,
+        binding_name: &str,
+        filter: &Expr,
+        projection_indexes: &[usize],
+        column_names: Vec<String>,
+        order_by: Option<&[SimpleOrderByPlan]>,
+        limit: Option<usize>,
+        offset: usize,
+        raw_order_by: &[crate::sql::ast::OrderBy],
+        distinct: bool,
+        params: &[Value],
+    ) -> Result<Option<QueryResult>> {
         let Some(range_filter) = simple_range_projection_filter(filter) else {
             return Ok(None);
         };
@@ -7645,7 +8407,7 @@ impl EngineRuntime {
         if residual_plans.len() != range_filter.residual.len() {
             return Ok(None);
         }
-        if !select.distinct
+        if !distinct
             && residual_plans.is_empty()
             && let Some(result) = self.try_simple_rowid_range_projection_result(
                 row_source,
@@ -7654,15 +8416,16 @@ impl EngineRuntime {
                 filter_column,
                 lower_bound.as_ref(),
                 upper_bound.as_ref(),
-                &projection_indexes,
+                projection_indexes,
                 column_names.clone(),
-                &query.order_by,
+                raw_order_by,
                 limit,
                 offset,
             )?
         {
             return Ok(Some(result));
         }
+        let order_by_requires_rowid_range = !raw_order_by.is_empty() && order_by.is_none();
         if order_by_requires_rowid_range {
             return Ok(None);
         }
@@ -7676,9 +8439,9 @@ impl EngineRuntime {
             lower_bound.as_ref(),
             upper_bound.as_ref(),
             &residual_plans,
-            &projection_indexes,
+            projection_indexes,
             column_names.clone(),
-            order_by.as_deref(),
+            order_by,
             limit,
             offset,
         )? {
@@ -7693,9 +8456,9 @@ impl EngineRuntime {
             lower_bound.as_ref(),
             upper_bound.as_ref(),
             &residual_plans,
-            &projection_indexes,
+            projection_indexes,
             column_names.clone(),
-            order_by.as_deref(),
+            order_by,
             limit,
             offset,
         )? {
@@ -7707,9 +8470,9 @@ impl EngineRuntime {
             lower_bound.as_ref(),
             upper_bound.as_ref(),
             &residual_plans,
-            &projection_indexes,
+            projection_indexes,
             column_names,
-            order_by,
+            order_by.map(|plans| plans.to_vec()),
             limit,
             offset,
         )?))
@@ -8499,6 +9262,949 @@ impl EngineRuntime {
         Ok(order_values)
     }
 
+    /// Projects only the row-id alias from an exact trigram LIKE filter.
+    ///
+    /// The runtime trigram index keeps the original indexed text, so candidate
+    /// rows can be verified without fetching the base table. This is limited to
+    /// complete, fresh runtime indexes and id-only ordered projections; every
+    /// other shape keeps the existing row-verifying path.
+    #[allow(clippy::too_many_arguments)]
+    fn try_simple_trigram_row_id_projection(
+        &self,
+        select: &Select,
+        query: &Query,
+        table_schema: &TableSchema,
+        table_name: &str,
+        alias: &Option<String>,
+        projection_plan: &SimpleExpressionProjectionPlan<'_>,
+        params: &[Value],
+        limit: Option<usize>,
+        offset: usize,
+    ) -> Result<Option<QueryResult>> {
+        if select.distinct || self.security_rules_active()? {
+            return Ok(None);
+        }
+        if query.order_by.len() != 1
+            || query.order_by[0].collation.is_some()
+            || projection_plan.sources.is_empty()
+        {
+            return Ok(None);
+        }
+        let Some(row_id_column) = row_id_alias_column_name(table_schema) else {
+            return Ok(None);
+        };
+        let Some(row_id_index) = schema_column_index(table_schema, row_id_column) else {
+            return Ok(None);
+        };
+        if table_schema.columns[row_id_index].column_type != ColumnType::Int64
+            || !projection_plan.sources.iter().all(|source| {
+                matches!(
+                    source,
+                    SimpleExpressionProjectionSource::Column(index) if *index == row_id_index
+                )
+            })
+        {
+            return Ok(None);
+        }
+        let Expr::Column {
+            table: order_table,
+            column: order_column,
+        } = &query.order_by[0].expr
+        else {
+            return Ok(None);
+        };
+        let binding_name = alias.as_deref().unwrap_or(table_name);
+        if !identifiers_equal(order_column, row_id_column)
+            || order_table.as_deref().is_some_and(|qualifier| {
+                !identifiers_equal(qualifier, table_name)
+                    && !identifiers_equal(qualifier, binding_name)
+            })
+        {
+            return Ok(None);
+        }
+        let Some(filter) = select.filter.as_ref() else {
+            return Ok(None);
+        };
+        let Some(lookup) = simple_trigram_lookup(filter) else {
+            return Ok(None);
+        };
+        if lookup.has_additional_filter {
+            return Ok(None);
+        }
+        let Some(index_schema) = self.trigram_index_for_filter(table_name, alias, filter) else {
+            return Ok(None);
+        };
+        let Some(RuntimeIndex::Trigram { index }) = self.index(&index_schema.name) else {
+            return Ok(None);
+        };
+        if !index.has_complete_texts() || !index.planner_may_use_index() {
+            return Ok(None);
+        }
+        let pattern = self.eval_expr(
+            lookup.pattern_expr,
+            &Dataset::empty(),
+            &[],
+            params,
+            &BTreeMap::new(),
+            None,
+        )?;
+        let Value::Text(pattern) = pattern else {
+            return Ok(None);
+        };
+        let crate::search::TrigramQueryResult::Candidates(candidates) =
+            index.query_candidates(&pattern, false)?
+        else {
+            return Ok(None);
+        };
+        let mut row_ids = Vec::with_capacity(candidates.len());
+        for row_id in candidates {
+            let Some(text) = index.text_for_row(row_id) else {
+                return Ok(None);
+            };
+            if crate::exec::expressions::like_match(text, &pattern, lookup.case_insensitive, None) {
+                let Ok(row_id) = i64::try_from(row_id) else {
+                    return Ok(None);
+                };
+                row_ids.push(row_id);
+            }
+        }
+        row_ids.sort_unstable();
+        if query.order_by[0].descending {
+            row_ids.reverse();
+        }
+        let take = limit.unwrap_or(usize::MAX);
+        let mut rows = Vec::new();
+        for row_id in row_ids.into_iter().skip(offset).take(take) {
+            rows.push(QueryRow::new(vec![
+                Value::Int64(row_id);
+                projection_plan.sources.len()
+            ]));
+        }
+        Ok(Some(QueryResult::with_rows(
+            projection_plan.column_names.clone(),
+            rows,
+        )))
+    }
+
+    /// Projects the indexed text and/or the row-id alias using only the
+    /// runtime trigram index text cache. This avoids fetching base-table rows
+    /// when an exact LIKE filter's projection is limited to those columns.
+    #[allow(clippy::too_many_arguments)]
+    fn try_simple_trigram_indexed_projection_result(
+        &self,
+        query: &Query,
+        select: &Select,
+        table_schema: &TableSchema,
+        table_name: &str,
+        alias: &Option<String>,
+        projection_plan: &SimpleExpressionProjectionPlan<'_>,
+        params: &[Value],
+        limit: Option<usize>,
+        offset: usize,
+    ) -> Result<Option<QueryResult>> {
+        if select.distinct
+            || !query.order_by.is_empty()
+            || projection_plan.sources.is_empty()
+            || self.security_rules_active()?
+        {
+            return Ok(None);
+        }
+        let Some(filter) = select.filter.as_ref() else {
+            return Ok(None);
+        };
+        let Some(lookup) = simple_trigram_lookup(filter) else {
+            return Ok(None);
+        };
+        if lookup.has_additional_filter {
+            return Ok(None);
+        }
+        let binding_name = alias.as_deref().unwrap_or(table_name);
+        if lookup.table_qualifier.is_some_and(|qualifier| {
+            !identifiers_equal(qualifier, table_name) && !identifiers_equal(qualifier, binding_name)
+        }) {
+            return Ok(None);
+        }
+        let Some(row_id_column) = row_id_alias_column_name(table_schema) else {
+            return Ok(None);
+        };
+        let Some(row_id_index) = schema_column_index(table_schema, row_id_column) else {
+            return Ok(None);
+        };
+        if table_schema.columns[row_id_index].column_type != ColumnType::Int64 {
+            return Ok(None);
+        }
+        let Some(filter_column_index) = schema_column_index(table_schema, lookup.column_name)
+        else {
+            return Ok(None);
+        };
+        if table_schema.columns[filter_column_index].column_type != ColumnType::Text {
+            return Ok(None);
+        }
+        for source in &projection_plan.sources {
+            let SimpleExpressionProjectionSource::Column(index) = source else {
+                return Ok(None);
+            };
+            if *index != row_id_index && *index != filter_column_index {
+                return Ok(None);
+            }
+        }
+        let Some(index_schema) = self.trigram_index_for_filter(table_name, alias, filter) else {
+            return Ok(None);
+        };
+        let Some(RuntimeIndex::Trigram { index }) = self.index(&index_schema.name) else {
+            return Ok(None);
+        };
+        if !index.has_complete_texts() || !index.planner_may_use_index() {
+            return Ok(None);
+        }
+        let pattern = self.eval_expr(
+            lookup.pattern_expr,
+            &Dataset::empty(),
+            &[],
+            params,
+            &BTreeMap::new(),
+            None,
+        )?;
+        let Value::Text(pattern) = pattern else {
+            return Ok(None);
+        };
+        let candidates = match index.query_candidates(&pattern, false)? {
+            crate::search::TrigramQueryResult::Candidates(ids)
+            | crate::search::TrigramQueryResult::Capped(ids) => ids,
+            _ => return Ok(None),
+        };
+        let take = limit.unwrap_or(usize::MAX);
+        let mut skipped = 0usize;
+        let mut rows = Vec::with_capacity(take.min(candidates.len()));
+        for row_id in candidates {
+            let Some(text) = index.text_for_row(row_id) else {
+                return Ok(None);
+            };
+            if !crate::exec::expressions::like_match(text, &pattern, lookup.case_insensitive, None)
+            {
+                continue;
+            }
+            if skipped < offset {
+                skipped += 1;
+                continue;
+            }
+            if rows.len() >= take {
+                break;
+            }
+            let Ok(row_id_i64) = i64::try_from(row_id) else {
+                return Ok(None);
+            };
+            let mut output = Vec::with_capacity(projection_plan.sources.len());
+            for source in &projection_plan.sources {
+                let SimpleExpressionProjectionSource::Column(index) = source else {
+                    return Ok(None);
+                };
+                if *index == row_id_index {
+                    output.push(Value::Int64(row_id_i64));
+                } else if *index == filter_column_index {
+                    output.push(Value::Text(text.to_string()));
+                } else {
+                    return Ok(None);
+                }
+            }
+            rows.push(QueryRow::new(output));
+        }
+        Ok(Some(QueryResult::with_rows(
+            projection_plan.column_names.clone(),
+            rows,
+        )))
+    }
+
+    /// Resolves an id-only, ordered trigram LIKE query before the general
+    /// dispatch. The trigram fast path is used even when the base table is
+    /// deferred, as long as the runtime index carries its text cache.
+    pub(crate) fn try_execute_trigram_row_id_projection_query(
+        &self,
+        query: &Query,
+        params: &[Value],
+    ) -> Result<Option<QueryResult>> {
+        if !query.ctes.is_empty() || query.recursive {
+            return Ok(None);
+        }
+        let QueryBody::Select(select) = &query.body else {
+            return Ok(None);
+        };
+        if select.distinct
+            || !select.group_by.is_empty()
+            || select.having.is_some()
+            || !select.distinct_on.is_empty()
+            || select.from.len() != 1
+        {
+            return Ok(None);
+        }
+        let Some(filter) = select.filter.as_ref() else {
+            return Ok(None);
+        };
+        if simple_trigram_lookup(filter).is_none_or(|lookup| lookup.has_additional_filter) {
+            return Ok(None);
+        }
+        let FromItem::Table { name, alias } = &select.from[0] else {
+            return Ok(None);
+        };
+        if self
+            .visible_view(name, NameResolutionScope::Session)
+            .is_some()
+            || self.visible_table_is_temporary(name)
+        {
+            return Ok(None);
+        }
+        let Some(table_schema) = self.table_schema(name) else {
+            return Ok(None);
+        };
+        if !generated_columns_are_stored(table_schema) {
+            return Ok(None);
+        }
+        let binding_name = alias.as_deref().unwrap_or(name);
+        let Some(projection_plan) =
+            simple_expression_projection_plan(table_schema, name, binding_name, &select.projection)
+        else {
+            return Ok(None);
+        };
+        let limit = query
+            .limit
+            .as_ref()
+            .map(|expr| self.eval_constant_i64(expr, params, &BTreeMap::new()))
+            .transpose()?
+            .map(|value| usize::try_from(value.max(0)).unwrap_or(usize::MAX));
+        let offset = query
+            .offset
+            .as_ref()
+            .map(|expr| self.eval_constant_i64(expr, params, &BTreeMap::new()))
+            .transpose()?
+            .map(|value| usize::try_from(value.max(0)).unwrap_or(usize::MAX))
+            .unwrap_or(0);
+        self.try_simple_trigram_row_id_projection(
+            select,
+            query,
+            table_schema,
+            name,
+            alias,
+            &projection_plan,
+            params,
+            limit,
+            offset,
+        )
+    }
+
+    /// Extracts the column, path and comparison constant from a simple JSON
+    /// numeric-equality filter.
+    fn simple_json_numeric_equality_filter<'a>(
+        filter: &'a Expr,
+    ) -> Option<(&'a Expr, &'a Expr, &'a Expr)> {
+        let Expr::Binary {
+            left,
+            op: BinaryOp::Eq,
+            right,
+        } = filter
+        else {
+            return None;
+        };
+        let parse_function = |expr: &'a Expr| -> Option<(&'a Expr, &'a Expr)> {
+            let Expr::Function { name, args } = expr else {
+                return None;
+            };
+            if !(name.eq_ignore_ascii_case("json_extract")
+                || name.eq_ignore_ascii_case("jsonb_extract"))
+                || args.len() != 2
+            {
+                return None;
+            }
+            let path_is_constant = matches!(&args[1], Expr::Literal(_) | Expr::Parameter(_));
+            if !path_is_constant {
+                return None;
+            }
+            Some((&args[0], &args[1]))
+        };
+        let constant_on_right = matches!(&**right, Expr::Literal(_) | Expr::Parameter(_));
+        if let Some((column, path)) = parse_function(left)
+            && constant_on_right
+        {
+            return Some((column, path, right));
+        }
+        if let Some((column, path)) = parse_function(right)
+            && matches!(&**left, Expr::Literal(_) | Expr::Parameter(_))
+        {
+            return Some((column, path, left));
+        }
+        None
+    }
+
+    /// Caches extracted numeric JSON path values for a paged table.
+    fn cached_json_path_column(
+        &self,
+        table_name: &str,
+        row_source: VisibleTableRowSource<'_>,
+        column_index: usize,
+        path: &str,
+    ) -> Result<Option<Arc<CachedJsonPathColumn>>> {
+        let VisibleTableRowSource::Base(TableRowSource::Paged(manifest)) = row_source else {
+            return Ok(None);
+        };
+        if row_source.row_count() > 2_000_000 {
+            return Ok(None);
+        }
+        let schema_cookie = self.catalog.schema_cookie;
+        {
+            let cache = self
+                .projected_json_path_cache
+                .lock()
+                .map_err(|_| DbError::internal("projected JSON-path cache lock poisoned"))?;
+            if let Some(entry) = cache.entries.get(table_name)
+                && Arc::ptr_eq(&entry.manifest, manifest)
+                && entry.schema_cookie == schema_cookie
+                && entry.column_index == column_index
+                && entry.path == path
+            {
+                return Ok(Some(Arc::clone(entry)));
+            }
+        }
+
+        let simple_key =
+            crate::json::parse_json_path(path)
+                .ok()
+                .and_then(|segments| match segments.as_slice() {
+                    [crate::json::JsonPathSegment::Key(key)] => Some(key.clone()),
+                    _ => None,
+                });
+        let mut values = Vec::with_capacity(row_source.row_count());
+        let mut supported = true;
+        row_source.visit_projected_rows(&[column_index], |_row_id, projected| {
+            let Some(value) = projected.into_iter().next() else {
+                supported = false;
+                return Ok(false);
+            };
+            let extracted = match value {
+                Value::Null => Value::Null,
+                Value::Text(text) => {
+                    if let Some(key) = simple_key.as_deref() {
+                        if let Some(integer) =
+                            crate::json::try_extract_json_root_key_int(&text, key)
+                        {
+                            Value::Int64(integer)
+                        } else {
+                            match crate::json::extract_json_root_key(&text, key)? {
+                                Some(json) => crate::exec::expressions::json_value_to_value(json)?,
+                                None => Value::Null,
+                            }
+                        }
+                    } else {
+                        crate::exec::expressions::eval_json_extract(vec![
+                            Value::Text(text),
+                            Value::Text(path.to_string()),
+                        ])?
+                    }
+                }
+                Value::Blob(bytes) => crate::exec::expressions::eval_json_extract(vec![
+                    Value::Blob(bytes),
+                    Value::Text(path.to_string()),
+                ])?,
+                _ => {
+                    supported = false;
+                    return Ok(false);
+                }
+            };
+            match extracted {
+                Value::Null | Value::Int64(_) | Value::Float64(_) => values.push(extracted),
+                _ => {
+                    supported = false;
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })?;
+        if !supported {
+            return Ok(None);
+        }
+        let entry = Arc::new(CachedJsonPathColumn {
+            manifest: Arc::clone(manifest),
+            schema_cookie,
+            column_index,
+            path: path.to_string(),
+            values,
+        });
+        let mut cache = self
+            .projected_json_path_cache
+            .lock()
+            .map_err(|_| DbError::internal("projected JSON-path cache lock poisoned"))?;
+        cache
+            .entries
+            .insert(table_name.to_string(), Arc::clone(&entry));
+        Ok(Some(entry))
+    }
+
+    /// Counts rows matching a simple numeric JSON-equality filter without
+    /// re-parsing JSON on every execution.
+    fn try_simple_count_json_filter(
+        &self,
+        plan: &SimpleCountQueryPlan<'_>,
+        table_schema: &TableSchema,
+        filter: &Expr,
+        params: &[Value],
+    ) -> Result<Option<usize>> {
+        if self.security_rules_active()? {
+            return Ok(None);
+        }
+        let Some((column, path_expr, constant_expr)) =
+            Self::simple_json_numeric_equality_filter(filter)
+        else {
+            return Ok(None);
+        };
+        let Expr::Column {
+            table: column_table,
+            column: column_name,
+        } = column
+        else {
+            return Ok(None);
+        };
+        if column_table.as_deref().is_some_and(|qualifier| {
+            !identifiers_equal(qualifier, plan.table_name)
+                && !identifiers_equal(qualifier, plan.table_ref)
+        }) {
+            return Ok(None);
+        }
+        let Some(column_index) = schema_column_index(table_schema, column_name) else {
+            return Ok(None);
+        };
+        let path = self.eval_expr(
+            path_expr,
+            &Dataset::empty(),
+            &[],
+            params,
+            &BTreeMap::new(),
+            None,
+        )?;
+        let Value::Text(path) = path else {
+            return Ok(None);
+        };
+        let constant = self.eval_expr(
+            constant_expr,
+            &Dataset::empty(),
+            &[],
+            params,
+            &BTreeMap::new(),
+            None,
+        )?;
+        if !matches!(constant, Value::Int64(_) | Value::Float64(_)) {
+            return Ok(None);
+        }
+        let Some(row_source) = self.visible_table_row_source(plan.table_name) else {
+            return Ok(None);
+        };
+        let Some(cached) =
+            self.cached_json_path_column(plan.table_name, row_source, column_index, &path)?
+        else {
+            return Ok(None);
+        };
+        let mut count = 0usize;
+        for value in &cached.values {
+            if crate::exec::expressions::values_equal(value, &constant)? {
+                count = count.saturating_add(1);
+            }
+        }
+        Ok(Some(count))
+    }
+
+    /// Returns the cached decoded text column for a paged table, building it
+    /// from the current manifest when absent. The manifest Arc is the cache
+    /// version: replacing the row source invalidates the entry by identity.
+    fn cached_text_column_for_row_source(
+        &self,
+        table_name: &str,
+        row_source: VisibleTableRowSource<'_>,
+        column_index: usize,
+    ) -> Result<Option<Arc<CachedTextColumn>>> {
+        let VisibleTableRowSource::Base(TableRowSource::Paged(manifest)) = row_source else {
+            return Ok(None);
+        };
+        if row_source.row_count() > 2_000_000 {
+            return Ok(None);
+        }
+        let schema_cookie = self.catalog.schema_cookie;
+        {
+            let cache = self
+                .projected_text_column_cache
+                .lock()
+                .map_err(|_| DbError::internal("projected text-column cache lock poisoned"))?;
+            if let Some(entry) = cache.entries.get(table_name)
+                && Arc::ptr_eq(&entry.manifest, manifest)
+                && entry.schema_cookie == schema_cookie
+                && entry.column_index == column_index
+            {
+                return Ok(Some(Arc::clone(entry)));
+            }
+        }
+
+        let mut row_ids = Vec::with_capacity(row_source.row_count());
+        let mut values = Vec::with_capacity(row_source.row_count());
+        let mut text_bytes = 0usize;
+        let mut supported = true;
+        row_source.visit_projected_rows(&[column_index], |row_id, projected| {
+            let Some(value) = projected.into_iter().next() else {
+                supported = false;
+                return Ok(false);
+            };
+            match value {
+                Value::Null => values.push(None),
+                Value::Text(text) => {
+                    text_bytes = text_bytes.saturating_add(text.len());
+                    if text_bytes > 128 * 1024 * 1024 {
+                        supported = false;
+                        return Ok(false);
+                    }
+                    values.push(Some(Arc::from(text)));
+                }
+                _ => {
+                    supported = false;
+                    return Ok(false);
+                }
+            }
+            row_ids.push(row_id);
+            Ok(true)
+        })?;
+        if !supported {
+            return Ok(None);
+        }
+        let entry = Arc::new(CachedTextColumn {
+            manifest: Arc::clone(manifest),
+            schema_cookie,
+            column_index,
+            row_ids,
+            values,
+        });
+        let mut cache = self
+            .projected_text_column_cache
+            .lock()
+            .map_err(|_| DbError::internal("projected text-column cache lock poisoned"))?;
+        cache
+            .entries
+            .insert(table_name.to_string(), Arc::clone(&entry));
+        Ok(Some(entry))
+    }
+
+    /// Evaluates an exact LIKE on an id-only ordered projection using the
+    /// decoded text-column cache when no trigram index covers the predicate.
+    #[allow(clippy::too_many_arguments)]
+    fn try_simple_cached_like_row_id_projection(
+        &self,
+        select: &Select,
+        query: &Query,
+        table_schema: &TableSchema,
+        table_name: &str,
+        alias: &Option<String>,
+        projection_plan: &SimpleExpressionProjectionPlan<'_>,
+        params: &[Value],
+        limit: Option<usize>,
+        offset: usize,
+        row_source: VisibleTableRowSource<'_>,
+    ) -> Result<Option<QueryResult>> {
+        if select.distinct
+            || !select.group_by.is_empty()
+            || select.having.is_some()
+            || !select.distinct_on.is_empty()
+            || self.security_rules_active()?
+        {
+            return Ok(None);
+        }
+        if query.order_by.len() != 1
+            || query.order_by[0].collation.is_some()
+            || projection_plan.sources.is_empty()
+        {
+            return Ok(None);
+        }
+        let Some(row_id_column) = row_id_alias_column_name(table_schema) else {
+            return Ok(None);
+        };
+        let Some(row_id_index) = schema_column_index(table_schema, row_id_column) else {
+            return Ok(None);
+        };
+        if table_schema.columns[row_id_index].column_type != ColumnType::Int64
+            || !projection_plan.sources.iter().all(|source| {
+                matches!(
+                    source,
+                    SimpleExpressionProjectionSource::Column(index) if *index == row_id_index
+                )
+            })
+        {
+            return Ok(None);
+        }
+        let Expr::Column {
+            table: order_table,
+            column: order_column,
+        } = &query.order_by[0].expr
+        else {
+            return Ok(None);
+        };
+        let binding_name = alias.as_deref().unwrap_or(table_name);
+        if !identifiers_equal(order_column, row_id_column)
+            || order_table.as_deref().is_some_and(|qualifier| {
+                !identifiers_equal(qualifier, table_name)
+                    && !identifiers_equal(qualifier, binding_name)
+            })
+        {
+            return Ok(None);
+        }
+        let Some(filter) = select.filter.as_ref() else {
+            return Ok(None);
+        };
+        let Some(lookup) = simple_trigram_lookup(filter) else {
+            return Ok(None);
+        };
+        if lookup.has_additional_filter
+            || self
+                .trigram_index_for_filter(table_name, alias, filter)
+                .is_some()
+        {
+            return Ok(None);
+        }
+        if lookup.table_qualifier.is_some_and(|qualifier| {
+            !identifiers_equal(qualifier, table_name) && !identifiers_equal(qualifier, binding_name)
+        }) {
+            return Ok(None);
+        }
+        let Some(column_index) = schema_column_index(table_schema, lookup.column_name) else {
+            return Ok(None);
+        };
+        let pattern = self.eval_expr(
+            lookup.pattern_expr,
+            &Dataset::empty(),
+            &[],
+            params,
+            &BTreeMap::new(),
+            None,
+        )?;
+        let Value::Text(pattern) = pattern else {
+            return Ok(None);
+        };
+        let Some(cached) =
+            self.cached_text_column_for_row_source(table_name, row_source, column_index)?
+        else {
+            return Ok(None);
+        };
+        let mut row_ids = Vec::new();
+        for (&row_id, text) in cached.row_ids.iter().zip(&cached.values) {
+            let Some(text) = text.as_deref() else {
+                continue;
+            };
+            if crate::exec::expressions::like_match(text, &pattern, lookup.case_insensitive, None) {
+                row_ids.push(row_id);
+            }
+        }
+        row_ids.sort_unstable();
+        if query.order_by[0].descending {
+            row_ids.reverse();
+        }
+        let take = limit.unwrap_or(usize::MAX);
+        let mut rows = Vec::new();
+        for row_id in row_ids.into_iter().skip(offset).take(take) {
+            rows.push(QueryRow::new(vec![
+                Value::Int64(row_id);
+                projection_plan.sources.len()
+            ]));
+        }
+        Ok(Some(QueryResult::with_rows(
+            projection_plan.column_names.clone(),
+            rows,
+        )))
+    }
+
+    /// Resolves an id-only, ordered full-text query before the generic
+    /// full-text routing point. This keeps simple index-only match queries out
+    /// of the row-scanning evaluator while leaving every other full-text shape
+    /// on the generic path.
+    pub(crate) fn try_execute_fulltext_row_id_projection_query(
+        &self,
+        query: &Query,
+        params: &[Value],
+    ) -> Result<Option<QueryResult>> {
+        if !query.ctes.is_empty() || query.recursive {
+            return Ok(None);
+        }
+        let QueryBody::Select(select) = &query.body else {
+            return Ok(None);
+        };
+        if !select.group_by.is_empty()
+            || select.having.is_some()
+            || select.distinct
+            || !select.distinct_on.is_empty()
+            || select.from.len() != 1
+        {
+            return Ok(None);
+        }
+        let FromItem::Table { name, alias } = &select.from[0] else {
+            return Ok(None);
+        };
+        if self
+            .visible_view(name, NameResolutionScope::Session)
+            .is_some()
+            || self.visible_table_is_temporary(name)
+        {
+            return Ok(None);
+        }
+        let Some(table_schema) = self.table_schema(name) else {
+            return Ok(None);
+        };
+        if !generated_columns_are_stored(table_schema) {
+            return Ok(None);
+        }
+        let binding_name = alias.as_deref().unwrap_or(name);
+        let Some(projection_plan) =
+            simple_expression_projection_plan(table_schema, name, binding_name, &select.projection)
+        else {
+            return Ok(None);
+        };
+        let limit = query
+            .limit
+            .as_ref()
+            .map(|expr| self.eval_constant_i64(expr, params, &BTreeMap::new()))
+            .transpose()?
+            .map(|value| usize::try_from(value.max(0)).unwrap_or(usize::MAX));
+        let offset = query
+            .offset
+            .as_ref()
+            .map(|expr| self.eval_constant_i64(expr, params, &BTreeMap::new()))
+            .transpose()?
+            .map(|value| usize::try_from(value.max(0)).unwrap_or(usize::MAX))
+            .unwrap_or(0);
+        self.try_simple_fulltext_row_id_projection(
+            select,
+            query,
+            table_schema,
+            name,
+            binding_name,
+            &projection_plan,
+            params,
+            limit,
+            offset,
+        )
+    }
+
+    /// Projects only the row-id alias from an exact `fulltext_match` filter.
+    ///
+    /// The base table does not need to be materialized when the query returns
+    /// nothing but the row id: the full-text index already identifies the
+    /// matching documents. The result is validated against the declared id
+    /// alias and the requested id order. Any wider projection, extra predicate,
+    /// or security rule falls back to the general executor.
+    #[allow(clippy::too_many_arguments)]
+    fn try_simple_fulltext_row_id_projection(
+        &self,
+        select: &Select,
+        query: &Query,
+        table_schema: &TableSchema,
+        table_name: &str,
+        binding_name: &str,
+        projection_plan: &SimpleExpressionProjectionPlan<'_>,
+        params: &[Value],
+        limit: Option<usize>,
+        offset: usize,
+    ) -> Result<Option<QueryResult>> {
+        if select.distinct || self.security_rules_active()? {
+            return Ok(None);
+        }
+        if projection_plan.sources.is_empty()
+            || query.order_by.len() != 1
+            || query.order_by[0].collation.is_some()
+        {
+            return Ok(None);
+        }
+        let Some(row_id_column) = row_id_alias_column_name(table_schema) else {
+            return Ok(None);
+        };
+        let Some(row_id_index) = schema_column_index(table_schema, row_id_column) else {
+            return Ok(None);
+        };
+        if table_schema.columns[row_id_index].column_type != ColumnType::Int64
+            || !projection_plan.sources.iter().all(|source| {
+                matches!(
+                    source,
+                    SimpleExpressionProjectionSource::Column(index) if *index == row_id_index
+                )
+            })
+        {
+            return Ok(None);
+        }
+        let Expr::Column {
+            table: order_table,
+            column: order_column,
+        } = &query.order_by[0].expr
+        else {
+            return Ok(None);
+        };
+        if !identifiers_equal(order_column, row_id_column)
+            || order_table.as_deref().is_some_and(|qualifier| {
+                !identifiers_equal(qualifier, table_name)
+                    && !identifiers_equal(qualifier, binding_name)
+            })
+        {
+            return Ok(None);
+        }
+        let Some(lookup) = exact_fulltext_lookup(select.filter.as_ref()) else {
+            return Ok(None);
+        };
+        if expr_has_column_ref(lookup.index_name_expr) || expr_has_column_ref(lookup.query_expr) {
+            return Ok(None);
+        }
+        let index_value = self.eval_expr(
+            lookup.index_name_expr,
+            &Dataset::empty(),
+            &[],
+            params,
+            &BTreeMap::new(),
+            None,
+        )?;
+        let query_value = self.eval_expr(
+            lookup.query_expr,
+            &Dataset::empty(),
+            &[],
+            params,
+            &BTreeMap::new(),
+            None,
+        )?;
+        let (Value::Text(index_name), Value::Text(query_text)) = (index_value, query_value) else {
+            return Ok(None);
+        };
+        let Some(index_schema) = self.catalog.index(&index_name) else {
+            return Ok(None);
+        };
+        if !identifiers_equal(&index_schema.table_name, table_name)
+            || index_schema.kind != IndexKind::FullText
+            || !index_schema.fresh
+        {
+            return Ok(None);
+        }
+        let Some(RuntimeIndex::FullText { index }) = self.index(&index_schema.name) else {
+            return Ok(None);
+        };
+        let mut row_ids = index
+            .matching_row_ids(&query_text)
+            .map_err(|error| DbError::sql(error.message))?;
+        if query.order_by[0].descending {
+            row_ids.reverse();
+        }
+        let take = limit.unwrap_or(usize::MAX);
+        let mut rows = Vec::new();
+        for row_id in row_ids.into_iter().skip(offset).take(take) {
+            let Ok(row_id) = i64::try_from(row_id) else {
+                return Err(DbError::corruption(
+                    "fulltext index contains a row id outside the signed range",
+                ));
+            };
+            rows.push(QueryRow::new(vec![
+                Value::Int64(row_id);
+                projection_plan.sources.len()
+            ]));
+        }
+        Ok(Some(QueryResult::with_rows(
+            projection_plan.column_names.clone(),
+            rows,
+        )))
+    }
+
     pub(crate) fn try_execute_simple_expression_projection_query(
         &self,
         query: &Query,
@@ -8605,9 +10311,62 @@ impl EngineRuntime {
             .transpose()?
             .map(|value| usize::try_from(value.max(0)).unwrap_or(usize::MAX))
             .unwrap_or(0);
+        if let Some(result) = self.try_simple_fulltext_row_id_projection(
+            select,
+            query,
+            table_schema,
+            name,
+            binding_name,
+            &projection_plan,
+            params,
+            limit,
+            offset,
+        )? {
+            return Ok(Some(result));
+        }
+        if let Some(result) = self.try_simple_trigram_row_id_projection(
+            select,
+            query,
+            table_schema,
+            name,
+            alias,
+            &projection_plan,
+            params,
+            limit,
+            offset,
+        )? {
+            return Ok(Some(result));
+        }
+        if let Some(result) = self.try_simple_trigram_indexed_projection_result(
+            query,
+            select,
+            table_schema,
+            name,
+            alias,
+            &projection_plan,
+            params,
+            limit,
+            offset,
+        )? {
+            return Ok(Some(result));
+        }
         let Some(row_source) = self.visible_table_row_source(name) else {
             return Ok(None);
         };
+        if let Some(result) = self.try_simple_cached_like_row_id_projection(
+            select,
+            query,
+            table_schema,
+            name,
+            alias,
+            &projection_plan,
+            params,
+            limit,
+            offset,
+            row_source,
+        )? {
+            return Ok(Some(result));
+        }
         if let Some(row_ids) = select
             .filter
             .as_ref()
@@ -9118,6 +10877,36 @@ impl EngineRuntime {
         limit: Option<usize>,
         offset: usize,
     ) -> Result<QueryResult> {
+        if matches!(
+            row_source,
+            VisibleTableRowSource::Base(TableRowSource::Paged(_))
+        ) {
+            let narrower_projection = Self::simple_expression_required_column_indexes(
+                table_schema,
+                projection,
+                projection_plan,
+                filter,
+                order_by,
+            )
+            .is_some_and(|columns| columns.len() < table_schema.columns.len());
+            if narrower_projection {
+                let row_ids = row_source.row_ids_window(0, row_source.row_count(), false);
+                return self.simple_expression_projection_result_from_row_ids(
+                    row_source,
+                    table_schema,
+                    binding_name,
+                    projection,
+                    projection_plan,
+                    filter,
+                    distinct,
+                    order_by,
+                    params,
+                    limit,
+                    offset,
+                    &row_ids,
+                );
+            }
+        }
         let dataset = Dataset::with_rows(
             table_bindings_with_hidden_row_id(table_schema, binding_name),
             Vec::new(),
@@ -9786,6 +11575,54 @@ impl EngineRuntime {
         if candidate_row_ids.len().saturating_mul(2) > row_source.row_count() {
             return Ok(None);
         }
+        let row_count = row_source.row_count();
+        if residual_plans.is_empty()
+            && row_count > 0
+            && !candidate_row_ids.is_empty()
+            && let (Some(order_by_plan), Some(limit_value)) = (order_by, limit)
+        {
+            let deterministic_order = if order_by_plan.len() == 2
+                && !order_by_plan[1].descending
+                && order_by_plan[1].collation.is_none()
+            {
+                projection_indexes
+                    .get(order_by_plan[1].projection_index)
+                    .copied()
+                    .and_then(|column_index| table_schema.columns.get(column_index))
+                    .is_some_and(|second_column| {
+                        row_id_alias_column_name(table_schema).is_some_and(|row_id_column| {
+                            identifiers_equal(&second_column.name, row_id_column)
+                        })
+                    })
+            } else {
+                false
+            };
+            let ordered_limit = limit_value.saturating_add(offset) as u128;
+            let candidate_count = candidate_row_ids.len() as u128;
+            if deterministic_order
+                && candidate_count.saturating_mul(candidate_count)
+                    > ordered_limit.saturating_mul(row_count as u128)
+                && let Some(result) = self.try_simple_filtered_projection_ordered_index_result(
+                    row_source,
+                    table_name,
+                    table_schema,
+                    filter,
+                    filter_column_index,
+                    lower_bound,
+                    upper_bound,
+                    residual_plans,
+                    projection_indexes,
+                    column_names.clone(),
+                    Some(order_by_plan),
+                    Some(limit_value),
+                    offset,
+                )?
+            {
+                #[cfg(test)]
+                crate::exec::record_in_memory_ordered_filter_preference();
+                return Ok(Some(result));
+            }
+        }
         candidate_row_ids.sort_unstable();
 
         let take = limit.unwrap_or(usize::MAX);
@@ -10151,6 +11988,65 @@ impl EngineRuntime {
             offset,
         )
     }
+    /// Projects row-id and/or filter-column values from the decoded text-column
+    /// cache for an exact contains-like filter. This avoids re-scanning every
+    /// paged row when the projection only needs data already present in the
+    /// cached text column.
+    #[allow(clippy::too_many_arguments)]
+    fn try_simple_cached_contains_like_projection_result(
+        &self,
+        row_source: VisibleTableRowSource<'_>,
+        table_schema: &TableSchema,
+        table_name: &str,
+        filter_column_index: usize,
+        literal: &str,
+        projection_indexes: &[usize],
+        column_names: &[String],
+    ) -> Result<Option<QueryResult>> {
+        if projection_indexes.is_empty() {
+            return Ok(None);
+        }
+        let Some(row_id_column) = row_id_alias_column_name(table_schema) else {
+            return Ok(None);
+        };
+        let Some(row_id_index) = schema_column_index(table_schema, row_id_column) else {
+            return Ok(None);
+        };
+        if table_schema.columns[row_id_index].column_type != ColumnType::Int64
+            || !projection_indexes
+                .iter()
+                .all(|index| *index == row_id_index || *index == filter_column_index)
+        {
+            return Ok(None);
+        }
+        let Some(cached) =
+            self.cached_text_column_for_row_source(table_name, row_source, filter_column_index)?
+        else {
+            return Ok(None);
+        };
+        let mut rows = Vec::new();
+        for (&row_id, text) in cached.row_ids.iter().zip(&cached.values) {
+            let Some(text) = text.as_deref() else {
+                continue;
+            };
+            if !text.contains(literal) {
+                continue;
+            }
+            let mut output = Vec::with_capacity(projection_indexes.len());
+            for index in projection_indexes {
+                if *index == row_id_index {
+                    output.push(Value::Int64(row_id));
+                } else if *index == filter_column_index {
+                    output.push(Value::Text(text.to_string()));
+                } else {
+                    return Ok(None);
+                }
+            }
+            rows.push(QueryRow::new(output));
+        }
+        Ok(Some(QueryResult::with_rows(column_names.to_vec(), rows)))
+    }
+
     fn simple_contains_like_projection_result_from_source(
         &self,
         row_source: VisibleTableRowSource<'_>,
@@ -11289,6 +13185,8 @@ impl EngineRuntime {
             return Ok(None);
         };
         let take = request.limit.unwrap_or(usize::MAX);
+        let can_use_row_ids_window =
+            !row_source.has_tombstoned_rows() && row_source.rows_are_sorted_by_row_id();
         let row_ids = if let Some(row_ids) = self.ordered_runtime_btree_row_ids(
             table_schema.name.as_str(),
             request.order_column,
@@ -11297,6 +13195,21 @@ impl EngineRuntime {
             request.descending,
         )? {
             row_ids
+        } else if can_use_row_ids_window {
+            if let VisibleTableRowSource::Base(TableRowSource::Paged(manifest)) = &row_source
+                && let Some(rows) = manifest.projected_query_rows_window(
+                    request.offset,
+                    take,
+                    request.descending,
+                    request.projection_indexes,
+                )
+            {
+                return Ok(Some(QueryResult::with_shared_columns(
+                    request.column_names,
+                    rows,
+                )));
+            }
+            row_source.row_ids_window(request.offset, take, request.descending)
         } else {
             let mut ordered_row_ids = Vec::with_capacity(row_source.row_count());
             for stored_row in row_source.rows() {
@@ -11416,7 +13329,7 @@ impl EngineRuntime {
                 request.column_names.to_vec(),
                 &[],
                 request.limit,
-                0,
+                request.offset,
             );
         }
 
@@ -11455,7 +13368,7 @@ impl EngineRuntime {
             request.column_names.to_vec(),
             &[],
             request.limit,
-            0,
+            request.offset,
             request.use_persistent_pk_index,
             paged_locator_cache,
         )
@@ -12688,6 +14601,9 @@ impl EngineRuntime {
         snapshot_lsn: u64,
         use_persistent_pk_index: bool,
     ) -> Result<Option<QueryResult>> {
+        if let Some(result) = self.try_execute_trigram_row_id_projection_query(query, params)? {
+            return Ok(Some(result));
+        }
         if let Some(result) = self.try_execute_persisted_index_point_lookup(
             query,
             params,
@@ -13212,6 +15128,45 @@ impl EngineRuntime {
             .and_then(|table| self.deferred_paged_row_locator_caches.get(&table.name))
             .map(|cache| cache.as_ref());
         if let Some((filter_column, descending)) = row_id_order {
+            // A persisted table is scanned in physical order already. When the
+            // requested order is the primary key and that key is the row id,
+            // validate the order during one sequential scan instead of doing a
+            // per-row lookup by id for every row. The latter is catastrophic on
+            // a legacy payload because each lookup walks the encoded payload.
+            // If validation fails, the existing indexed/sorted paths below
+            // still provide the correct answer.
+            if limit.is_none()
+                && offset == 0
+                && query.order_by[0].collation.is_none()
+                && let Some(order_column_index) = schema_column_index(table_schema, filter_column)
+            {
+                let mut rows = Vec::with_capacity(state.row_count);
+                let mut previous_row_id = None;
+                let mut ordered = true;
+                visit_persisted_table_rows_until(&store, state, |row_id, values| {
+                    if previous_row_id.is_some_and(|previous| row_id <= previous)
+                        || !matches!(
+                            values.get(order_column_index),
+                            Some(Value::Int64(order_value)) if *order_value == row_id
+                        )
+                    {
+                        ordered = false;
+                        return Ok(true);
+                    }
+                    previous_row_id = Some(row_id);
+                    rows.push(project_simple_projection_values(
+                        values,
+                        &projection_indexes,
+                    ));
+                    Ok(false)
+                })?;
+                if ordered {
+                    if descending {
+                        rows.reverse();
+                    }
+                    return Ok(Some(QueryResult::with_rows(column_names, rows)));
+                }
+            }
             if limit != Some(0)
                 && use_persistent_pk_index
                 && let Some(result) = try_persistent_pk_ordered_projection_result(
@@ -13488,6 +15443,26 @@ impl EngineRuntime {
         snapshot_lsn: u64,
         use_persistent_pk_index: bool,
     ) -> Result<Option<QueryResult>> {
+        if let Some(result) = self.try_execute_persisted_compound_range_window_query(
+            query,
+            params,
+            pager,
+            wal,
+            snapshot_lsn,
+            use_persistent_pk_index,
+        )? {
+            return Ok(Some(result));
+        }
+        if let Some(result) = self.try_execute_persisted_compound_range_projection_query(
+            query,
+            params,
+            pager,
+            wal,
+            snapshot_lsn,
+            use_persistent_pk_index,
+        )? {
+            return Ok(Some(result));
+        }
         if let Some(result) = self.try_execute_persisted_exact_index_lookup(
             query,
             params,
@@ -13554,14 +15529,14 @@ impl EngineRuntime {
             Some(if lookup_values.len() == 1 {
                 encode_runtime_index_key(&lookup_values[0])?.to_vec()
             } else {
-                composite_index_key(&lookup_values)?
+                encode_composite_index_key_for_index(index, &lookup_values)?
             })
         } else {
             None
         };
         let prefix_key = if exact_key.is_none() {
-            Some(composite_index_key_prefix(
-                index.columns.len(),
+            Some(encode_composite_index_key_prefix_for_index(
+                index,
                 &lookup_values,
             )?)
         } else {
@@ -14044,6 +16019,234 @@ impl EngineRuntime {
         best
     }
 
+    /// Scans a persisted native secondary index in ORDER BY order for a
+    /// fully-ordered filtered query (for example
+    /// `ORDER BY rating DESC, id ASC LIMIT n`). The filter is a single range
+    /// predicate on a plain column with no residual terms; rows are read from
+    /// the persisted table only until the requested number of matches is
+    /// found, instead of materializing and sorting every filter-index hit.
+    #[allow(clippy::too_many_arguments)]
+    fn try_execute_persisted_ordered_filter_scan(
+        &self,
+        plan: &SimpleFilterIndexPlan<'_>,
+        store: &SnapshotPageStore<'_>,
+        state: PersistedTableState,
+        use_persistent_pk_index: bool,
+    ) -> Result<Option<QueryResult>> {
+        let Some(range_filter) = simple_range_projection_filter(&plan.filter) else {
+            return Ok(None);
+        };
+        if !range_filter.residual.is_empty() {
+            return Ok(None);
+        }
+        let SimpleFilterIndexLookup::Range { lower, upper } = &plan.lookup else {
+            return Ok(None);
+        };
+        let Some(filter_column_index) = plan
+            .table_schema
+            .columns
+            .iter()
+            .position(|column| identifiers_equal(&column.name, range_filter.column))
+        else {
+            return Ok(None);
+        };
+        let lower_bound = lower
+            .as_ref()
+            .map(|(value, inclusive)| SimpleRangeBoundValue {
+                inclusive: *inclusive,
+                value: value.clone(),
+            });
+        let upper_bound = upper
+            .as_ref()
+            .map(|(value, inclusive)| SimpleRangeBoundValue {
+                inclusive: *inclusive,
+                value: value.clone(),
+            });
+        if !simple_range_bounds_match_column_type(
+            plan.table_schema.columns[filter_column_index].column_type,
+            lower_bound.as_ref(),
+            upper_bound.as_ref(),
+        ) {
+            return Ok(None);
+        }
+
+        let Some(order_by) = plan.order_by.as_deref() else {
+            return Ok(None);
+        };
+        if order_by.len() != 2 {
+            return Ok(None);
+        }
+        let first_order = &order_by[0];
+        let second_order = &order_by[1];
+        if first_order.collation.is_some()
+            || second_order.collation.is_some()
+            || second_order.descending
+        {
+            return Ok(None);
+        }
+        let Some(first_table_column) = plan
+            .projection_indexes
+            .get(first_order.projection_index)
+            .copied()
+        else {
+            return Ok(None);
+        };
+        let Some(first_column) = plan.table_schema.columns.get(first_table_column) else {
+            return Ok(None);
+        };
+        let Some(second_table_column) = plan
+            .projection_indexes
+            .get(second_order.projection_index)
+            .copied()
+        else {
+            return Ok(None);
+        };
+        let Some(second_column) = plan.table_schema.columns.get(second_table_column) else {
+            return Ok(None);
+        };
+        let Some(row_id_column) = row_id_alias_column_name(plan.table_schema) else {
+            return Ok(None);
+        };
+        if !identifiers_equal(&second_column.name, row_id_column) {
+            return Ok(None);
+        }
+        if !index_order_satisfies_nulls(
+            first_order.descending,
+            first_order.nulls_first,
+            first_column.nullable,
+        ) {
+            return Ok(None);
+        }
+
+        let Some(index) = self.single_column_btree_index(plan.table_name, &first_column.name)
+        else {
+            return Ok(None);
+        };
+        if !index.fresh
+            || index.kind != IndexKind::Btree
+            || index.columns.len() != 1
+            || index.predicate_sql.is_some()
+            || index.columns[0].expression_sql.is_some()
+            || index.columns[0].column_name.is_none()
+        {
+            return Ok(None);
+        }
+        let Some(root) = self.catalog.native_index_roots.get(&index.name).copied() else {
+            return Ok(None);
+        };
+        let Some(limit) = plan.limit else {
+            return Ok(None);
+        };
+        if limit == 0 {
+            return Ok(Some(QueryResult::with_rows(
+                plan.column_names.clone(),
+                Vec::new(),
+            )));
+        }
+        let offset = plan.offset;
+        let paged_locator_cache = self
+            .catalog
+            .table(plan.table_name)
+            .and_then(|table| self.deferred_paged_row_locator_caches.get(&table.name))
+            .map(|cache| cache.as_ref());
+        let view = crate::btree::secondary::SecondaryBtreeView::new(store, Some(root));
+        let descending = first_order.descending;
+        let mut cursor = if descending {
+            view.cursor_from_end()?
+        } else {
+            view.cursor_from_start()?
+        };
+        let mut rows = Vec::with_capacity(limit.min(256));
+        let mut skipped = 0usize;
+        let mut pending_entry: Option<Vec<u8>> = None;
+        let mut done = false;
+        while !done && rows.len() < limit {
+            let entry = if let Some(entry) = pending_entry.take() {
+                Some(entry)
+            } else if descending {
+                cursor.previous_entry()?
+            } else {
+                cursor.next_entry()?
+            };
+            let Some(entry) = entry else {
+                break;
+            };
+            let group_key = crate::btree::secondary::secondary_index_key(&entry).to_vec();
+            let mut group = vec![entry];
+            loop {
+                let next = if descending {
+                    cursor.previous_entry()?
+                } else {
+                    cursor.next_entry()?
+                };
+                match next {
+                    Some(next)
+                        if crate::btree::secondary::secondary_index_key(&next)
+                            == group_key.as_slice() =>
+                    {
+                        group.push(next);
+                    }
+                    Some(next) => {
+                        pending_entry = Some(next);
+                        break;
+                    }
+                    None => break,
+                }
+            }
+            if descending {
+                group.reverse();
+            }
+            for entry in group {
+                let Some(row_id) = crate::btree::secondary::secondary_entry_row_id(&entry) else {
+                    continue;
+                };
+                let Some(stored) = read_deferred_stored_row_by_id(
+                    store,
+                    state,
+                    plan.table_schema,
+                    row_id,
+                    use_persistent_pk_index,
+                    paged_locator_cache,
+                )?
+                else {
+                    continue;
+                };
+                let candidate = stored
+                    .values
+                    .get(filter_column_index)
+                    .unwrap_or(&Value::Null);
+                if !simple_range_bound_matches(
+                    candidate,
+                    lower_bound.as_ref(),
+                    upper_bound.as_ref(),
+                )? {
+                    continue;
+                }
+                if skipped < offset {
+                    skipped += 1;
+                    continue;
+                }
+                rows.push(QueryRow::new(
+                    plan.projection_indexes
+                        .iter()
+                        .map(|index| stored.values.get(*index).cloned().unwrap_or(Value::Null))
+                        .collect::<Vec<_>>(),
+                ));
+                if rows.len() >= limit {
+                    done = true;
+                    break;
+                }
+            }
+        }
+        #[cfg(test)]
+        crate::exec::record_persisted_ordered_filter_scan();
+        crate::exec::record_execution_path("fast-path persisted_ordered_filter_scan");
+        Ok(Some(QueryResult::with_rows(
+            plan.column_names.clone(),
+            rows,
+        )))
+    }
+
     /// Persisted secondary-index lookup for expression indexes, partial
     /// indexes implied by the filter, `IN`/prefix-`LIKE` expression lookups,
     /// and plain-column range/equality filters (ADR 0233 phase 2).
@@ -14207,7 +16410,31 @@ impl EngineRuntime {
         }
         row_ids.sort_unstable();
         row_ids.dedup();
-        if state.row_count > 0 && row_ids.len().saturating_mul(2) > state.row_count {
+        if plan
+            .order_by
+            .as_ref()
+            .is_some_and(|orders| orders.len() == 2)
+            && plan.limit.is_some()
+            && !row_ids.is_empty()
+            && table_row_count > 0
+        {
+            let ordered_limit = plan.limit.unwrap_or(0).saturating_add(plan.offset);
+            let candidate_count = row_ids.len() as u128;
+            let prefer_ordered = candidate_count.saturating_mul(candidate_count)
+                > (ordered_limit as u128).saturating_mul(table_row_count as u128);
+            if prefer_ordered {
+                let ordered = self.try_execute_persisted_ordered_filter_scan(
+                    &plan,
+                    &store,
+                    state,
+                    use_persistent_pk_index,
+                )?;
+                if let Some(result) = ordered {
+                    return Ok(Some(result));
+                }
+            }
+        }
+        if table_row_count > 0 && (row_ids.len() as u64).saturating_mul(2) > table_row_count {
             // The index is not selective enough; the normal scan path is
             // cheaper than reading rows one by one.
             return Ok(None);
@@ -14996,15 +17223,18 @@ impl EngineRuntime {
                 return Ok(None);
             }
         }
-        let ordered_lookup_terms = if lookup_terms.len() == 1 {
-            lookup_terms
+        let (ordered_lookup_terms, composite_key_v2) = if lookup_terms.len() == 1 {
+            (lookup_terms, false)
         } else {
             let Some(index) =
                 self.compound_btree_index_for_lookup_terms(name, lookup_terms.as_slice())
             else {
                 return Ok(None);
             };
-            ordered_lookup_terms_for_index(index, lookup_terms.as_slice())?
+            (
+                ordered_lookup_terms_for_index(index, lookup_terms.as_slice())?,
+                index.composite_key_v2,
+            )
         };
 
         let mut lookup_values = Vec::with_capacity(ordered_lookup_terms.len());
@@ -15069,6 +17299,7 @@ impl EngineRuntime {
             filter_column,
             lookup_value,
             extra_lookup_terms,
+            composite_key_v2,
             projection_indexes,
             column_names,
             order_by,
@@ -16317,9 +18548,7 @@ fn encode_group_key_into(values: &[&Value], output: &mut Vec<u8>) -> Result<()> 
 
 /// Column indexes a paged grouped numeric-aggregate scan must decode: filter
 /// columns, group keys, and every aggregate source column/expression.
-fn grouped_numeric_scan_projection_indexes(
-    plan: &SimpleGroupedNumericAggregatePlan<'_>,
-) -> Vec<usize> {
+fn grouped_numeric_scan_projection_indexes(plan: &SimpleGroupedNumericAggregatePlan) -> Vec<usize> {
     let all_columns = || (0..plan.group_eval_bindings.len()).collect::<Vec<_>>();
     let mut names = Vec::new();
     if let Some(filter) = plan.filter_expr.as_ref()
@@ -16327,7 +18556,7 @@ fn grouped_numeric_scan_projection_indexes(
     {
         return all_columns();
     }
-    for expr in plan.group_exprs {
+    for expr in &plan.group_exprs {
         if !collect_expr_column_names(expr, &mut names) {
             return all_columns();
         }
@@ -16547,5 +18776,1188 @@ impl EngineRuntime {
         }
         crate::exec::record_execution_path("fast-path native_secondary_btree_ordered_scan");
         Ok(Some(QueryResult::with_rows(column_names, rows)))
+    }
+}
+
+type SimpleCompoundRangeCandidate<'a> = (
+    &'a IndexSchema,
+    usize,
+    Vec<usize>,
+    Option<usize>,
+    Option<usize>,
+);
+
+#[derive(Clone, Debug)]
+struct SimpleCompoundRangeSeek<'a> {
+    index_name: String,
+    equality_values: Vec<Value>,
+    range_column_position: usize,
+    range_column_index: usize,
+    lower: Option<SimpleRangeBoundValue>,
+    upper: Option<SimpleRangeBoundValue>,
+    residual_terms: Vec<SimpleResidualFilterTerm<'a>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SimpleCompoundTerm<'a> {
+    Equality {
+        table: Option<&'a str>,
+        column: &'a str,
+        value_expr: &'a Expr,
+    },
+    Lower {
+        table: Option<&'a str>,
+        column: &'a str,
+        value_expr: &'a Expr,
+        inclusive: bool,
+    },
+    Upper {
+        table: Option<&'a str>,
+        column: &'a str,
+        value_expr: &'a Expr,
+        inclusive: bool,
+    },
+    Residual(SimpleResidualFilterTerm<'a>),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SimpleCompoundParsedTerm<'a> {
+    term: SimpleCompoundTerm<'a>,
+    consumed: bool,
+}
+
+enum SimpleEncodedRangeBounds {
+    Empty,
+    Bounds {
+        lower: std::ops::Bound<Vec<u8>>,
+        upper: std::ops::Bound<Vec<u8>>,
+    },
+}
+
+fn compound_range_table_matches(table: Option<&str>, table_name: &str, binding_name: &str) -> bool {
+    table.is_none_or(|table| {
+        identifiers_equal(table, table_name) || identifiers_equal(table, binding_name)
+    })
+}
+
+fn compound_range_bounds_match(
+    values: &[Value],
+    range_column_index: usize,
+    lower: Option<&SimpleRangeBoundValue>,
+    upper: Option<&SimpleRangeBoundValue>,
+    residual_plans: &[SimpleResidualPlan],
+) -> Result<bool> {
+    let Some(candidate) = values.get(range_column_index) else {
+        return Ok(false);
+    };
+    if !simple_range_bound_matches(candidate, lower, upper)? {
+        return Ok(false);
+    }
+    simple_residual_matches_all(values, residual_plans)
+}
+
+fn simple_encoded_range_is_empty(
+    lower: &std::ops::Bound<Vec<u8>>,
+    upper: &std::ops::Bound<Vec<u8>>,
+) -> bool {
+    fn key_and_inclusive(bound: &std::ops::Bound<Vec<u8>>) -> Option<(&[u8], bool)> {
+        match bound {
+            std::ops::Bound::Included(key) => Some((key.as_slice(), true)),
+            std::ops::Bound::Excluded(key) => Some((key.as_slice(), false)),
+            std::ops::Bound::Unbounded => None,
+        }
+    }
+    let (Some((lower_key, lower_inclusive)), Some((upper_key, upper_inclusive))) =
+        (key_and_inclusive(lower), key_and_inclusive(upper))
+    else {
+        return false;
+    };
+    lower_key > upper_key || (lower_key == upper_key && !(lower_inclusive && upper_inclusive))
+}
+
+fn simple_compound_range_bounds(
+    seek: &SimpleCompoundRangeSeek<'_>,
+) -> Result<SimpleEncodedRangeBounds> {
+    let equality_prefix = crate::record::key::composite_index_key_prefix(&seek.equality_values)?;
+    let lower = match seek.lower.as_ref() {
+        None => std::ops::Bound::Included(equality_prefix.clone()),
+        Some(bound) => {
+            let mut values = seek.equality_values.clone();
+            values.push(bound.value.clone());
+            let prefix = crate::record::key::composite_index_key_prefix(&values)?;
+            if bound.inclusive {
+                std::ops::Bound::Included(prefix)
+            } else {
+                match crate::record::key::index_prefix_successor(&prefix) {
+                    Some(successor) => std::ops::Bound::Included(successor),
+                    None => return Ok(SimpleEncodedRangeBounds::Empty),
+                }
+            }
+        }
+    };
+    let upper = match seek.upper.as_ref() {
+        None => match crate::record::key::index_prefix_successor(&equality_prefix) {
+            Some(successor) => std::ops::Bound::Excluded(successor),
+            None => std::ops::Bound::Unbounded,
+        },
+        Some(bound) => {
+            let mut values = seek.equality_values.clone();
+            values.push(bound.value.clone());
+            let prefix = crate::record::key::composite_index_key_prefix(&values)?;
+            if bound.inclusive {
+                match crate::record::key::index_prefix_successor(&prefix) {
+                    Some(successor) => std::ops::Bound::Excluded(successor),
+                    None => std::ops::Bound::Unbounded,
+                }
+            } else {
+                std::ops::Bound::Excluded(prefix)
+            }
+        }
+    };
+    if simple_encoded_range_is_empty(&lower, &upper) {
+        return Ok(SimpleEncodedRangeBounds::Empty);
+    }
+    Ok(SimpleEncodedRangeBounds::Bounds { lower, upper })
+}
+
+impl EngineRuntime {
+    fn analyze_simple_compound_range_seek<'a>(
+        &self,
+        table_schema: &TableSchema,
+        table_name: &str,
+        binding_name: &str,
+        filter: &'a Expr,
+        params: &[Value],
+    ) -> Result<Option<SimpleCompoundRangeSeek<'a>>> {
+        let mut conjuncts = Vec::new();
+        flatten_and_conjuncts(filter, &mut conjuncts);
+        if conjuncts.is_empty() {
+            return Ok(None);
+        }
+        let mut parsed = Vec::new();
+        for conjunct in conjuncts {
+            if let Some((table, column, value_expr)) = simple_btree_lookup(conjunct) {
+                if !compound_range_table_matches(table, table_name, binding_name) {
+                    return Ok(None);
+                }
+                parsed.push(SimpleCompoundParsedTerm {
+                    term: SimpleCompoundTerm::Equality {
+                        table,
+                        column,
+                        value_expr,
+                    },
+                    consumed: false,
+                });
+                continue;
+            }
+            if let Expr::Between {
+                expr,
+                low,
+                high,
+                negated: false,
+            } = conjunct
+                && let Expr::Column { table, column } = &**expr
+                && simple_bound_value_expr_is_constant(low)
+                && simple_bound_value_expr_is_constant(high)
+            {
+                if !compound_range_table_matches(table.as_deref(), table_name, binding_name) {
+                    return Ok(None);
+                }
+                parsed.push(SimpleCompoundParsedTerm {
+                    term: SimpleCompoundTerm::Lower {
+                        table: table.as_deref(),
+                        column: column.as_str(),
+                        value_expr: low,
+                        inclusive: true,
+                    },
+                    consumed: false,
+                });
+                parsed.push(SimpleCompoundParsedTerm {
+                    term: SimpleCompoundTerm::Upper {
+                        table: table.as_deref(),
+                        column: column.as_str(),
+                        value_expr: high,
+                        inclusive: true,
+                    },
+                    consumed: false,
+                });
+                continue;
+            }
+            let range_bound = match conjunct {
+                Expr::Binary { left, op, right } => simple_range_projection_bound(left, *op, right),
+                _ => None,
+            };
+            if let Some((table, column, kind, value_expr)) = range_bound {
+                if !compound_range_table_matches(table, table_name, binding_name) {
+                    return Ok(None);
+                }
+                parsed.push(SimpleCompoundParsedTerm {
+                    term: match kind {
+                        SimpleRangeBoundKind::Lower(inclusive) => SimpleCompoundTerm::Lower {
+                            table,
+                            column,
+                            value_expr,
+                            inclusive,
+                        },
+                        SimpleRangeBoundKind::Upper(inclusive) => SimpleCompoundTerm::Upper {
+                            table,
+                            column,
+                            value_expr,
+                            inclusive,
+                        },
+                    },
+                    consumed: false,
+                });
+                continue;
+            }
+            let residual = match conjunct {
+                Expr::Binary { left, op, right } => simple_residual_projection_bound(
+                    left, *op, right,
+                )
+                .map(|(table, column, op, value_expr)| SimpleResidualFilterTerm {
+                    table,
+                    column,
+                    op,
+                    value_expr,
+                }),
+                _ => None,
+            };
+            if let Some(term) = residual {
+                if !compound_range_table_matches(term.table, table_name, binding_name) {
+                    return Ok(None);
+                }
+                parsed.push(SimpleCompoundParsedTerm {
+                    term: SimpleCompoundTerm::Residual(term),
+                    consumed: false,
+                });
+                continue;
+            }
+            return Ok(None);
+        }
+
+        let mut equality_terms: Vec<(&str, usize)> = Vec::new();
+        let mut lower_terms: Vec<(&str, usize)> = Vec::new();
+        let mut upper_terms: Vec<(&str, usize)> = Vec::new();
+        for (index, entry) in parsed.iter().enumerate() {
+            match entry.term {
+                SimpleCompoundTerm::Equality { column, .. } => {
+                    if equality_terms
+                        .iter()
+                        .any(|(existing, _)| identifiers_equal(existing, column))
+                    {
+                        return Ok(None);
+                    }
+                    equality_terms.push((column, index));
+                }
+                SimpleCompoundTerm::Lower { column, .. } => {
+                    if lower_terms
+                        .iter()
+                        .any(|(existing, _)| identifiers_equal(existing, column))
+                    {
+                        return Ok(None);
+                    }
+                    lower_terms.push((column, index));
+                }
+                SimpleCompoundTerm::Upper { column, .. } => {
+                    if upper_terms
+                        .iter()
+                        .any(|(existing, _)| identifiers_equal(existing, column))
+                    {
+                        return Ok(None);
+                    }
+                    upper_terms.push((column, index));
+                }
+                SimpleCompoundTerm::Residual(_) => {}
+            }
+        }
+
+        let mut best: Option<SimpleCompoundRangeCandidate<'_>> = None;
+        for index in self.catalog.indexes.values() {
+            if !identifiers_equal(&index.table_name, table_schema.name.as_str())
+                || index.kind != IndexKind::Btree
+                || !index.fresh
+                || !index.composite_key_v2
+                || index.predicate_sql.is_some()
+                || index.columns.len() < 2
+                || index
+                    .columns
+                    .iter()
+                    .any(|column| column.expression_sql.is_some() || column.column_name.is_none())
+            {
+                continue;
+            }
+            let mut prefix_term_indexes = Vec::new();
+            for column in &index.columns {
+                let Some(column_name) = column.column_name.as_deref() else {
+                    break;
+                };
+                let Some((_, term_index)) = equality_terms
+                    .iter()
+                    .find(|(existing, _)| identifiers_equal(existing, column_name))
+                else {
+                    break;
+                };
+                prefix_term_indexes.push(*term_index);
+            }
+            let equality_prefix = prefix_term_indexes.len();
+            if equality_prefix == 0 || equality_prefix >= index.columns.len() {
+                continue;
+            }
+            let Some(range_column) = index.columns[equality_prefix].column_name.as_deref() else {
+                continue;
+            };
+            let lower_term = lower_terms
+                .iter()
+                .find(|(column, _)| identifiers_equal(column, range_column))
+                .map(|(_, term_index)| *term_index);
+            let upper_term = upper_terms
+                .iter()
+                .find(|(column, _)| identifiers_equal(column, range_column))
+                .map(|(_, term_index)| *term_index);
+            if lower_term.is_none() && upper_term.is_none() {
+                continue;
+            }
+            if best
+                .as_ref()
+                .is_none_or(|(_, current_prefix, ..)| equality_prefix > *current_prefix)
+            {
+                best = Some((
+                    index,
+                    equality_prefix,
+                    prefix_term_indexes,
+                    lower_term,
+                    upper_term,
+                ));
+            }
+        }
+        let Some((index, equality_prefix, prefix_term_indexes, lower_term, upper_term)) = best
+        else {
+            return Ok(None);
+        };
+
+        for term_index in prefix_term_indexes {
+            if let Some(entry) = parsed.get_mut(term_index) {
+                entry.consumed = true;
+            }
+        }
+        if let Some(term_index) = lower_term
+            && let Some(entry) = parsed.get_mut(term_index)
+        {
+            entry.consumed = true;
+        }
+        if let Some(term_index) = upper_term
+            && let Some(entry) = parsed.get_mut(term_index)
+        {
+            entry.consumed = true;
+        }
+
+        let mut equality_values = Vec::with_capacity(equality_prefix);
+        for index_column in index.columns.iter().take(equality_prefix) {
+            let Some(column_name) = index_column.column_name.as_deref() else {
+                return Ok(None);
+            };
+            let Some((_, term_index)) = equality_terms
+                .iter()
+                .find(|(existing, _)| identifiers_equal(existing, column_name))
+            else {
+                return Ok(None);
+            };
+            let Some(entry) = parsed.get(*term_index) else {
+                return Ok(None);
+            };
+            let SimpleCompoundTerm::Equality { value_expr, .. } = entry.term else {
+                return Ok(None);
+            };
+            let value = self.eval_expr(
+                value_expr,
+                &Dataset::empty(),
+                &[],
+                params,
+                &BTreeMap::new(),
+                None,
+            )?;
+            let value = coerce_lookup_literal(table_schema, column_name, value_expr, value)?;
+            if matches!(value, Value::Null)
+                || !timestamp_lookup_matches_schema(table_schema, column_name, &value)
+            {
+                return Ok(None);
+            }
+            equality_values.push(value);
+        }
+
+        let Some(range_column_name) = index.columns[equality_prefix].column_name.as_deref() else {
+            return Ok(None);
+        };
+        let Some(range_column) = table_schema
+            .columns
+            .iter()
+            .find(|column| identifiers_equal(&column.name, range_column_name))
+        else {
+            return Ok(None);
+        };
+        let Some(range_column_index) = table_schema
+            .columns
+            .iter()
+            .position(|column| identifiers_equal(&column.name, range_column_name))
+        else {
+            return Ok(None);
+        };
+        let evaluate_bound = |term_index: Option<usize>| -> Result<Option<SimpleRangeBoundValue>> {
+            let Some(term_index) = term_index else {
+                return Ok(None);
+            };
+            let Some(entry) = parsed.get(term_index) else {
+                return Ok(None);
+            };
+            let (value_expr, inclusive) = match entry.term {
+                SimpleCompoundTerm::Lower {
+                    value_expr,
+                    inclusive,
+                    ..
+                } => (value_expr, inclusive),
+                SimpleCompoundTerm::Upper {
+                    value_expr,
+                    inclusive,
+                    ..
+                } => (value_expr, inclusive),
+                _ => return Ok(None),
+            };
+            let value = self.eval_expr(
+                value_expr,
+                &Dataset::empty(),
+                &[],
+                params,
+                &BTreeMap::new(),
+                None,
+            )?;
+            let value = coerce_lookup_literal(table_schema, range_column_name, value_expr, value)?;
+            if matches!(value, Value::Null) {
+                return Ok(None);
+            }
+            Ok(Some(SimpleRangeBoundValue { inclusive, value }))
+        };
+        let lower = evaluate_bound(lower_term)?;
+        let upper = evaluate_bound(upper_term)?;
+        if lower.is_none() && upper.is_none() {
+            return Ok(None);
+        }
+        if !simple_range_bounds_match_column_type(
+            range_column.column_type,
+            lower.as_ref(),
+            upper.as_ref(),
+        ) {
+            return Ok(None);
+        }
+
+        let mut residual_terms = Vec::new();
+        for entry in parsed {
+            if entry.consumed {
+                continue;
+            }
+            match entry.term {
+                SimpleCompoundTerm::Residual(term) => residual_terms.push(term),
+                SimpleCompoundTerm::Equality {
+                    table,
+                    column,
+                    value_expr,
+                } => residual_terms.push(SimpleResidualFilterTerm {
+                    table,
+                    column,
+                    op: BinaryOp::Eq,
+                    value_expr,
+                }),
+                SimpleCompoundTerm::Lower {
+                    table,
+                    column,
+                    value_expr,
+                    inclusive,
+                } => residual_terms.push(SimpleResidualFilterTerm {
+                    table,
+                    column,
+                    op: if inclusive {
+                        BinaryOp::GtEq
+                    } else {
+                        BinaryOp::Gt
+                    },
+                    value_expr,
+                }),
+                SimpleCompoundTerm::Upper {
+                    table,
+                    column,
+                    value_expr,
+                    inclusive,
+                } => residual_terms.push(SimpleResidualFilterTerm {
+                    table,
+                    column,
+                    op: if inclusive {
+                        BinaryOp::LtEq
+                    } else {
+                        BinaryOp::Lt
+                    },
+                    value_expr,
+                }),
+            }
+        }
+        Ok(Some(SimpleCompoundRangeSeek {
+            index_name: index.name.clone(),
+            equality_values,
+            range_column_position: equality_prefix,
+            range_column_index,
+            lower,
+            upper,
+            residual_terms,
+        }))
+    }
+}
+
+impl EngineRuntime {
+    #[allow(clippy::too_many_arguments)]
+    fn try_simple_compound_range_projection_result(
+        &self,
+        row_source: VisibleTableRowSource<'_>,
+        table_schema: &TableSchema,
+        table_name: &str,
+        binding_name: &str,
+        seek: &SimpleCompoundRangeSeek<'_>,
+        projection_indexes: &[usize],
+        column_names: Vec<String>,
+        order_by: Option<&[SimpleOrderByPlan]>,
+        limit: Option<usize>,
+        offset: usize,
+        params: &[Value],
+    ) -> Result<Option<QueryResult>> {
+        if limit == Some(0) {
+            return Ok(Some(QueryResult::with_rows(column_names, Vec::new())));
+        }
+        let Some(index) = self.catalog.index(&seek.index_name) else {
+            return Ok(None);
+        };
+        if !index.composite_key_v2 {
+            return Ok(None);
+        }
+        let Some(RuntimeIndex::Btree { keys, .. }) = self.index(&seek.index_name) else {
+            return Ok(None);
+        };
+        let mut scan_descending = false;
+        if let Some(order_by) = order_by {
+            let [order] = order_by else {
+                return Ok(None);
+            };
+            if order.collation.is_some() {
+                return Ok(None);
+            }
+            let Some(order_table_column) = projection_indexes.get(order.projection_index).copied()
+            else {
+                return Ok(None);
+            };
+            if order_table_column != seek.range_column_index {
+                return Ok(None);
+            }
+            let Some(range_column) = table_schema.columns.get(seek.range_column_index) else {
+                return Ok(None);
+            };
+            if !index_order_satisfies_nulls(
+                order.descending,
+                order.nulls_first,
+                range_column.nullable,
+            ) {
+                return Ok(None);
+            }
+            scan_descending = order.descending;
+        }
+        let residual_plans = self.build_simple_residual_plans(
+            table_schema,
+            table_name,
+            binding_name,
+            &seek.residual_terms,
+            params,
+        )?;
+        if residual_plans.len() != seek.residual_terms.len() {
+            return Ok(None);
+        }
+        let mut projection_key_positions = Vec::with_capacity(projection_indexes.len());
+        let mut covering = residual_plans.is_empty() && !row_source.has_tombstoned_rows();
+        if covering {
+            for projection_index in projection_indexes {
+                let Some(column) = table_schema.columns.get(*projection_index) else {
+                    covering = false;
+                    break;
+                };
+                let position = index.columns.iter().position(|index_column| {
+                    index_column
+                        .column_name
+                        .as_deref()
+                        .is_some_and(|name| identifiers_equal(name, &column.name))
+                });
+                let Some(position) = position else {
+                    covering = false;
+                    break;
+                };
+                projection_key_positions.push(position);
+            }
+        }
+        let bounds = simple_compound_range_bounds(seek)?;
+        let SimpleEncodedRangeBounds::Bounds { lower, upper } = bounds else {
+            return Ok(Some(QueryResult::with_rows(column_names, Vec::new())));
+        };
+        let lower_ref = match &lower {
+            std::ops::Bound::Included(key) => std::ops::Bound::Included(key.as_slice()),
+            std::ops::Bound::Excluded(key) => std::ops::Bound::Excluded(key.as_slice()),
+            std::ops::Bound::Unbounded => std::ops::Bound::Unbounded,
+        };
+        let upper_ref = match &upper {
+            std::ops::Bound::Included(key) => std::ops::Bound::Included(key.as_slice()),
+            std::ops::Bound::Excluded(key) => std::ops::Bound::Excluded(key.as_slice()),
+            std::ops::Bound::Unbounded => std::ops::Bound::Unbounded,
+        };
+        let take = limit.unwrap_or(usize::MAX);
+        let mut rows = Vec::new();
+        let mut skipped = 0usize;
+        keys.for_each_encoded_key_range(lower_ref, upper_ref, scan_descending, |key, row_id| {
+            if covering {
+                let Some(decoded) = crate::record::key::decode_composite_index_key(key) else {
+                    return Err(DbError::corruption(
+                        "composite index key could not be decoded while projecting a covering row",
+                    ));
+                };
+                if !compound_range_bounds_match(
+                    &decoded,
+                    seek.range_column_position,
+                    seek.lower.as_ref(),
+                    seek.upper.as_ref(),
+                    &[],
+                )? {
+                    return Ok(false);
+                }
+                if skipped < offset {
+                    skipped = skipped.saturating_add(1);
+                    return Ok(false);
+                }
+                rows.push(QueryRow::new(
+                    projection_key_positions
+                        .iter()
+                        .map(|position| decoded.get(*position).cloned().unwrap_or(Value::Null))
+                        .collect(),
+                ));
+                return Ok(rows.len() >= take);
+            }
+            let Some(stored_row) = row_source.row_by_id(row_id)? else {
+                return Ok(false);
+            };
+            let values = stored_row.values();
+            if !compound_range_bounds_match(
+                values,
+                seek.range_column_index,
+                seek.lower.as_ref(),
+                seek.upper.as_ref(),
+                &residual_plans,
+            )? {
+                return Ok(false);
+            }
+            if skipped < offset {
+                skipped = skipped.saturating_add(1);
+                return Ok(false);
+            }
+            rows.push(project_simple_projection_values(values, projection_indexes));
+            Ok(rows.len() >= take)
+        })?;
+        Ok(Some(QueryResult::with_rows(column_names, rows)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn simple_compound_range_indexed_row_ids(
+        &self,
+        table_schema: &TableSchema,
+        table_name: &str,
+        binding_name: &str,
+        filter: &Expr,
+        params: &[Value],
+    ) -> Result<Option<Vec<i64>>> {
+        let Some(seek) = self.analyze_simple_compound_range_seek(
+            table_schema,
+            table_name,
+            binding_name,
+            filter,
+            params,
+        )?
+        else {
+            return Ok(None);
+        };
+        let Some(RuntimeIndex::Btree { keys, .. }) = self.index(&seek.index_name) else {
+            return Ok(None);
+        };
+        let bounds = simple_compound_range_bounds(&seek)?;
+        let SimpleEncodedRangeBounds::Bounds { lower, upper } = bounds else {
+            return Ok(Some(Vec::new()));
+        };
+        let lower_ref = match &lower {
+            std::ops::Bound::Included(key) => std::ops::Bound::Included(key.as_slice()),
+            std::ops::Bound::Excluded(key) => std::ops::Bound::Excluded(key.as_slice()),
+            std::ops::Bound::Unbounded => std::ops::Bound::Unbounded,
+        };
+        let upper_ref = match &upper {
+            std::ops::Bound::Included(key) => std::ops::Bound::Included(key.as_slice()),
+            std::ops::Bound::Excluded(key) => std::ops::Bound::Excluded(key.as_slice()),
+            std::ops::Bound::Unbounded => std::ops::Bound::Unbounded,
+        };
+        let mut row_ids = Vec::new();
+        keys.for_each_encoded_key_range(lower_ref, upper_ref, false, |_key, row_id| {
+            row_ids.push(row_id);
+            Ok(false)
+        })?;
+        Ok(Some(row_ids))
+    }
+}
+
+impl EngineRuntime {
+    /// Persisted-native-index fast path for a simple single-table projection
+    /// with an equality-prefix + trailing-range composite seek. Returns `None`
+    /// when the query shape, index root, or ordering is not eligible so the
+    /// existing deferred paths remain the fallback.
+    #[allow(clippy::too_many_arguments)]
+    fn try_execute_persisted_compound_range_projection_query(
+        &self,
+        query: &Query,
+        params: &[Value],
+        pager: &PagerHandle,
+        wal: &WalHandle,
+        snapshot_lsn: u64,
+        use_persistent_pk_index: bool,
+    ) -> Result<Option<QueryResult>> {
+        if !query.ctes.is_empty() {
+            return Ok(None);
+        }
+        let QueryBody::Select(select) = &query.body else {
+            return Ok(None);
+        };
+        if !select.group_by.is_empty()
+            || select.having.is_some()
+            || select.distinct
+            || !select.distinct_on.is_empty()
+            || select.from.len() != 1
+        {
+            return Ok(None);
+        }
+        if select
+            .projection
+            .iter()
+            .any(|item| matches!(item, SelectItem::Expr { expr, .. } if expr_contains_window(expr)))
+        {
+            return Ok(None);
+        }
+        let Some(filter) = select.filter.as_ref() else {
+            return Ok(None);
+        };
+        let FromItem::Table { name, alias } = &select.from[0] else {
+            return Ok(None);
+        };
+        if self
+            .visible_view(name, NameResolutionScope::Session)
+            .is_some()
+            || self.visible_table_is_temporary(name)
+            || self.visible_table_row_source(name).is_some()
+            || !self
+                .deferred_table_names()
+                .any(|candidate| identifiers_equal(candidate, name))
+        {
+            return Ok(None);
+        }
+        let Some(table_schema) = self.table_schema(name) else {
+            return Ok(None);
+        };
+        if !generated_columns_are_stored(table_schema) {
+            return Ok(None);
+        }
+        let binding_name = alias.as_deref().unwrap_or(name);
+        let Some((projection_indexes, column_names)) =
+            self.simple_projection_plan(select, name, alias, table_schema)
+        else {
+            return Ok(None);
+        };
+        let order_by = self.simple_projection_order_by_plan(
+            query,
+            table_schema,
+            name,
+            binding_name,
+            &projection_indexes,
+        )?;
+        if !query.order_by.is_empty() && order_by.is_none() {
+            return Ok(None);
+        }
+        let limit = query
+            .limit
+            .as_ref()
+            .map(|expr| self.eval_constant_i64(expr, params, &BTreeMap::new()))
+            .transpose()?
+            .map(|value| usize::try_from(value.max(0)).unwrap_or(usize::MAX));
+        let offset = query
+            .offset
+            .as_ref()
+            .map(|expr| self.eval_constant_i64(expr, params, &BTreeMap::new()))
+            .transpose()?
+            .map(|value| usize::try_from(value.max(0)).unwrap_or(usize::MAX))
+            .unwrap_or(0);
+        let Some(seek) = self.analyze_simple_compound_range_seek(
+            table_schema,
+            name,
+            binding_name,
+            filter,
+            params,
+        )?
+        else {
+            return Ok(None);
+        };
+        let Some(index) = self.catalog.index(&seek.index_name) else {
+            return Ok(None);
+        };
+        if !index.composite_key_v2 {
+            return Ok(None);
+        }
+        let Some(native_root) = self.catalog.native_index_roots.get(&index.name).copied() else {
+            return Ok(None);
+        };
+        let Some(state) = self.persisted_table_state(name) else {
+            return Ok(None);
+        };
+        let mut scan_descending = false;
+        if let Some(order_by) = order_by.as_deref() {
+            let [order] = order_by else {
+                return Ok(None);
+            };
+            if order.collation.is_some() {
+                return Ok(None);
+            }
+            let Some(order_table_column) = projection_indexes.get(order.projection_index).copied()
+            else {
+                return Ok(None);
+            };
+            if order_table_column != seek.range_column_index {
+                return Ok(None);
+            }
+            let Some(range_column) = table_schema.columns.get(seek.range_column_index) else {
+                return Ok(None);
+            };
+            if !index_order_satisfies_nulls(
+                order.descending,
+                order.nulls_first,
+                range_column.nullable,
+            ) {
+                return Ok(None);
+            }
+            scan_descending = order.descending;
+        }
+        let residual_plans = self.build_simple_residual_plans(
+            table_schema,
+            name,
+            binding_name,
+            &seek.residual_terms,
+            params,
+        )?;
+        if residual_plans.len() != seek.residual_terms.len() {
+            return Ok(None);
+        }
+        let mut projection_key_positions = Vec::with_capacity(projection_indexes.len());
+        let mut covering = residual_plans.is_empty();
+        if covering {
+            for projection_index in &projection_indexes {
+                let Some(column) = table_schema.columns.get(*projection_index) else {
+                    covering = false;
+                    break;
+                };
+                let position = index.columns.iter().position(|index_column| {
+                    index_column
+                        .column_name
+                        .as_deref()
+                        .is_some_and(|name| identifiers_equal(name, &column.name))
+                });
+                let Some(position) = position else {
+                    covering = false;
+                    break;
+                };
+                projection_key_positions.push(position);
+            }
+        }
+        let bounds = simple_compound_range_bounds(&seek)?;
+        let SimpleEncodedRangeBounds::Bounds { lower, upper } = bounds else {
+            return Ok(Some(QueryResult::with_rows(column_names, Vec::new())));
+        };
+        let lower_bound = match &lower {
+            std::ops::Bound::Included(key) => Some((key.as_slice(), true)),
+            std::ops::Bound::Excluded(key) => Some((key.as_slice(), false)),
+            std::ops::Bound::Unbounded => None,
+        };
+        let upper_bound = match &upper {
+            std::ops::Bound::Included(key) => Some((key.as_slice(), true)),
+            std::ops::Bound::Excluded(key) => Some((key.as_slice(), false)),
+            std::ops::Bound::Unbounded => None,
+        };
+        let store = SnapshotPageStore {
+            pager,
+            wal,
+            snapshot_lsn,
+        };
+        let view = crate::btree::secondary::SecondaryBtreeView::new(&store, Some(native_root));
+        let mut entries = view.entries_for_range(lower_bound, upper_bound)?;
+        if scan_descending {
+            entries.reverse();
+        }
+        let paged_locator_cache = self
+            .catalog
+            .table(name)
+            .and_then(|table| self.deferred_paged_row_locator_caches.get(&table.name))
+            .map(|cache| cache.as_ref());
+        let take = limit.unwrap_or(usize::MAX);
+        let mut rows = Vec::new();
+        let mut skipped = 0usize;
+        for (key, row_id) in entries {
+            if covering {
+                let Some(decoded) = crate::record::key::decode_composite_index_key(&key) else {
+                    return Err(DbError::corruption(
+                        "composite index key could not be decoded while projecting a covering row",
+                    ));
+                };
+                if !compound_range_bounds_match(
+                    &decoded,
+                    seek.range_column_position,
+                    seek.lower.as_ref(),
+                    seek.upper.as_ref(),
+                    &[],
+                )? {
+                    continue;
+                }
+                if skipped < offset {
+                    skipped = skipped.saturating_add(1);
+                    continue;
+                }
+                rows.push(QueryRow::new(
+                    projection_key_positions
+                        .iter()
+                        .map(|position| decoded.get(*position).cloned().unwrap_or(Value::Null))
+                        .collect(),
+                ));
+            } else {
+                let Some(stored_row) = read_deferred_stored_row_by_id(
+                    &store,
+                    state,
+                    table_schema,
+                    row_id,
+                    use_persistent_pk_index,
+                    paged_locator_cache,
+                )?
+                else {
+                    continue;
+                };
+                let values = &stored_row.values;
+                if !compound_range_bounds_match(
+                    values,
+                    seek.range_column_index,
+                    seek.lower.as_ref(),
+                    seek.upper.as_ref(),
+                    &residual_plans,
+                )? {
+                    continue;
+                }
+                if skipped < offset {
+                    skipped = skipped.saturating_add(1);
+                    continue;
+                }
+                rows.push(project_simple_projection_values(
+                    values,
+                    &projection_indexes,
+                ));
+            }
+            if rows.len() >= take {
+                break;
+            }
+        }
+        Ok(Some(QueryResult::with_rows(column_names, rows)))
+    }
+
+    /// Persisted-native-index fast path for window projections over a
+    /// single-table equality-prefix + range predicate. Only the bounded
+    /// candidate rows are loaded; the ordinary projection/window evaluator
+    /// runs over that dataset so window semantics stay unchanged.
+    #[allow(clippy::too_many_arguments)]
+    fn try_execute_persisted_compound_range_window_query(
+        &self,
+        query: &Query,
+        params: &[Value],
+        pager: &PagerHandle,
+        wal: &WalHandle,
+        snapshot_lsn: u64,
+        use_persistent_pk_index: bool,
+    ) -> Result<Option<QueryResult>> {
+        if !query.ctes.is_empty() {
+            return Ok(None);
+        }
+        let QueryBody::Select(select) = &query.body else {
+            return Ok(None);
+        };
+        if !select.group_by.is_empty()
+            || select.having.is_some()
+            || select.distinct
+            || !select.distinct_on.is_empty()
+            || select.from.len() != 1
+            || projection_has_aggregate_items(&select.projection)
+        {
+            return Ok(None);
+        }
+        let has_window = select.projection.iter().any(
+            |item| matches!(item, SelectItem::Expr { expr, .. } if expr_contains_window(expr)),
+        );
+        if !has_window {
+            return Ok(None);
+        }
+        let Some(filter) = select.filter.as_ref() else {
+            return Ok(None);
+        };
+        let FromItem::Table { name, alias } = &select.from[0] else {
+            return Ok(None);
+        };
+        if self
+            .visible_view(name, NameResolutionScope::Session)
+            .is_some()
+            || self.visible_table_is_temporary(name)
+            || self.visible_table_row_source(name).is_some()
+            || !self
+                .deferred_table_names()
+                .any(|candidate| identifiers_equal(candidate, name))
+        {
+            return Ok(None);
+        }
+        let Some(table_schema) = self.table_schema(name) else {
+            return Ok(None);
+        };
+        if !generated_columns_are_stored(table_schema) {
+            return Ok(None);
+        }
+        let binding_name = alias.as_deref().unwrap_or(name);
+        let projection_order_by = projection_order_by_plan(&query.order_by, &select.projection);
+        if !query.order_by.is_empty() && projection_order_by.is_none() {
+            return Ok(None);
+        }
+        let limit = query
+            .limit
+            .as_ref()
+            .map(|expr| self.eval_constant_i64(expr, params, &BTreeMap::new()))
+            .transpose()?
+            .map(|value| usize::try_from(value.max(0)).unwrap_or(usize::MAX));
+        let offset = query
+            .offset
+            .as_ref()
+            .map(|expr| self.eval_constant_i64(expr, params, &BTreeMap::new()))
+            .transpose()?
+            .map(|value| usize::try_from(value.max(0)).unwrap_or(usize::MAX))
+            .unwrap_or(0);
+        let Some(seek) = self.analyze_simple_compound_range_seek(
+            table_schema,
+            name,
+            binding_name,
+            filter,
+            params,
+        )?
+        else {
+            return Ok(None);
+        };
+        let Some(index) = self.catalog.index(&seek.index_name) else {
+            return Ok(None);
+        };
+        if !index.composite_key_v2 {
+            return Ok(None);
+        }
+        let Some(native_root) = self.catalog.native_index_roots.get(&index.name).copied() else {
+            return Ok(None);
+        };
+        let Some(state) = self.persisted_table_state(name) else {
+            return Ok(None);
+        };
+        let bounds = simple_compound_range_bounds(&seek)?;
+        let entries = match bounds {
+            SimpleEncodedRangeBounds::Empty => Vec::new(),
+            SimpleEncodedRangeBounds::Bounds { lower, upper } => {
+                let lower_bound = match &lower {
+                    std::ops::Bound::Included(key) => Some((key.as_slice(), true)),
+                    std::ops::Bound::Excluded(key) => Some((key.as_slice(), false)),
+                    std::ops::Bound::Unbounded => None,
+                };
+                let upper_bound = match &upper {
+                    std::ops::Bound::Included(key) => Some((key.as_slice(), true)),
+                    std::ops::Bound::Excluded(key) => Some((key.as_slice(), false)),
+                    std::ops::Bound::Unbounded => None,
+                };
+                let store = SnapshotPageStore {
+                    pager,
+                    wal,
+                    snapshot_lsn,
+                };
+                let view =
+                    crate::btree::secondary::SecondaryBtreeView::new(&store, Some(native_root));
+                view.entries_for_range(lower_bound, upper_bound)?
+            }
+        };
+        let store = SnapshotPageStore {
+            pager,
+            wal,
+            snapshot_lsn,
+        };
+        let paged_locator_cache = self
+            .catalog
+            .table(name)
+            .and_then(|table| self.deferred_paged_row_locator_caches.get(&table.name))
+            .map(|cache| cache.as_ref());
+        let mut rows = Vec::with_capacity(entries.len());
+        for (_, row_id) in entries {
+            let Some(stored_row) = read_deferred_stored_row_by_id(
+                &store,
+                state,
+                table_schema,
+                row_id,
+                use_persistent_pk_index,
+                paged_locator_cache,
+            )?
+            else {
+                continue;
+            };
+            let mut values = stored_row.values.clone();
+            values.push(Value::Int64(row_id));
+            rows.push(values);
+        }
+        let mut dataset = Dataset::with_rows(
+            table_bindings_with_hidden_row_id(table_schema, binding_name),
+            rows,
+        );
+        let filter_dataset = Dataset::with_rows(dataset.columns.clone(), Vec::new());
+        let mut filtered = Vec::with_capacity(dataset.rows.len());
+        for row in dataset.take_rows() {
+            if matches!(
+                self.eval_expr(
+                    filter,
+                    &filter_dataset,
+                    &row,
+                    params,
+                    &BTreeMap::new(),
+                    None
+                )?,
+                Value::Bool(true)
+            ) {
+                filtered.push(row);
+            }
+        }
+        dataset.set_rows(filtered);
+        let mut projected =
+            self.project_dataset(&dataset, &select.projection, params, &BTreeMap::new(), None)?;
+        if let Some(order_by) = projection_order_by.as_deref() {
+            sort_dataset_by_projection_order(Some(self), &mut projected, order_by)?;
+        }
+        if offset > 0 || limit.is_some() {
+            let rows = projected.take_rows();
+            let rows = rows
+                .into_iter()
+                .skip(offset)
+                .take(limit.unwrap_or(usize::MAX))
+                .collect::<Vec<_>>();
+            projected.set_rows(rows);
+        }
+        Ok(Some(dataset_to_result(projected)))
     }
 }

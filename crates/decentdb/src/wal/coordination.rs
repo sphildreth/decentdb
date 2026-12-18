@@ -491,9 +491,9 @@ impl ProcessCoordinator {
         })
     }
 
-    pub(crate) fn mark_refresh_result(&self, result: &Result<()>) {
-        match result {
-            Ok(()) => {
+    pub(crate) fn mark_refresh_result(&self, succeeded: bool) {
+        match succeeded {
+            true => {
                 self.inner
                     .metrics
                     .wal_refreshes
@@ -503,7 +503,7 @@ impl ProcessCoordinator {
                     .last_refresh_unix_ms
                     .store(now_unix_ms(), Ordering::Release);
             }
-            Err(_) => {
+            false => {
                 self.inner
                     .metrics
                     .wal_refresh_failures
@@ -777,6 +777,17 @@ impl ProcessCoordinator {
         // durable commit.
         let mut header = self.read_header()?;
         self.validate_header_identity(&header)?;
+        if wal_end_lsn == 0 {
+            return Err(DbError::internal(
+                "cannot publish an empty WAL end position for a commit",
+            ));
+        }
+        if wal_end_lsn < header.wal_end_lsn {
+            return Err(DbError::internal(format!(
+                "WAL commit publication regressed from {} to {wal_end_lsn}",
+                header.wal_end_lsn
+            )));
+        }
         header.coordinator_generation = header.coordinator_generation.saturating_add(1);
         header.wal_generation = header.wal_generation.saturating_add(1);
         header.wal_end_lsn = wal_end_lsn;
@@ -3214,6 +3225,31 @@ mod tests {
         let recovered = recovered.snapshot().expect("recovered snapshot");
         assert_eq!(recovered.database_id, database_header.database_id);
         assert_eq!(recovered.wal_end_lsn, 512);
+    }
+
+    #[test]
+    fn publish_commit_rejects_wal_end_regression_and_preserves_header() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let db_path = temp.path().join("commit-regression.ddb");
+        let vfs = VfsHandle::for_path(&db_path);
+        let database_header = DatabaseHeader::new(4096);
+        let coordinator = open_test_coordinator(&vfs, &db_path, &database_header, 2_000);
+        let published = coordinator
+            .publish_commit(28_616)
+            .expect("publish current WAL end");
+        assert_eq!(published.wal_end_lsn, 28_616);
+
+        let error = coordinator
+            .publish_commit(3_208)
+            .expect_err("a stale writer must not regress the committed WAL end");
+        assert!(
+            error.to_string().contains("regressed"),
+            "unexpected error: {error}"
+        );
+        let header = coordinator
+            .snapshot()
+            .expect("read coordination header after rejection");
+        assert_eq!(header.wal_end_lsn, 28_616);
     }
 
     #[test]

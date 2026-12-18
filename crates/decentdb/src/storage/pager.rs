@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::error::{DbError, Result};
 use crate::vfs::{VfsFile, read_exact_at, write_all_at};
@@ -18,6 +18,17 @@ use super::page::{self, PageId};
 #[derive(Clone, Debug)]
 pub(crate) struct PagerHandle {
     inner: Arc<Pager>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct WeakPagerHandle {
+    inner: Weak<Pager>,
+}
+
+impl WeakPagerHandle {
+    pub(crate) fn upgrade(&self) -> Option<PagerHandle> {
+        self.inner.upgrade().map(|inner| PagerHandle { inner })
+    }
 }
 
 #[derive(Debug)]
@@ -44,6 +55,16 @@ struct Pager {
 }
 
 impl PagerHandle {
+    pub(crate) fn downgrade(&self) -> WeakPagerHandle {
+        WeakPagerHandle {
+            inner: Arc::downgrade(&self.inner),
+        }
+    }
+
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     #[cfg(any(test, feature = "bench-internals"))]
     const DEFAULT_PAGE_POOL_MAX: usize = 256;
 
@@ -508,7 +529,12 @@ impl Pager {
         // the owning writer.
         let page_count = self.db_page_count.load(Ordering::Acquire);
         if page_id > page_count {
-            return self.take_page_buffer();
+            let file_len = self.file.file_size()?;
+            let refreshed = page::page_count_for_len(file_len, self.page_size);
+            self.db_page_count.fetch_max(refreshed, Ordering::AcqRel);
+            if page_id > refreshed {
+                return self.take_page_buffer();
+            }
         }
 
         let mut data = self.take_page_buffer()?;

@@ -285,3 +285,189 @@ fn bulk_range_delete_updates_btree_search_and_fk_indexes_across_reopen() {
     );
 }
 
+#[test]
+fn bulk_range_delete_updates_paged_plain_partial_and_composite_indexes() {
+    let tempdir = TempDir::new().expect("tempdir");
+    let path = tempdir.path().join("paged-partial-delete.ddb");
+    let config = ddb124_config();
+    let db = Db::create(&path, config.clone()).expect("create db");
+    db.execute(
+        "CREATE TABLE documents (
+            id INT64 PRIMARY KEY,
+            rank INT64 NOT NULL,
+            label TEXT NOT NULL,
+            category TEXT NOT NULL,
+            payload TEXT NOT NULL
+        )",
+    )
+    .expect("create documents");
+    db.execute("CREATE INDEX documents_rank_idx ON documents(rank)")
+        .expect("create rank index");
+    db.execute("CREATE UNIQUE INDEX documents_label_idx ON documents(label)")
+        .expect("create label index");
+    db.execute("CREATE INDEX documents_category_partial ON documents(category) WHERE category <> ''")
+        .expect("create partial index");
+    db.execute("CREATE INDEX documents_rank_label_idx ON documents(rank, label)")
+        .expect("create composite index");
+
+    db.begin_transaction().expect("begin inserts");
+    let padding = "p".repeat(256);
+    for id in 1..=800 {
+        let label = format!("label-{id:04}");
+        let category = if id % 4 == 0 {
+            String::new()
+        } else {
+            format!("cat-{}", id % 11)
+        };
+        db.execute(&format!(
+            "INSERT INTO documents VALUES ({id}, {}, '{label}', '{category}', '{padding}')",
+            id % 37
+        ))
+        .expect("insert document");
+    }
+    db.commit_transaction().expect("commit inserts");
+    drop(db);
+
+    let db = Db::open(&path, config.clone()).expect("reopen for bulk delete");
+    let deleted = db
+        .execute("DELETE FROM documents WHERE id BETWEEN 201 AND 600")
+        .expect("bulk delete");
+    assert_eq!(deleted.affected_rows(), 400);
+    assert_eq!(ddb124_row_count(&db, "documents"), 400);
+
+    let count = |sql: &str| -> i64 {
+        match db
+            .execute(sql)
+            .expect("count query")
+            .rows()[0]
+            .values()[0]
+        {
+            Value::Int64(value) => value,
+            ref other => panic!("unexpected count value {other:?}"),
+        }
+    };
+    let remaining = |id: i64| id <= 200 || id >= 601;
+    let expected_rank = (1..=800)
+        .filter(|id| remaining(*id) && id % 37 == 5)
+        .count() as i64;
+    assert_eq!(
+        count("SELECT COUNT(*) FROM documents WHERE rank = 5"),
+        expected_rank
+    );
+    let expected_category = (1..=800)
+        .filter(|id| remaining(*id) && id % 4 != 0 && id % 11 == 3)
+        .count() as i64;
+    assert_eq!(
+        count("SELECT COUNT(*) FROM documents WHERE category = 'cat-3'"),
+        expected_category
+    );
+
+    assert!(db
+        .execute("SELECT id FROM documents WHERE label = 'label-0300'")
+        .expect("read deleted unique label")
+        .rows()
+        .is_empty());
+    assert_eq!(
+        db.execute("SELECT id FROM documents WHERE label = 'label-0700'")
+            .expect("read remaining unique label")
+            .rows()[0]
+            .values(),
+        &[Value::Int64(700)]
+    );
+    assert_eq!(
+        db.execute("SELECT id FROM documents WHERE rank = 5 AND label = 'label-0042'")
+            .expect("composite lookup")
+            .rows()[0]
+            .values(),
+        &[Value::Int64(42)]
+    );
+    drop(db);
+
+    let db = Db::open(&path, config).expect("reopen after bulk delete");
+    assert_eq!(ddb124_row_count(&db, "documents"), 400);
+    assert_eq!(
+        db.execute("SELECT id FROM documents WHERE rank = 5 AND label = 'label-0042'")
+            .expect("reopen composite lookup")
+            .rows()[0]
+            .values(),
+        &[Value::Int64(42)]
+    );
+}
+
+#[test]
+fn bulk_range_delete_fk_restrict_checks_dense_child_index_ranges() {
+    let tempdir = TempDir::new().expect("tempdir");
+    let path = tempdir.path().join("bulk-fk-range.ddb");
+    let config = ddb124_config();
+    let db = Db::create(&path, config).expect("create db");
+    db.execute("CREATE TABLE parents (id INT64 PRIMARY KEY)")
+        .expect("create parents");
+    db.execute(
+        "CREATE TABLE child_simple (
+            id INT64 PRIMARY KEY,
+            parent_id INT64 NOT NULL REFERENCES parents(id)
+        )",
+    )
+    .expect("create simple child");
+    db.execute(
+        "CREATE TABLE child_combo (
+            parent_id INT64 NOT NULL REFERENCES parents(id),
+            child_id INT64 NOT NULL,
+            PRIMARY KEY (parent_id, child_id)
+        )",
+    )
+    .expect("create composite child");
+    db.execute("CREATE INDEX child_simple_parent_idx ON child_simple(parent_id)")
+        .expect("create child parent index");
+
+    db.begin_transaction().expect("begin inserts");
+    for id in 1..=600 {
+        db.execute(&format!("INSERT INTO parents VALUES ({id})"))
+            .expect("insert parent");
+    }
+    for id in 1..=300 {
+        db.execute(&format!(
+            "INSERT INTO child_simple VALUES ({id}, {id})"
+        ))
+        .expect("insert simple child");
+        db.execute(&format!(
+            "INSERT INTO child_combo VALUES ({id}, {id})"
+        ))
+        .expect("insert composite child");
+    }
+    db.commit_transaction().expect("commit inserts");
+
+    // Hydrate both child indexes so the restrict check executes the dense
+    // INT64 and composite-prefix range prechecks.
+    assert_eq!(
+        db.execute("SELECT id FROM child_simple WHERE parent_id = 1")
+            .expect("simple child index lookup")
+            .rows()
+            .len(),
+        1
+    );
+    assert_eq!(
+        db.execute("SELECT child_id FROM child_combo WHERE parent_id = 1")
+            .expect("composite child index lookup")
+            .rows()
+            .len(),
+        1
+    );
+
+    let deleted = db
+        .execute("DELETE FROM parents WHERE id BETWEEN 401 AND 500")
+        .expect("delete outside child range");
+    assert_eq!(deleted.affected_rows(), 100);
+    assert_eq!(ddb124_row_count(&db, "parents"), 500);
+
+    let error = db
+        .execute("DELETE FROM parents WHERE id BETWEEN 101 AND 200")
+        .expect_err("FK restrict must reject delete overlapping child range");
+    assert!(
+        error.to_string().contains("foreign key"),
+        "unexpected FK error: {error}"
+    );
+    assert_eq!(ddb124_row_count(&db, "parents"), 500);
+    assert_eq!(ddb124_row_count(&db, "child_simple"), 300);
+    assert_eq!(ddb124_row_count(&db, "child_combo"), 300);
+}

@@ -262,7 +262,7 @@ pub struct DbConfig {
     /// fires when there are no active readers; otherwise the WAL is allowed
     /// to keep growing until readers complete (per ADR 0019).
     ///
-    /// Default: `4096` (≈ 16 MB at the default 4 KB page size).
+    /// Default: `1000` (≈ 4 MB at the default 4 KB page size).
     ///
     /// See ADR 0137 — Size-Based Auto-Checkpoint Trigger.
     pub wal_checkpoint_threshold_pages: u32,
@@ -377,7 +377,9 @@ pub struct DbConfig {
     /// committed paged tables can be dropped and reloaded on demand. Set this
     /// to `true` for hot-read workloads that bulk load data and then run many
     /// reads on the same handle, accepting higher process memory in exchange
-    /// for avoiding repeated row-source reloads.
+    /// for avoiding repeated row-source reloads. Write-hot decoded manifests
+    /// are also cached separately to keep single-row DML cheap at the default
+    /// setting.
     pub retain_paged_row_sources_after_commit: bool,
 
     /// If non-zero, `Db::open` will run a synchronous checkpoint when the
@@ -499,6 +501,7 @@ impl DbConfig {
     pub fn balanced() -> Self {
         Self {
             cache_size_mb: 16,
+            retain_paged_row_sources_after_commit: false,
             ..Self::default()
         }
     }
@@ -509,6 +512,7 @@ impl DbConfig {
     pub fn low_memory() -> Self {
         Self {
             cache_size_mb: 4,
+            retain_paged_row_sources_after_commit: false,
             ..Self::default()
         }
     }
@@ -611,7 +615,7 @@ impl Default for DbConfig {
             temp_dir: default_temp_dir(),
             encryption: None,
             read_only: false,
-            wal_checkpoint_threshold_pages: 4096,
+            wal_checkpoint_threshold_pages: 1000,
             wal_checkpoint_threshold_bytes: 64 * 1024 * 1024,
             release_freed_memory_after_checkpoint: cfg!(all(
                 target_os = "linux",
@@ -678,7 +682,7 @@ mod tests {
         assert_eq!(config.trigram_postings_threshold, 100_000);
         assert!(!config.temp_dir.as_os_str().is_empty());
         assert!(config.encryption.is_none());
-        assert_eq!(config.wal_checkpoint_threshold_pages, 4096);
+        assert_eq!(config.wal_checkpoint_threshold_pages, 1000);
         assert_eq!(config.wal_checkpoint_threshold_bytes, 64 * 1024 * 1024);
         assert_eq!(config.wal_resident_versions_per_page, 16);
         assert!(config.defer_table_materialization);
@@ -712,6 +716,7 @@ mod tests {
         assert_eq!(low_memory.cache_size_mb, 4);
         assert_eq!(low_memory.wal_sync_mode, WalSyncMode::Full);
         assert!(low_memory.paged_row_storage);
+        assert!(!low_memory.retain_paged_row_sources_after_commit);
 
         let tuned = DbConfig::tuned_durable();
         assert_eq!(tuned.cache_size_mb, 64);

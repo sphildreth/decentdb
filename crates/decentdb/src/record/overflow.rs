@@ -17,6 +17,7 @@ type ChainPages = Vec<(PageId, Arc<[u8]>)>;
 pub(crate) const OVERFLOW_HEADER_SIZE: usize = 8;
 const FLAG_COMPRESSED: u8 = 0x01;
 const FLAG_TABLE_PAGED_MANIFEST: u8 = 0x02;
+const FLAG_TABLE_PAGE_BTREE: u8 = 0x04;
 
 /// Cached page IDs for an overflow chain.  Used by
 /// [`rewrite_overflow_cached`] to skip the chain walk and compare pages
@@ -50,6 +51,24 @@ impl OverflowPointer {
             self.flags |= FLAG_TABLE_PAGED_MANIFEST;
         } else {
             self.flags &= !FLAG_TABLE_PAGED_MANIFEST;
+        }
+        self
+    }
+
+    /// True when the pointer's head page is a clustered table B+tree root.
+    /// The row count and checksum live in the persisted table state exactly as
+    /// they do for a paged manifest.
+    #[must_use]
+    pub(crate) fn is_table_page_btree(self) -> bool {
+        self.flags & FLAG_TABLE_PAGE_BTREE != 0
+    }
+
+    #[must_use]
+    pub(crate) fn with_table_page_btree(mut self, page_btree: bool) -> Self {
+        if page_btree {
+            self.flags |= FLAG_TABLE_PAGE_BTREE;
+        } else {
+            self.flags &= !FLAG_TABLE_PAGE_BTREE;
         }
         self
     }
@@ -87,6 +106,106 @@ pub(crate) fn write_overflow<S: PageStore>(
             .map_err(|_| DbError::constraint("overflow payload exceeds u32 logical length"))?,
         flags,
     })
+}
+
+pub(crate) fn rewrite_overflow_with_metadata<S: PageStore>(
+    store: &mut S,
+    previous: OverflowPointer,
+    bytes: &[u8],
+    compression: CompressionMode,
+) -> Result<(OverflowPointer, OverflowChainCache, OverflowTailInfo)> {
+    let compressed = maybe_compress(bytes, compression);
+    let flags = if compressed.compressed {
+        FLAG_COMPRESSED
+    } else {
+        0
+    };
+    let logical_len = u32::try_from(bytes.len())
+        .map_err(|_| DbError::constraint("overflow payload exceeds u32 logical length"))?;
+
+    if compressed.bytes.is_empty() {
+        if previous.head_page_id != 0 {
+            free_overflow(store, previous.head_page_id)?;
+        }
+        return Ok((
+            OverflowPointer {
+                head_page_id: 0,
+                logical_len,
+                flags,
+            },
+            OverflowChainCache {
+                page_ids: Vec::new(),
+            },
+            OverflowTailInfo::default(),
+        ));
+    }
+
+    let page_size = store.page_size() as usize;
+    if page_size <= OVERFLOW_HEADER_SIZE {
+        return Err(DbError::internal("page size too small for overflow pages"));
+    }
+    let chunk_capacity = page_size - OVERFLOW_HEADER_SIZE;
+    let needed_pages = compressed.bytes.len().div_ceil(chunk_capacity);
+    let page_ids = if previous.head_page_id == 0 {
+        let mut page_ids = Vec::with_capacity(needed_pages);
+        for _ in 0..needed_pages {
+            page_ids.push(store.allocate_page()?);
+        }
+        write_chain_pages(
+            store,
+            &page_ids,
+            &compressed.bytes,
+            page_size,
+            chunk_capacity,
+            false,
+            None,
+        )?;
+        page_ids
+    } else {
+        let existing_chain_pages = collect_chain_pages(store, previous.head_page_id)?;
+        let mut page_ids = existing_chain_pages
+            .iter()
+            .map(|(page_id, _)| *page_id)
+            .collect::<Vec<_>>();
+        if page_ids.len() < needed_pages {
+            for _ in 0..(needed_pages - page_ids.len()) {
+                page_ids.push(store.allocate_page()?);
+            }
+        }
+        write_chain_pages(
+            store,
+            &page_ids[..needed_pages],
+            &compressed.bytes,
+            page_size,
+            chunk_capacity,
+            true,
+            Some(&existing_chain_pages),
+        )?;
+        for page_id in page_ids.drain(needed_pages..) {
+            store.free_page(page_id)?;
+        }
+        page_ids
+    };
+    let head_page_id = page_ids[0];
+    let tail = if !compressed.compressed {
+        let rem = compressed.bytes.len() % chunk_capacity;
+        OverflowTailInfo {
+            page_id: *page_ids.last().unwrap_or(&0),
+            chunk_len: if rem == 0 { chunk_capacity } else { rem },
+        }
+    } else {
+        OverflowTailInfo::default()
+    };
+
+    Ok((
+        OverflowPointer {
+            head_page_id,
+            logical_len,
+            flags,
+        },
+        OverflowChainCache { page_ids },
+        tail,
+    ))
 }
 
 pub(crate) fn rewrite_overflow<S: PageStore>(
@@ -1268,6 +1387,25 @@ fn write_chain_pages<S: PageStore>(
 
 #[cfg(test)]
 mod tests {
+    use super::OverflowPointer;
+
+    #[test]
+    fn table_page_btree_flag_round_trips_independently() {
+        let pointer = OverflowPointer {
+            head_page_id: 42,
+            logical_len: 0,
+            flags: 0,
+        }
+        .with_table_paged_manifest(true)
+        .with_table_page_btree(true);
+        assert!(pointer.is_table_paged_manifest());
+        assert!(pointer.is_table_page_btree());
+        let cleared = pointer.with_table_page_btree(false);
+        assert!(cleared.is_table_paged_manifest());
+        assert!(!cleared.is_table_page_btree());
+        assert_eq!(cleared.head_page_id, 42);
+    }
+
     use crate::record::compression::CompressionMode;
     use crate::storage::checksum::crc32c_parts;
     use crate::storage::page::{InMemoryPageStore, PageStore};

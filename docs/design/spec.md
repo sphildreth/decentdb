@@ -680,7 +680,7 @@ use decentdb::{Db, DbConfig, WalSyncMode};
 let mut config = DbConfig::embedded_fast();
 config.cache_size_mb = 64;
 config.wal_checkpoint_threshold_bytes = 64 * 1024 * 1024;
-config.wal_checkpoint_threshold_pages = 4096;
+config.wal_checkpoint_threshold_pages = 1000;
 config.wal_sync_mode = WalSyncMode::Full;
 
 let db = Db::open_or_create("dbfile", config)?;

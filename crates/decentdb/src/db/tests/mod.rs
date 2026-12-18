@@ -34,11 +34,11 @@ use super::{
     RESIDENT_COMMIT_HEAP_RELEASE_THRESHOLD, StatementCache, TempSchemaState,
     explicit_schema_batch_fast_path_count, force_next_bootstrap_sync_spawn_failure,
     paged_row_source_heap_release_count, parse_simple_count_star_sql,
-    parse_simple_grouped_count_sql, parse_simple_row_id_projection_sql,
-    parse_simple_row_id_range_projection_sql, reset_paged_row_source_heap_release_count,
-    reset_schema_batch_fixed_cost_counters, schema_batch_fixed_cost_counters,
-    should_release_freed_paged_row_source_heap, simple_single_statement_fast_path_sql,
-    split_sql_batch,
+    parse_simple_grouped_count_sql, parse_simple_ordered_limit_offset_select_sql,
+    parse_simple_row_id_projection_sql, parse_simple_row_id_range_projection_sql,
+    reset_paged_row_source_heap_release_count, reset_schema_batch_fixed_cost_counters,
+    schema_batch_fixed_cost_counters, should_release_freed_paged_row_source_heap,
+    simple_single_statement_fast_path_sql, split_sql_batch,
 };
 
 #[derive(Debug)]
@@ -64,3 +64,4 @@ include!("part15.rs");
 include!("part16.rs");
 include!("part17.rs");
 include!("part18.rs");
+include!("part19.rs");

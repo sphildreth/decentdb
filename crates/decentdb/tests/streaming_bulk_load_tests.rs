@@ -209,6 +209,10 @@ fn streaming_ingest_survives_abrupt_process_death() {
     let status = std::process::Command::new(std::env::current_exe().expect("current exe"))
         .args(["--exact", "streaming_crash_child", "--nocapture"])
         .env("DDB82_CRASH_DB", &path)
+        .env(
+            "LLVM_PROFILE_FILE",
+            dir.path().join("aborted-child-%p.profraw"),
+        )
         .status()
         .expect("spawn crash child");
     assert!(!status.success(), "crash child should abort");

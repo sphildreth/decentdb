@@ -161,12 +161,25 @@ mod tests {
     const PIPELINE_PROBE_FINAL_SYNC_ERROR: usize = 5;
     const PIPELINE_PROBE_FINAL_SYNC_PANIC: usize = 6;
 
+    /// Every page in Batch 1 (128 * 4 KiB = 512 KiB) begins at a WAL offset well
+    /// below 540 KiB, whereas Read-Ahead #4 (during Batch 2, after Batch 1 has
+    /// already been handed across the rendezvous channel to the I/O worker)
+    /// begins around ~780 KiB. Any WAL read at or beyond this threshold is
+    /// strictly post-Batch-1 materialization.
+    const POST_FIRST_BATCH_WAL_OFFSET: u64 = (COPYBACK_BATCH_BYTES + 64 * 1024) as u64;
+
+    #[derive(Debug, Default)]
+    struct PipelineWaitState {
+        first_db_write_active: bool,
+        first_db_write_done: bool,
+        wal_read_bytes: usize,
+    }
+
     #[derive(Debug)]
     struct PipelineProbeState {
         mode: AtomicUsize,
         armed: AtomicBool,
         database_batch_writes: AtomicUsize,
-        wal_read_bytes: AtomicUsize,
         overlap_observed: AtomicBool,
         materialization_failure_observed: AtomicBool,
         foreign_database_batch_write: AtomicBool,
@@ -174,7 +187,7 @@ mod tests {
         foreign_wal_sync: AtomicBool,
         caller_thread: std::thread::ThreadId,
         wal_read_changed: Condvar,
-        wal_read_lock: Mutex<()>,
+        wal_read_lock: Mutex<PipelineWaitState>,
     }
 
     impl PipelineProbeState {
@@ -183,7 +196,6 @@ mod tests {
                 mode: AtomicUsize::new(mode),
                 armed: AtomicBool::new(false),
                 database_batch_writes: AtomicUsize::new(0),
-                wal_read_bytes: AtomicUsize::new(0),
                 overlap_observed: AtomicBool::new(false),
                 materialization_failure_observed: AtomicBool::new(false),
                 foreign_database_batch_write: AtomicBool::new(false),
@@ -191,13 +203,12 @@ mod tests {
                 foreign_wal_sync: AtomicBool::new(false),
                 caller_thread: std::thread::current().id(),
                 wal_read_changed: Condvar::new(),
-                wal_read_lock: Mutex::new(()),
+                wal_read_lock: Mutex::new(PipelineWaitState::default()),
             }
         }
 
         fn arm(&self) {
             self.database_batch_writes.store(0, Ordering::Relaxed);
-            self.wal_read_bytes.store(0, Ordering::Relaxed);
             self.overlap_observed.store(false, Ordering::Relaxed);
             self.materialization_failure_observed
                 .store(false, Ordering::Relaxed);
@@ -205,6 +216,10 @@ mod tests {
                 .store(false, Ordering::Relaxed);
             self.wal_sync_attempts.store(0, Ordering::Relaxed);
             self.foreign_wal_sync.store(false, Ordering::Relaxed);
+            *self
+                .wal_read_lock
+                .lock()
+                .expect("pipeline probe WAL-read lock") = PipelineWaitState::default();
             self.armed.store(true, Ordering::Release);
         }
     }
@@ -265,23 +280,46 @@ mod tests {
         }
 
         fn read_at(&self, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
-            if self.inner.kind() == FileKind::Wal
-                && self.state.armed.load(Ordering::Acquire)
-                && self.state.mode.load(Ordering::Relaxed) == PIPELINE_PROBE_MATERIALIZE_ERROR
-                && self.state.database_batch_writes.load(Ordering::Acquire) > 0
-            {
-                self.state
-                    .materialization_failure_observed
-                    .store(true, Ordering::Release);
-                self.state.wal_read_changed.notify_all();
-                return Err(crate::DbError::io(
-                    "injected pipelined checkpoint WAL materialization failure",
-                    std::io::Error::other("injected pipeline WAL read failure"),
-                ));
+            let wal_armed =
+                self.inner.kind() == FileKind::Wal && self.state.armed.load(Ordering::Acquire);
+            if wal_armed {
+                let mode = self.state.mode.load(Ordering::Relaxed);
+                if (mode == PIPELINE_PROBE_OVERLAP || mode == PIPELINE_PROBE_MATERIALIZE_ERROR)
+                    && offset >= POST_FIRST_BATCH_WAL_OFFSET
+                {
+                    let wait = self.state.wal_read_lock.lock().map_err(|_| {
+                        crate::DbError::internal("pipeline probe WAL-read lock poisoned")
+                    })?;
+                    let (wait, _) = self
+                        .state
+                        .wal_read_changed
+                        .wait_timeout_while(wait, Duration::from_secs(5), |w| {
+                            !w.first_db_write_active && !w.first_db_write_done
+                        })
+                        .map_err(|_| {
+                            crate::DbError::internal("pipeline probe WAL-read lock poisoned")
+                        })?;
+                    if mode == PIPELINE_PROBE_MATERIALIZE_ERROR && wait.first_db_write_active {
+                        self.state
+                            .materialization_failure_observed
+                            .store(true, Ordering::Release);
+                        self.state.wal_read_changed.notify_all();
+                        return Err(crate::DbError::io(
+                            "injected pipelined checkpoint WAL materialization failure",
+                            std::io::Error::other("injected pipeline WAL read failure"),
+                        ));
+                    }
+                }
             }
             let read = self.inner.read_at(offset, buf)?;
-            if self.inner.kind() == FileKind::Wal && self.state.armed.load(Ordering::Acquire) {
-                self.state.wal_read_bytes.fetch_add(read, Ordering::Relaxed);
+            if wal_armed {
+                let mut wait = self.state.wal_read_lock.lock().map_err(|_| {
+                    crate::DbError::internal("pipeline probe WAL-read lock poisoned")
+                })?;
+                wait.wal_read_bytes += read;
+                if wait.first_db_write_active {
+                    self.state.overlap_observed.store(true, Ordering::Release);
+                }
                 self.state.wal_read_changed.notify_all();
             }
             Ok(read)
@@ -304,23 +342,28 @@ mod tests {
                 }
                 match self.state.mode.load(Ordering::Relaxed) {
                     PIPELINE_PROBE_OVERLAP if write_number == 1 => {
-                        let reads_before_write = self.state.wal_read_bytes.load(Ordering::Acquire);
-                        let read_guard = self.state.wal_read_lock.lock().map_err(|_| {
+                        let mut wait = self.state.wal_read_lock.lock().map_err(|_| {
                             crate::DbError::internal("pipeline probe WAL-read lock poisoned")
                         })?;
-                        let (_read_guard, _) = self
+                        let reads_before_write = wait.wal_read_bytes;
+                        wait.first_db_write_active = true;
+                        self.state.wal_read_changed.notify_all();
+                        let (mut wait, _) = self
                             .state
                             .wal_read_changed
-                            .wait_timeout_while(read_guard, Duration::from_secs(2), |_| {
-                                self.state.wal_read_bytes.load(Ordering::Acquire)
-                                    <= reads_before_write
+                            .wait_timeout_while(wait, Duration::from_secs(5), |w| {
+                                !self.state.overlap_observed.load(Ordering::Acquire)
+                                    && w.wal_read_bytes <= reads_before_write
                             })
                             .map_err(|_| {
                                 crate::DbError::internal("pipeline probe WAL-read lock poisoned")
                             })?;
-                        if self.state.wal_read_bytes.load(Ordering::Acquire) > reads_before_write {
+                        if wait.wal_read_bytes > reads_before_write {
                             self.state.overlap_observed.store(true, Ordering::Release);
                         }
+                        wait.first_db_write_active = false;
+                        wait.first_db_write_done = true;
+                        self.state.wal_read_changed.notify_all();
                     }
                     PIPELINE_PROBE_ERROR_SECOND_WRITE if write_number == 2 => {
                         return Err(crate::DbError::io(
@@ -332,13 +375,15 @@ mod tests {
                         panic!("injected pipelined checkpoint worker panic");
                     }
                     PIPELINE_PROBE_MATERIALIZE_ERROR if write_number == 1 => {
-                        let read_guard = self.state.wal_read_lock.lock().map_err(|_| {
+                        let mut wait = self.state.wal_read_lock.lock().map_err(|_| {
                             crate::DbError::internal("pipeline probe WAL-read lock poisoned")
                         })?;
-                        let (_read_guard, _) = self
+                        wait.first_db_write_active = true;
+                        self.state.wal_read_changed.notify_all();
+                        let (mut wait, _) = self
                             .state
                             .wal_read_changed
-                            .wait_timeout_while(read_guard, Duration::from_secs(2), |_| {
+                            .wait_timeout_while(wait, Duration::from_secs(5), |_| {
                                 !self
                                     .state
                                     .materialization_failure_observed
@@ -347,6 +392,9 @@ mod tests {
                             .map_err(|_| {
                                 crate::DbError::internal("pipeline probe WAL-read lock poisoned")
                             })?;
+                        wait.first_db_write_active = false;
+                        wait.first_db_write_done = true;
+                        self.state.wal_read_changed.notify_all();
                     }
                     _ => {}
                 }

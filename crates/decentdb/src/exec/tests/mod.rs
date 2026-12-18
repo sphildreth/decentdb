@@ -22,8 +22,9 @@ use super::{
     drop_index_include_columns_section, encode_legacy_table_payload_from_manifest,
     encode_manifest_payload, encode_paged_table_chunks, encode_paged_table_chunks_from_rows,
     encode_runtime_payload, encode_table_payload, like_match, persist_paged_table,
-    read_deferred_row_by_id_from_table_payload, read_table_page_manifest_from_state,
-    rewrite_paged_table_from_manifest, rewrite_paged_table_from_resident, simple_trigram_lookup,
+    read_deferred_row_by_id_from_table_payload, read_deferred_stored_row_by_id,
+    read_table_page_manifest_from_state, rewrite_paged_table_from_manifest,
+    rewrite_paged_table_from_resident, simple_trigram_lookup,
     try_append_only_paged_table_from_manifest, visit_persisted_table_int64_column,
     visit_table_payload_int64_column_from_bytes, visit_table_payload_int64_column_from_pointer,
 };
@@ -112,6 +113,45 @@ fn runtime_with_redeferable_test_tables() -> EngineRuntime {
         .persisted_tables_mut()
         .insert("plain".to_string(), PersistedTableState::default());
     runtime
+}
+
+#[test]
+fn deferred_native_table_row_read_uses_clustered_btree() -> crate::error::Result<()> {
+    use crate::btree::table::TableBtree;
+    use crate::storage::page::InMemoryPageStore;
+
+    let mut tree = TableBtree::new(InMemoryPageStore::new(4096));
+    tree.insert_row(1, vec![Value::Int64(1), Value::Text("one".into())])?;
+    tree.insert_row(3, vec![Value::Int64(3), Value::Text("three".into())])?;
+    let (store, root) = tree.into_parts();
+    let schema = crate::catalog::TableSchema {
+        name: "native_orders".to_string(),
+        temporary: false,
+        columns: Vec::new(),
+        checks: Vec::new(),
+        foreign_keys: Vec::new(),
+        primary_key_columns: Vec::new(),
+        next_row_id: 4,
+        pk_index_root: None,
+    };
+    let state = PersistedTableState {
+        pointer: OverflowPointer {
+            head_page_id: root.expect("native root"),
+            logical_len: 0,
+            flags: 0,
+        }
+        .with_table_page_btree(true),
+        row_count: 2,
+        ..PersistedTableState::default()
+    };
+    let row = read_deferred_stored_row_by_id(&store, state, &schema, 3, false, None)?
+        .expect("native row");
+    assert_eq!(
+        row.values,
+        vec![Value::Int64(3), Value::Text("three".into())]
+    );
+    assert!(read_deferred_stored_row_by_id(&store, state, &schema, 2, false, None)?.is_none());
+    Ok(())
 }
 
 include!("part01.rs");

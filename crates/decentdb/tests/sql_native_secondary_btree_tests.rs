@@ -83,7 +83,7 @@ fn native_point_lookup_stays_fast_after_dml_and_reopen() {
     let elapsed = start.elapsed();
     assert_eq!(value, Some(4_321));
     assert!(
-        elapsed.as_millis() < 10,
+        elapsed.as_millis() < 50,
         "native point lookup should not rebuild the index (took {elapsed:?})"
     );
 

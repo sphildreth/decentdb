@@ -150,6 +150,7 @@ fn runtime_has_stale_indexes_detects_only_missing_or_nonfresh_indexes() {
             include_columns: vec![],
             predicate_sql: None,
             full_text: None,
+            composite_key_v2: false,
             fresh: true,
         },
     );
@@ -206,6 +207,7 @@ fn runtime_has_stale_indexes_detects_only_missing_or_nonfresh_indexes() {
             include_columns: vec![],
             predicate_sql: None,
             full_text: None,
+            composite_key_v2: false,
             fresh: true,
         },
     );
@@ -1256,17 +1258,35 @@ fn simple_row_id_range_projection_sql_parser_extracts_bounds_and_limit() {
         plan.lower_bound,
         Some(super::PreparedSimpleRangeBoundParam {
             inclusive: true,
-            param_index: 0
+            value: super::PreparedInt64Operand::Param(0),
         })
     );
     assert_eq!(
         plan.upper_bound,
         Some(super::PreparedSimpleRangeBoundParam {
             inclusive: false,
-            param_index: 1
+            value: super::PreparedInt64Operand::Param(1),
         })
     );
-    assert_eq!(plan.limit_param_index, 2);
+    assert_eq!(plan.limit, super::PreparedInt64Operand::Param(2));
+    assert_eq!(plan.offset, None);
+
+    let literal_plan = parse_simple_row_id_range_projection_sql(
+        "SELECT id, title, rating FROM movies WHERE id > 500 ORDER BY id LIMIT 25 OFFSET 10",
+    )
+    .expect("literal rowid range projection");
+    assert_eq!(
+        literal_plan.lower_bound,
+        Some(super::PreparedSimpleRangeBoundParam {
+            inclusive: false,
+            value: super::PreparedInt64Operand::Literal(500),
+        })
+    );
+    assert_eq!(literal_plan.limit, super::PreparedInt64Operand::Literal(25));
+    assert_eq!(
+        literal_plan.offset,
+        Some(super::PreparedInt64Operand::Literal(10))
+    );
 
     let reversed = parse_simple_row_id_range_projection_sql(
         "SELECT name FROM users WHERE $1 <= id AND $2 > id ORDER BY id ASC LIMIT $3",
@@ -1421,6 +1441,7 @@ fn temp_schema_apply_is_shallow_when_unmutated() {
         include_columns: Vec::new(),
         predicate_sql: None,
         full_text: None,
+        composite_key_v2: false,
         fresh: false,
     };
     let state = TempSchemaState {
@@ -1605,6 +1626,340 @@ fn macaddr_columns_store_binary_and_dump_text() -> Result<()> {
     let reopened = Db::open(&path, DbConfig::default())?;
     let reopened_result = reopened.execute("SELECT COUNT(*) FROM devices")?;
     assert_eq!(reopened_result.rows()[0].values(), &[Value::Int64(2)]);
+    Ok(())
+}
+
+#[test]
+fn prepared_update_and_delete_reuse_fast_paths_after_rollback_and_noop_skips_wal() -> Result<()> {
+    let dir = TempDir::new().expect("create temp dir");
+    let path = dir.path().join("prepared-rollback-reuse.ddb");
+    let db = Db::open_or_create(&path, DbConfig::default())?;
+    db.execute("CREATE TABLE parents(id INT64 PRIMARY KEY, status TEXT NOT NULL, val INT64 NOT NULL)")?;
+    db.execute("CREATE INDEX idx_parents_status ON parents(status)")?;
+    db.execute(
+        "CREATE TABLE children(id INT64 PRIMARY KEY, parent_id INT64 NOT NULL REFERENCES parents(id))",
+    )?;
+    db.execute("CREATE INDEX idx_children_parent ON children(parent_id)")?;
+    db.execute("INSERT INTO parents VALUES (1, 'pending', 10), (2, 'shipped', 20)")?;
+    db.execute("INSERT INTO children VALUES (101, 1)")?;
+
+    let update_stmt = db.prepare("UPDATE parents SET status = $1 WHERE id = $2")?;
+    let delete_stmt = db.prepare("DELETE FROM parents WHERE id = $1")?;
+
+    // Warm up inside a transaction that mutates state and rolls back.
+    db.execute("BEGIN")?;
+    update_stmt.execute(&[Value::Text("done".to_string()), Value::Int64(2)])?;
+    delete_stmt.execute(&[Value::Int64(2)])?;
+    db.execute("ROLLBACK")?;
+
+    // No-op UPDATE and 0-row DELETE inside an explicit transaction after ROLLBACK
+    // must hit the prepared fast paths, hydrate deferred indexes cleanly, and
+    // avoid advancing the WAL snapshot.
+    let lsn_before = db.inner.wal.latest_snapshot();
+    db.execute("BEGIN")?;
+    let res = update_stmt.execute(&[Value::Text("pending".to_string()), Value::Int64(1)])?;
+    assert_eq!(res.affected_rows(), 1);
+    let noop_del = delete_stmt.execute(&[Value::Int64(999)])?;
+    assert_eq!(noop_del.affected_rows(), 0);
+    db.execute("COMMIT")?;
+    assert_eq!(db.inner.wal.latest_snapshot(), lsn_before);
+
+    {
+        let runtime = db.inner.engine.read().expect("engine read");
+        assert!(runtime.can_reuse_prepared_simple_update(
+            update_stmt
+                .prepared_update
+                .as_deref()
+                .expect("prepared simple update"),
+        ));
+        assert!(runtime.can_reuse_prepared_simple_delete(
+            delete_stmt
+                .prepared_delete
+                .as_deref()
+                .expect("prepared simple delete"),
+        ));
+    }
+
+    // Deleting row 2 after rollback removes it cleanly and stays durable.
+    db.execute("BEGIN")?;
+    let del_res = delete_stmt.execute(&[Value::Int64(2)])?;
+    assert_eq!(del_res.affected_rows(), 1);
+    db.execute("COMMIT")?;
+    assert_eq!(
+        db.execute("SELECT COUNT(*) FROM parents")?.rows()[0].values(),
+        &[Value::Int64(1)]
+    );
+    Ok(())
+}
+
+#[test]
+fn canceling_indexed_updates_coalesce_and_swap_unique_keys_in_one_txn() -> Result<()> {
+    let dir = TempDir::new().expect("create temp dir");
+    let path = dir.path().join("delta-coalesce.ddb");
+    let db = Db::open_or_create(&path, DbConfig::default())?;
+    db.execute("CREATE TABLE scores(id INT64 PRIMARY KEY, rating FLOAT64 NOT NULL, code INT64 NOT NULL UNIQUE)")?;
+    db.execute("CREATE INDEX idx_scores_rating ON scores(rating)")?;
+    for id in 1..=10_i64 {
+        db.execute_with_params(
+            "INSERT INTO scores VALUES ($1, $2, $3)",
+            &[
+                Value::Int64(id),
+                Value::Float64(id as f64 + 0.5),
+                Value::Int64(id * 10),
+            ],
+        )?;
+    }
+
+    // Apply canceling +1.0 / -1.0 updates (exact binary powers avoid float rounding drift)
+    // and verify unique index key reuse after delete+insert in one txn.
+    db.execute("BEGIN")?;
+    db.execute("UPDATE scores SET rating = rating + 1.0 WHERE id BETWEEN 1 AND 5")?;
+    db.execute("UPDATE scores SET rating = rating - 1.0 WHERE id BETWEEN 1 AND 5")?;
+    db.execute("DELETE FROM scores WHERE id = 10")?;
+    db.execute("INSERT INTO scores VALUES (11, 10.5, 100)")?;
+    db.execute("COMMIT")?;
+
+    let rows = db.execute("SELECT id FROM scores WHERE rating = 3.5 ORDER BY id")?;
+    assert_eq!(rows.rows().len(), 1);
+    assert_eq!(rows.rows()[0].values(), &[Value::Int64(3)]);
+    let swapped = db.execute("SELECT id FROM scores WHERE code = 100")?;
+    assert_eq!(swapped.rows().len(), 1);
+    assert_eq!(swapped.rows()[0].values(), &[Value::Int64(11)]);
+    drop(db);
+
+    let reopened = Db::open(&path, DbConfig::default())?;
+    assert_eq!(
+        reopened.execute("SELECT id FROM scores WHERE rating = 3.5")?.rows()[0].values(),
+        &[Value::Int64(3)]
+    );
+    assert_eq!(
+        reopened.execute("SELECT id FROM scores WHERE code = 100")?.rows()[0].values(),
+        &[Value::Int64(11)]
+    );
+    Ok(())
+}
+
+#[test]
+fn paged_single_column_float64_update_handles_base_and_overlay_updates() -> Result<()> {
+    let dir = TempDir::new().expect("create temp dir");
+    let path = dir.path().join("paged-float64-splice.ddb");
+    let db = Db::open_or_create(
+        &path,
+        DbConfig {
+            paged_row_storage: true,
+            ..DbConfig::default()
+        },
+    )?;
+    db.execute("CREATE TABLE items(id INT64 PRIMARY KEY, title TEXT NOT NULL, box_office FLOAT64 NOT NULL)")?;
+    let insert = db.prepare("INSERT INTO items VALUES ($1, $2, $3)")?;
+    db.execute("BEGIN")?;
+    for id in 1..=200_i64 {
+        insert.execute(&[
+            Value::Int64(id),
+            Value::Text(format!("movie-{id}-payload-padding-for-paged-storage")),
+            Value::Float64(id as f64 * 1.25),
+        ])?;
+    }
+    db.execute("COMMIT")?;
+
+    let update = db.prepare("UPDATE items SET box_office = $1 WHERE id = $2")?;
+    // First update transitions base -> overlay; second update overwrites the overlay row in place.
+    db.execute("BEGIN")?;
+    update.execute(&[Value::Float64(999.5), Value::Int64(42)])?;
+    update.execute(&[Value::Float64(1234.75), Value::Int64(42)])?;
+    db.execute("COMMIT")?;
+
+    let row = db.execute("SELECT title, box_office FROM items WHERE id = 42")?;
+    assert_eq!(
+        row.rows()[0].values(),
+        &[
+            Value::Text("movie-42-payload-padding-for-paged-storage".to_string()),
+            Value::Float64(1234.75),
+        ]
+    );
+    drop(db);
+
+    let reopened = Db::open(
+        &path,
+        DbConfig {
+            paged_row_storage: true,
+            ..DbConfig::default()
+        },
+    )?;
+    let reopened_row = reopened.execute("SELECT title, box_office FROM items WHERE id = 42")?;
+    assert_eq!(
+        reopened_row.rows()[0].values(),
+        &[
+            Value::Text("movie-42-payload-padding-for-paged-storage".to_string()),
+            Value::Float64(1234.75),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn parse_simple_ordered_limit_offset_select_matches_and_rejects() {
+    let asc = parse_simple_ordered_limit_offset_select_sql(
+        "SELECT id, title, rating FROM movies ORDER BY id LIMIT 25 OFFSET 500",
+    )
+    .expect("ordered limit offset asc");
+    let expected_asc = parse_sql_statement(
+        "SELECT id, title, rating FROM movies ORDER BY id LIMIT 25 OFFSET 500",
+    )
+    .expect("libpg_query asc");
+    assert_eq!(asc, expected_asc);
+
+    let desc = parse_simple_ordered_limit_offset_select_sql(
+        "select id, title from movies order by id desc limit 10;",
+    )
+    .expect("ordered limit desc");
+    let expected_desc = parse_sql_statement(
+        "select id, title from movies order by id desc limit 10;",
+    )
+    .expect("libpg_query desc");
+    assert_eq!(desc, expected_desc);
+
+    assert!(
+        parse_simple_ordered_limit_offset_select_sql(
+            "SELECT id FROM movies WHERE id > 0 ORDER BY id LIMIT 10"
+        )
+        .is_none()
+    );
+    assert!(
+        parse_simple_ordered_limit_offset_select_sql(
+            "SELECT * FROM movies ORDER BY id LIMIT 10"
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn persist_runtime_retains_dirty_table_manifest_over_clean_bystanders() -> Result<()> {
+    let dir = TempDir::new().expect("create temp dir");
+    let path = dir.path().join("dirty-retention.ddb");
+    let db = Db::open_or_create(
+        &path,
+        DbConfig {
+            paged_row_storage: true,
+            retain_paged_row_sources_after_commit: false,
+            ..DbConfig::default()
+        },
+    )?;
+    db.execute("CREATE TABLE aaa_dirty(id INT64 PRIMARY KEY, body TEXT NOT NULL)")?;
+    for i in 1..=5_usize {
+        db.execute(&format!(
+            "CREATE TABLE zzz_clean_{i}(id INT64 PRIMARY KEY, body TEXT NOT NULL)"
+        ))?;
+    }
+
+    let padding = "x".repeat(512);
+    db.execute("BEGIN")?;
+    for id in 1..=200_i64 {
+        db.execute_with_params(
+            "INSERT INTO aaa_dirty VALUES ($1, $2)",
+            &[Value::Int64(id), Value::Text(format!("{id}-{padding}"))],
+        )?;
+        for i in 1..=5_usize {
+            db.execute_with_params(
+                &format!("INSERT INTO zzz_clean_{i} VALUES ($1, $2)"),
+                &[Value::Int64(id), Value::Text(format!("{i}-{id}-{padding}"))],
+            )?;
+        }
+    }
+    db.execute("COMMIT")?;
+
+    // Execute a write whose table dependency set is broad-loaded (subquery touching clean tables),
+    // while actually mutating only `aaa_dirty`.
+    db.execute("BEGIN")?;
+    db.execute(
+        "DELETE FROM aaa_dirty WHERE id IN (SELECT id FROM zzz_clean_1 WHERE id = 200 UNION SELECT id FROM zzz_clean_2 WHERE id = 200 UNION SELECT id FROM zzz_clean_3 WHERE id = 200 UNION SELECT id FROM zzz_clean_4 WHERE id = 200 UNION SELECT id FROM zzz_clean_5 WHERE id = 200)",
+    )?;
+    db.execute("COMMIT")?;
+
+    let mut runtime = db.inner.engine.write().expect("engine write");
+    assert!(
+        runtime.try_restore_deferred_tables_from_cache(&["aaa_dirty"], db.inner.config.page_size)?,
+        "dirty written manifest must stay cached even when 5 clean tables were loaded"
+    );
+    Ok(())
+}
+
+#[test]
+fn paged_raw_uuid_and_int64_index_builds_preserve_lookups_and_nulls() -> Result<()> {
+    let dir = TempDir::new().expect("create temp dir");
+    let path = dir.path().join("raw-paged-idx.ddb");
+    let db = Db::open_or_create(
+        &path,
+        DbConfig {
+            paged_row_storage: true,
+            ..DbConfig::default()
+        },
+    )?;
+    db.execute(
+        "CREATE TABLE tags(uid UUID PRIMARY KEY, group_uid UUID, rank INT64, label TEXT NOT NULL)",
+    )?;
+    db.execute("CREATE INDEX idx_tags_group_uid ON tags(group_uid)")?;
+    db.execute("CREATE INDEX idx_tags_rank ON tags(rank)")?;
+
+    db.execute("BEGIN")?;
+    for i in 1..=200_i64 {
+        let mut uid = [0_u8; 16];
+        uid[0..8].copy_from_slice(&i.to_be_bytes());
+        let group = if i % 5 == 0 {
+            Value::Null
+        } else {
+            let mut gid = [0xAA_u8; 16];
+            gid[8..16].copy_from_slice(&(i % 10).to_be_bytes());
+            Value::Uuid(gid)
+        };
+        let rank = if i % 7 == 0 {
+            Value::Null
+        } else {
+            Value::Int64(i % 12)
+        };
+        db.execute_with_params(
+            "INSERT INTO tags VALUES ($1, $2, $3, $4)",
+            &[
+                Value::Uuid(uid),
+                group,
+                rank,
+                Value::Text(format!("tag-{i}")),
+            ],
+        )?;
+    }
+    db.execute("COMMIT")?;
+    drop(db);
+
+    let reopened = Db::open(
+        &path,
+        DbConfig {
+            paged_row_storage: true,
+            ..DbConfig::default()
+        },
+    )?;
+    let mut target_uid = [0_u8; 16];
+    target_uid[0..8].copy_from_slice(&42_i64.to_be_bytes());
+    let pk_res = reopened.execute_with_params(
+        "SELECT label FROM tags WHERE uid = $1",
+        &[Value::Uuid(target_uid)],
+    )?;
+    assert_eq!(pk_res.rows().len(), 1);
+    assert_eq!(pk_res.rows()[0].values(), &[Value::Text("tag-42".to_string())]);
+
+    let mut target_gid = [0xAA_u8; 16];
+    target_gid[8..16].copy_from_slice(&2_i64.to_be_bytes());
+    let gid_res = reopened.execute_with_params(
+        "SELECT COUNT(*) FROM tags WHERE group_uid = $1",
+        &[Value::Uuid(target_gid)],
+    )?;
+    assert_eq!(gid_res.rows()[0].values(), &[Value::Int64(20)]);
+
+    let rank_res = reopened.execute("SELECT COUNT(*) FROM tags WHERE rank = 3")?;
+    let expected_rank_count = (1..=200_i64).filter(|i| i % 7 != 0 && i % 12 == 3).count() as i64;
+    assert_eq!(
+        rank_res.rows()[0].values(),
+        &[Value::Int64(expected_rank_count)]
+    );
     Ok(())
 }
 

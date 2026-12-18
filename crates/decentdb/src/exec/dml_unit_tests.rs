@@ -1438,10 +1438,13 @@ mod tests {
             .expect("expected prepared delete");
         assert!(prepared.restrict_children.is_empty());
         assert_eq!(
-            prepared.child_index_hydration_targets(),
-            Vec::<(&str, &str)>::new()
+            prepared.child_index_hydration_targets().as_slice(),
+            &[] as &[(&str, &str)]
         );
-        assert_eq!(prepared.affected_table_names(), vec!["parent", "child"]);
+        assert_eq!(
+            prepared.affected_table_names().as_slice(),
+            &["parent", "child"]
+        );
     }
 
     #[test]
@@ -1569,6 +1572,7 @@ mod tests {
                 include_columns: vec![],
                 predicate_sql: None,
                 full_text: None,
+                composite_key_v2: false,
                 fresh: true,
             },
         );
@@ -1725,6 +1729,7 @@ mod tests {
                 include_columns: vec![],
                 predicate_sql: None,
                 full_text: None,
+                composite_key_v2: false,
                 fresh: true,
             },
         );
@@ -1888,6 +1893,7 @@ mod tests {
                 include_columns: vec![],
                 predicate_sql: None,
                 full_text: None,
+                composite_key_v2: false,
                 fresh: true,
             },
         );
@@ -2066,5 +2072,118 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.to_string().contains("may not be NULL"));
+    }
+
+    #[test]
+    fn raw_paged_numeric_arithmetic_handles_varint_width_null_check_index_returning_and_reuse() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("raw_paged_arith.ddb");
+        let config = crate::config::DbConfig {
+            paged_row_storage: true,
+            page_size: 4096,
+            ..crate::config::DbConfig::default()
+        };
+        let db = crate::Db::create(&db_path, config).expect("create db");
+
+        db.execute(
+            "CREATE TABLE movies (
+                id INT64 PRIMARY KEY,
+                title TEXT NOT NULL,
+                votes INT64,
+                rating FLOAT64 NOT NULL
+            )",
+        )
+        .expect("create movies");
+        db.execute("CREATE INDEX idx_movies_votes ON movies(votes)")
+            .expect("create votes index");
+        db.execute(
+            "CREATE TABLE reviews (
+                id INT64 PRIMARY KEY,
+                score INT64 NOT NULL CHECK (score BETWEEN 1 AND 10)
+            )",
+        )
+        .expect("create reviews");
+
+        // Insert enough movies to span multiple paged chunks and cross varint boundaries (127 <-> 128).
+        db.begin_transaction().expect("begin");
+        for i in 1..=2_500_i64 {
+            let votes = match i {
+                1 => Value::Null,
+                2 => Value::Int64(63), // zigzag(63)=126 -> zigzag(64)=128 (1 byte -> 2 bytes)
+                3 => Value::Int64(64), // zigzag(64)=128 -> zigzag(63)=126 (2 bytes -> 1 byte)
+                _ => Value::Int64(100 + i),
+            };
+            db.execute_with_params(
+                "INSERT INTO movies VALUES ($1, $2, $3, $4)",
+                &[
+                    Value::Int64(i),
+                    Value::Text(format!(
+                        "Movie Title Padding String Number {i} to force multi chunk layout"
+                    )),
+                    votes,
+                    Value::Float64(7.5 + (i % 10) as f64 * 0.1),
+                ],
+            )
+            .expect("insert movie");
+        }
+        db.execute("INSERT INTO reviews VALUES (1, 5)")
+            .expect("insert review");
+        db.commit_transaction().expect("commit initial");
+
+        // Verify Int64 + 1 across varint width change (63 -> 64) & NULL preservation & index update.
+        let res = db
+            .execute("UPDATE movies SET votes = votes + 1 WHERE id <= 4 RETURNING id, votes")
+            .expect("update votes returning");
+        assert_eq!(
+            res.rows()
+                .iter()
+                .map(|r| (r.values()[0].clone(), r.values()[1].clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (Value::Int64(1), Value::Null),
+                (Value::Int64(2), Value::Int64(64)),
+                (Value::Int64(3), Value::Int64(65)),
+                (Value::Int64(4), Value::Int64(105)),
+            ]
+        );
+        // Verify secondary index reflects updated votes = 64.
+        let idx_res = db
+            .execute("SELECT id FROM movies WHERE votes = 64")
+            .expect("select via votes index");
+        assert_eq!(idx_res.rows().len(), 1);
+        assert_eq!(idx_res.rows()[0].values(), &[Value::Int64(2)]);
+
+        // Revert votes - 1 (2 bytes -> 1 byte) and check Float64 + 0.01 / - 0.01 RETURNING + chunk reuse.
+        db.execute("UPDATE movies SET votes = votes - 1 WHERE id <= 4")
+            .expect("revert votes");
+        let ret = db
+            .execute(
+                "UPDATE movies SET rating = rating + 0.01 WHERE id BETWEEN 1 AND 100 RETURNING id, rating",
+            )
+            .expect("update rating returning");
+        assert_eq!(ret.rows().len(), 100);
+        assert_eq!(ret.rows()[0].values()[0], Value::Int64(1));
+        assert!(
+            (match ret.rows()[0].values()[1] {
+                Value::Float64(v) => v,
+                _ => panic!("expected Float64"),
+            } - 7.61)
+                .abs()
+                < 1e-12
+        );
+
+        // Update + revert in one transaction to exercise lazy previous-chunk checksum reuse on commit.
+        db.begin_transaction().expect("begin revert txn");
+        db.execute("UPDATE movies SET rating = rating + 0.01 WHERE id BETWEEN 1 AND 100")
+            .expect("plus 0.01");
+        db.execute("UPDATE movies SET rating = rating - 0.01 WHERE id BETWEEN 1 AND 100")
+            .expect("minus 0.01");
+        db.commit_transaction().expect("commit revert txn");
+
+        // Verify CHECK constraint still rejects invalid update on reviews (fallback path).
+        let check_err = db
+            .execute("UPDATE reviews SET score = score + 10 WHERE id = 1")
+            .unwrap_err();
+        assert!(check_err.to_string().to_lowercase().contains("check"));
     }
 }

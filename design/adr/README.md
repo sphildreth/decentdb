@@ -2,6 +2,14 @@
 
 This directory contains the historical and active ADRs for DecentDB.
 
+- **0244-coordinated-shared-wal-autocheckpoint-and-dml-fast-paths.md**: Accepted coordinated shared-WAL auto-checkpoint (`SharedWalInner` `WeakPagerHandle` cache invalidation, default `wal_checkpoint_threshold_pages = 1000`, clean-WAL fast path, multi-run pipelined copyback) and targeted v16-compatible DML/batch/read fast paths.
+- **0243-targeted-engine-fast-paths-remaining-adr-0242-metrics.md**: Accepted follow-up targeted engine fast paths (three-table inner-join root selection, filtered inner-parent plus left-join aggregate, simple literal upsert preparation), prepared-statement plan caches, leaf top-K, paged row-id range scans, cached LIKE/text-column projections, and additive combined generic/compact C ABI fetch functions for the remaining ADR 0242 metrics.
+- **0242-native-binding-statement-fast-path.md**: Accepted native C-extension statement/result fast path for the Python binding, using the existing C ABI first and additive C ABI functions only if profiling requires them; tracked by DDB-148.
+- **0241-write-path-scope-page-native-redo-wal.md**: Accepted scope decision retiring ADR 0136's chunked-row direction for the bench_complex mission and deferring durable write/COW work to ADR 0239/DDB-147.
+- **0240-commit-checkpoint-barrier-guardrails.md**: Accepted guardrail/scope document for durable commit/checkpoint barriers: one required WAL sync per Full commit, no default durability relaxation, and no bench_complex-specific write path.
+- **0239-page-native-clustered-tables-and-redo-wal.md**: Proposed clustered table B+trees with page-native rows, logical row redo in the WAL, v16-to-v17 migration, and retirement of chunk payload rewrites; requires format bump and migration parser.
+- **0238-order-preserving-composite-index-keys.md**: Accepted opt-in order-preserving composite index key encoding with optional backward-compatible catalog marker/roots; no format bump or migration parser; legacy index fallback.
+- **0237-cross-process-writer-serialization-and-mandatory-wal-refresh.md**: Accepted amendment to ADR 0177/0178 enforcing explicit coordination refresh outcomes, a hard no-stale-offset WAL append invariant under the process writer lock, cross-process write serialization across autocommit/explicit transactions, and monotonic `publish_commit` LSN guards.
 - **0232-tde-key-rotation.md**: Accepted staged/resumable TDE key rotation, plaintext/encrypted migration, key-store recipes, redaction, and no page-format change.
 - **0231-online-schema-tiers.md**: Accepted metadata-only, online-reader, and exclusive schema tiers, CLI/migration guards, and resumable staged drop-column rewrites for simple tables.
 - **0230-vector-hybrid-search.md**: Accepted VECTOR type, flat exact payload index, distance functions, hybrid ranking/RRF, diagnostics, and vector planning; ANN segments remain future work.

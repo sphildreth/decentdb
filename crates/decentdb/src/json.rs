@@ -29,6 +29,82 @@ pub(crate) fn parse_json(input: &str) -> Result<JsonValue> {
     Ok(value)
 }
 
+/// Fast path for a root object containing exactly one integer-valued key and
+/// no other members. Returns `None` for anything more complex so callers can
+/// use the general parser.
+pub(crate) fn try_extract_json_root_key_int(input: &str, key: &str) -> Option<i64> {
+    fn skip_ws(bytes: &[u8], offset: &mut usize) {
+        while matches!(bytes.get(*offset), Some(b' ' | b'\n' | b'\r' | b'\t')) {
+            *offset += 1;
+        }
+    }
+    let bytes = input.as_bytes();
+    let mut offset = 0usize;
+    skip_ws(bytes, &mut offset);
+    if bytes.get(offset) != Some(&b'{') {
+        return None;
+    }
+    offset += 1;
+    skip_ws(bytes, &mut offset);
+    if bytes.get(offset) != Some(&b'"') {
+        return None;
+    }
+    offset += 1;
+    let key_start = offset;
+    while let Some(&byte) = bytes.get(offset) {
+        if byte == b'"' {
+            break;
+        }
+        if byte == b'\\' || byte < 0x20 {
+            return None;
+        }
+        offset += 1;
+    }
+    if bytes.get(offset) != Some(&b'"') || &bytes[key_start..offset] != key.as_bytes() {
+        return None;
+    }
+    offset += 1;
+    skip_ws(bytes, &mut offset);
+    if bytes.get(offset) != Some(&b':') {
+        return None;
+    }
+    offset += 1;
+    skip_ws(bytes, &mut offset);
+    let number_start = offset;
+    if bytes.get(offset) == Some(&b'-') {
+        offset += 1;
+    }
+    let digit_start = offset;
+    while bytes.get(offset).is_some_and(u8::is_ascii_digit) {
+        offset += 1;
+    }
+    if offset == digit_start {
+        return None;
+    }
+    let value = input[number_start..offset].parse::<i64>().ok()?;
+    skip_ws(bytes, &mut offset);
+    if bytes.get(offset) != Some(&b'}') {
+        return None;
+    }
+    offset += 1;
+    skip_ws(bytes, &mut offset);
+    (offset == bytes.len()).then_some(value)
+}
+
+/// Extracts a root object key without constructing the full JSON document.
+/// The rest of the document is still parsed so malformed trailing content or
+/// duplicate keys keep the same semantics as `parse_json`.
+pub(crate) fn extract_json_root_key(input: &str, key: &str) -> Result<Option<JsonValue>> {
+    let mut parser = JsonParser::new(input);
+    let value = parser
+        .extract_root_key(key)
+        .map_err(|error| DbError::sql(format!("invalid JSON: {error}")))?;
+    parser
+        .finish()
+        .map_err(|error| DbError::sql(format!("invalid JSON: {error}")))?;
+    Ok(value)
+}
+
 pub(crate) fn parse_json_path(path: &str) -> Result<Vec<JsonPathSegment>> {
     let bytes = path.as_bytes();
     if !matches!(bytes.first(), Some(b'$')) {
@@ -165,6 +241,42 @@ impl<'a> JsonParser<'a> {
             }
             other => Err(format!("unexpected JSON byte {}", other as char)),
         }
+    }
+
+    fn extract_root_key(&mut self, key: &str) -> std::result::Result<Option<JsonValue>, String> {
+        self.skip_whitespace();
+        if self.peek() != Some(b'{') {
+            // A non-object root cannot contain a root key. Parse normally so
+            // malformed input still reports the same error.
+            let _ = self.parse_value()?;
+            return Ok(None);
+        }
+        self.offset += 1;
+        let mut found = None;
+        loop {
+            self.skip_whitespace();
+            if self.peek() == Some(b'}') {
+                self.offset += 1;
+                break;
+            }
+            let current_key = self.parse_string()?;
+            self.skip_whitespace();
+            self.expect(b':')?;
+            let value = self.parse_value()?;
+            if current_key == key {
+                found = Some(value);
+            }
+            self.skip_whitespace();
+            match self.peek() {
+                Some(b',') => self.offset += 1,
+                Some(b'}') => {
+                    self.offset += 1;
+                    break;
+                }
+                _ => return Err("expected ',' or '}' in object".to_string()),
+            }
+        }
+        Ok(found)
     }
 
     fn parse_object(&mut self) -> std::result::Result<JsonValue, String> {

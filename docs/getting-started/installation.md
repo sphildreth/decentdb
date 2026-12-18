@@ -8,15 +8,15 @@ crate. API documentation is available on
 
 !!! note "Version scope"
     This documentation site tracks the `main` branch. The latest published
-    crate is **3.1.0**; APIs, CLI commands, and on-disk format changes added
+    crate is **3.2.0**; APIs, CLI commands, and on-disk format changes added
     after that tag are documented here but require the next published release.
     The published surface is on
-    [docs.rs](https://docs.rs/decentdb/3.1.0/decentdb/).
+    [docs.rs](https://docs.rs/decentdb/3.2.0/decentdb/).
 
 ```bash
 cargo add decentdb
 # or pin the current release
-cargo add decentdb@3.1.0
+cargo add decentdb@3.2.0
 ```
 
 Rust 1.100.1 or newer is required. Rust applications should depend on the

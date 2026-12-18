@@ -178,14 +178,14 @@ cargo run --release -- --engine sqlite --benchmark --out-dir ../../.tmp/rust-bas
 Published on [crates.io](https://crates.io/crates/decentdb); API docs are on
 [docs.rs](https://docs.rs/decentdb). Rust applications should depend on the
 published crate rather than a Git or path dependency. The latest published
-crate is **3.1.0**; this README and the documentation site track `main`, so
+crate is **3.2.0**; this README and the documentation site track `main`, so
 features and on-disk format changes added after that tag require the next
 published release.
 
 ```bash
 cargo add decentdb
 # or pin the current release
-cargo add decentdb@3.1.0
+cargo add decentdb@3.2.0
 ```
 
 Building the crate compiles the bundled PostgreSQL parser and, with the default

@@ -5,9 +5,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::thread;
 
 use crate::config::DbConfig;
 use crate::error::{DbError, Result};
@@ -33,21 +32,24 @@ pub(crate) fn acquire(
 
     let canonical_path = vfs.canonicalize_path(db_path)?;
     let registry = registry();
-    {
+    let existing = {
         let registry_guard = registry
             .lock()
             .map_err(|_| DbError::internal("shared wal registry lock poisoned"))?;
-        if let Some(existing) = registry_guard.get(&canonical_path).and_then(Weak::upgrade) {
-            while existing.checkpoint_pending.load(Ordering::SeqCst) {
-                thread::yield_now();
-            }
-            if process_coordinator.is_some() && existing.process_coordinator.is_none() {
-                return Err(DbError::transaction(
-                    "existing same-process WAL handle was opened without process coordination",
-                ));
-            }
-            return Ok(WalHandle { inner: existing });
+        registry_guard.get(&canonical_path).and_then(Weak::upgrade)
+    };
+    if let Some(existing) = existing {
+        if process_coordinator.is_some() && existing.process_coordinator.is_none() {
+            return Err(DbError::transaction(
+                "existing same-process WAL handle was opened without process coordination",
+            ));
         }
+        let handle = WalHandle { inner: existing };
+        handle.register_pager(pager)?;
+        let _reader = handle.begin_reader()?;
+        let on_disk_header = pager.header_from_disk()?;
+        pager.refresh_from_disk(on_disk_header)?;
+        return Ok(handle);
     }
 
     let handle = build_handle(
@@ -157,6 +159,19 @@ fn build_handle_from_file(
     process_coordinator: Option<ProcessCoordinator>,
     file: Arc<dyn crate::vfs::VfsFile>,
 ) -> Result<WalHandle> {
+    // Hold the cross-process writer lock across header reconciliation, WAL
+    // recovery, and recovered-WAL publication so a concurrent opener cannot
+    // observe a mid-commit/mid-checkpoint WAL or publish a stale `wal_end_lsn`
+    // over a newer commit.
+    let _open_writer_guard = process_coordinator
+        .as_ref()
+        .map(|coordinator| coordinator.lock_writer())
+        .transpose()?;
+    if _open_writer_guard.is_some() {
+        let on_disk_header = pager.header_from_disk()?;
+        pager.refresh_from_disk(on_disk_header)?;
+    }
+
     let backend_kind = WalIndexBackendKind::for_runtime(
         config.wal_index_hot_set_pages,
         process_coordinator.is_some(),
@@ -186,6 +201,7 @@ fn build_handle_from_file(
             coordinator.publish_recovered_wal(end_lsn, pager.header_snapshot()?.last_checkpoint_lsn)
         })
         .transpose()?;
+    drop(_open_writer_guard);
     let (observed_coord_wal_generation, observed_coord_checkpoint_generation) =
         if let Some(snapshot) = published_coordination {
             (snapshot.wal_generation, snapshot.checkpoint_generation)
@@ -227,6 +243,7 @@ fn build_handle_from_file(
         process_coordinator,
         observed_coord_wal_generation: AtomicU64::new(observed_coord_wal_generation),
         observed_coord_checkpoint_generation: AtomicU64::new(observed_coord_checkpoint_generation),
+        attached_pagers: Mutex::new(vec![pager.downgrade()]),
     });
 
     if let Some(sidecar) = &inner.index_sidecar {

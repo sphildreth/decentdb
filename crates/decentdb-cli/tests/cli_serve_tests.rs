@@ -66,6 +66,10 @@ fn spawn_serve(
     let port = next_free_port();
     let mut command = Command::new(bin());
     command
+        .env(
+            "LLVM_PROFILE_FILE",
+            db.with_file_name("serve-child-%p.profraw"),
+        )
         .args([
             "serve",
             "--db",
@@ -100,6 +104,10 @@ fn spawn_serve_no_auth(db: &Path) -> (ChildGuard, u16) {
     let port = next_free_port();
     let mut command = Command::new(bin());
     command
+        .env(
+            "LLVM_PROFILE_FILE",
+            db.with_file_name("serve-no-auth-child-%p.profraw"),
+        )
         .args([
             "serve",
             &db.display().to_string(),
@@ -124,6 +132,10 @@ fn spawn_serve_remote_with_token(db: &Path, token_name: &str, token: &str) -> (C
     let port = next_free_port();
     let mut command = Command::new(bin());
     command
+        .env(
+            "LLVM_PROFILE_FILE",
+            db.with_file_name("serve-remote-child-%p.profraw"),
+        )
         .args([
             "serve",
             "--db",

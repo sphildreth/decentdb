@@ -12,4 +12,4 @@ pub(crate) use header::{
     DatabaseHeader, read_database_header_vfs, read_database_header_vfs_loose,
     repair_empty_database_id_vfs, write_database_bootstrap_vfs,
 };
-pub(crate) use pager::PagerHandle;
+pub(crate) use pager::{PagerHandle, WeakPagerHandle};

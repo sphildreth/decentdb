@@ -144,6 +144,13 @@ impl CheckpointWalReadAhead {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CoordinationRefreshOutcome {
+    UpToDate,
+    Refreshed,
+    SkippedActiveReaders,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct WalHandle {
     inner: Arc<SharedWalInner>,
@@ -205,6 +212,7 @@ pub(crate) struct SharedWalInner {
     pub(crate) process_coordinator: Option<ProcessCoordinator>,
     pub(crate) observed_coord_wal_generation: AtomicU64,
     pub(crate) observed_coord_checkpoint_generation: AtomicU64,
+    pub(crate) attached_pagers: Mutex<Vec<crate::storage::WeakPagerHandle>>,
 }
 
 /// Snapshot of the checkpoint-related `DbConfig` fields. Held inside
@@ -374,6 +382,60 @@ impl WalHandle {
         }
     }
 
+    pub(crate) fn register_pager(&self, pager: &PagerHandle) -> Result<()> {
+        let mut guard = self
+            .inner
+            .attached_pagers
+            .lock()
+            .map_err(|_| DbError::internal("wal attached pagers lock poisoned"))?;
+        let mut already_present = false;
+        guard.retain(|weak| {
+            let Some(existing) = weak.upgrade() else {
+                return false;
+            };
+            if existing.ptr_eq(pager) {
+                already_present = true;
+            }
+            true
+        });
+        if !already_present {
+            guard.push(pager.downgrade());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn refresh_sibling_pagers_after_checkpoint(
+        &self,
+        caller_pager: &PagerHandle,
+    ) -> Result<()> {
+        let siblings = {
+            let mut guard = self
+                .inner
+                .attached_pagers
+                .lock()
+                .map_err(|_| DbError::internal("wal attached pagers lock poisoned"))?;
+            let mut siblings = Vec::new();
+            guard.retain(|weak| {
+                let Some(existing) = weak.upgrade() else {
+                    return false;
+                };
+                if !existing.ptr_eq(caller_pager) {
+                    siblings.push(existing);
+                }
+                true
+            });
+            siblings
+        };
+        if siblings.is_empty() {
+            return Ok(());
+        }
+        let header = caller_pager.header_snapshot()?;
+        for sibling in siblings {
+            sibling.refresh_from_disk(header.clone())?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn read_page_at_snapshot(
         &self,
         pager: &PagerHandle,
@@ -385,13 +447,25 @@ impl WalHandle {
             .index
             .lock()
             .map_err(|_| DbError::internal("wal index lock poisoned"))?;
-        if index.latest_visible(page_id, snapshot_lsn).is_none() {
+        // Resolve the version once. Previously this path performed three
+        // `latest_visible` lookups (two here and one inside
+        // `materialize_latest_visible_locked`) and updated the LRU touch maps
+        // even when the hot-set spill policy was disabled. Those maps are only
+        // consumed by `spill_one_cold_latest`, so skip the work when spilling
+        // is disabled.
+        let mut version = index.latest_visible(page_id, snapshot_lsn).cloned();
+        if version.is_none() {
             self.promote_spilled_latest_locked(&mut index, page_id, snapshot_lsn)?;
+            version = index.latest_visible(page_id, snapshot_lsn).cloned();
         }
-        if index.latest_visible(page_id, snapshot_lsn).is_some() {
+        let Some(version) = version else {
+            return Ok(None);
+        };
+        if self.inner.wal_index_hot_set_pages != 0 {
             index.touch(page_id);
         }
-        self.materialize_latest_visible_locked(&index, pager, page_id, snapshot_lsn)
+        self.materialize_version_locked(&index, pager, page_id, &version)
+            .map(Some)
     }
 
     pub(crate) fn materialize_checkpoint_version(
@@ -646,9 +720,12 @@ impl WalHandle {
         Ok(())
     }
 
-    pub(crate) fn refresh_from_coordination(&self, pager: &PagerHandle) -> Result<()> {
+    pub(crate) fn refresh_from_coordination(
+        &self,
+        pager: &PagerHandle,
+    ) -> Result<CoordinationRefreshOutcome> {
         let Some(coordinator) = &self.inner.process_coordinator else {
-            return Ok(());
+            return Ok(crate::wal::CoordinationRefreshOutcome::UpToDate);
         };
         let snapshot = coordinator.snapshot()?;
         let observed_wal = self
@@ -663,12 +740,12 @@ impl WalHandle {
             && snapshot.checkpoint_generation == observed_checkpoint
             && snapshot.wal_end_lsn == self.latest_snapshot()
         {
-            return Ok(());
+            return Ok(crate::wal::CoordinationRefreshOutcome::UpToDate);
         }
-        if self.inner.reader_registry.active_reader_count()? > 0
-            || self.retained_snapshot_lsn().is_some()
-        {
-            return Ok(());
+        let has_active_readers = self.inner.reader_registry.active_reader_count()? > 0
+            || self.retained_snapshot_lsn().is_some();
+        if has_active_readers && snapshot.checkpoint_generation != observed_checkpoint {
+            return Ok(crate::wal::CoordinationRefreshOutcome::SkippedActiveReaders);
         }
 
         let result = (|| {
@@ -681,16 +758,24 @@ impl WalHandle {
                 let header = pager.header_from_disk()?;
                 pager.refresh_from_disk(header)?;
             }
-            let mut sidecar = self
-                .inner
-                .index_sidecar
-                .as_ref()
-                .map(|sidecar| {
-                    sidecar
-                        .lock()
-                        .map_err(|_| DbError::internal("wal index sidecar lock poisoned"))
-                })
-                .transpose()?;
+            // An active reader may still need older versions that were
+            // spilled to the on-disk index sidecar. Only a full replacement
+            // (performed with no active readers) may clear and rebuild that
+            // shared cache. Reader-safe merges build a temporary in-memory
+            // index and leave the sidecar untouched.
+            let mut sidecar = if has_active_readers {
+                None
+            } else {
+                self.inner
+                    .index_sidecar
+                    .as_ref()
+                    .map(|sidecar| {
+                        sidecar
+                            .lock()
+                            .map_err(|_| DbError::internal("wal index sidecar lock poisoned"))
+                    })
+                    .transpose()?
+            };
             if let Some(sidecar) = sidecar.as_mut() {
                 sidecar.clear()?;
             }
@@ -714,7 +799,11 @@ impl WalHandle {
                     .index
                     .lock()
                     .map_err(|_| DbError::internal("wal index lock poisoned"))?;
-                *current = index;
+                if has_active_readers {
+                    current.merge_newer_versions_after(&index, previous_end_lsn);
+                } else {
+                    *current = index;
+                }
             }
             self.inner.wal_end_lsn.store(end_lsn, Ordering::Release);
             self.inner
@@ -741,9 +830,9 @@ impl WalHandle {
             self.inner
                 .observed_coord_checkpoint_generation
                 .store(snapshot.checkpoint_generation, Ordering::Release);
-            Ok(())
+            Ok(crate::wal::CoordinationRefreshOutcome::Refreshed)
         })();
-        coordinator.mark_refresh_result(&result);
+        coordinator.mark_refresh_result(result.is_ok());
         result
     }
 

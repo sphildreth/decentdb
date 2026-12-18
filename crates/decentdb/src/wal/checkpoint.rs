@@ -19,7 +19,7 @@ use super::{CheckpointWalReadAhead, WalHandle};
 /// This is large enough to amortize positional-write overhead while avoiding
 /// a database-sized allocation (and a second equally large TDE encryption
 /// buffer) for full and huge checkpoints.
-pub(super) const COPYBACK_BATCH_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const COPYBACK_BATCH_BYTES: usize = 512 * 1024;
 
 #[cfg(test)]
 std::thread_local! {
@@ -58,7 +58,14 @@ pub(crate) fn checkpoint(
     }
 
     let _process_guard = wal.lock_process_checkpoint()?;
-    wal.refresh_from_coordination(pager)?;
+    if matches!(
+        wal.refresh_from_coordination(pager)?,
+        crate::wal::CoordinationRefreshOutcome::SkippedActiveReaders
+    ) {
+        return Err(DbError::busy(
+            "WAL refresh deferred by active readers; retry after readers finish",
+        ));
+    }
     let _writer_guard = wal
         .inner
         .write_lock
@@ -119,6 +126,26 @@ pub(crate) fn checkpoint(
     // OS page cache. Before mutating the main database, force those frames to a
     // durable WAL state; non-async modes are already durable here.
     wal.flush_to_durable()?;
+    // Clean-WAL fast path: when there are no committed frames and the WAL
+    // file is already truncated to header size (with no coordination tail sync
+    // pending), checkpoint is a no-op and needs no main-DB or WAL fsync.
+    if safe_lsn == 0
+        && wal.inner.allocated_len.load(Ordering::Acquire) <= super::format::WAL_HEADER_SIZE
+        && !wal
+            .inner
+            .checkpoint_tail_sync_needed
+            .load(Ordering::Acquire)
+    {
+        wal.inner.pages_since_checkpoint.store(0, Ordering::Release);
+        return Ok(CheckpointOutcome {
+            skipped: false,
+            reason: None,
+            checkpoint_lsn: 0,
+            active_reader_lsn: None,
+            retained_snapshot_lsn: None,
+            process_readers: 0,
+        });
+    }
     if wal.inner.process_coordinator.is_some()
         && wal.latest_snapshot() > 0
         && !wal
@@ -181,11 +208,11 @@ pub(crate) fn checkpoint(
     if page_size == 0 {
         return Err(DbError::corruption("checkpoint pager has zero page size"));
     }
+    let copyback_bytes = latest_versions.len().saturating_mul(page_size);
     let mut io_worker =
         copyback_latest_versions(wal, pager, safe_lsn, page_size, &latest_versions)?;
     latest_versions.clear();
     drop(latest_versions);
-    pager.invalidate_cache_after_local_checkpoint()?;
     // The header page is WAL-managed, so copyback may have just landed a
     // newer committed header (freelist head/count) on the main file. Reload
     // it so `truncate_freelist_tail` observes the committed freelist.
@@ -256,11 +283,39 @@ pub(crate) fn checkpoint(
     // against the still-larger WAL but with `pages_since_checkpoint = 0`.
     wal.inner.pages_since_checkpoint.store(0, Ordering::Release);
 
-    // Return freed heap arenas to the OS on platforms where it helps.
-    // No-op on non-Linux/non-glibc targets. ADR 0138.
-    if wal.inner.auto_checkpoint.release_freed_after_checkpoint {
-        super::platform::release_freed_heap();
+    // The final WAL durability sync is already in flight on the I/O worker.
+    // Invalidate the page cache now so this work overlaps that sync; readers
+    // are blocked by checkpoint_pending until this function returns. When no
+    // worker is used this still happens before the synchronous final sync.
+    if let Err(error) = pager.invalidate_cache_after_local_checkpoint() {
+        cleanup_error.get_or_insert(error);
     }
+    if let Err(error) = wal.refresh_sibling_pagers_after_checkpoint(pager) {
+        cleanup_error.get_or_insert(error);
+    }
+
+    // Return freed heap arenas to the OS on platforms where it helps.
+    // No-op on non-Linux/non-glibc targets. ADR 0138. Gate small checkpoints
+    // (< 4 MiB copyback) so frequent auto-checkpoints do not pay malloc_trim
+    // overhead for negligible freed memory. Run on a helper thread so its brief
+    // CPU spike overlaps the final WAL durability sync.
+    let trim_enabled = cfg!(all(target_os = "linux", target_env = "gnu"))
+        && wal.inner.auto_checkpoint.release_freed_after_checkpoint
+        && copyback_bytes >= 4 * 1024 * 1024;
+    let trim_handle = if trim_enabled {
+        match std::thread::Builder::new()
+            .name("decentdb-checkpoint-trim".into())
+            .spawn(super::platform::release_freed_heap)
+        {
+            Ok(handle) => Some(handle),
+            Err(_) => {
+                super::platform::release_freed_heap();
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let mut worker_error = None;
     let final_sync_result = if let Some(worker) = io_worker.as_mut() {
@@ -289,14 +344,18 @@ pub(crate) fn checkpoint(
         writer::sync_truncated_wal(wal)
     };
     let truncate_outcome = writer::finish_truncate_to_header(pending_truncate, final_sync_result);
-
-    let mut final_publish_error = None;
-    if truncate_outcome.final_sync_succeeded
-        && let Err(error) = wal.publish_process_checkpoint(safe_lsn, wal.latest_snapshot())
-    {
-        final_publish_error = Some(error);
+    if let Some(handle) = trim_handle {
+        let _ = handle.join();
     }
 
+    let mut final_publish_error = None;
+    // The first publication above records the pre-truncation WAL end. After
+    // truncation (successful or reconciled after an error) publish the local
+    // end again so a later commit cannot be rejected as a WAL-end regression.
+    // The main database pages were already made durable before truncation.
+    if let Err(error) = wal.publish_process_checkpoint(safe_lsn, wal.latest_snapshot()) {
+        final_publish_error = Some(error);
+    }
     if let Some(error) = truncate_outcome.post_logical_error {
         return Err(error);
     }
@@ -330,18 +389,12 @@ fn copyback_latest_versions(
     let batch_pages = (COPYBACK_BATCH_BYTES / page_size).max(1);
     let batch_capacity = batch_pages * page_size;
     let total_copyback_bytes = latest_versions.len().saturating_mul(page_size);
-    let is_one_contiguous_run = latest_versions.windows(2).all(|versions| {
-        versions[0]
-            .0
-            .checked_add(1)
-            .is_some_and(|next_page_id| next_page_id == versions[1].0)
-    });
 
-    // Large contiguous checkpoints can overlap WAL materialization for the
-    // next batch with the current database-file pwrite. Keep small and sparse
+    // Large checkpoints overlap WAL materialization for the next batch with
+    // the current database-file pwrite across contiguous runs. Keep small
     // checkpoints on the simpler single-threaded path: they do not have
     // enough copyback work to amortize thread launch and channel handoff.
-    if total_copyback_bytes > batch_capacity && is_one_contiguous_run {
+    if total_copyback_bytes > batch_capacity {
         return copyback_contiguous_pipelined(
             wal,
             pager,
@@ -573,12 +626,16 @@ fn produce_copyback_batches(
     worker: &CheckpointIoWorker,
 ) -> Result<()> {
     let mut current = allocate_copyback_buffer(batch_capacity)?;
-    let mut current_start_page = latest_versions.first().map(|(page_id, _)| *page_id);
+    let mut current_start_page: Option<PageId> = None;
+    let mut expected_next_page: Option<PageId> = None;
     let mut wal_read_ahead = CheckpointWalReadAhead::default();
     let mut outstanding = false;
 
     for (page_id, version) in latest_versions {
-        if current.len() > batch_capacity.saturating_sub(page_size) {
+        if !current.is_empty()
+            && (expected_next_page != Some(*page_id)
+                || current.len() > batch_capacity.saturating_sub(page_size))
+        {
             dispatch_copyback_batch(
                 &mut current,
                 &mut current_start_page,
@@ -586,6 +643,8 @@ fn produce_copyback_batches(
                 batch_capacity,
                 worker,
             )?;
+            current_start_page = Some(*page_id);
+        } else if current.is_empty() {
             current_start_page = Some(*page_id);
         }
         append_checkpoint_page(
@@ -598,6 +657,7 @@ fn produce_copyback_batches(
             &mut wal_read_ahead,
             &mut current,
         )?;
+        expected_next_page = page_id.checked_add(1);
     }
     if !current.is_empty() {
         dispatch_copyback_batch(

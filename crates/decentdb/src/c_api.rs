@@ -188,6 +188,76 @@ impl Default for DdbValueView {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DdbCompactBytes {
+    pub data: *const u8,
+    pub len: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DdbCompactPair {
+    pub first: u64,
+    pub second: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DdbCompactInterval {
+    pub months: i32,
+    pub days: i32,
+    pub micros: i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union DdbCompactValueData {
+    pub int64_value: i64,
+    pub float64_value: f64,
+    pub bytes: DdbCompactBytes,
+    pub uuid_bytes: [u8; 16],
+    pub pair: DdbCompactPair,
+    pub interval: DdbCompactInterval,
+    pub network: [u8; 16],
+}
+
+impl Default for DdbCompactValueData {
+    fn default() -> Self {
+        Self { int64_value: 0 }
+    }
+}
+
+impl std::fmt::Debug for DdbCompactValueData {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("DdbCompactValueData(..)")
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct DdbCompactValue {
+    pub tag: u32,
+    pub bool_value: u8,
+    pub decimal_scale: u8,
+    pub ip_family_or_mac_len: u8,
+    pub cidr_prefix_len: u8,
+    pub value: DdbCompactValueData,
+}
+
+impl Default for DdbCompactValue {
+    fn default() -> Self {
+        Self {
+            tag: DdbValueTag::Null as u32,
+            bool_value: 0,
+            decimal_scale: 0,
+            ip_family_or_mac_len: 0,
+            cidr_prefix_len: 0,
+            value: DdbCompactValueData::default(),
+        }
+    }
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct DdbRowI64TextF64View {
     pub int64_value: i64,
@@ -236,6 +306,7 @@ pub struct StmtHandle {
     current_row: Option<usize>,
     next_row_index: usize,
     row_views: Vec<DdbValueView>,
+    compact_row_views: Vec<DdbCompactValue>,
     row_i64_text_f64_views: Vec<DdbRowI64TextF64View>,
 }
 
@@ -758,6 +829,190 @@ fn populate_stmt_row_views(stmt: &mut StmtHandle) -> Result<()> {
     Ok(())
 }
 
+fn populate_all_stmt_row_views(stmt: &mut StmtHandle) -> Result<(usize, usize)> {
+    let result = stmt
+        .result
+        .as_ref()
+        .ok_or_else(|| DbError::internal("statement execution did not produce a result"))?;
+    let total_rows = result.rows().len();
+    let col_count = result.columns().len();
+    if total_rows == 0 {
+        stmt.current_row = None;
+        stmt.next_row_index = 0;
+        stmt.row_views.clear();
+        return Ok((0, col_count));
+    }
+    stmt.row_views.resize(
+        total_rows.saturating_mul(col_count),
+        DdbValueView::default(),
+    );
+    for row_index in 0..total_rows {
+        let row = result
+            .rows()
+            .get(row_index)
+            .ok_or_else(|| DbError::internal("statement row cursor is out of bounds"))?;
+        for (column_index, value) in row.values().iter().enumerate() {
+            let view_index = row_index
+                .saturating_mul(col_count)
+                .saturating_add(column_index);
+            fill_ffi_value_view(&mut stmt.row_views[view_index], value);
+        }
+    }
+    stmt.current_row = Some(total_rows - 1);
+    stmt.next_row_index = total_rows;
+    Ok((total_rows, col_count))
+}
+
+fn fill_compact_value(out: &mut DdbCompactValue, value: &Value) {
+    *out = DdbCompactValue::default();
+    match value {
+        Value::Null => {}
+        Value::Int64(inner) => {
+            out.tag = DdbValueTag::Int64 as u32;
+            out.value.int64_value = *inner;
+        }
+        Value::Float64(inner) => {
+            out.tag = DdbValueTag::Float64 as u32;
+            out.value.float64_value = *inner;
+        }
+        Value::Bool(inner) => {
+            out.tag = DdbValueTag::Bool as u32;
+            out.bool_value = u8::from(*inner);
+        }
+        Value::Text(inner) => {
+            out.tag = DdbValueTag::Text as u32;
+            out.value.bytes = DdbCompactBytes {
+                data: inner.as_bytes().as_ptr(),
+                len: inner.len(),
+            };
+        }
+        Value::Blob(inner) => {
+            out.tag = DdbValueTag::Blob as u32;
+            out.value.bytes = DdbCompactBytes {
+                data: inner.as_ptr(),
+                len: inner.len(),
+            };
+        }
+        Value::Geometry(inner) => {
+            out.tag = DdbValueTag::Geometry as u32;
+            out.value.bytes = DdbCompactBytes {
+                data: inner.as_ptr(),
+                len: inner.len(),
+            };
+        }
+        Value::Geography(inner) => {
+            out.tag = DdbValueTag::Geography as u32;
+            out.value.bytes = DdbCompactBytes {
+                data: inner.as_ptr(),
+                len: inner.len(),
+            };
+        }
+        Value::Decimal { scaled, scale } => {
+            out.tag = DdbValueTag::Decimal as u32;
+            out.decimal_scale = *scale;
+            out.value.int64_value = *scaled;
+        }
+        Value::Uuid(inner) => {
+            out.tag = DdbValueTag::Uuid as u32;
+            out.value.uuid_bytes = *inner;
+        }
+        Value::TimestampMicros(inner) => {
+            out.tag = DdbValueTag::TimestampMicros as u32;
+            out.value.int64_value = *inner;
+        }
+        Value::Enum {
+            enum_type_id,
+            label_id,
+        } => {
+            out.tag = DdbValueTag::Enum as u32;
+            out.value.pair = DdbCompactPair {
+                first: *enum_type_id,
+                second: *label_id,
+            };
+        }
+        Value::IpAddr { family, addr } => {
+            out.tag = DdbValueTag::IpAddr as u32;
+            out.ip_family_or_mac_len = *family;
+            out.value.network = *addr;
+        }
+        Value::Cidr {
+            family,
+            prefix_len,
+            network,
+        } => {
+            out.tag = DdbValueTag::Cidr as u32;
+            out.ip_family_or_mac_len = *family;
+            out.cidr_prefix_len = *prefix_len;
+            out.value.network = *network;
+        }
+        Value::MacAddr { len, bytes } => {
+            out.tag = DdbValueTag::MacAddr as u32;
+            out.ip_family_or_mac_len = *len;
+            let mut network = [0_u8; 16];
+            network[..8].copy_from_slice(bytes);
+            out.value.network = network;
+        }
+        Value::DateDays(inner) => {
+            out.tag = DdbValueTag::Date as u32;
+            out.value.int64_value = i64::from(*inner);
+        }
+        Value::TimeMicros(inner) => {
+            out.tag = DdbValueTag::Time as u32;
+            out.value.int64_value = *inner;
+        }
+        Value::TimestampTzMicros(inner) => {
+            out.tag = DdbValueTag::TimestamptzMicros as u32;
+            out.value.int64_value = *inner;
+        }
+        Value::Interval {
+            months,
+            days,
+            micros,
+        } => {
+            out.tag = DdbValueTag::Interval as u32;
+            out.value.interval = DdbCompactInterval {
+                months: *months,
+                days: *days,
+                micros: *micros,
+            };
+        }
+    }
+}
+
+fn populate_all_stmt_compact_row_views(stmt: &mut StmtHandle) -> Result<(usize, usize)> {
+    let result = stmt
+        .result
+        .as_ref()
+        .ok_or_else(|| DbError::internal("statement execution did not produce a result"))?;
+    let total_rows = result.rows().len();
+    let col_count = result.columns().len();
+    if total_rows == 0 {
+        stmt.current_row = None;
+        stmt.next_row_index = 0;
+        stmt.compact_row_views.clear();
+        return Ok((0, col_count));
+    }
+    stmt.compact_row_views.resize(
+        total_rows.saturating_mul(col_count),
+        DdbCompactValue::default(),
+    );
+    for row_index in 0..total_rows {
+        let row = result
+            .rows()
+            .get(row_index)
+            .ok_or_else(|| DbError::internal("statement row cursor is out of bounds"))?;
+        for (column_index, value) in row.values().iter().enumerate() {
+            let view_index = row_index
+                .saturating_mul(col_count)
+                .saturating_add(column_index);
+            fill_compact_value(&mut stmt.compact_row_views[view_index], value);
+        }
+    }
+    stmt.current_row = Some(total_rows - 1);
+    stmt.next_row_index = total_rows;
+    Ok((total_rows, col_count))
+}
+
 fn row_i64_text_f64_view(result: &QueryResult, row_index: usize) -> Result<DdbRowI64TextF64View> {
     let row = result
         .rows()
@@ -830,6 +1085,7 @@ fn invalidate_stmt_result(stmt: &mut StmtHandle) {
     stmt.current_row = None;
     stmt.next_row_index = 0;
     stmt.row_views.clear();
+    stmt.compact_row_views.clear();
     stmt.row_i64_text_f64_views.clear();
 }
 
@@ -3073,6 +3329,7 @@ pub extern "C" fn ddb_db_prepare(
             current_row: None,
             next_row_index: 0,
             row_views: Vec::new(),
+            compact_row_views: Vec::new(),
             row_i64_text_f64_views: Vec::new(),
         });
         *out_ptr(out_stmt, "out_stmt")? = Box::into_raw(handle);
@@ -3643,6 +3900,62 @@ pub extern "C" fn ddb_stmt_execute_batch_typed(
 }
 
 #[unsafe(no_mangle)]
+/// Resets and executes a zero-parameter statement, returning all row views in
+/// one FFI boundary crossing.
+///
+/// The returned view matrix is borrowed from the statement and remains valid
+/// until the next statement call or `ddb_stmt_free`.
+pub extern "C" fn ddb_stmt_reset_step_fetch_row_views(
+    stmt: *mut StmtHandle,
+    out_values: *mut *const DdbValueView,
+    out_rows: *mut usize,
+    out_columns: *mut usize,
+) -> u32 {
+    ffi_boundary(|| {
+        let stmt = handle_mut(stmt, "stmt")?;
+        invalidate_stmt_result(stmt);
+        execute_stmt_if_needed(stmt)?;
+        let (rows, columns) = populate_all_stmt_row_views(stmt)?;
+        *out_ptr(out_rows, "out_rows")? = rows;
+        *out_ptr(out_columns, "out_columns")? = columns;
+        *out_ptr(out_values, "out_values")? = if stmt.row_views.is_empty() {
+            ptr::null()
+        } else {
+            stmt.row_views.as_ptr()
+        };
+        Ok(())
+    })
+}
+
+/// Resets and executes a zero-parameter statement, returning all rows in a
+/// compact row-view matrix.
+///
+/// The returned view matrix is borrowed from the statement and remains valid
+/// until the next statement call or `ddb_stmt_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn ddb_stmt_reset_step_fetch_compact_row_views(
+    stmt: *mut StmtHandle,
+    out_values: *mut *const DdbCompactValue,
+    out_rows: *mut usize,
+    out_columns: *mut usize,
+) -> u32 {
+    ffi_boundary(|| {
+        let stmt = handle_mut(stmt, "stmt")?;
+        invalidate_stmt_result(stmt);
+        execute_stmt_if_needed(stmt)?;
+        let (rows, columns) = populate_all_stmt_compact_row_views(stmt)?;
+        *out_ptr(out_rows, "out_rows")? = rows;
+        *out_ptr(out_columns, "out_columns")? = columns;
+        *out_ptr(out_values, "out_values")? = if stmt.compact_row_views.is_empty() {
+            ptr::null()
+        } else {
+            stmt.compact_row_views.as_ptr()
+        };
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn ddb_stmt_step(stmt: *mut StmtHandle, out_has_row: *mut u8) -> u32 {
     ffi_boundary(|| {
         let stmt = handle_mut(stmt, "stmt")?;
@@ -3828,6 +4141,80 @@ pub extern "C" fn ddb_stmt_rebind_values_step_row_view(
     })
 }
 
+#[unsafe(no_mangle)]
+/// Rebinds core positional parameters, executes, and returns all row views in
+/// one FFI boundary crossing.
+///
+/// The returned view matrix is borrowed from the statement and remains valid
+/// until the next statement call or `ddb_stmt_free`.
+pub extern "C" fn ddb_stmt_rebind_values_fetch_row_views(
+    stmt: *mut StmtHandle,
+    values: *const DdbValue,
+    value_count: usize,
+    out_values: *mut *const DdbValueView,
+    out_rows: *mut usize,
+    out_columns: *mut usize,
+) -> u32 {
+    ffi_boundary(|| {
+        let stmt = handle_mut(stmt, "stmt")?;
+        let values = ptr_slice(values, value_count, "values")?;
+        invalidate_stmt_result(stmt);
+        if stmt.bindings.len() != value_count {
+            stmt.bindings.resize(value_count, Value::Null);
+        }
+        for (slot, value) in stmt.bindings.iter_mut().zip(values.iter()) {
+            assign_core_ddb_value_slot(slot, value)?;
+        }
+        execute_stmt_if_needed(stmt)?;
+        let (rows, columns) = populate_all_stmt_row_views(stmt)?;
+        *out_ptr(out_rows, "out_rows")? = rows;
+        *out_ptr(out_columns, "out_columns")? = columns;
+        *out_ptr(out_values, "out_values")? = if stmt.row_views.is_empty() {
+            ptr::null()
+        } else {
+            stmt.row_views.as_ptr()
+        };
+        Ok(())
+    })
+}
+
+/// Combined reset+bind+execute+fetch of a parameterized statement into a
+/// compact row-view matrix.
+///
+/// The returned view matrix is borrowed from the statement and remains valid
+/// until the next statement call or `ddb_stmt_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn ddb_stmt_rebind_values_fetch_compact_row_views(
+    stmt: *mut StmtHandle,
+    values: *const DdbValue,
+    value_count: usize,
+    out_values: *mut *const DdbCompactValue,
+    out_rows: *mut usize,
+    out_columns: *mut usize,
+) -> u32 {
+    ffi_boundary(|| {
+        let stmt = handle_mut(stmt, "stmt")?;
+        let values = ptr_slice(values, value_count, "values")?;
+        invalidate_stmt_result(stmt);
+        if stmt.bindings.len() != value_count {
+            stmt.bindings.resize(value_count, Value::Null);
+        }
+        for (slot, value) in stmt.bindings.iter_mut().zip(values.iter()) {
+            assign_core_ddb_value_slot(slot, value)?;
+        }
+        execute_stmt_if_needed(stmt)?;
+        let (rows, columns) = populate_all_stmt_compact_row_views(stmt)?;
+        *out_ptr(out_rows, "out_rows")? = rows;
+        *out_ptr(out_columns, "out_columns")? = columns;
+        *out_ptr(out_values, "out_values")? = if stmt.compact_row_views.is_empty() {
+            ptr::null()
+        } else {
+            stmt.compact_row_views.as_ptr()
+        };
+        Ok(())
+    })
+}
+
 /// Combined reset+bind(text,int64)+execute+affected_rows in a single FFI
 /// boundary crossing.
 #[unsafe(no_mangle)]
@@ -3848,20 +4235,28 @@ pub extern "C" fn ddb_stmt_rebind_text_int64_execute(
         stmt.next_row_index = 0;
         stmt.row_views.clear();
         stmt.row_i64_text_f64_views.clear();
-        let text_val = Value::Text(text.to_string());
-        let int_val = Value::Int64(int_value);
         match stmt.bindings.len() {
             0 => {
-                stmt.bindings.push(text_val);
-                stmt.bindings.push(int_val);
+                stmt.bindings.push(Value::Text(text.to_string()));
+                stmt.bindings.push(Value::Int64(int_value));
             }
             1 => {
-                stmt.bindings[0] = text_val;
-                stmt.bindings.push(int_val);
+                if let Value::Text(buf) = &mut stmt.bindings[0] {
+                    buf.clear();
+                    buf.push_str(text);
+                } else {
+                    stmt.bindings[0] = Value::Text(text.to_string());
+                }
+                stmt.bindings.push(Value::Int64(int_value));
             }
             _ => {
-                stmt.bindings[0] = text_val;
-                stmt.bindings[1] = int_val;
+                if let Value::Text(buf) = &mut stmt.bindings[0] {
+                    buf.clear();
+                    buf.push_str(text);
+                } else {
+                    stmt.bindings[0] = Value::Text(text.to_string());
+                }
+                stmt.bindings[1] = Value::Int64(int_value);
             }
         }
         execute_stmt_if_needed(stmt)?;
@@ -3892,19 +4287,23 @@ pub extern "C" fn ddb_stmt_rebind_int64_text_execute(
         stmt.row_views.clear();
         stmt.row_i64_text_f64_views.clear();
         let int_val = Value::Int64(int_value);
-        let text_val = Value::Text(text.to_string());
         match stmt.bindings.len() {
             0 => {
                 stmt.bindings.push(int_val);
-                stmt.bindings.push(text_val);
+                stmt.bindings.push(Value::Text(text.to_string()));
             }
             1 => {
                 stmt.bindings[0] = int_val;
-                stmt.bindings.push(text_val);
+                stmt.bindings.push(Value::Text(text.to_string()));
             }
             _ => {
                 stmt.bindings[0] = int_val;
-                stmt.bindings[1] = text_val;
+                if let Value::Text(buf) = &mut stmt.bindings[1] {
+                    buf.clear();
+                    buf.push_str(text);
+                } else {
+                    stmt.bindings[1] = Value::Text(text.to_string());
+                }
             }
         }
         execute_stmt_if_needed(stmt)?;
@@ -5956,6 +6355,174 @@ mod tests {
         assert!(out_vals.is_null());
 
         assert_eq!(ddb_stmt_free(&mut sel), DDB_OK);
+        assert_eq!(ddb_db_free(&mut db), DDB_OK);
+    }
+
+    #[test]
+    fn ffi_stmt_combined_row_view_fetch_returns_all_rows() {
+        let mut db = ptr::null_mut();
+        let path = CString::new(":memory:").expect("path");
+        assert_eq!(ddb_db_open_or_create(path.as_ptr(), &mut db), DDB_OK);
+        run_sql(
+            db,
+            "CREATE TABLE t (id INT64 PRIMARY KEY, name TEXT, score FLOAT64)",
+        );
+        run_sql(
+            db,
+            "INSERT INTO t (id, name, score) VALUES (1, 'Ada', 1.5), (2, 'Grace', 2.5), (3, 'Linus', 3.5)",
+        );
+
+        let select = CString::new("SELECT id, name, score FROM t ORDER BY id").expect("select");
+        let mut stmt = ptr::null_mut();
+        assert_eq!(ddb_db_prepare(db, select.as_ptr(), &mut stmt), DDB_OK);
+        let mut out_values: *const DdbValueView = ptr::null();
+        let mut out_rows = 0_usize;
+        let mut out_columns = 0_usize;
+        assert_eq!(
+            ddb_stmt_reset_step_fetch_row_views(
+                stmt,
+                &mut out_values,
+                &mut out_rows,
+                &mut out_columns,
+            ),
+            DDB_OK
+        );
+        assert_eq!(out_rows, 3);
+        assert_eq!(out_columns, 3);
+        let views = unsafe { std::slice::from_raw_parts(out_values, out_rows * out_columns) };
+        assert_eq!(views[0].int64_value, 1);
+        assert_eq!(views[1].tag, DdbValueTag::Text as u32);
+        assert_eq!(views[2].float64_value, 1.5);
+        assert_eq!(views[6].int64_value, 3);
+        assert_eq!(views[8].float64_value, 3.5);
+        assert_eq!(ddb_stmt_free(&mut stmt), DDB_OK);
+
+        let select_one =
+            CString::new("SELECT id, name, score FROM t WHERE id = $1").expect("select one");
+        assert_eq!(ddb_db_prepare(db, select_one.as_ptr(), &mut stmt), DDB_OK);
+        let mut key = [DdbValue::default(); 1];
+        key[0].tag = DdbValueTag::Int64 as u32;
+        key[0].int64_value = 2;
+        assert_eq!(
+            ddb_stmt_rebind_values_fetch_row_views(
+                stmt,
+                key.as_ptr(),
+                1,
+                &mut out_values,
+                &mut out_rows,
+                &mut out_columns,
+            ),
+            DDB_OK
+        );
+        assert_eq!(out_rows, 1);
+        assert_eq!(out_columns, 3);
+        let views = unsafe { std::slice::from_raw_parts(out_values, out_rows * out_columns) };
+        assert_eq!(views[0].int64_value, 2);
+        assert_eq!(views[1].tag, DdbValueTag::Text as u32);
+        assert_eq!(views[2].float64_value, 2.5);
+
+        key[0].int64_value = 999;
+        assert_eq!(
+            ddb_stmt_rebind_values_fetch_row_views(
+                stmt,
+                key.as_ptr(),
+                1,
+                &mut out_values,
+                &mut out_rows,
+                &mut out_columns,
+            ),
+            DDB_OK
+        );
+        assert_eq!(out_rows, 0);
+        assert_eq!(out_columns, 3);
+        assert!(out_values.is_null());
+        assert_eq!(ddb_stmt_free(&mut stmt), DDB_OK);
+        assert_eq!(ddb_db_free(&mut db), DDB_OK);
+    }
+
+    #[test]
+    fn ffi_stmt_compact_row_view_fetch_returns_all_rows() {
+        let mut db = ptr::null_mut();
+        let path = CString::new(":memory:").expect("path");
+        assert_eq!(ddb_db_open_or_create(path.as_ptr(), &mut db), DDB_OK);
+        run_sql(
+            db,
+            "CREATE TABLE t (id INT64 PRIMARY KEY, name TEXT, score FLOAT64)",
+        );
+        run_sql(
+            db,
+            "INSERT INTO t (id, name, score) VALUES (1, 'Ada', 1.5), (2, 'Grace', 2.5), (3, 'Linus', 3.5)",
+        );
+
+        let select = CString::new("SELECT id, name, score FROM t ORDER BY id").expect("select");
+        let mut stmt = ptr::null_mut();
+        assert_eq!(ddb_db_prepare(db, select.as_ptr(), &mut stmt), DDB_OK);
+        let mut out_values: *const DdbCompactValue = ptr::null();
+        let mut out_rows = 0_usize;
+        let mut out_columns = 0_usize;
+        assert_eq!(
+            ddb_stmt_reset_step_fetch_compact_row_views(
+                stmt,
+                &mut out_values,
+                &mut out_rows,
+                &mut out_columns,
+            ),
+            DDB_OK
+        );
+        assert_eq!(out_rows, 3);
+        assert_eq!(out_columns, 3);
+        let cells = unsafe { std::slice::from_raw_parts(out_values, out_rows * out_columns) };
+        assert_eq!(cells[0].tag, DdbValueTag::Int64 as u32);
+        assert_eq!(unsafe { cells[0].value.int64_value }, 1);
+        assert_eq!(cells[1].tag, DdbValueTag::Text as u32);
+        let name = unsafe { cells[1].value.bytes };
+        let name_bytes = unsafe { std::slice::from_raw_parts(name.data, name.len) };
+        assert_eq!(name_bytes, b"Ada");
+        assert_eq!(cells[2].tag, DdbValueTag::Float64 as u32);
+        assert_eq!(unsafe { cells[2].value.float64_value }, 1.5);
+        assert_eq!(unsafe { cells[6].value.int64_value }, 3);
+        assert_eq!(unsafe { cells[8].value.float64_value }, 3.5);
+        assert_eq!(ddb_stmt_free(&mut stmt), DDB_OK);
+
+        let select_one =
+            CString::new("SELECT id, name, score FROM t WHERE id = $1").expect("select one");
+        assert_eq!(ddb_db_prepare(db, select_one.as_ptr(), &mut stmt), DDB_OK);
+        let mut key = [DdbValue::default(); 1];
+        key[0].tag = DdbValueTag::Int64 as u32;
+        key[0].int64_value = 2;
+        assert_eq!(
+            ddb_stmt_rebind_values_fetch_compact_row_views(
+                stmt,
+                key.as_ptr(),
+                1,
+                &mut out_values,
+                &mut out_rows,
+                &mut out_columns,
+            ),
+            DDB_OK
+        );
+        assert_eq!(out_rows, 1);
+        assert_eq!(out_columns, 3);
+        let cells = unsafe { std::slice::from_raw_parts(out_values, out_rows * out_columns) };
+        assert_eq!(unsafe { cells[0].value.int64_value }, 2);
+        assert_eq!(unsafe { cells[2].value.float64_value }, 2.5);
+
+        key[0].int64_value = 999;
+        assert_eq!(
+            ddb_stmt_rebind_values_fetch_compact_row_views(
+                stmt,
+                key.as_ptr(),
+                1,
+                &mut out_values,
+                &mut out_rows,
+                &mut out_columns,
+            ),
+            DDB_OK
+        );
+        assert_eq!(out_rows, 0);
+        assert_eq!(out_columns, 3);
+        assert!(out_values.is_null());
+        assert_eq!(ddb_stmt_free(&mut stmt), DDB_OK);
         assert_eq!(ddb_db_free(&mut db), DDB_OK);
     }
 

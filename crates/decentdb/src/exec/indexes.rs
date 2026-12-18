@@ -2,6 +2,60 @@
 
 use super::*;
 
+fn raw_int64_index_key_from_row_bytes(
+    runtime: &EngineRuntime,
+    index: &IndexSchema,
+    table: &TableSchema,
+    row_bytes: &[u8],
+    position: usize,
+) -> Result<Option<i64>> {
+    if let Some((_, _, span)) = Row::locate_field_span(row_bytes, position)? {
+        if span.tag == crate::record::row::TAG_NULL {
+            return Ok(None);
+        }
+        if span.tag == crate::record::row::TAG_INT64
+            && let Some(value) = Row::decode_int64_span_payload(&row_bytes[span.start..span.end])
+        {
+            return Ok(Some(value));
+        }
+    }
+    let decoded = Row::decode(row_bytes)?;
+    match compute_index_key(runtime, index, table, decoded.values())? {
+        Some(RuntimeBtreeKey::Int64(value)) => Ok(Some(value)),
+        None => Ok(None),
+        _ => Err(DbError::internal(
+            "typed INT64 runtime index received an encoded key",
+        )),
+    }
+}
+
+fn raw_uuid_index_key_from_row_bytes(
+    runtime: &EngineRuntime,
+    index: &IndexSchema,
+    table: &TableSchema,
+    row_bytes: &[u8],
+    position: usize,
+) -> Result<Option<[u8; 16]>> {
+    if let Some((_, _, span)) = Row::locate_field_span(row_bytes, position)? {
+        if span.tag == crate::record::row::TAG_NULL {
+            return Ok(None);
+        }
+        if span.tag == crate::record::row::TAG_UUID && span.end - span.start == 16 {
+            let mut key = [0_u8; 16];
+            key.copy_from_slice(&row_bytes[span.start..span.end]);
+            return Ok(Some(key));
+        }
+    }
+    let decoded = Row::decode(row_bytes)?;
+    match compute_index_key(runtime, index, table, decoded.values())? {
+        Some(RuntimeBtreeKey::Uuid(value)) => Ok(Some(value)),
+        None => Ok(None),
+        _ => Err(DbError::internal(
+            "typed UUID runtime index received an encoded key",
+        )),
+    }
+}
+
 pub(crate) fn build_runtime_index(
     index: &IndexSchema,
     runtime: &EngineRuntime,
@@ -39,8 +93,36 @@ pub(crate) fn build_runtime_index(
             let int64_keys = btree_uses_typed_int64_keys(index, table);
             let uuid_keys = btree_uses_typed_uuid_keys(index, table);
             let mut covering = covering_payloads_for_index(index, table);
+            let raw_single_position = (prepared_eval.is_none()
+                && covering.is_none()
+                && generated_columns_are_stored(table))
+            .then(|| single_plain_index_column_position(index, table))
+            .flatten();
             if index.unique && int64_keys {
                 let mut keys = UniqueInt64Keys::new();
+                if let (TableRowSource::Paged(manifest), Some(position)) =
+                    (source, raw_single_position)
+                {
+                    manifest.visit_row_bytes(|row_id, row_bytes| {
+                        let Some(key) = raw_int64_index_key_from_row_bytes(
+                            runtime, index, table, row_bytes, position,
+                        )?
+                        else {
+                            return Ok(());
+                        };
+                        if keys.insert(key, row_id).is_some() {
+                            return Err(DbError::corruption(format!(
+                                "unique index {} contains duplicate keys",
+                                index.name
+                            )));
+                        }
+                        Ok(())
+                    })?;
+                    return Ok(RuntimeIndex::Btree {
+                        keys: RuntimeBtreeKeys::UniqueInt64(Arc::new(keys), BTreeSet::new()),
+                        covering,
+                    });
+                }
                 for row in source.rows() {
                     let row = row?;
                     let Some(key) = compute_key(runtime, row.values())? else {
@@ -70,6 +152,29 @@ pub(crate) fn build_runtime_index(
                 })
             } else if index.unique && uuid_keys {
                 let mut keys = BTreeMap::<[u8; 16], i64>::new();
+                if let (TableRowSource::Paged(manifest), Some(position)) =
+                    (source, raw_single_position)
+                {
+                    manifest.visit_row_bytes(|row_id, row_bytes| {
+                        let Some(key) = raw_uuid_index_key_from_row_bytes(
+                            runtime, index, table, row_bytes, position,
+                        )?
+                        else {
+                            return Ok(());
+                        };
+                        if keys.insert(key, row_id).is_some() {
+                            return Err(DbError::corruption(format!(
+                                "unique index {} contains duplicate keys",
+                                index.name
+                            )));
+                        }
+                        Ok(())
+                    })?;
+                    return Ok(RuntimeIndex::Btree {
+                        keys: RuntimeBtreeKeys::UniqueUuid(Arc::new(keys), BTreeSet::new()),
+                        covering,
+                    });
+                }
                 for row in source.rows() {
                     let row = row?;
                     let Some(key) = compute_key(runtime, row.values())? else {
@@ -128,6 +233,22 @@ pub(crate) fn build_runtime_index(
                 })
             } else if int64_keys {
                 let mut keys = NonUniqueInt64Keys::new();
+                if let (TableRowSource::Paged(manifest), Some(position)) =
+                    (source, raw_single_position)
+                {
+                    manifest.visit_row_bytes(|row_id, row_bytes| {
+                        if let Some(key) = raw_int64_index_key_from_row_bytes(
+                            runtime, index, table, row_bytes, position,
+                        )? {
+                            keys.insert_row_id(key, row_id);
+                        }
+                        Ok(())
+                    })?;
+                    return Ok(RuntimeIndex::Btree {
+                        keys: RuntimeBtreeKeys::NonUniqueInt64(Arc::new(keys), BTreeSet::new()),
+                        covering,
+                    });
+                }
                 for row in source.rows() {
                     let row = row?;
                     let Some(key) = compute_key(runtime, row.values())? else {
@@ -152,6 +273,22 @@ pub(crate) fn build_runtime_index(
                 })
             } else if uuid_keys {
                 let mut keys = BTreeMap::<[u8; 16], Vec<i64>>::new();
+                if let (TableRowSource::Paged(manifest), Some(position)) =
+                    (source, raw_single_position)
+                {
+                    manifest.visit_row_bytes(|row_id, row_bytes| {
+                        if let Some(key) = raw_uuid_index_key_from_row_bytes(
+                            runtime, index, table, row_bytes, position,
+                        )? {
+                            keys.entry(key).or_default().push(row_id);
+                        }
+                        Ok(())
+                    })?;
+                    return Ok(RuntimeIndex::Btree {
+                        keys: RuntimeBtreeKeys::NonUniqueUuid(Arc::new(keys), BTreeSet::new()),
+                        covering,
+                    });
+                }
                 for row in source.rows() {
                     let row = row?;
                     let Some(key) = compute_key(runtime, row.values())? else {
@@ -287,7 +424,10 @@ pub(crate) fn build_runtime_index(
                         if index.unique && key_values.iter().any(|v| matches!(v, Value::Null)) {
                             continue;
                         }
-                        RuntimeEncodedKey::from_vec(Row::new(key_values).encode()?)
+                        RuntimeEncodedKey::from_vec(encode_composite_index_key_for_index(
+                            index,
+                            &key_values,
+                        )?)
                     } else {
                         let Some(encoded) = compute_key(runtime, values)? else {
                             continue;
@@ -518,9 +658,46 @@ impl EngineRuntime {
         state: PersistedTableState,
         chunk_payloads: &[TablePageManifestChunk],
     ) -> Result<Option<PageId>> {
-        let needs_locator_cache = self.should_cache_deferred_paged_row_locators(table_name);
+        let needs_locator_cache =
+            self.should_cache_deferred_paged_row_locators(table_name) && state.row_count <= 4096;
         if needs_locator_cache {
             self.cache_deferred_paged_row_locators(table_name, state, chunk_payloads)?;
+        } else {
+            // Building locators scans every chunk and row. That is cheaper
+            // than materializing the table when the manifest fits the cache,
+            // but it must not become an O(N) tax on every single-row write to
+            // a large table. Deferred reads can still materialize on demand.
+            self.deferred_paged_row_locator_caches_mut()
+                .remove(table_name);
+        }
+
+        if db.config().persistent_pk_index {
+            build_persistent_pk_index_root_from_chunk_payloads(db, chunk_payloads)
+        } else {
+            Ok(None)
+        }
+    }
+    pub(crate) fn refresh_paged_lookup_cache_and_pk_index_from_manifest(
+        &mut self,
+        db: &crate::db::Db,
+        table_name: &str,
+        state: PersistedTableState,
+        chunk_payloads: &[TablePageManifestChunk],
+        rows: &TablePageDirectory,
+    ) -> Result<Option<PageId>> {
+        let needs_locator_cache =
+            self.should_cache_deferred_paged_row_locators(table_name) && state.row_count <= 4096;
+        if needs_locator_cache {
+            let cache = match super::build_deferred_paged_row_locator_cache_from_directory(
+                state,
+                chunk_payloads,
+                rows,
+            )? {
+                Some(cache) => cache,
+                None => super::build_deferred_paged_row_locator_cache(state, chunk_payloads)?,
+            };
+            self.deferred_paged_row_locator_caches_mut()
+                .insert(table_name.to_string(), Arc::new(cache));
         } else {
             self.deferred_paged_row_locator_caches_mut()
                 .remove(table_name);
@@ -532,6 +709,37 @@ impl EngineRuntime {
             Ok(None)
         }
     }
+
+    pub(crate) fn refresh_paged_lookup_cache_and_incremental_pk_index(
+        &mut self,
+        db: &crate::db::Db,
+        table_name: &str,
+        state: PersistedTableState,
+        chunk_payloads: &[TablePageManifestChunk],
+        previous_chunks: &[TablePageManifestChunk],
+        previous_root: Option<PageId>,
+    ) -> Result<Option<PageId>> {
+        let needs_locator_cache =
+            self.should_cache_deferred_paged_row_locators(table_name) && state.row_count <= 4096;
+        if needs_locator_cache {
+            self.cache_deferred_paged_row_locators(table_name, state, chunk_payloads)?;
+        } else {
+            self.deferred_paged_row_locator_caches_mut()
+                .remove(table_name);
+        }
+
+        if !db.config().persistent_pk_index {
+            return Ok(None);
+        }
+        let mut store = DbTxnPageStore { db };
+        crate::exec::pk_locator_index::update_paged_row_locator_index(
+            &mut store,
+            Some(previous_chunks),
+            chunk_payloads,
+            previous_root,
+        )
+    }
+
     /// Rebuilds runtime indexes whose tombstone sets have grown large.
     ///
     /// `RuntimeBtreeKeys` keeps deleted row ids in a separate set so a delete
@@ -691,7 +899,41 @@ impl EngineRuntime {
         if !self.catalog.native_index_roots.contains_key(index_name) {
             return Ok(());
         }
-        let index_key = runtime_btree_key_bytes(key)?;
+        let index_key = match key {
+            RuntimeBtreeKey::Int64(value) => encode_runtime_index_key(&Value::Int64(*value))?,
+            RuntimeBtreeKey::Uuid(value) => encode_runtime_index_key(&Value::Uuid(*value))?,
+            RuntimeBtreeKey::Encoded(key) => key.clone(),
+        };
+        self.push_native_index_delta(index_name, index_key, row_id, insert);
+        Ok(())
+    }
+
+    pub(crate) fn record_native_index_delta_owned(
+        &mut self,
+        index_name: &str,
+        key: RuntimeBtreeKey,
+        row_id: i64,
+        insert: bool,
+    ) -> Result<()> {
+        if !self.catalog.native_index_roots.contains_key(index_name) {
+            return Ok(());
+        }
+        let index_key = match key {
+            RuntimeBtreeKey::Int64(value) => encode_runtime_index_key(&Value::Int64(value))?,
+            RuntimeBtreeKey::Uuid(value) => encode_runtime_index_key(&Value::Uuid(value))?,
+            RuntimeBtreeKey::Encoded(key) => key,
+        };
+        self.push_native_index_delta(index_name, index_key, row_id, insert);
+        Ok(())
+    }
+
+    fn push_native_index_delta(
+        &mut self,
+        index_name: &str,
+        index_key: RuntimeEncodedKey,
+        row_id: i64,
+        insert: bool,
+    ) {
         // The incrementally updated native tree no longer matches the catalog
         // statistics captured by the last snapshot build (DDB-123).
         if self.catalog_mut().index_stats.remove(index_name).is_some() {
@@ -706,7 +948,6 @@ impl EngineRuntime {
                 row_id,
                 insert,
             });
-        Ok(())
     }
 
     pub(super) fn prepare_insert_index_updates(
@@ -986,19 +1227,5 @@ impl EngineRuntime {
             None => map_get_ci(&self.catalog.indexes, object)
                 .or_else(|| map_get_ci(&self.temp_indexes, object)),
         }
-    }
-}
-
-/// Encodes a runtime key into the memcomparable byte form used by native
-/// on-disk secondary B+Trees.
-pub(crate) fn runtime_btree_key_bytes(key: &RuntimeBtreeKey) -> Result<Vec<u8>> {
-    match key {
-        RuntimeBtreeKey::Int64(value) => {
-            Ok(encode_runtime_index_key(&Value::Int64(*value))?.to_vec())
-        }
-        RuntimeBtreeKey::Uuid(value) => {
-            Ok(encode_runtime_index_key(&Value::Uuid(*value))?.to_vec())
-        }
-        RuntimeBtreeKey::Encoded(key) => Ok(key.to_vec()),
     }
 }

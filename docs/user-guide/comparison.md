@@ -11,7 +11,7 @@ The feature comparisons in this document were written against:
 - SQLite `3.51.2` (sqlite3 CLI)
 - DuckDB `v1.4.3` (duckdb CLI)
 
-DecentDB's current workspace version is **v3.1.0**. The benchmark snapshot uses
+DecentDB's current workspace version is **v3.2.0**. The benchmark snapshot uses
 newer engine builds (SQLite `3.52.0` and DuckDB `1.5.1`); see
 [Benchmarks](benchmarks.md) for the versions and measured workloads. Feature
 details may change as DecentDB continues to evolve.

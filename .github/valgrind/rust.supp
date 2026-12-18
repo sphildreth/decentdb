@@ -44,3 +44,47 @@
    ...
    fun:*decentdb*wal*coordination*LocalReaderSlotReservation*try_acquire*
 }
+
+# The process-wide paged manifest cache retains decoded manifests and its
+# HashMap table capacity for reuse across opens. Arc and hashbrown interior
+# pointers cause Memcheck to report these process-lifetime allocations as
+# possible leaks. Match only allocations reached through the cache path.
+{
+   rust_paged_manifest_cache_table
+   Memcheck:Leak
+   match-leak-kinds: possible
+   fun:malloc
+   ...
+   fun:*cache_paged_manifest*
+}
+{
+   rust_paged_manifest_cache_arc
+   Memcheck:Leak
+   match-leak-kinds: possible
+   fun:malloc
+   ...
+   fun:*PersistedPagedTableManifest*
+   ...
+   fun:*read_cached_paged_table_manifest*
+}
+{
+   rust_paged_manifest_cache_chunks
+   Memcheck:Leak
+   match-leak-kinds: possible
+   fun:malloc
+   ...
+   fun:*decode_paged_table_manifest_payload*
+   ...
+   fun:*read_cached_paged_table_manifest*
+}
+
+# The process-wide persisted row count cache retains its HashMap table
+# capacity for reuse; report only possible leaks reached through that cache.
+{
+   rust_persisted_row_count_cache
+   Memcheck:Leak
+   match-leak-kinds: possible
+   fun:malloc
+   ...
+   fun:*cache_persisted_row_count*
+}

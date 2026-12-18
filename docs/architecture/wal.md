@@ -319,7 +319,7 @@ decentdb checkpoint --db=my.ddb
 decentdb exec --db=my.ddb --sql="CREATE INDEX ..." --checkpoint
 
 # Native/binding option string example for threshold tuning.
-wal_checkpoint_threshold_bytes=67108864;wal_checkpoint_threshold_pages=4096
+wal_checkpoint_threshold_bytes=67108864;wal_checkpoint_threshold_pages=1000
 ```
 
 For embedded Rust usage, set `DbConfig::wal_checkpoint_threshold_pages` and

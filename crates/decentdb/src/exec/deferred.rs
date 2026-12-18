@@ -276,7 +276,12 @@ impl EngineRuntime {
             let tables = Arc::make_mut(&mut self.tables);
             for table_name in &dirty_tables {
                 if let Some(row_source) = tables.get_mut(table_name) {
-                    freed = freed.saturating_add(row_source.shrink_resident_to_fit_if_unique());
+                    // Shrinking a large resident table walks its complete row
+                    // vector. A single-row commit must stay proportional to
+                    // the change, not the table size.
+                    if row_source.row_count() <= 4096 {
+                        freed = freed.saturating_add(row_source.shrink_resident_to_fit_if_unique());
+                    }
                 }
             }
         }
@@ -296,7 +301,12 @@ impl EngineRuntime {
             let indexes = Arc::make_mut(&mut self.indexes);
             for index_name in dirty_index_names {
                 if let Some(index) = indexes.get_mut(&index_name).and_then(Arc::get_mut) {
-                    freed = freed.saturating_add(index.shrink_to_fit_if_unique());
+                    // BTreeMap::shrink_to_fit rebuilds the complete map. Do
+                    // not turn every single-row commit into an O(N) index
+                    // traversal; small maps still reclaim their slack.
+                    if super::runtime_index_key_count(index) <= 4096 {
+                        freed = freed.saturating_add(index.shrink_to_fit_if_unique());
+                    }
                 }
             }
         }
@@ -313,13 +323,14 @@ impl EngineRuntime {
         wal: &WalHandle,
         schema_cookie: u32,
         config: &crate::config::DbConfig,
-    ) -> Result<(Self, u64)> {
+    ) -> Result<(Self, u64, u64)> {
         let reader = wal.begin_reader_with_pager(pager)?;
         let snapshot_lsn = reader.snapshot_lsn();
+        let checkpoint_epoch = wal.checkpoint_epoch();
         let runtime =
             Self::load_from_storage_at_snapshot(pager, wal, schema_cookie, config, snapshot_lsn)?;
         drop(reader);
-        Ok((runtime, snapshot_lsn))
+        Ok((runtime, snapshot_lsn, checkpoint_epoch))
     }
     pub(crate) fn load_from_storage_at_snapshot(
         pager: &PagerHandle,
