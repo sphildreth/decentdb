@@ -7070,6 +7070,40 @@ impl EngineRuntime {
                     }
                 }
             }
+        } else if let Some((filter_col_idx, Value::Text(expected_text))) =
+            source_scan_equality_filter.as_ref()
+            && let VisibleTableRowSource::Base(TableRowSource::Paged(manifest)) = source_source
+            && manifest.tombstoned_row_ids.is_empty()
+            && manifest.chunks.iter().all(|c| c.overlay_payload.is_none())
+        {
+            manifest.visit_rows_matching_text_eq(
+                *filter_col_idx,
+                expected_text.as_bytes(),
+                |row_values| {
+                    stop = self.process_simple_indexed_join_source_row(
+                        *kind,
+                        source_is_left,
+                        row_values,
+                        &ordered_source_join_indexes,
+                        probe_source,
+                        probe_row_positions.as_ref(),
+                        probe_required_columns.as_deref(),
+                        keys,
+                        probe_composite_key_v2,
+                        probe_hash_rows.as_ref(),
+                        matched_probe_row_ids.as_mut(),
+                        post_join_filter.as_ref(),
+                        &projection_plan,
+                        &join_eval_dataset,
+                        left_width,
+                        right_width,
+                        params,
+                        early_stop_limit,
+                        &mut rows,
+                    )?;
+                    Ok(!stop)
+                },
+            )?;
         } else {
             for source_row in source_source.rows() {
                 let source_row = source_row?;
@@ -13151,6 +13185,8 @@ impl EngineRuntime {
             return Ok(None);
         };
         let take = request.limit.unwrap_or(usize::MAX);
+        let can_use_row_ids_window =
+            !row_source.has_tombstoned_rows() && row_source.rows_are_sorted_by_row_id();
         let row_ids = if let Some(row_ids) = self.ordered_runtime_btree_row_ids(
             table_schema.name.as_str(),
             request.order_column,
@@ -13159,6 +13195,21 @@ impl EngineRuntime {
             request.descending,
         )? {
             row_ids
+        } else if can_use_row_ids_window {
+            if let VisibleTableRowSource::Base(TableRowSource::Paged(manifest)) = &row_source
+                && let Some(rows) = manifest.projected_query_rows_window(
+                    request.offset,
+                    take,
+                    request.descending,
+                    request.projection_indexes,
+                )
+            {
+                return Ok(Some(QueryResult::with_shared_columns(
+                    request.column_names,
+                    rows,
+                )));
+            }
+            row_source.row_ids_window(request.offset, take, request.descending)
         } else {
             let mut ordered_row_ids = Vec::with_capacity(row_source.row_count());
             for stored_row in row_source.rows() {
@@ -13278,7 +13329,7 @@ impl EngineRuntime {
                 request.column_names.to_vec(),
                 &[],
                 request.limit,
-                0,
+                request.offset,
             );
         }
 
@@ -13317,7 +13368,7 @@ impl EngineRuntime {
             request.column_names.to_vec(),
             &[],
             request.limit,
-            0,
+            request.offset,
             request.use_persistent_pk_index,
             paged_locator_cache,
         )

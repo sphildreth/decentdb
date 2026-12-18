@@ -190,13 +190,9 @@ fn run_checkpoint_if_needed(wal: &WalHandle, pager: &PagerHandle) -> Result<()> 
     if wal.inner.checkpoint_pending.load(Ordering::Acquire) {
         return Ok(());
     }
-    // Same policy as the writer-side auto-checkpoint path: shared WALs use
-    // independent pager caches per Db handle, so implicit background copyback
-    // is unsafe until cache invalidation is coordinated.
-    if wal.is_shared() {
-        return Ok(());
-    }
-    if wal.inner.reader_registry.active_reader_count()? > 0 {
+    if wal.inner.reader_registry.active_reader_count()? > 0
+        || wal.retained_snapshot_lsn().is_some()
+    {
         return Ok(());
     }
     super::checkpoint::checkpoint(wal, pager, cfg.checkpoint_timeout_sec).map(|_| ())

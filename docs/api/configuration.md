@@ -223,9 +223,10 @@ durability still follows the database handle's open-time WAL sync mode.
 
 - Manual checkpoint: `decentdb checkpoint --db=my.ddb`
 - Programmatic checkpoint: `Db::checkpoint()` / `ddb_db_checkpoint`
-- Default size-triggered auto-checkpointing wakes after 4096 dirty page
-  versions or 64 MiB of WAL growth, gated by active readers and shared-handle
-  safety.
+- Default size-triggered auto-checkpointing triggers after 1000 dirty page
+  versions (≈ 4 MiB at the default 4 KiB page size) or 64 MiB of WAL growth,
+  executing synchronously when no readers are active and coordinating cache
+  invalidation across shared in-process handles.
 
 Rust callers configure checkpoint policy with `DbConfig`:
 

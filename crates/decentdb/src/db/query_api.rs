@@ -92,7 +92,8 @@ pub(super) struct SimpleRowIdRangeProjectionSqlPlan<'a> {
     pub(super) filter_column: &'a str,
     pub(super) lower_bound: Option<PreparedSimpleRangeBoundParam>,
     pub(super) upper_bound: Option<PreparedSimpleRangeBoundParam>,
-    pub(super) limit_param_index: usize,
+    pub(super) limit: PreparedInt64Operand,
+    pub(super) offset: Option<PreparedInt64Operand>,
 }
 
 pub(super) fn simple_single_statement_fast_path_sql(sql: &str) -> Option<&str> {
@@ -121,6 +122,279 @@ pub(super) fn parse_simple_count_star_sql(sql: &str) -> Option<SimpleCountSqlPla
         return None;
     }
     Some(SimpleCountSqlPlan { table_name })
+}
+
+pub(super) fn parse_simple_ordered_limit_offset_select_sql(
+    sql: &str,
+) -> Option<crate::sql::ast::Statement> {
+    let trimmed = simple_single_statement_fast_path_sql(sql)?;
+    if !trimmed.is_ascii() || trimmed.len() <= 7 || !trimmed[..7].eq_ignore_ascii_case("select ") {
+        return None;
+    }
+    let from_index = find_ascii_case_insensitive(trimmed, " from ")?;
+    let projection_sql = trimmed[7..from_index].trim();
+    if projection_sql.is_empty()
+        || projection_sql == "*"
+        || contains_ascii_case_insensitive(projection_sql, "distinct ")
+    {
+        return None;
+    }
+    let mut projection = Vec::new();
+    for raw_item in projection_sql.split(',') {
+        let col_ident = raw_item.trim();
+        if !is_simple_sql_identifier(col_ident) || is_reserved_simple_insert_keyword(col_ident) {
+            return None;
+        }
+        projection.push(crate::sql::ast::SelectItem::Expr {
+            expr: crate::sql::ast::Expr::Column {
+                table: None,
+                column: col_ident.to_string(),
+            },
+            alias: None,
+        });
+    }
+    let after_from = trimmed[from_index + 6..].trim();
+    let order_marker = " order by ";
+    let order_index = find_ascii_case_insensitive(after_from, order_marker)?;
+    let table_ident = after_from[..order_index].trim();
+    if !is_simple_sql_identifier(table_ident) || is_reserved_simple_insert_keyword(table_ident) {
+        return None;
+    }
+    let after_order = after_from[order_index + order_marker.len()..].trim();
+    let limit_marker = " limit ";
+    let limit_index = find_ascii_case_insensitive(after_order, limit_marker)?;
+    let order_spec = after_order[..limit_index].trim();
+    let mut order_parts = order_spec.split_ascii_whitespace();
+    let order_col = order_parts.next()?;
+    if !is_simple_sql_identifier(order_col) || is_reserved_simple_insert_keyword(order_col) {
+        return None;
+    }
+    let descending = match order_parts.next() {
+        None => false,
+        Some(dir) if dir.eq_ignore_ascii_case("asc") => false,
+        Some(dir) if dir.eq_ignore_ascii_case("desc") => true,
+        Some(_) => return None,
+    };
+    if order_parts.next().is_some() {
+        return None;
+    }
+
+    let limit_tail = after_order[limit_index + limit_marker.len()..].trim();
+    let mut tail_parts = limit_tail.split_ascii_whitespace();
+    let limit_token = tail_parts.next()?;
+    if !limit_token.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let limit = limit_token.parse::<i64>().ok()?;
+    let offset = match tail_parts.next() {
+        None => None,
+        Some(keyword) if keyword.eq_ignore_ascii_case("offset") => {
+            let offset_token = tail_parts.next()?;
+            if !offset_token.bytes().all(|b| b.is_ascii_digit()) || tail_parts.next().is_some() {
+                return None;
+            }
+            Some(offset_token.parse::<i64>().ok()?)
+        }
+        Some(_) => return None,
+    };
+
+    Some(crate::sql::ast::Statement::Query(crate::sql::ast::Query {
+        recursive: false,
+        ctes: Vec::new(),
+        body: crate::sql::ast::QueryBody::Select(crate::sql::ast::Select {
+            projection,
+            from: vec![crate::sql::ast::FromItem::Table {
+                name: table_ident.to_string(),
+                alias: None,
+            }],
+            filter: None,
+            group_by: Vec::new(),
+            having: None,
+            distinct: false,
+            distinct_on: Vec::new(),
+        }),
+        order_by: vec![crate::sql::ast::OrderBy {
+            expr: crate::sql::ast::Expr::Column {
+                table: None,
+                column: order_col.to_string(),
+            },
+            descending,
+            nulls_first: None,
+            collation: None,
+        }],
+        limit: Some(crate::sql::ast::Expr::Literal(Value::Int64(limit))),
+        offset: offset.map(|v| crate::sql::ast::Expr::Literal(Value::Int64(v))),
+    }))
+}
+
+fn is_reserved_simple_insert_keyword(ident: &str) -> bool {
+    matches!(
+        ident.to_ascii_uppercase().as_str(),
+        "ALL"
+            | "ALTER"
+            | "AND"
+            | "AS"
+            | "BETWEEN"
+            | "BY"
+            | "CASE"
+            | "CAST"
+            | "CHECK"
+            | "COLLATE"
+            | "CONFLICT"
+            | "CONSTRAINT"
+            | "CREATE"
+            | "CROSS"
+            | "CURRENT_CATALOG"
+            | "CURRENT_DATE"
+            | "CURRENT_ROLE"
+            | "CURRENT_SCHEMA"
+            | "CURRENT_TIME"
+            | "CURRENT_TIMESTAMP"
+            | "CURRENT_USER"
+            | "DEFAULT"
+            | "DELETE"
+            | "DISTINCT"
+            | "DO"
+            | "DROP"
+            | "ELSE"
+            | "END"
+            | "EXCEPT"
+            | "EXISTS"
+            | "FALSE"
+            | "FOR"
+            | "FOREIGN"
+            | "FROM"
+            | "FULL"
+            | "GROUP"
+            | "HAVING"
+            | "IN"
+            | "INNER"
+            | "INSERT"
+            | "INTERSECT"
+            | "INTO"
+            | "IS"
+            | "JOIN"
+            | "KEY"
+            | "LATERAL"
+            | "LEFT"
+            | "LIKE"
+            | "LIMIT"
+            | "NATURAL"
+            | "NOT"
+            | "NULL"
+            | "OFFSET"
+            | "ON"
+            | "OR"
+            | "ORDER"
+            | "OUTER"
+            | "PRIMARY"
+            | "REFERENCES"
+            | "RETURNING"
+            | "RIGHT"
+            | "SELECT"
+            | "SESSION_USER"
+            | "SET"
+            | "TABLE"
+            | "THEN"
+            | "TO"
+            | "TRUE"
+            | "UNION"
+            | "UNIQUE"
+            | "UPDATE"
+            | "USER"
+            | "USING"
+            | "VALUES"
+            | "WHEN"
+            | "WHERE"
+            | "WINDOW"
+            | "WITH"
+    )
+}
+
+pub(super) fn parse_simple_positional_insert_sql(sql: &str) -> Option<crate::sql::ast::Statement> {
+    let trimmed = simple_single_statement_fast_path_sql(sql)?;
+    if !trimmed.is_ascii() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("insert") {
+        return None;
+    }
+    let mut rest = trimmed[6..].trim_start();
+    if rest.len() == trimmed[6..].len() {
+        return None;
+    }
+    if rest.len() < 4 || !rest[..4].eq_ignore_ascii_case("into") {
+        return None;
+    }
+    let after_into = &rest[4..];
+    rest = after_into.trim_start();
+    if rest.len() == after_into.len() {
+        return None;
+    }
+
+    let table_end = rest
+        .find(|ch: char| ch.is_ascii_whitespace() || ch == '(')
+        .unwrap_or(rest.len());
+    let table_ident = &rest[..table_end];
+    if !is_simple_sql_identifier(table_ident) || is_reserved_simple_insert_keyword(table_ident) {
+        return None;
+    }
+    rest = rest[table_end..].trim_start();
+    if !rest.starts_with('(') {
+        return None;
+    }
+    rest = &rest[1..];
+    let col_close = rest.find(')')?;
+    let cols_raw = &rest[..col_close];
+    let mut columns = Vec::new();
+    for part in cols_raw.split(',') {
+        let col_ident = part.trim();
+        if !is_simple_sql_identifier(col_ident) || is_reserved_simple_insert_keyword(col_ident) {
+            return None;
+        }
+        columns.push(col_ident.to_ascii_lowercase());
+    }
+    if columns.is_empty() {
+        return None;
+    }
+    rest = rest[col_close + 1..].trim_start();
+    if rest.len() < 6 || !rest[..6].eq_ignore_ascii_case("values") {
+        return None;
+    }
+    rest = rest[6..].trim_start();
+    if !rest.starts_with('(') {
+        return None;
+    }
+    rest = &rest[1..];
+    let val_close = rest.find(')')?;
+    if !rest[val_close + 1..].trim().is_empty() {
+        return None;
+    }
+    let vals_raw = &rest[..val_close];
+    let mut params = Vec::with_capacity(columns.len());
+    for (idx, part) in vals_raw.split(',').enumerate() {
+        let param_str = part.trim();
+        let num_str = param_str.strip_prefix('$')?;
+        let param_num: usize = num_str.parse().ok()?;
+        if param_num != idx + 1 {
+            return None;
+        }
+        params.push(crate::sql::ast::Expr::Parameter(param_num));
+    }
+    if params.len() != columns.len() {
+        return None;
+    }
+
+    Some(crate::sql::ast::Statement::Insert(
+        crate::sql::ast::InsertStatement {
+            table_name: table_ident.to_ascii_lowercase(),
+            columns,
+            source: crate::sql::ast::InsertSource::Values(vec![params]),
+            on_conflict: None,
+            returning: Vec::new(),
+        },
+    ))
 }
 
 pub(super) fn parse_simple_grouped_count_sql(sql: &str) -> Option<SimpleGroupedCountSqlPlan<'_>> {
@@ -260,13 +534,20 @@ pub(super) fn parse_simple_row_id_range_projection_sql(
     let limit_index = find_ascii_case_insensitive(filter_tail, limit_marker)?;
     let before_limit = filter_tail[..limit_index].trim();
     let limit_sql = filter_tail[limit_index + limit_marker.len()..].trim();
-    if limit_sql.is_empty()
-        || contains_ascii_case_insensitive(limit_sql, " offset ")
-        || limit_sql.split_ascii_whitespace().count() != 1
-    {
-        return None;
-    }
-    let limit_param_index = parse_positional_param(limit_sql)?;
+    let mut limit_parts = limit_sql.split_ascii_whitespace();
+    let limit_token = limit_parts.next()?;
+    let limit = parse_simple_int64_operand(limit_token)?;
+    let offset = match limit_parts.next() {
+        None => None,
+        Some(keyword) if keyword.eq_ignore_ascii_case("offset") => {
+            let offset_token = limit_parts.next()?;
+            if limit_parts.next().is_some() {
+                return None;
+            }
+            Some(parse_simple_int64_operand(offset_token)?)
+        }
+        Some(_) => return None,
+    };
 
     let order_marker = " order by ";
     let (filter_sql, order_column) =
@@ -320,7 +601,7 @@ pub(super) fn parse_simple_row_id_range_projection_sql(
         } else {
             (remaining.trim(), None)
         };
-        let (term_column, bound_kind, param_index) = parse_simple_range_param_term(term)?;
+        let (term_column, bound_kind, operand) = parse_simple_range_param_term(term)?;
         if let Some(existing_column) = filter_column {
             if !identifiers_equal(existing_column, term_column) {
                 return None;
@@ -330,7 +611,7 @@ pub(super) fn parse_simple_row_id_range_projection_sql(
         }
         let bound = PreparedSimpleRangeBoundParam {
             inclusive: bound_kind.inclusive(),
-            param_index,
+            value: operand,
         };
         match bound_kind {
             SimpleRangeParamBoundKind::Lower(_) => {
@@ -366,7 +647,8 @@ pub(super) fn parse_simple_row_id_range_projection_sql(
         filter_column,
         lower_bound,
         upper_bound,
-        limit_param_index,
+        limit,
+        offset,
     })
 }
 
@@ -595,29 +877,36 @@ impl SimpleRangeParamBoundKind {
     }
 }
 
+pub(super) fn parse_simple_int64_operand(token: &str) -> Option<PreparedInt64Operand> {
+    if let Some(param_index) = parse_positional_param(token) {
+        return Some(PreparedInt64Operand::Param(param_index));
+    }
+    token.parse::<i64>().ok().map(PreparedInt64Operand::Literal)
+}
+
 pub(super) fn parse_simple_range_param_term(
     term: &str,
-) -> Option<(&str, SimpleRangeParamBoundKind, usize)> {
+) -> Option<(&str, SimpleRangeParamBoundKind, PreparedInt64Operand)> {
     let (left, op, right) = split_simple_range_operator(term)?;
     if is_simple_sql_identifier(left) {
-        let param_index = parse_positional_param(right)?;
+        let operand = parse_simple_int64_operand(right)?;
         let bound = match op {
             SimpleRangeOperator::Gt => SimpleRangeParamBoundKind::Lower(false),
             SimpleRangeOperator::GtEq => SimpleRangeParamBoundKind::Lower(true),
             SimpleRangeOperator::Lt => SimpleRangeParamBoundKind::Upper(false),
             SimpleRangeOperator::LtEq => SimpleRangeParamBoundKind::Upper(true),
         };
-        return Some((left, bound, param_index));
+        return Some((left, bound, operand));
     }
     if is_simple_sql_identifier(right) {
-        let param_index = parse_positional_param(left)?;
+        let operand = parse_simple_int64_operand(left)?;
         let bound = match op {
             SimpleRangeOperator::Gt => SimpleRangeParamBoundKind::Upper(false),
             SimpleRangeOperator::GtEq => SimpleRangeParamBoundKind::Upper(true),
             SimpleRangeOperator::Lt => SimpleRangeParamBoundKind::Lower(false),
             SimpleRangeOperator::LtEq => SimpleRangeParamBoundKind::Lower(true),
         };
-        return Some((right, bound, param_index));
+        return Some((right, bound, operand));
     }
     None
 }

@@ -935,44 +935,32 @@ fn maybe_auto_checkpoint(wal: &WalHandle, pager: &PagerHandle) -> Result<()> {
     if wal.inner.checkpoint_pending.load(Ordering::Acquire) {
         return Ok(());
     }
-    // Shared WAL handles have independent Db pager caches. Automatic
-    // checkpoint copyback can invalidate another handle's cached main-db pages,
-    // so shared file-backed databases require explicit checkpointing until
-    // pager cache invalidation is coordinated across handles.
-    if wal.is_shared() {
-        return Ok(());
+
+    let has_process_readers = wal
+        .process_reader_retention()?
+        .is_some_and(|retention| retention.active_count > 0 || retention.truncation_blocked);
+    let readers_block = wal.inner.reader_registry.active_reader_count()? > 0
+        || wal.retained_snapshot_lsn().is_some()
+        || has_process_readers;
+    if !readers_block {
+        return super::checkpoint::checkpoint(wal, pager, cfg.checkpoint_timeout_sec).map(|_| ());
     }
 
-    // ADR 0058: prefer the background worker when configured so the writer's
-    // commit hot path is not blocked by checkpoint copyback. Start it lazily
-    // on the first real threshold hit so ordinary opens do not pay thread
-    // creation cost.
+    // ADR 0058: when active readers defer immediate copyback, signal the
+    // background worker so it can reclaim once readers drain.
     if wal.inner.background_checkpoint_worker {
         if wal.inner.bg_checkpointer.get().is_none() {
             let bg = super::background::BgCheckpointer::start(
                 std::sync::Arc::downgrade(&wal.inner),
                 pager.clone(),
             )?;
-            // A racing commit may have installed a worker first; dropping the
-            // loser shuts its thread down cleanly, matching the previous
-            // `OnceLock::get_or_init` behavior.
             let _ = wal.inner.bg_checkpointer.set(bg);
         }
         if let Some(bg) = wal.inner.bg_checkpointer.get() {
             bg.wake();
         }
-        return Ok(());
     }
-
-    // Skip when readers are active so we preserve ADR 0019 retention semantics
-    // and avoid a redundant `prune_at_or_below` pass that would not actually
-    // free memory.
-    if wal.inner.reader_registry.active_reader_count()? > 0 || wal.retained_snapshot_lsn().is_some()
-    {
-        return Ok(());
-    }
-
-    super::checkpoint::checkpoint(wal, pager, cfg.checkpoint_timeout_sec).map(|_| ())
+    Ok(())
 }
 
 fn append_page_delta_frame(output: &mut Vec<u8>, page_id: PageId, payload: &[u8]) -> Result<usize> {

@@ -212,6 +212,7 @@ pub(crate) struct SharedWalInner {
     pub(crate) process_coordinator: Option<ProcessCoordinator>,
     pub(crate) observed_coord_wal_generation: AtomicU64,
     pub(crate) observed_coord_checkpoint_generation: AtomicU64,
+    pub(crate) attached_pagers: Mutex<Vec<crate::storage::WeakPagerHandle>>,
 }
 
 /// Snapshot of the checkpoint-related `DbConfig` fields. Held inside
@@ -379,6 +380,60 @@ impl WalHandle {
         if let Some(bg) = self.inner.bg_checkpointer.get() {
             bg.shutdown_and_join();
         }
+    }
+
+    pub(crate) fn register_pager(&self, pager: &PagerHandle) -> Result<()> {
+        let mut guard = self
+            .inner
+            .attached_pagers
+            .lock()
+            .map_err(|_| DbError::internal("wal attached pagers lock poisoned"))?;
+        let mut already_present = false;
+        guard.retain(|weak| {
+            let Some(existing) = weak.upgrade() else {
+                return false;
+            };
+            if existing.ptr_eq(pager) {
+                already_present = true;
+            }
+            true
+        });
+        if !already_present {
+            guard.push(pager.downgrade());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn refresh_sibling_pagers_after_checkpoint(
+        &self,
+        caller_pager: &PagerHandle,
+    ) -> Result<()> {
+        let siblings = {
+            let mut guard = self
+                .inner
+                .attached_pagers
+                .lock()
+                .map_err(|_| DbError::internal("wal attached pagers lock poisoned"))?;
+            let mut siblings = Vec::new();
+            guard.retain(|weak| {
+                let Some(existing) = weak.upgrade() else {
+                    return false;
+                };
+                if !existing.ptr_eq(caller_pager) {
+                    siblings.push(existing);
+                }
+                true
+            });
+            siblings
+        };
+        if siblings.is_empty() {
+            return Ok(());
+        }
+        let header = caller_pager.header_snapshot()?;
+        for sibling in siblings {
+            sibling.refresh_from_disk(header.clone())?;
+        }
+        Ok(())
     }
 
     pub(crate) fn read_page_at_snapshot(

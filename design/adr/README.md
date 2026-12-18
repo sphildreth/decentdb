@@ -2,6 +2,7 @@
 
 This directory contains the historical and active ADRs for DecentDB.
 
+- **0244-coordinated-shared-wal-autocheckpoint-and-dml-fast-paths.md**: Accepted coordinated shared-WAL auto-checkpoint (`SharedWalInner` `WeakPagerHandle` cache invalidation, default `wal_checkpoint_threshold_pages = 1000`, clean-WAL fast path, multi-run pipelined copyback) and targeted v16-compatible DML/batch/read fast paths.
 - **0243-targeted-engine-fast-paths-remaining-adr-0242-metrics.md**: Accepted follow-up targeted engine fast paths (three-table inner-join root selection, filtered inner-parent plus left-join aggregate, simple literal upsert preparation), prepared-statement plan caches, leaf top-K, paged row-id range scans, cached LIKE/text-column projections, and additive combined generic/compact C ABI fetch functions for the remaining ADR 0242 metrics.
 - **0242-native-binding-statement-fast-path.md**: Accepted native C-extension statement/result fast path for the Python binding, using the existing C ABI first and additive C ABI functions only if profiling requires them; tracked by DDB-148.
 - **0241-write-path-scope-page-native-redo-wal.md**: Accepted scope decision retiring ADR 0136's chunked-row direction for the bench_complex mission and deferring durable write/COW work to ADR 0239/DDB-147.

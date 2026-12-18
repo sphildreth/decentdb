@@ -95,6 +95,74 @@ impl Db {
             runtime.prepared_insert_target_loaded(&prepared_insert.table_name)
         }
     }
+    pub(crate) fn try_execute_prepared_simple_count_star(
+        &self,
+        prepared: &PreparedStatement,
+    ) -> Result<Option<QueryResult>> {
+        if self.inner.sql_txn_active.load(Ordering::Acquire)
+            || self.inner.config.extension_unsigned_development_mode
+            || !self.inner.config.extension_trust_anchors.is_empty()
+        {
+            return Ok(None);
+        }
+        let Some(plan) = prepared.simple_count_star.as_ref() else {
+            return Ok(None);
+        };
+        let is_single_process = self.inner.config.process_coordination
+            == crate::config::ProcessCoordinationMode::SingleProcessUnsafe;
+        let snapshot_lsn = if is_single_process {
+            None
+        } else {
+            let Some(lsn) = self.observed_current_resident_snapshot_lsn()? else {
+                return Ok(None);
+            };
+            Some(lsn)
+        };
+        let runtime = self
+            .inner
+            .engine
+            .read()
+            .map_err(|_| DbError::internal("engine runtime lock poisoned"))?;
+        self.validate_prepared_against_runtime(Some(prepared), &runtime)?;
+        if Self::runtime_has_deferred_security_tables(&runtime)
+            || runtime.security_rules_active()?
+        {
+            return Ok(None);
+        }
+        if runtime.temp_table_schema(plan.table_name.as_str()).is_some()
+            || runtime
+                .catalog
+                .views
+                .keys()
+                .any(|view_name| identifiers_equal(view_name, plan.table_name.as_str()))
+        {
+            return Ok(None);
+        }
+        let Some(table) = runtime.catalog.table(plan.table_name.as_str()) else {
+            return Ok(None);
+        };
+        let canonical_name = table.name.as_str();
+        let Some(row_count) =
+            self.runtime_table_row_count_without_storage(&runtime, canonical_name)?
+        else {
+            return Ok(None);
+        };
+        let row_count = i64::try_from(row_count).map_err(|_| {
+            DbError::sql(format!(
+                "table {canonical_name} exceeds COUNT(*) row-count limits"
+            ))
+        })?;
+        drop(runtime);
+        if let Some(lsn) = snapshot_lsn
+            && !self.observed_current_resident_snapshot_still_valid(lsn)?
+        {
+            return Ok(None);
+        }
+        Ok(Some(QueryResult::with_shared_columns(
+            Arc::clone(&plan.column_names),
+            vec![QueryRow::new(vec![Value::Int64(row_count)])],
+        )))
+    }
     pub(crate) fn try_execute_prepared_simple_ordered_row_id_projection(
         &self,
         prepared: &PreparedStatement,
@@ -108,10 +176,8 @@ impl Db {
         let Some(plan) = prepared.simple_ordered_row_id_projection.as_ref() else {
             return Ok(None);
         };
-        let Some(runtime) = self.try_resident_read_for_single_process_statement(
-            prepared.statement.as_ref(),
-            Some(prepared),
-        )?
+        let Some(runtime) =
+            self.try_resident_read_for_prepared_table_statement(prepared, plan.table_name.as_str())?
         else {
             return Ok(None);
         };
@@ -128,9 +194,8 @@ impl Db {
         )?;
         drop(runtime);
         if let Some(result) = result {
-            return self
-                .finalize_row_source_autocommit_statement(prepared.statement.as_ref(), Ok(result))
-                .map(Some);
+            let _ = self.touch_read_only_paged_tables(&[plan.table_name.as_str()])?;
+            return Ok(Some(result));
         }
         Ok(None)
     }
@@ -448,17 +513,32 @@ impl Db {
         lookup_value: Value,
         snapshot_lsn: u64,
     ) -> Result<Option<QueryResult>> {
-        self.refresh_engine_from_snapshot(snapshot_lsn)?;
-        // Row-level security must be applied by the generic deferred dispatch;
-        // never serve a persisted snapshot directly while policies are active.
-        if self.ensure_security_tables_loaded_at_snapshot(snapshot_lsn)? {
-            return Ok(None);
+        let runtime_matches_snapshot = self.inner.last_runtime_lsn.load(Ordering::Acquire)
+            == snapshot_lsn
+            && self
+                .inner
+                .last_seen_checkpoint_epoch
+                .load(Ordering::Acquire)
+                == self.inner.wal.checkpoint_epoch();
+        if !runtime_matches_snapshot {
+            self.refresh_engine_from_snapshot(snapshot_lsn)?;
+            // Row-level security must be applied by the generic deferred dispatch;
+            // never serve a persisted snapshot directly while policies are active.
+            if self.ensure_security_tables_loaded_at_snapshot(snapshot_lsn)? {
+                return Ok(None);
+            }
         }
         let runtime = self
             .inner
             .engine
             .read()
             .map_err(|_| DbError::internal("engine runtime lock poisoned"))?;
+        if runtime_matches_snapshot
+            && (Self::runtime_has_deferred_security_tables(&runtime)
+                || runtime.security_rules_active()?)
+        {
+            return Ok(None);
+        }
         self.validate_prepared_schema_cookie(
             prepared,
             runtime.catalog.schema_cookie,
@@ -578,31 +658,69 @@ impl Db {
             return Ok(None);
         };
         let lower_bound = if let Some(bound) = plan.lower_bound {
-            let Some(Value::Int64(value)) = params.get(bound.param_index) else {
+            let Some(value) = bound.value.resolve(params) else {
                 return Ok(None);
             };
             Some(SimpleRangeBoundValue {
                 inclusive: bound.inclusive,
-                value: Value::Int64(*value),
+                value: Value::Int64(value),
             })
         } else {
             None
         };
         let upper_bound = if let Some(bound) = plan.upper_bound {
-            let Some(Value::Int64(value)) = params.get(bound.param_index) else {
+            let Some(value) = bound.value.resolve(params) else {
                 return Ok(None);
             };
             Some(SimpleRangeBoundValue {
                 inclusive: bound.inclusive,
-                value: Value::Int64(*value),
+                value: Value::Int64(value),
             })
         } else {
             None
         };
-        let Some(Value::Int64(limit_value)) = params.get(plan.limit_param_index) else {
+        let Some(limit_value) = plan.limit.resolve(params) else {
             return Ok(None);
         };
-        let limit = Some(usize::try_from((*limit_value).max(0)).unwrap_or(usize::MAX));
+        let limit = Some(usize::try_from(limit_value.max(0)).unwrap_or(usize::MAX));
+        let offset = match plan.offset {
+            Some(offset_op) => {
+                let Some(offset_value) = offset_op.resolve(params) else {
+                    return Ok(None);
+                };
+                usize::try_from(offset_value.max(0)).unwrap_or(usize::MAX)
+            }
+            None => 0,
+        };
+
+        if !self.inner.config.extension_unsigned_development_mode
+            && self.inner.config.extension_trust_anchors.is_empty()
+            && let Some(runtime) = self.try_resident_read_for_prepared_table_statement(
+                prepared,
+                plan.table_name.as_str(),
+            )?
+        {
+            let result = runtime.execute_resolved_simple_row_id_range_projection_at_snapshot(
+                ResolvedSimpleRowIdRangeProjectionRequest {
+                    table_name: plan.table_name.as_str(),
+                    projection_indexes: &plan.projection_indexes,
+                    column_names: Arc::clone(&plan.column_names),
+                    filter_column: plan.filter_column.as_str(),
+                    lower_bound: lower_bound.clone(),
+                    upper_bound: upper_bound.clone(),
+                    limit,
+                    offset,
+                    pager: &self.inner.pager,
+                    wal: &self.inner.wal,
+                    snapshot_lsn: 0,
+                    use_persistent_pk_index: self.inner.config.persistent_pk_index,
+                },
+            )?;
+            drop(runtime);
+            if let Some(result) = result {
+                return Ok(Some(result));
+            }
+        }
 
         let reader = self.inner.wal.begin_reader_with_pager(&self.inner.pager)?;
         let snapshot_lsn = reader.snapshot_lsn();
@@ -624,6 +742,7 @@ impl Db {
                     lower_bound: lower_bound.clone(),
                     upper_bound: upper_bound.clone(),
                     limit,
+                    offset,
                     pager: &self.inner.pager,
                     wal: &self.inner.wal,
                     snapshot_lsn,
@@ -661,6 +780,7 @@ impl Db {
                 lower_bound,
                 upper_bound,
                 limit,
+                offset,
                 pager: &self.inner.pager,
                 wal: &self.inner.wal,
                 snapshot_lsn,
@@ -1035,12 +1155,7 @@ impl Db {
             self.sync_post_commit(&mut runtime, committed_lsn)?;
         }
         self.sync_temp_state_from_runtime(&runtime)?;
-        self.inner
-            .last_runtime_lsn
-            .store(committed_lsn, Ordering::Release);
-        self.inner
-            .writer_last_commit_lsn
-            .store(committed_lsn, Ordering::Release);
+        self.record_committed_runtime_lsn(committed_lsn)?;
         drop(runtime);
         self.publish_reactive_commit(reactive_pending, committed_lsn);
         self.redefer_persisted_tables_after_write(&table_refs)?;
@@ -1097,6 +1212,11 @@ impl Db {
             runtime.rebuild_stale_indexes(self.inner.config.page_size)?;
         }
         let reactive_pending = self.take_reactive_pending_commit(&mut runtime);
+        let dirty_paged_tables = if self.should_redefer_paged_row_sources_after_write() {
+            runtime.dirty_tables.iter().cloned().collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         self.begin_write()?;
         if let Err(error) = runtime.persist_to_db(self) {
             let _ = self.rollback();
@@ -1111,20 +1231,57 @@ impl Db {
                 return Err(error);
             }
         };
+        if !dirty_paged_tables.is_empty() {
+            runtime.remember_written_paged_manifests(&dirty_paged_tables);
+        }
         if !runtime.sync_mutations.is_empty() {
             self.sync_post_commit(&mut runtime, committed_lsn)?;
         }
         self.sync_temp_state_from_runtime(&runtime)?;
-        self.inner
-            .last_runtime_lsn
-            .store(committed_lsn, Ordering::Release);
-        self.inner
-            .writer_last_commit_lsn
-            .store(committed_lsn, Ordering::Release);
+        self.record_committed_runtime_lsn(committed_lsn)?;
         drop(runtime);
         self.publish_reactive_commit(reactive_pending, committed_lsn);
         self.redefer_persisted_tables_after_write(&[prepared_update.table_name.as_str()])?;
         Ok(result)
+    }
+    pub(crate) fn prepared_delete_all_index_hydration_targets<'a>(
+        prepared_delete: &'a PreparedSimpleDelete,
+    ) -> smallvec::SmallVec<[(&'a str, &'a str); 8]> {
+        let mut targets: smallvec::SmallVec<[(&'a str, &'a str); 8]> =
+            smallvec::SmallVec::new();
+        for target in prepared_delete.child_index_hydration_targets() {
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
+        let table_name = prepared_delete.table.name.as_str();
+        if let crate::exec::dml::PreparedDeleteLookup::Index { index_name, .. } =
+            &prepared_delete.lookup
+        {
+            let target = (table_name, index_name.as_str());
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
+        for index in &prepared_delete.indexes {
+            if index.kind == crate::catalog::IndexKind::Btree {
+                let target = (table_name, index.name.as_str());
+                if !targets.contains(&target) {
+                    targets.push(target);
+                }
+            }
+        }
+        for (cascade_table, indexes) in &prepared_delete.table_indexes_by_table {
+            for index in indexes {
+                if index.kind == crate::catalog::IndexKind::Btree {
+                    let target = (cascade_table.as_str(), index.name.as_str());
+                    if !targets.contains(&target) {
+                        targets.push(target);
+                    }
+                }
+            }
+        }
+        targets
     }
     pub(crate) fn execute_autocommit_simple_delete_in_place(
         &self,
@@ -1133,7 +1290,8 @@ impl Db {
     ) -> Result<QueryResult> {
         let table_names = prepared_delete.affected_table_names();
         let row_source_table_names = prepared_delete.required_row_source_table_names();
-        let child_index_targets = prepared_delete.child_index_hydration_targets();
+        let child_index_targets =
+            Self::prepared_delete_all_index_hydration_targets(prepared_delete);
         self.load_simple_write_row_sources_and_child_indexes_at_latest_snapshot(
             &row_source_table_names,
             &child_index_targets,
@@ -1175,6 +1333,11 @@ impl Db {
         }
         runtime.rebuild_stale_indexes(self.inner.config.page_size)?;
         let reactive_pending = self.take_reactive_pending_commit(&mut runtime);
+        let dirty_paged_tables = if self.should_redefer_paged_row_sources_after_write() {
+            runtime.dirty_tables.iter().cloned().collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         self.begin_write()?;
         if let Err(error) = runtime.persist_to_db(self) {
             let _ = self.rollback();
@@ -1189,16 +1352,14 @@ impl Db {
                 return Err(error);
             }
         };
+        if !dirty_paged_tables.is_empty() {
+            runtime.remember_written_paged_manifests(&dirty_paged_tables);
+        }
         if !runtime.sync_mutations.is_empty() {
             self.sync_post_commit(&mut runtime, committed_lsn)?;
         }
         self.sync_temp_state_from_runtime(&runtime)?;
-        self.inner
-            .last_runtime_lsn
-            .store(committed_lsn, Ordering::Release);
-        self.inner
-            .writer_last_commit_lsn
-            .store(committed_lsn, Ordering::Release);
+        self.record_committed_runtime_lsn(committed_lsn)?;
         drop(runtime);
         self.publish_reactive_commit(reactive_pending, committed_lsn);
         self.redefer_persisted_tables_after_write(&table_names)?;
@@ -1276,12 +1437,7 @@ impl Db {
             self.sync_post_commit(&mut runtime, committed_lsn)?;
         }
         self.sync_temp_state_from_runtime(&runtime)?;
-        self.inner
-            .last_runtime_lsn
-            .store(committed_lsn, Ordering::Release);
-        self.inner
-            .writer_last_commit_lsn
-            .store(committed_lsn, Ordering::Release);
+        self.record_committed_runtime_lsn(committed_lsn)?;
         drop(runtime);
         self.publish_reactive_commit(reactive_pending, committed_lsn);
         self.redefer_persisted_tables_after_write(table_refs)?;
@@ -1361,12 +1517,7 @@ impl Db {
             self.sync_post_commit(&mut runtime, committed_lsn)?;
         }
         self.sync_temp_state_from_runtime(&runtime)?;
-        self.inner
-            .last_runtime_lsn
-            .store(committed_lsn, Ordering::Release);
-        self.inner
-            .writer_last_commit_lsn
-            .store(committed_lsn, Ordering::Release);
+        self.record_committed_runtime_lsn(committed_lsn)?;
         let redefer_after_write =
             self.runtime_should_redefer_persisted_tables_after_write(&runtime, table_refs);
         drop(runtime);
@@ -1448,12 +1599,7 @@ impl Db {
                 .replace(runtime.catalog.as_ref().clone())?;
         }
         self.sync_temp_state_from_runtime(&runtime)?;
-        self.inner
-            .last_runtime_lsn
-            .store(committed_lsn, Ordering::Release);
-        self.inner
-            .writer_last_commit_lsn
-            .store(committed_lsn, Ordering::Release);
+        self.record_committed_runtime_lsn(committed_lsn)?;
         drop(runtime);
         self.publish_reactive_commit(reactive_pending, committed_lsn);
         self.redefer_persisted_tables_after_write(&[prepared_update.table_name.as_str()])?;
@@ -1474,7 +1620,8 @@ impl Db {
         }
         let table_names = prepared_delete.affected_table_names();
         let row_source_table_names = prepared_delete.required_row_source_table_names();
-        let child_index_targets = prepared_delete.child_index_hydration_targets();
+        let child_index_targets =
+            Self::prepared_delete_all_index_hydration_targets(prepared_delete);
         self.load_simple_write_row_sources_and_child_indexes_at_latest_snapshot(
             &row_source_table_names,
             &child_index_targets,
@@ -1536,12 +1683,7 @@ impl Db {
                 .replace(runtime.catalog.as_ref().clone())?;
         }
         self.sync_temp_state_from_runtime(&runtime)?;
-        self.inner
-            .last_runtime_lsn
-            .store(committed_lsn, Ordering::Release);
-        self.inner
-            .writer_last_commit_lsn
-            .store(committed_lsn, Ordering::Release);
+        self.record_committed_runtime_lsn(committed_lsn)?;
         drop(runtime);
         self.publish_reactive_commit(reactive_pending, committed_lsn);
         self.redefer_persisted_tables_after_write(&table_names)?;
@@ -1573,6 +1715,11 @@ impl Db {
         }
         runtime.rebuild_stale_indexes(self.inner.config.page_size)?;
         let reactive_pending = self.take_reactive_pending_commit(&mut runtime);
+        let dirty_paged_tables = if self.should_redefer_paged_row_sources_after_write() {
+            runtime.dirty_tables.iter().cloned().collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         self.begin_write()?;
         if let Err(error) = runtime.persist_to_db(self) {
             let _ = self.rollback();
@@ -1587,6 +1734,9 @@ impl Db {
                 return Err(error);
             }
         };
+        if !dirty_paged_tables.is_empty() {
+            runtime.remember_written_paged_manifests(&dirty_paged_tables);
+        }
         self.sync_post_commit(&mut runtime, committed_lsn)?;
         let runtime_schema_cookie = runtime.catalog.schema_cookie;
         if self.inner.catalog.schema_cookie()? != runtime_schema_cookie {
@@ -1595,12 +1745,7 @@ impl Db {
                 .replace(runtime.catalog.as_ref().clone())?;
         }
         self.sync_temp_state_from_runtime(&runtime)?;
-        self.inner
-            .last_runtime_lsn
-            .store(committed_lsn, Ordering::Release);
-        self.inner
-            .writer_last_commit_lsn
-            .store(committed_lsn, Ordering::Release);
+        self.record_committed_runtime_lsn(committed_lsn)?;
         drop(runtime);
         self.publish_reactive_commit(reactive_pending, committed_lsn);
         Ok(result)
@@ -1646,6 +1791,7 @@ impl Db {
             simple_ordered_row_id_projection: bundle.simple_ordered_row_id_projection,
             simple_row_id_join_projection: bundle.simple_row_id_join_projection,
             simple_scalar_filtered_aggregate: bundle.simple_scalar_filtered_aggregate,
+            simple_count_star: bundle.simple_count_star,
             simple_filtered_projection: bundle.simple_filtered_projection,
             simple_grouped_numeric_aggregate: bundle.simple_grouped_numeric_aggregate,
             order_payment_history: bundle.order_payment_history,
@@ -1909,7 +2055,8 @@ impl Db {
             filter_column: table.columns[filter_column_index].name.clone(),
             lower_bound: plan.lower_bound,
             upper_bound: plan.upper_bound,
-            limit_param_index: plan.limit_param_index,
+            limit: plan.limit,
+            offset: plan.offset,
         })
     }
     pub(crate) fn prepared_simple_ordered_row_id_projection(
@@ -2533,22 +2680,41 @@ impl Db {
             &[prepared_update.table_name.as_str()],
             snapshot_lsn,
         )?;
-        self.validate_prepared_schema_cookie(
-            prepared_statement,
-            runtime.catalog.schema_cookie,
-            runtime.temp_schema_cookie,
-        )?;
+        if let crate::exec::dml::PreparedSimpleUpdateLookup::UniqueIndex { index_name, .. } =
+            &prepared_update.lookup
+            && runtime.index(index_name).is_none()
+        {
+            self.load_runtime_table_row_sources_and_child_indexes_at_snapshot(
+                runtime,
+                &[],
+                &[(prepared_update.table_name.as_str(), index_name.as_str())],
+                snapshot_lsn,
+            )?;
+        }
+        for index in &prepared_update.indexes {
+            if runtime.index(&index.name).is_none() {
+                self.load_runtime_table_row_sources_and_child_indexes_at_snapshot(
+                    runtime,
+                    &[],
+                    &[(prepared_update.table_name.as_str(), index.name.as_str())],
+                    snapshot_lsn,
+                )?;
+            }
+        }
         if !runtime.can_reuse_prepared_simple_update(prepared_update) {
             return Ok(None);
         }
         let temp_only = self.prepared_statement_is_temp_only(runtime, prepared_statement);
+        let prev_index_epoch = runtime.index_state_epoch;
         let result = runtime.execute_prepared_simple_update(
             prepared_update,
             params,
             self.inner.config.page_size,
         )?;
-        *persistent_changed |= !temp_only;
-        *indexes_maybe_stale |= Self::runtime_has_stale_indexes(runtime);
+        *persistent_changed |= !temp_only && runtime.has_persistent_mutations();
+        if !*indexes_maybe_stale && runtime.index_state_epoch != prev_index_epoch {
+            *indexes_maybe_stale = Self::runtime_has_stale_indexes(runtime);
+        }
         Ok(Some(result))
     }
     #[allow(clippy::too_many_arguments)]
@@ -2563,29 +2729,28 @@ impl Db {
         indexes_maybe_stale: &mut bool,
     ) -> Result<Option<QueryResult>> {
         let row_source_table_names = prepared_delete.required_row_source_table_names();
-        let child_index_targets = prepared_delete.child_index_hydration_targets();
+        let child_index_targets =
+            Self::prepared_delete_all_index_hydration_targets(prepared_delete);
         self.load_runtime_table_row_sources_and_child_indexes_at_snapshot(
             runtime,
             &row_source_table_names,
             &child_index_targets,
             snapshot_lsn,
         )?;
-        self.validate_prepared_schema_cookie(
-            prepared_statement,
-            runtime.catalog.schema_cookie,
-            runtime.temp_schema_cookie,
-        )?;
         if !runtime.can_reuse_prepared_simple_delete(prepared_delete) {
             return Ok(None);
         }
         let temp_only = self.prepared_statement_is_temp_only(runtime, prepared_statement);
+        let prev_index_epoch = runtime.index_state_epoch;
         let result = runtime.execute_prepared_simple_delete(
             prepared_delete,
             params,
             self.inner.config.page_size,
         )?;
-        *persistent_changed |= !temp_only;
-        *indexes_maybe_stale |= Self::runtime_has_stale_indexes(runtime);
+        *persistent_changed |= !temp_only && runtime.has_persistent_mutations();
+        if !*indexes_maybe_stale && runtime.index_state_epoch != prev_index_epoch {
+            *indexes_maybe_stale = Self::runtime_has_stale_indexes(runtime);
+        }
         Ok(Some(result))
     }
     pub(crate) fn try_execute_prepared_inspection_query(

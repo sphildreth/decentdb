@@ -680,6 +680,120 @@ impl Row {
         Ok(())
     }
 
+    /// Locates the raw serialized span `[field_start..field_end]` and payload
+    /// slice `[span.start..span.end]` for a single column without decoding any
+    /// other fields. Returns `Ok(None)` when the serialized row has fewer than
+    /// `column_index + 1` fields.
+    pub(crate) fn locate_field_span(
+        bytes: &[u8],
+        column_index: usize,
+    ) -> Result<Option<(usize, usize, RowFieldSpan)>> {
+        if let Some(&field_count_byte) = bytes.first()
+            && field_count_byte & 0x80 == 0
+        {
+            let field_count = usize::from(field_count_byte);
+            if column_index >= field_count {
+                return Ok(None);
+            }
+            let mut offset = 1_usize;
+            for field_index in 0..=column_index {
+                let field_start = offset;
+                let tag = *bytes
+                    .get(offset)
+                    .ok_or_else(|| DbError::corruption("truncated row field tag"))?;
+                offset += 1;
+                let (payload_len, len_bytes) =
+                    if let Some(&b) = bytes.get(offset) && b & 0x80 == 0 {
+                        (usize::from(b), 1)
+                    } else {
+                        let (v, n) = decode_varint_u64(&bytes[offset..])?;
+                        let v = usize::try_from(v)
+                            .map_err(|_| DbError::corruption("field payload length exceeds usize"))?;
+                        (v, n)
+                    };
+                offset += len_bytes;
+                let payload_end = checked_payload_end(offset, payload_len)?;
+                if payload_end > bytes.len() {
+                    return Err(DbError::corruption("truncated row field payload"));
+                }
+                if field_index == column_index {
+                    return Ok(Some((
+                        field_start,
+                        payload_end,
+                        RowFieldSpan {
+                            tag,
+                            start: offset,
+                            end: payload_end,
+                        },
+                    )));
+                }
+                offset = payload_end;
+            }
+            return Ok(None);
+        }
+
+        let (field_count, mut offset) = decode_varint_u64(bytes)?;
+        let field_count = usize::try_from(field_count)
+            .map_err(|_| DbError::corruption("row field count exceeds usize"))?;
+        if column_index >= field_count {
+            return Ok(None);
+        }
+        for field_index in 0..=column_index {
+            let field_start = offset;
+            let tag = *bytes
+                .get(offset)
+                .ok_or_else(|| DbError::corruption("truncated row field tag"))?;
+            offset += 1;
+            let (payload_len, len_bytes) = decode_varint_u64(&bytes[offset..])?;
+            offset += len_bytes;
+            let payload_len = usize::try_from(payload_len)
+                .map_err(|_| DbError::corruption("field payload length exceeds usize"))?;
+            let payload_end = checked_payload_end(offset, payload_len)?;
+            if payload_end > bytes.len() {
+                return Err(DbError::corruption("truncated row field payload"));
+            }
+            if field_index == column_index {
+                return Ok(Some((
+                    field_start,
+                    payload_end,
+                    RowFieldSpan {
+                        tag,
+                        start: offset,
+                        end: payload_end,
+                    },
+                )));
+            }
+            offset = payload_end;
+        }
+        Ok(None)
+    }
+
+    #[inline(always)]
+    pub(crate) fn decode_int64_span_payload(payload: &[u8]) -> Option<i64> {
+        if let Some(v) = Self::try_decode_short_int64(payload) {
+            return Some(v);
+        }
+        let (encoded, consumed) = decode_varint_u64(payload).ok()?;
+        (consumed == payload.len()).then(|| zigzag_decode_u64(encoded))
+    }
+
+    #[inline(always)]
+    pub(crate) fn encode_int64_field_into_buf(value: i64, out: &mut [u8; 16]) -> usize {
+        let mut val_buf = [0_u8; 10];
+        let val_len = encode_varint_u64_fixed(zigzag_encode_i64(value), &mut val_buf);
+        out[0] = TAG_INT64;
+        out[1] = val_len as u8;
+        out[2..2 + val_len].copy_from_slice(&val_buf[..val_len]);
+        2 + val_len
+    }
+
+    #[inline(always)]
+    pub(crate) fn encode_float64_field_into_buf(value: f64, out: &mut [u8; 10]) {
+        out[0] = TAG_FLOAT64;
+        out[1] = 8;
+        out[2..10].copy_from_slice(&value.to_le_bytes());
+    }
+
     /// Encodes an index key directly from pre-extracted row field spans.
     pub(crate) fn encode_index_key_from_spans(
         bytes: &[u8],

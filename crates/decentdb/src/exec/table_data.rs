@@ -105,7 +105,6 @@ impl TableData {
         self.tombstoned_row_ids.len().saturating_sub(before)
     }
 
-    #[cfg(test)]
     pub(crate) fn reserve_rows(&mut self, additional: usize) {
         let rows = Arc::make_mut(&mut self.rows);
         let old_capacity = rows.capacity();
@@ -677,6 +676,13 @@ impl<'a> VisibleTableRowSource<'a> {
         }
     }
 
+    pub(crate) fn contains_live_row_id(&self, row_id: i64) -> Result<bool> {
+        match self {
+            Self::Temp(data) => Ok(data.row_by_id(row_id).is_some()),
+            Self::Base(source) => source.contains_live_row_id(row_id),
+        }
+    }
+
     pub(crate) fn row_ids_window(&self, offset: usize, take: usize, descending: bool) -> Vec<i64> {
         match self {
             Self::Temp(data) => data.row_ids_window(offset, take, descending),
@@ -729,6 +735,14 @@ impl<'a> VisibleTableRowSource<'a> {
             return Ok(None);
         };
         let column_count = projection_indexes.last().map_or(0, |index| index + 1);
+        if compact.len() == column_count
+            && projection_indexes
+                .iter()
+                .enumerate()
+                .all(|(pos, &col)| pos == col)
+        {
+            return Ok(Some(compact));
+        }
         let mut values = vec![Value::Null; column_count];
         for (&index, value) in projection_indexes.iter().zip(compact) {
             let Some(slot) = values.get_mut(index) else {
@@ -950,6 +964,13 @@ impl TableRowSource {
         }
     }
 
+    pub(crate) fn contains_live_row_id(&self, row_id: i64) -> Result<bool> {
+        match self {
+            Self::Resident(data) => Ok(data.row_by_id(row_id).is_some()),
+            Self::Paged(manifest) => manifest.contains_live_row_id(row_id),
+        }
+    }
+
     pub(crate) fn row_ids_window(&self, offset: usize, take: usize, descending: bool) -> Vec<i64> {
         match self {
             Self::Resident(data) => data.row_ids_window(offset, take, descending),
@@ -1010,6 +1031,14 @@ impl TableRowSource {
             return Ok(None);
         };
         let column_count = projection_indexes.last().map_or(0, |index| index + 1);
+        if compact.len() == column_count
+            && projection_indexes
+                .iter()
+                .enumerate()
+                .all(|(pos, &col)| pos == col)
+        {
+            return Ok(Some(compact));
+        }
         let mut values = vec![Value::Null; column_count];
         for (&index, value) in projection_indexes.iter().zip(compact) {
             let Some(slot) = values.get_mut(index) else {

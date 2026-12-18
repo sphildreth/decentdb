@@ -392,7 +392,7 @@ fn collect_three_table_leaf_order_candidates(
     for row_id in row_ids {
         let values = if level == leaf_index {
             let Some(values) =
-                sources[level].projected_row_values_by_id(row_id, order_column_indexes)?
+                sources[level].projected_values_by_id(row_id, order_column_indexes)?
             else {
                 continue;
             };
@@ -1259,6 +1259,20 @@ impl EngineRuntime {
         if order_column_indexes.is_empty() {
             return Ok(None);
         }
+        let mut compact_order_by =
+            smallvec::SmallVec::<[SimpleOrderByPlan; 4]>::with_capacity(order_by.len());
+        for order in order_by {
+            let Ok(compact_index) = order_column_indexes.binary_search(&order.projection_index)
+            else {
+                return Ok(None);
+            };
+            compact_order_by.push(SimpleOrderByPlan {
+                projection_index: compact_index,
+                descending: order.descending,
+                nulls_first: order.nulls_first,
+                collation: order.collation.clone(),
+            });
+        }
 
         let sources = plan
             .tables
@@ -1345,7 +1359,12 @@ impl EngineRuntime {
         crate::cancel::check_statement_cancelled()?;
         let mut sort_error = None;
         candidates.sort_by(|(_, left), (_, right)| {
-            match compare_query_rows_by_projection_order(Some(self), left, right, order_by) {
+            match compare_query_rows_by_projection_order(
+                Some(self),
+                left,
+                right,
+                &compact_order_by,
+            ) {
                 Ok(ordering) => ordering,
                 Err(error) => {
                     if sort_error.is_none() {
@@ -1363,7 +1382,7 @@ impl EngineRuntime {
         let mut rows = Vec::with_capacity(limit.min(candidates.len()));
         for (leaf_row_id, _) in candidates.into_iter().skip(offset).take(limit) {
             let Some(values) = sources[leaf_index]
-                .projected_row_values_by_id(leaf_row_id, &full_leaf_column_indexes)?
+                .projected_values_by_id(leaf_row_id, &full_leaf_column_indexes)?
             else {
                 continue;
             };

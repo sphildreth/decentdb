@@ -348,6 +348,7 @@ pub struct PreparedStatement {
     simple_ordered_row_id_projection: Option<PreparedSimpleOrderedRowIdProjection>,
     simple_row_id_join_projection: Option<PreparedSimpleRowIdJoinProjection>,
     simple_scalar_filtered_aggregate: Option<PreparedSimpleScalarFilteredAggregate>,
+    simple_count_star: Option<PreparedSimpleCountStar>,
     simple_filtered_projection: Option<Arc<SimpleFilteredProjectionPlan>>,
     simple_grouped_numeric_aggregate: Option<Arc<SimpleGroupedNumericAggregatePlan>>,
     order_payment_history: Option<Arc<OrderPaymentHistoryPlan>>,
@@ -376,6 +377,7 @@ pub(crate) struct PreparedPlanBundle {
     simple_ordered_row_id_projection: Option<PreparedSimpleOrderedRowIdProjection>,
     simple_row_id_join_projection: Option<PreparedSimpleRowIdJoinProjection>,
     simple_scalar_filtered_aggregate: Option<PreparedSimpleScalarFilteredAggregate>,
+    simple_count_star: Option<PreparedSimpleCountStar>,
     simple_filtered_projection: Option<Arc<SimpleFilteredProjectionPlan>>,
     simple_grouped_numeric_aggregate: Option<Arc<SimpleGroupedNumericAggregatePlan>>,
     order_payment_history: Option<Arc<OrderPaymentHistoryPlan>>,
@@ -610,9 +612,28 @@ enum PreparedSimpleIndexedProjectionLookup {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PreparedInt64Operand {
+    Literal(i64),
+    Param(usize),
+}
+
+impl PreparedInt64Operand {
+    #[inline]
+    pub(crate) fn resolve(self, params: &[Value]) -> Option<i64> {
+        match self {
+            Self::Literal(value) => Some(value),
+            Self::Param(index) => match params.get(index) {
+                Some(Value::Int64(value)) => Some(*value),
+                _ => None,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PreparedSimpleRangeBoundParam {
     inclusive: bool,
-    param_index: usize,
+    value: PreparedInt64Operand,
 }
 
 #[derive(Clone, Debug)]
@@ -623,7 +644,14 @@ pub(crate) struct PreparedSimpleRowIdRangeProjection {
     filter_column: String,
     lower_bound: Option<PreparedSimpleRangeBoundParam>,
     upper_bound: Option<PreparedSimpleRangeBoundParam>,
-    limit_param_index: usize,
+    limit: PreparedInt64Operand,
+    offset: Option<PreparedInt64Operand>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PreparedSimpleCountStar {
+    pub(crate) table_name: String,
+    pub(crate) column_names: Arc<[String]>,
 }
 
 #[derive(Clone, Debug)]
@@ -1045,6 +1073,7 @@ struct DbInner {
     wal: WalHandle,
     catalog: CatalogHandle,
     engine: RwLock<EngineRuntime>,
+    detached_engine_placeholder: Mutex<Option<EngineRuntime>>,
     last_runtime_lsn: AtomicU64,
     writer_last_commit_lsn: AtomicU64,
     last_seen_checkpoint_epoch: AtomicU64,
@@ -2086,11 +2115,34 @@ impl Db {
                     SqlTxnSlot::Shared(state) => state,
                     _ => unreachable!("shared transaction slot changed"),
                 };
-                let detached = state.engine_detached;
-                drop(state);
-                let restore_result = if detached {
-                    self.restore_detached_sql_txn_engine()
+                let SqlTxnState {
+                    runtime,
+                    snapshot_reader,
+                    engine_detached,
+                    persistent_changed,
+                    ..
+                } = *state;
+                drop(snapshot_reader);
+                let restore_result = if engine_detached {
+                    let temp_unchanged = !persistent_changed
+                        && !runtime.has_persistent_mutations()
+                        && self.inner.temp_state.lock().is_ok_and(|temp_state| {
+                            runtime.temp_schema_cookie == temp_state.schema_cookie
+                                && Arc::ptr_eq(&runtime.temp_tables, &temp_state.tables)
+                                && Arc::ptr_eq(&runtime.temp_table_data, &temp_state.table_data)
+                                && Arc::ptr_eq(&runtime.temp_views, &temp_state.views)
+                                && Arc::ptr_eq(&runtime.temp_indexes, &temp_state.indexes)
+                        });
+                    if temp_unchanged {
+                        self.install_temp_runtime(runtime)
+                    } else {
+                        let restore_result =
+                            self.restore_detached_sql_txn_engine_with_caches(Some(&runtime));
+                        drop(runtime);
+                        restore_result
+                    }
                 } else {
+                    drop(runtime);
                     Ok(())
                 };
                 self.inner.sql_txn_active.store(false, Ordering::Release);
@@ -2621,9 +2673,18 @@ impl Db {
 
         let pages: Vec<_> = pages.into_iter().collect();
         let max_page_count = self.inner.wal.max_page_count().max(max_page_id);
-        self.inner
+        let checkpoint_epoch_before = self.inner.wal.checkpoint_epoch();
+        let committed_lsn = self
+            .inner
             .wal
-            .commit_pages(&self.inner.pager, pages, max_page_count)
+            .commit_pages(&self.inner.pager, pages, max_page_count)?;
+        let checkpoint_epoch_after = self.inner.wal.checkpoint_epoch();
+        if checkpoint_epoch_after != checkpoint_epoch_before {
+            self.inner
+                .last_explicit_checkpoint_epoch
+                .store(checkpoint_epoch_after, Ordering::Release);
+        }
+        Ok(committed_lsn)
     }
 
     fn commit_if_latest(
@@ -2654,13 +2715,21 @@ impl Db {
 
         let pages: Vec<_> = pages.into_iter().collect();
         let max_page_count = self.inner.wal.max_page_count().max(max_page_id);
-        self.inner.wal.commit_pages_if_latest(
+        let checkpoint_epoch_before = self.inner.wal.checkpoint_epoch();
+        let committed_lsn = self.inner.wal.commit_pages_if_latest(
             &self.inner.pager,
             pages,
             max_page_count,
             expected_latest_lsn,
             expected_checkpoint_epoch,
-        )
+        )?;
+        let checkpoint_epoch_after = self.inner.wal.checkpoint_epoch();
+        if checkpoint_epoch_after != checkpoint_epoch_before {
+            self.inner
+                .last_explicit_checkpoint_epoch
+                .store(checkpoint_epoch_after, Ordering::Release);
+        }
+        Ok(committed_lsn)
     }
 
     /// Rolls back the current write transaction.
@@ -2838,6 +2907,26 @@ impl Db {
             self.inner
                 .last_runtime_lsn
                 .store(latest_lsn, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_committed_runtime_lsn(&self, committed_lsn: u64) -> Result<()> {
+        self.inner
+            .last_runtime_lsn
+            .store(committed_lsn, Ordering::Release);
+        self.inner
+            .writer_last_commit_lsn
+            .store(committed_lsn, Ordering::Release);
+        let latest_epoch = self.inner.wal.checkpoint_epoch();
+        if self.inner.wal.latest_snapshot() == 0
+            && self
+                .inner
+                .last_explicit_checkpoint_epoch
+                .load(Ordering::Acquire)
+                == latest_epoch
+        {
+            self.try_mark_runtime_current_after_explicit_checkpoint(latest_epoch)?;
         }
         Ok(())
     }
@@ -3891,15 +3980,17 @@ impl Db {
         else {
             return Ok(None);
         };
-        let table_names = prepared.required_row_source_table_names();
-        let child_index_targets = prepared.child_index_hydration_targets();
         let snapshot_lsn = state.snapshot_lsn();
-        self.load_runtime_table_row_sources_and_child_indexes_at_snapshot(
-            &mut state.runtime,
-            &table_names,
-            &child_index_targets,
-            snapshot_lsn,
-        )?;
+        {
+            let table_names = prepared.required_row_source_table_names();
+            let child_index_targets = prepared.child_index_hydration_targets();
+            self.load_runtime_table_row_sources_and_child_indexes_at_snapshot(
+                &mut state.runtime,
+                &table_names,
+                &child_index_targets,
+                snapshot_lsn,
+            )?;
+        }
         if !state.runtime.can_reuse_prepared_simple_delete(&prepared) {
             let Some(reprepared) = state.runtime.prepare_simple_row_id_range_delete(
                 &request.table_name,
@@ -4336,7 +4427,20 @@ impl Db {
                 ));
             }
         }
-        if !self.inner.sql_txn_active.load(Ordering::Acquire) {
+        if self.inner.sql_txn_active.load(Ordering::Acquire) {
+            let txn = self
+                .inner
+                .sql_txn
+                .lock()
+                .map_err(|_| DbError::internal("SQL transaction lock poisoned"))?;
+            match &*txn {
+                SqlTxnSlot::Shared(state) => {
+                    return self.prepare_with_runtime(sql, &state.runtime);
+                }
+                SqlTxnSlot::Exclusive => return Err(self.exclusive_sql_txn_error()),
+                SqlTxnSlot::None => {}
+            }
+        } else {
             let prepared_sql = prepared_statement_sql(sql)?;
             if let Some(prepared) = self.try_prepare_from_plan_cache(&prepared_sql)? {
                 return Ok(prepared);
@@ -4365,6 +4469,7 @@ impl Db {
             simple_ordered_row_id_projection: None,
             simple_row_id_join_projection: None,
             simple_scalar_filtered_aggregate: None,
+            simple_count_star: None,
             simple_filtered_projection: None,
             simple_grouped_numeric_aggregate: None,
             order_payment_history: None,
@@ -5233,6 +5338,7 @@ impl Db {
                 wal,
                 catalog,
                 engine: RwLock::new(runtime),
+                detached_engine_placeholder: Mutex::new(None),
                 last_runtime_lsn: AtomicU64::new(runtime_lsn),
                 writer_last_commit_lsn: AtomicU64::new(0),
                 last_seen_checkpoint_epoch: AtomicU64::new(last_seen_checkpoint_epoch),
@@ -6314,23 +6420,110 @@ impl Db {
                                         &mut cached_next_row_id,
                                         self.inner.config.page_size,
                                     )?;
+                            } else if state.runtime.can_use_resident_pk_only_batch_insert(
+                                prepared_insert.as_ref(),
+                                row_count,
+                            ) {
+                                total_affected = match state
+                                    .runtime
+                                    .execute_prepared_simple_insert_batch_resident_pk_only(
+                                        prepared_insert.as_ref(),
+                                        row_count,
+                                        &mut params,
+                                        &mut build_params,
+                                        &mut cached_next_row_id,
+                                    ) {
+                                    Ok(affected) => affected,
+                                    Err(err) => {
+                                        if state.runtime.has_persistent_mutations() {
+                                            state.persistent_changed = true;
+                                        }
+                                        return Err(err);
+                                    }
+                                };
                             } else {
+                                let defer_dirty_mark =
+                                    prepared_insert.catalog_table_name.is_some();
+                                if let Some(table_name) =
+                                    prepared_insert.catalog_table_name.as_deref()
+                                {
+                                    state
+                                        .runtime
+                                        .reserve_resident_table_rows(table_name, row_count);
+                                }
                                 let mut candidate =
                                     Vec::with_capacity(prepared_insert.columns.len());
                                 let mut encoded_values = Vec::new();
+                                let mut deferred_dirty_rows = 0_usize;
                                 for row_index in 0..row_count {
-                                    build_params(row_index, &mut params)?;
-                                    let affected = state
-                                        .runtime
-                                        .execute_prepared_simple_insert_positional_params_in_place_with_reusable_buffers(
-                                            prepared_insert.as_ref(),
-                                            &mut params,
-                                            &mut candidate,
-                                            &mut encoded_values,
-                                            &mut cached_next_row_id,
-                                            self.inner.config.page_size,
-                                        )?;
-                                    total_affected = total_affected.saturating_add(affected);
+                                    if let Err(err) = build_params(row_index, &mut params) {
+                                        if deferred_dirty_rows > 0
+                                            && let Some(table_name) =
+                                                prepared_insert.catalog_table_name.as_deref()
+                                        {
+                                            state.runtime.mark_catalog_table_rows_appended(
+                                                table_name,
+                                                deferred_dirty_rows,
+                                            );
+                                            state.persistent_changed = true;
+                                        }
+                                        return Err(err);
+                                    }
+                                    let res = if defer_dirty_mark {
+                                        state
+                                            .runtime
+                                            .execute_prepared_simple_insert_positional_params_in_place_with_reusable_buffers_deferred_dirty(
+                                                prepared_insert.as_ref(),
+                                                &mut params,
+                                                &mut candidate,
+                                                &mut encoded_values,
+                                                &mut cached_next_row_id,
+                                                self.inner.config.page_size,
+                                            )
+                                    } else {
+                                        state
+                                            .runtime
+                                            .execute_prepared_simple_insert_positional_params_in_place_with_reusable_buffers(
+                                                prepared_insert.as_ref(),
+                                                &mut params,
+                                                &mut candidate,
+                                                &mut encoded_values,
+                                                &mut cached_next_row_id,
+                                                self.inner.config.page_size,
+                                            )
+                                    };
+                                    match res {
+                                        Ok(affected) => {
+                                            if defer_dirty_mark {
+                                                deferred_dirty_rows = deferred_dirty_rows
+                                                    .saturating_add(affected as usize);
+                                            }
+                                            total_affected =
+                                                total_affected.saturating_add(affected);
+                                        }
+                                        Err(err) => {
+                                            if deferred_dirty_rows > 0
+                                                && let Some(table_name) =
+                                                    prepared_insert.catalog_table_name.as_deref()
+                                            {
+                                                state.runtime.mark_catalog_table_rows_appended(
+                                                    table_name,
+                                                    deferred_dirty_rows,
+                                                );
+                                                state.persistent_changed = true;
+                                            }
+                                            return Err(err);
+                                        }
+                                    }
+                                }
+                                if deferred_dirty_rows > 0
+                                    && let Some(table_name) =
+                                        prepared_insert.catalog_table_name.as_deref()
+                                {
+                                    state.runtime.mark_catalog_table_rows_appended(
+                                        table_name,
+                                        deferred_dirty_rows,
+                                    );
                                 }
                             }
                             if let Some(table_name) = prepared_insert.catalog_table_name.as_deref()
@@ -6494,34 +6687,13 @@ impl Db {
         prepared: &PreparedStatement,
         params: &[Value],
     ) -> Result<QueryResult> {
-        let _three_table_join_plan_guard =
-            prepared
-                .three_table_join_plan_cache
-                .as_ref()
-                .and_then(|cache| {
-                    let SqlStatement::Query(query) = prepared.statement.as_ref() else {
-                        return None;
-                    };
-                    let query_ref: &crate::sql::ast::Query = query;
-                    Some(crate::exec::push_prepared_three_table_join_plan_cache(
-                        Arc::clone(cache),
-                        query_ref as *const _ as usize,
-                    ))
-                });
-        let _filtered_left_join_plan_guard = prepared
-            .filtered_left_join_plan_cache
-            .as_ref()
-            .and_then(|cache| {
-                let SqlStatement::Query(query) = prepared.statement.as_ref() else {
-                    return None;
-                };
-                let query_ref: &crate::sql::ast::Query = query;
-                Some(crate::exec::push_prepared_filtered_left_join_plan_cache(
-                    Arc::clone(cache),
-                    query_ref as *const _ as usize,
-                ))
-            });
         let use_fast_paths = !self.fast_paths_disabled();
+        if use_fast_paths
+            && params.is_empty()
+            && let Some(result) = self.try_execute_prepared_simple_count_star(prepared)?
+        {
+            return Ok(result);
+        }
         if use_fast_paths
             && params.is_empty()
             && let Some(result) =
@@ -6577,6 +6749,89 @@ impl Db {
         {
             return Ok(result);
         }
+        if use_fast_paths && !self.inner.sql_txn_active.load(Ordering::Acquire) {
+            if let Some(cache) = prepared.three_table_join_plan_cache.as_ref()
+                && cache.is_populated()
+                && let SqlStatement::Query(query) = prepared.statement.as_ref()
+                && !self.inner.config.extension_unsigned_development_mode
+                && self.inner.config.extension_trust_anchors.is_empty()
+                && let Some(runtime) = self.try_resident_read_for_single_process_statement(
+                    prepared.statement.as_ref(),
+                    Some(prepared),
+                )?
+            {
+                let query_ref: &crate::sql::ast::Query = query;
+                let _guard = crate::exec::push_prepared_three_table_join_plan_cache(
+                    Arc::clone(cache),
+                    query_ref as *const _ as usize,
+                );
+                let result = runtime.try_execute_three_table_indexed_join_projection_query(
+                    query,
+                    params,
+                )?;
+                drop(runtime);
+                if let Some(result) = result {
+                    return self.finalize_prepared_resident_read_autocommit_statement(
+                        prepared,
+                        Ok(result),
+                    );
+                }
+            }
+            if let Some(cache) = prepared.filtered_left_join_plan_cache.as_ref()
+                && cache.is_populated()
+                && let SqlStatement::Query(query) = prepared.statement.as_ref()
+                && !self.inner.config.extension_unsigned_development_mode
+                && self.inner.config.extension_trust_anchors.is_empty()
+                && let Some(runtime) = self.try_resident_read_for_single_process_statement(
+                    prepared.statement.as_ref(),
+                    Some(prepared),
+                )?
+            {
+                let query_ref: &crate::sql::ast::Query = query;
+                let _guard = crate::exec::push_prepared_filtered_left_join_plan_cache(
+                    Arc::clone(cache),
+                    query_ref as *const _ as usize,
+                );
+                let result = runtime.try_execute_filtered_inner_parent_left_join_aggregate_query(
+                    query,
+                    params,
+                )?;
+                drop(runtime);
+                if let Some(result) = result {
+                    return self.finalize_prepared_resident_read_autocommit_statement(
+                        prepared,
+                        Ok(result),
+                    );
+                }
+            }
+        }
+        let _three_table_join_plan_guard =
+            prepared
+                .three_table_join_plan_cache
+                .as_ref()
+                .and_then(|cache| {
+                    let SqlStatement::Query(query) = prepared.statement.as_ref() else {
+                        return None;
+                    };
+                    let query_ref: &crate::sql::ast::Query = query;
+                    Some(crate::exec::push_prepared_three_table_join_plan_cache(
+                        Arc::clone(cache),
+                        query_ref as *const _ as usize,
+                    ))
+                });
+        let _filtered_left_join_plan_guard = prepared
+            .filtered_left_join_plan_cache
+            .as_ref()
+            .and_then(|cache| {
+                let SqlStatement::Query(query) = prepared.statement.as_ref() else {
+                    return None;
+                };
+                let query_ref: &crate::sql::ast::Query = query;
+                Some(crate::exec::push_prepared_filtered_left_join_plan_cache(
+                    Arc::clone(cache),
+                    query_ref as *const _ as usize,
+                ))
+            });
         if !self.inner.sql_txn_active.load(Ordering::Acquire) {
             self.validate_prepared_against_connection_state(prepared)?;
         }
@@ -7278,12 +7533,7 @@ impl Db {
                 .replace(runtime.catalog.as_ref().clone())?;
         }
         self.sync_temp_state_from_runtime(&runtime)?;
-        self.inner
-            .last_runtime_lsn
-            .store(committed_lsn, Ordering::Release);
-        self.inner
-            .writer_last_commit_lsn
-            .store(committed_lsn, Ordering::Release);
+        self.record_committed_runtime_lsn(committed_lsn)?;
         Ok(())
     }
 
@@ -7346,12 +7596,7 @@ impl Db {
             .catalog
             .replace(runtime.catalog.as_ref().clone())?;
         self.sync_temp_state_from_runtime(&runtime)?;
-        self.inner
-            .last_runtime_lsn
-            .store(committed_lsn, Ordering::Release);
-        self.inner
-            .writer_last_commit_lsn
-            .store(committed_lsn, Ordering::Release);
+        self.record_committed_runtime_lsn(committed_lsn)?;
         Ok(())
     }
 
@@ -7393,12 +7638,7 @@ impl Db {
             }
         };
         self.sync_temp_state_from_runtime(&runtime)?;
-        self.inner
-            .last_runtime_lsn
-            .store(committed_lsn, Ordering::Release);
-        self.inner
-            .writer_last_commit_lsn
-            .store(committed_lsn, Ordering::Release);
+        self.record_committed_runtime_lsn(committed_lsn)?;
         Ok(())
     }
 
@@ -7456,12 +7696,15 @@ impl Db {
 
     fn install_temp_runtime(&self, runtime: EngineRuntime) -> Result<()> {
         self.sync_temp_state_from_runtime(&runtime)?;
-        let mut guard = self
-            .inner
-            .engine
-            .write()
-            .map_err(|_| DbError::internal("engine runtime lock poisoned"))?;
-        *guard = runtime;
+        let replaced = {
+            let mut guard = self
+                .inner
+                .engine
+                .write()
+                .map_err(|_| DbError::internal("engine runtime lock poisoned"))?;
+            std::mem::replace(&mut *guard, runtime)
+        };
+        self.recycle_detached_engine_placeholder(replaced);
         Ok(())
     }
 
@@ -7580,6 +7823,9 @@ impl Db {
         // skip the parse step.
         let parameter_shape = parameter_shape_for_prepared_sql(prepared_sql);
         if parameter_shape.arity() == 0 {
+            if let Some(statement) = parse_simple_ordered_limit_offset_select_sql(prepared_sql) {
+                return Ok(Arc::new(statement));
+            }
             return self
                 .inner
                 .statement_cache
@@ -7613,6 +7859,17 @@ impl Db {
             return Ok(statement);
         }
         drop(plan_cache);
+        if let Some(statement) = parse_simple_positional_insert_sql(&current_key.sql_text) {
+            let statement = Arc::new(statement);
+            if Self::statement_can_enter_plan_cache(statement.as_ref())
+                && let Ok(mut plan_cache) = self.inner.plan_cache.lock()
+                && plan_cache.should_admit_missed_key(&current_key)
+            {
+                let size = crate::plan_cache::statement_accounted_size(&statement);
+                plan_cache.insert(current_key, Arc::clone(&statement), size);
+            }
+            return Ok(statement);
+        }
         // Fall back to the existing narrow statement cache for parse
         // work, then store the parsed statement in the plan cache.
         let statement = self
@@ -7671,6 +7928,7 @@ impl Db {
                 simple_ordered_row_id_projection: bundle.simple_ordered_row_id_projection,
                 simple_row_id_join_projection: bundle.simple_row_id_join_projection,
                 simple_scalar_filtered_aggregate: bundle.simple_scalar_filtered_aggregate,
+                simple_count_star: bundle.simple_count_star,
                 simple_filtered_projection: bundle.simple_filtered_projection,
                 simple_grouped_numeric_aggregate: bundle.simple_grouped_numeric_aggregate,
                 order_payment_history: bundle.order_payment_history,
@@ -7707,6 +7965,7 @@ impl Db {
                 simple_ordered_row_id_projection: None,
                 simple_row_id_join_projection: None,
                 simple_scalar_filtered_aggregate: None,
+                simple_count_star: None,
                 simple_filtered_projection: None,
                 simple_grouped_numeric_aggregate: None,
                 order_payment_history: None,
@@ -7735,6 +7994,7 @@ impl Db {
                 simple_ordered_row_id_projection: None,
                 simple_row_id_join_projection: None,
                 simple_scalar_filtered_aggregate: None,
+                simple_count_star: None,
                 simple_filtered_projection: None,
                 simple_grouped_numeric_aggregate: None,
                 order_payment_history: None,
@@ -7782,6 +8042,14 @@ impl Db {
             Self::prepared_simple_row_id_join_projection(statement.as_ref(), runtime);
         let simple_scalar_filtered_aggregate =
             Self::prepared_simple_scalar_filtered_aggregate(statement.as_ref(), runtime);
+        let simple_count_star = if matches!(statement.as_ref(), SqlStatement::Query(_)) {
+            parse_simple_count_star_sql(&prepared_sql).map(|plan| PreparedSimpleCountStar {
+                table_name: plan.table_name.to_string(),
+                column_names: Arc::from(["COUNT(*)".to_string()]),
+            })
+        } else {
+            None
+        };
         let simple_filtered_projection = match statement.as_ref() {
             SqlStatement::Query(query) => runtime
                 .prepare_simple_filtered_projection_plan(query)?
@@ -7814,6 +8082,7 @@ impl Db {
             simple_ordered_row_id_projection,
             simple_row_id_join_projection,
             simple_scalar_filtered_aggregate,
+            simple_count_star,
             simple_filtered_projection,
             simple_grouped_numeric_aggregate,
             order_payment_history,
@@ -7844,6 +8113,7 @@ impl Db {
             simple_ordered_row_id_projection: bundle.simple_ordered_row_id_projection,
             simple_row_id_join_projection: bundle.simple_row_id_join_projection,
             simple_scalar_filtered_aggregate: bundle.simple_scalar_filtered_aggregate,
+            simple_count_star: bundle.simple_count_star,
             simple_filtered_projection: bundle.simple_filtered_projection,
             simple_grouped_numeric_aggregate: bundle.simple_grouped_numeric_aggregate,
             order_payment_history: bundle.order_payment_history,
@@ -7950,12 +8220,7 @@ impl Db {
             let freed_bytes = state.runtime.redefer_all_persisted_paged_tables();
             self.release_freed_heap_after_paged_row_source_drop(freed_bytes);
         }
-        self.inner
-            .last_runtime_lsn
-            .store(committed_lsn, Ordering::Release);
-        self.inner
-            .writer_last_commit_lsn
-            .store(committed_lsn, Ordering::Release);
+        self.record_committed_runtime_lsn(committed_lsn)?;
         drop(state);
         self.maybe_demote_wal_after_large_explicit_commit();
         self.publish_reactive_commit(reactive_pending, committed_lsn);
@@ -7980,14 +8245,7 @@ impl Db {
         let compacted_bytes = runtime.compact_dirty_resident_storage_after_transaction_commit();
         let reactive_pending = self.take_reactive_pending_commit(&mut runtime);
         let written_paged_tables = if self.should_redefer_paged_row_sources_after_write() {
-            runtime
-                .tables
-                .iter()
-                .filter(|(_, row_source)| {
-                    matches!(row_source, crate::exec::TableRowSource::Paged(_))
-                })
-                .map(|(name, _)| name.clone())
-                .collect::<Vec<_>>()
+            runtime.dirty_tables.iter().cloned().collect::<Vec<_>>()
         } else {
             Vec::new()
         };
@@ -8014,25 +8272,69 @@ impl Db {
                 .replace(runtime.catalog.as_ref().clone())?;
         }
         self.sync_temp_state_from_runtime(&runtime)?;
-        let mut guard = self
-            .inner
-            .engine
-            .write()
-            .map_err(|_| DbError::internal("engine runtime lock poisoned"))?;
-        *guard = runtime;
-        if self.should_redefer_paged_row_sources_after_write() {
-            guard.remember_written_paged_manifests(&written_paged_tables);
-            let freed_bytes = guard.redefer_all_persisted_paged_tables();
-            self.release_freed_heap_after_paged_row_source_drop(freed_bytes);
+        let replaced_runtime = {
+            let mut guard = self
+                .inner
+                .engine
+                .write()
+                .map_err(|_| DbError::internal("engine runtime lock poisoned"))?;
+            let replaced = std::mem::replace(&mut *guard, runtime);
+            if self.should_redefer_paged_row_sources_after_write() {
+                let retained_dirty_manifests =
+                    guard.snapshot_written_paged_manifests(&written_paged_tables);
+                let retained_bytes: usize = retained_dirty_manifests
+                    .iter()
+                    .map(|(_, _, manifest)| manifest.approximate_heap_bytes())
+                    .sum();
+                let tables_to_redefer: Vec<String> = {
+                    let mut residency = self
+                        .inner
+                        .read_only_paged_row_source_residency
+                        .lock()
+                        .map_err(|_| {
+                            DbError::internal("read-only paged row source residency lock poisoned")
+                        })?;
+                    for name in &written_paged_tables {
+                        residency.table_touch_generation.remove(name);
+                    }
+                    guard
+                        .persisted_tables
+                        .iter()
+                        .filter_map(|(name, state)| {
+                            if !state.pointer.is_table_paged_manifest()
+                                || !guard.tables.contains_key(name)
+                            {
+                                return None;
+                            }
+                            let is_written = written_paged_tables.iter().any(|w| w == name);
+                            if is_written || !residency.table_touch_generation.contains_key(name) {
+                                Some(name.clone())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                };
+                let redefer_refs: Vec<&str> =
+                    tables_to_redefer.iter().map(String::as_str).collect();
+                let freed_bytes = guard
+                    .redefer_persisted_tables(&redefer_refs)
+                    .saturating_sub(retained_bytes);
+                for (table_name, state, manifest) in retained_dirty_manifests {
+                    guard.cache_paged_manifest(&table_name, state, Arc::clone(&manifest));
+                    guard.remember_written_paged_manifest(&table_name, state, manifest);
+                }
+                self.release_freed_heap_after_paged_row_source_drop(freed_bytes);
+            }
+            self.release_freed_heap_after_runtime_compaction(compacted_bytes);
+            self.record_committed_runtime_lsn(committed_lsn)?;
+            replaced
+        };
+        if expected_latest.is_some() {
+            self.recycle_detached_engine_placeholder(replaced_runtime);
+        } else {
+            drop(replaced_runtime);
         }
-        self.release_freed_heap_after_runtime_compaction(compacted_bytes);
-        self.inner
-            .last_runtime_lsn
-            .store(committed_lsn, Ordering::Release);
-        self.inner
-            .writer_last_commit_lsn
-            .store(committed_lsn, Ordering::Release);
-        drop(guard);
         self.maybe_demote_wal_after_large_explicit_commit();
         self.publish_reactive_commit(reactive_pending, committed_lsn);
 
@@ -8997,6 +9299,37 @@ impl Db {
                 .engine
                 .read()
                 .map_err(|_| DbError::internal("engine runtime lock poisoned"))?;
+            let paged_count = runtime
+                .persisted_tables
+                .values()
+                .filter(|state| state.pointer.is_table_paged_manifest())
+                .count();
+            if paged_count == 0 {
+                return Ok(());
+            }
+            if paged_count <= AUTOCOMMIT_PAGED_ROW_SOURCE_MAX_RESIDENT {
+                let mut missing = false;
+                if let Ok(residency) = self.inner.read_only_paged_row_source_residency.lock() {
+                    if residency.table_touch_generation.len() <= paged_count {
+                        for name in names {
+                            if let Some(table_name) = runtime.canonical_catalog_table_name(name)
+                                && runtime
+                                    .persisted_tables
+                                    .get(&table_name)
+                                    .is_some_and(|s| s.pointer.is_table_paged_manifest())
+                                && runtime.table_row_source(&table_name).is_some()
+                                && !residency.table_touch_generation.contains_key(&table_name)
+                            {
+                                missing = true;
+                                break;
+                            }
+                        }
+                        if !missing {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
             let mut touched_tables = BTreeSet::new();
             let mut all_paged_tables = BTreeSet::new();
             for (name, state) in runtime.persisted_tables.iter() {
@@ -9483,6 +9816,40 @@ impl Db {
                 .engine
                 .read()
                 .map_err(|_| DbError::internal("engine runtime lock poisoned"))?;
+            let paged_count = runtime
+                .persisted_tables
+                .values()
+                .filter(|state| state.pointer.is_table_paged_manifest())
+                .count();
+            if paged_count == 0 {
+                return Ok(false);
+            }
+            if paged_count <= AUTOCOMMIT_PAGED_ROW_SOURCE_MAX_RESIDENT {
+                if let Ok(residency) = self.inner.read_only_paged_row_source_residency.lock() {
+                    if residency.table_touch_generation.len() <= paged_count {
+                        let mut any_touched = false;
+                        let mut missing = false;
+                        for base_table in base_tables {
+                            if let Some(table_name) =
+                                runtime.canonical_catalog_table_name(base_table)
+                                && runtime
+                                    .persisted_tables
+                                    .get(&table_name)
+                                    .is_some_and(|s| s.pointer.is_table_paged_manifest())
+                            {
+                                any_touched = true;
+                                if !residency.table_touch_generation.contains_key(&table_name) {
+                                    missing = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !missing {
+                            return Ok(any_touched);
+                        }
+                    }
+                }
+            }
             let mut touched_tables = BTreeSet::new();
             let mut all_paged_tables = BTreeSet::new();
             for (name, state) in runtime.persisted_tables.iter() {
@@ -9546,6 +9913,52 @@ impl Db {
             self.redefer_persisted_tables(&redefer_refs)?;
         }
         Ok(true)
+    }
+
+    fn finalize_prepared_resident_read_autocommit_statement(
+        &self,
+        prepared: &PreparedStatement,
+        result: Result<QueryResult>,
+    ) -> Result<QueryResult> {
+        if self.inner.config.defer_table_materialization
+            && self.inner.config.paged_row_storage
+            && let Some(PreparedResidentReadTables::Tables(base_tables)) =
+                prepared.resident_read_base_tables.get()
+            && !base_tables.is_empty()
+        {
+            let fast_touched = {
+                let mut residency = self
+                    .inner
+                    .read_only_paged_row_source_residency
+                    .lock()
+                    .map_err(|_| {
+                        DbError::internal("read-only paged row source residency lock poisoned")
+                    })?;
+                if residency.table_touch_generation.len() <= AUTOCOMMIT_PAGED_ROW_SOURCE_MAX_RESIDENT
+                    && base_tables
+                        .iter()
+                        .all(|name| residency.table_touch_generation.contains_key(name))
+                {
+                    let touch_gen = residency.next_touch_gen;
+                    residency.next_touch_gen = residency.next_touch_gen.saturating_add(1);
+                    for name in base_tables {
+                        if let Some(slot) = residency.table_touch_generation.get_mut(name) {
+                            *slot = touch_gen;
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            if fast_touched {
+                return result;
+            }
+            let base_refs: Vec<&str> = base_tables.iter().map(String::as_str).collect();
+            let _ = self.touch_read_only_paged_tables(&base_refs)?;
+            return result;
+        }
+        self.finalize_row_source_autocommit_statement(prepared.statement.as_ref(), result)
     }
 
     fn redefer_read_only_row_sources(
@@ -9706,6 +10119,9 @@ impl Db {
         snapshot_lsn: u64,
     ) -> Result<()> {
         if names.is_empty() || !runtime.has_deferred_tables() {
+            return Ok(());
+        }
+        if runtime.try_restore_deferred_tables_from_cache(names, self.inner.config.page_size)? {
             return Ok(());
         }
         let has_match = names.iter().any(|name| {
@@ -10185,14 +10601,15 @@ impl Db {
                         params,
                         self.inner.config.page_size,
                     )?;
-                    *persistent_changed |= !temp_only;
+                    *persistent_changed |= !temp_only && runtime.has_persistent_mutations();
                     return Ok(result);
                 }
             }
             SqlStatement::Delete(delete) => {
                 if let Some(prepared_delete) = runtime.prepare_simple_delete(delete)? {
                     let table_names = prepared_delete.required_row_source_table_names();
-                    let child_index_targets = prepared_delete.child_index_hydration_targets();
+                    let child_index_targets =
+                        Self::prepared_delete_all_index_hydration_targets(&prepared_delete);
                     self.load_runtime_table_row_sources_and_child_indexes_at_snapshot(
                         runtime,
                         &table_names,
@@ -10206,7 +10623,7 @@ impl Db {
                             params,
                             self.inner.config.page_size,
                         )?;
-                        *persistent_changed |= !temp_only;
+                        *persistent_changed |= !temp_only && runtime.has_persistent_mutations();
                         return Ok(result);
                     }
                     if let Some(prepared_delete) = runtime.prepare_simple_delete(delete)? {
@@ -10215,7 +10632,7 @@ impl Db {
                             params,
                             self.inner.config.page_size,
                         )?;
-                        *persistent_changed |= !temp_only;
+                        *persistent_changed |= !temp_only && runtime.has_persistent_mutations();
                         return Ok(result);
                     }
                 }
@@ -10458,33 +10875,75 @@ impl Db {
         })
     }
 
+    fn take_detached_engine_placeholder(&self, schema_cookie: u32) -> EngineRuntime {
+        if let Ok(mut slot) = self.inner.detached_engine_placeholder.lock()
+            && let Some(mut placeholder) = slot.take()
+        {
+            placeholder.reset_placeholder_schema_cookie(schema_cookie);
+            return placeholder;
+        }
+        EngineRuntime::from_config(schema_cookie, &self.inner.config)
+    }
+
+    fn recycle_detached_engine_placeholder(&self, runtime: EngineRuntime) {
+        if !runtime.is_empty_detached_placeholder() {
+            return;
+        }
+        if let Ok(mut slot) = self.inner.detached_engine_placeholder.lock()
+            && slot.is_none()
+        {
+            *slot = Some(runtime);
+        }
+    }
+
     fn detach_shared_sql_txn_engine(&self, state: &mut SqlTxnState) -> Result<()> {
         if state.engine_detached {
             return Ok(());
         }
-        let placeholder =
-            EngineRuntime::from_config(state.runtime.catalog.schema_cookie, &self.inner.config);
-        let mut guard = self
-            .inner
-            .engine
-            .write()
-            .map_err(|_| DbError::internal("engine runtime lock poisoned"))?;
-        *guard = placeholder;
-        drop(guard);
+        let mut placeholder =
+            self.take_detached_engine_placeholder(state.runtime.catalog.schema_cookie);
+        placeholder.index_state_epoch = state.runtime.index_state_epoch;
+        let replaced = {
+            let mut guard = self
+                .inner
+                .engine
+                .write()
+                .map_err(|_| DbError::internal("engine runtime lock poisoned"))?;
+            std::mem::replace(&mut *guard, placeholder)
+        };
+        drop(replaced);
         state.engine_detached = true;
         Ok(())
     }
 
     fn restore_detached_sql_txn_engine(&self) -> Result<()> {
+        self.restore_detached_sql_txn_engine_with_caches(None)
+    }
+
+    fn restore_detached_sql_txn_engine_with_caches(
+        &self,
+        cache_source: Option<&EngineRuntime>,
+    ) -> Result<()> {
         let mut restored =
             EngineRuntime::from_config(self.current_schema_cookie()?, &self.inner.config);
+        if let Some(source) = cache_source {
+            restored.inherit_read_caches_from(source);
+        }
         self.restore_runtime_from_storage(&mut restored)?;
-        let mut guard = self
-            .inner
-            .engine
-            .write()
-            .map_err(|_| DbError::internal("engine runtime lock poisoned"))?;
-        *guard = restored;
+        let replaced = {
+            let mut guard = self
+                .inner
+                .engine
+                .write()
+                .map_err(|_| DbError::internal("engine runtime lock poisoned"))?;
+            if restored.catalog.schema_cookie == guard.catalog.schema_cookie {
+                restored.index_state_epoch = guard.index_state_epoch;
+            } else {
+                restored.index_state_epoch = guard.index_state_epoch.wrapping_add(1);
+            }
+            std::mem::replace(&mut *guard, restored)
+        };
+        self.recycle_detached_engine_placeholder(replaced);
         Ok(())
     }
 
@@ -10492,7 +10951,13 @@ impl Db {
         if state.engine_detached {
             return Ok(());
         }
-        let writer = self.begin_autocommit_process_write_scope()?;
+        let writer = if self.inner.config.process_coordination
+            == crate::config::ProcessCoordinationMode::SingleProcessUnsafe
+        {
+            None
+        } else {
+            self.begin_autocommit_process_write_scope()?
+        };
         let latest = self.inner.wal.latest_snapshot();
         if latest != state.base_lsn {
             if state.has_read || !state.savepoints.is_empty() {
@@ -10559,29 +11024,8 @@ impl Db {
             );
         }
         let snapshot_lsn = state.snapshot_lsn();
-        if let Some(result) = self.try_execute_prepared_insert_in_runtime_state(
-            prepared,
-            params,
-            &mut state.runtime,
-            snapshot_lsn,
-            &mut state.persistent_changed,
-            &mut state.indexes_maybe_stale,
-            &mut state.prepared_insert_runtime_cache,
-        )? {
-            return Ok(result);
-        }
-        if let Some(result) = self.try_execute_prepared_insert_returning_in_runtime_state(
-            prepared,
-            params,
-            &mut state.runtime,
-            snapshot_lsn,
-            &mut state.persistent_changed,
-            &mut state.indexes_maybe_stale,
-        )? {
-            return Ok(result);
-        }
-        if let Some(prepared_update) = prepared.prepared_update.as_deref()
-            && let Some(result) = self.try_execute_prepared_update_in_runtime_state(
+        if let Some(prepared_update) = prepared.prepared_update.as_deref() {
+            if let Some(result) = self.try_execute_prepared_update_in_runtime_state(
                 prepared,
                 prepared_update,
                 params,
@@ -10589,12 +11033,11 @@ impl Db {
                 snapshot_lsn,
                 &mut state.persistent_changed,
                 &mut state.indexes_maybe_stale,
-            )?
-        {
-            return Ok(result);
-        }
-        if let Some(prepared_delete) = prepared.prepared_delete.as_deref()
-            && let Some(result) = self.try_execute_prepared_delete_in_runtime_state(
+            )? {
+                return Ok(result);
+            }
+        } else if let Some(prepared_delete) = prepared.prepared_delete.as_deref() {
+            if let Some(result) = self.try_execute_prepared_delete_in_runtime_state(
                 prepared,
                 prepared_delete,
                 params,
@@ -10602,9 +11045,31 @@ impl Db {
                 snapshot_lsn,
                 &mut state.persistent_changed,
                 &mut state.indexes_maybe_stale,
-            )?
-        {
-            return Ok(result);
+            )? {
+                return Ok(result);
+            }
+        } else {
+            if let Some(result) = self.try_execute_prepared_insert_in_runtime_state(
+                prepared,
+                params,
+                &mut state.runtime,
+                snapshot_lsn,
+                &mut state.persistent_changed,
+                &mut state.indexes_maybe_stale,
+                &mut state.prepared_insert_runtime_cache,
+            )? {
+                return Ok(result);
+            }
+            if let Some(result) = self.try_execute_prepared_insert_returning_in_runtime_state(
+                prepared,
+                params,
+                &mut state.runtime,
+                snapshot_lsn,
+                &mut state.persistent_changed,
+                &mut state.indexes_maybe_stale,
+            )? {
+                return Ok(result);
+            }
         }
         self.execute_write_in_runtime_state(
             prepared.statement.as_ref(),
@@ -10715,7 +11180,31 @@ impl Db {
             );
         }
         let snapshot_lsn = state.snapshot_lsn();
-        if let Some(result) = self.try_execute_prepared_insert_in_runtime_state_mut(
+        if let Some(prepared_update) = prepared.prepared_update.as_deref() {
+            if let Some(result) = self.try_execute_prepared_update_in_runtime_state(
+                prepared,
+                prepared_update,
+                params,
+                &mut state.runtime,
+                snapshot_lsn,
+                &mut state.persistent_changed,
+                &mut state.indexes_maybe_stale,
+            )? {
+                return Ok(result);
+            }
+        } else if let Some(prepared_delete) = prepared.prepared_delete.as_deref() {
+            if let Some(result) = self.try_execute_prepared_delete_in_runtime_state(
+                prepared,
+                prepared_delete,
+                params,
+                &mut state.runtime,
+                snapshot_lsn,
+                &mut state.persistent_changed,
+                &mut state.indexes_maybe_stale,
+            )? {
+                return Ok(result);
+            }
+        } else if let Some(result) = self.try_execute_prepared_insert_in_runtime_state_mut(
             prepared,
             params,
             &mut state.runtime,
@@ -10728,32 +11217,6 @@ impl Db {
             &mut state.prepared_insert_last_next_row_id,
             &mut state.prepared_insert_candidate,
         )? {
-            return Ok(result);
-        }
-        if let Some(prepared_update) = prepared.prepared_update.as_deref()
-            && let Some(result) = self.try_execute_prepared_update_in_runtime_state(
-                prepared,
-                prepared_update,
-                params,
-                &mut state.runtime,
-                snapshot_lsn,
-                &mut state.persistent_changed,
-                &mut state.indexes_maybe_stale,
-            )?
-        {
-            return Ok(result);
-        }
-        if let Some(prepared_delete) = prepared.prepared_delete.as_deref()
-            && let Some(result) = self.try_execute_prepared_delete_in_runtime_state(
-                prepared,
-                prepared_delete,
-                params,
-                &mut state.runtime,
-                snapshot_lsn,
-                &mut state.persistent_changed,
-                &mut state.indexes_maybe_stale,
-            )?
-        {
             return Ok(result);
         }
         self.execute_write_in_runtime_state(

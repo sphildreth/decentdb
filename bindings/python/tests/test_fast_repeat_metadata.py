@@ -3,7 +3,8 @@ import decentdb
 
 def _cache_code(cur):
     current_sql = cur._last_sql
-    for frc, operation, cached_sql in cur._fast_repeat_cache.values():
+    for entry in cur._fast_repeat_cache.values():
+        frc, operation, cached_sql = entry[0], entry[1], entry[2]
         if cached_sql == current_sql and operation is not None:
             return frc
     return None
@@ -63,4 +64,44 @@ def test_zero_parameter_fast_repeat_preserves_cursor_metadata(db_path):
     assert cur.fetchall() == first_rows
     assert cur.description == first_description
     assert cur._col_count == 2
+    conn.close()
+
+
+def test_alternating_dml_statements_populate_and_hit_fast_repeat_cache(db_path):
+    conn = decentdb.connect(db_path)
+    cur = conn.cursor()
+    cur.execute("CREATE TABLE orders (id INT64 PRIMARY KEY)")
+    cur.execute("CREATE TABLE items (order_id INT64 NOT NULL REFERENCES orders(id))")
+    cur.execute("CREATE TABLE payments (order_id INT64 NOT NULL REFERENCES orders(id))")
+    for oid in (1, 2, 3):
+        cur.execute("INSERT INTO orders VALUES (?)", (oid,))
+        cur.execute("INSERT INTO items VALUES (?)", (oid,))
+        cur.execute("INSERT INTO payments VALUES (?)", (oid,))
+    conn.commit()
+
+    del_items = "DELETE FROM items WHERE order_id = ?"
+    del_payments = "DELETE FROM payments WHERE order_id = ?"
+    del_orders = "DELETE FROM orders WHERE id = ?"
+
+    cur.execute("BEGIN")
+    cur.execute(del_items, (3,))
+    cur.execute(del_payments, (3,))
+    cur.execute(del_orders, (3,))
+    cur.execute("ROLLBACK")
+
+    for op in (del_items, del_payments, del_orders):
+        entry = cur._fast_repeat_cache.get(id(op))
+        assert entry is not None, f"missing fast-repeat entry for {op}"
+        assert len(entry) == 4
+        assert entry[0] == 1
+
+    for oid in (3, 2):
+        cur.execute("BEGIN")
+        cur.execute(del_items, (oid,))
+        cur.execute(del_payments, (oid,))
+        cur.execute(del_orders, (oid,))
+        cur.execute("COMMIT")
+
+    cur.execute("SELECT COUNT(*) FROM orders")
+    assert cur.fetchone() == (1,)
     conn.close()

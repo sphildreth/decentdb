@@ -81,7 +81,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::{Bound, Range};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -113,7 +113,8 @@ use crate::record::overflow::{
     append_uncompressed_with_first_page_patch, build_overflow_chain_cache, free_overflow,
     read_overflow, read_overflow_into, read_uncompressed_overflow_tail, rewrite_overflow,
     rewrite_overflow_cached, rewrite_overflow_cached_with_dirty_byte_ranges,
-    rewrite_overflow_cached_with_sparse_byte_patches, write_overflow,
+    rewrite_overflow_cached_with_sparse_byte_patches, rewrite_overflow_with_metadata,
+    write_overflow,
 };
 use crate::record::row::Row;
 use crate::record::value::{
@@ -1502,6 +1503,132 @@ pub(crate) fn try_apply_single_paged_row_update_to_owned_manifest(
     Ok((manifest, true))
 }
 
+/// Applies a single-column update to one row in an owned [`TablePageManifest`]
+/// by splicing the newly encoded field directly into the stored row bytes,
+/// avoiding a full multi-column decode/re-encode pass when the row already
+/// carries the target field inline. Returns `Some(true)` on update,
+/// `Some(false)` when `row_id` does not exist or is already deleted, or `None`
+/// when a full-row decode fallback is required.
+pub(crate) fn try_apply_single_column_paged_row_update_to_owned_manifest(
+    mut manifest: TablePageManifest,
+    row_id: i64,
+    column_index: usize,
+    next_value: &Value,
+) -> Result<(TablePageManifest, Option<bool>)> {
+    enum SplicePlan {
+        Missing,
+        Fallback,
+        Encoded {
+            entry: TablePageEntry,
+            encoded_values: Vec<u8>,
+        },
+    }
+
+    let plan = {
+        let Some(entry) = manifest.rows.entry_by_row_id(row_id)? else {
+            return Ok((manifest, Some(false)));
+        };
+        let chunk = manifest
+            .chunks
+            .get(entry.chunk_index as usize)
+            .ok_or_else(|| {
+                DbError::corruption("paged table chunk index exceeded chunk list length")
+            })?;
+        match manifest.row_bytes_for_entry(entry, chunk)? {
+            None => SplicePlan::Missing,
+            Some(row_bytes) => {
+                if let Some((field_start, field_end, _)) =
+                    Row::locate_field_span(row_bytes, column_index)?
+                {
+                    let mut encoded_values = Vec::with_capacity(row_bytes.len() + 16);
+                    encoded_values.extend_from_slice(&row_bytes[..field_start]);
+                    Row::encode_value_into(next_value, &mut encoded_values)?;
+                    encoded_values.extend_from_slice(&row_bytes[field_end..]);
+                    SplicePlan::Encoded {
+                        entry,
+                        encoded_values,
+                    }
+                } else {
+                    SplicePlan::Fallback
+                }
+            }
+        }
+    };
+
+    let (entry, encoded_values) = match plan {
+        SplicePlan::Missing => return Ok((manifest, Some(false))),
+        SplicePlan::Fallback => return Ok((manifest, None)),
+        SplicePlan::Encoded {
+            entry,
+            encoded_values,
+        } => (entry, encoded_values),
+    };
+
+    let sparse = Arc::make_mut(&mut manifest.rows).sparse_rows_mut()?;
+    let chunks = Arc::make_mut(&mut manifest.chunks);
+    let tombstoned_row_ids = Arc::make_mut(&mut manifest.tombstoned_row_ids);
+    if !paged_tables::apply_paged_chunk_encoded_row_update(
+        sparse,
+        chunks,
+        tombstoned_row_ids,
+        entry,
+        &encoded_values,
+    )? {
+        return Err(DbError::internal(
+            "paged chunk row update unexpectedly declined",
+        ));
+    }
+    Ok((manifest, Some(true)))
+}
+
+/// Coalesces canceling secondary-index mutations (such as `+delta` / `-delta`
+/// updates to the same `(index_key, row_id)` within a single transaction) and
+/// orders surviving entries by `(index_key, insert, row_id)` so deletes run
+/// before inserts on any shared key with sequential B-tree key locality.
+fn coalesce_native_index_mutations(mutations: &mut Vec<NativeIndexDelta>) {
+    if mutations.len() <= 1 {
+        return;
+    }
+    mutations.sort_by(|left, right| {
+        left.index_key
+            .as_slice()
+            .cmp(right.index_key.as_slice())
+            .then_with(|| left.row_id.cmp(&right.row_id))
+    });
+    let mut write = 0_usize;
+    let mut read = 0_usize;
+    let len = mutations.len();
+    while read < len {
+        let mut end = read + 1;
+        let mut net: i32 = if mutations[read].insert { 1 } else { -1 };
+        while end < len
+            && mutations[end].row_id == mutations[read].row_id
+            && mutations[end].index_key.as_slice() == mutations[read].index_key.as_slice()
+        {
+            net += if mutations[end].insert { 1 } else { -1 };
+            end += 1;
+        }
+        if net != 0 {
+            if write != read {
+                mutations.swap(write, read);
+            }
+            mutations[write].insert = net > 0;
+            write += 1;
+        }
+        read = end;
+    }
+    mutations.truncate(write);
+    if mutations.len() > 1 {
+        mutations.sort_by(|left, right| {
+            left.index_key
+                .as_slice()
+                .cmp(right.index_key.as_slice())
+                .then_with(|| left.insert.cmp(&right.insert))
+                .then_with(|| left.row_id.cmp(&right.row_id))
+        });
+    }
+}
+
 impl From<TableData> for TableRowSource {
     fn from(data: TableData) -> Self {
         Self::Resident(Arc::new(data))
@@ -2237,7 +2364,10 @@ fn analyze_stat_count(index_name: &str, label: &str, value: impl TryInto<i64>) -
     })
 }
 
-type HotWrittenPagedManifest = Option<(String, PersistedTableState, Arc<TablePageManifest>)>;
+const HOT_WRITTEN_PAGED_MANIFEST_MAX_SLOTS: usize = 4;
+const HOT_WRITTEN_PAGED_MANIFEST_MAX_BYTES: usize = 32 * 1024 * 1024;
+type HotWrittenPagedManifest =
+    smallvec::SmallVec<[(String, PersistedTableState, Arc<TablePageManifest>); 4]>;
 
 #[derive(Debug)]
 pub(crate) struct EngineRuntime {
@@ -2601,6 +2731,15 @@ pub(crate) struct PagedMutationDelta {
     pub(crate) updated_rows: BTreeMap<i64, Vec<Value>>,
     pub(crate) deleted_rows: BTreeSet<i64>,
     pub(crate) original_rows: BTreeMap<i64, Vec<Value>>,
+    pub(crate) has_in_place_paged_updates: bool,
+    pub(crate) has_non_locator_preserving_paged_mutations: bool,
+}
+
+impl PagedMutationDelta {
+    #[inline]
+    pub(crate) fn has_updates(&self) -> bool {
+        self.has_in_place_paged_updates || !self.updated_rows.is_empty()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2734,6 +2873,7 @@ pub(crate) struct ResolvedSimpleRowIdRangeProjectionRequest<'a> {
     pub(crate) lower_bound: Option<SimpleRangeBoundValue>,
     pub(crate) upper_bound: Option<SimpleRangeBoundValue>,
     pub(crate) limit: Option<usize>,
+    pub(crate) offset: usize,
     pub(crate) pager: &'a PagerHandle,
     pub(crate) wal: &'a WalHandle,
     pub(crate) snapshot_lsn: u64,
@@ -2816,7 +2956,7 @@ impl EngineRuntime {
             paged_manifest_cache: Arc::new(Mutex::new(RuntimePagedManifestCache::new(
                 paged_manifest_cache_budget_bytes(config),
             ))),
-            hot_written_paged_manifest: Arc::new(Mutex::new(None)),
+            hot_written_paged_manifest: Arc::new(Mutex::new(smallvec::SmallVec::new())),
             root_state: None,
             index_state_epoch: 0,
             paged_row_storage: config.paged_row_storage,
@@ -2838,6 +2978,38 @@ impl EngineRuntime {
             projected_text_column_cache: Arc::new(Mutex::new(ProjectedTextColumnCache::default())),
             projected_json_path_cache: Arc::new(Mutex::new(ProjectedJsonPathCache::default())),
         }
+    }
+
+    pub(crate) fn is_empty_detached_placeholder(&self) -> bool {
+        self.tables.is_empty()
+            && self.indexes.is_empty()
+            && self.temp_tables.is_empty()
+            && self.temp_table_data.is_empty()
+            && self.temp_views.is_empty()
+            && self.temp_indexes.is_empty()
+            && self.persisted_tables.is_empty()
+            && self.deferred_tables.is_empty()
+            && self.dirty_tables.is_empty()
+            && self.dirty_indexes.is_empty()
+            && self.paged_mutations.is_empty()
+            && self.native_index_deltas.is_empty()
+            && self.pending_bulk_chunks.is_empty()
+            && self.overflow_chain_caches.is_empty()
+            && self.sync_mutations.is_empty()
+            && self.reactive_mutations.is_empty()
+    }
+
+    pub(crate) fn reset_placeholder_schema_cookie(&mut self, schema_cookie: u32) {
+        Arc::make_mut(&mut self.catalog).schema_cookie = schema_cookie;
+    }
+
+    #[inline]
+    pub(crate) fn has_persistent_mutations(&self) -> bool {
+        !self.dirty_tables.is_empty()
+            || !self.dirty_indexes.is_empty()
+            || !self.native_index_deltas.is_empty()
+            || self.stats_dirty
+            || !self.pending_bulk_chunks.is_empty()
     }
 
     pub(crate) fn set_audit_context_handle(
@@ -3092,8 +3264,7 @@ impl EngineRuntime {
         expected_state: PersistedTableState,
     ) -> Option<Arc<TablePageManifest>> {
         if let Ok(hot) = self.hot_written_paged_manifest.lock()
-            && let Some((hot_name, hot_state, hot_manifest)) = hot.as_ref()
-            && hot_name == table_name
+            && let Some((_, hot_state, hot_manifest)) = hot.iter().find(|(hot_name, _, _)| hot_name == table_name)
             && hot_state.pointer == expected_state.pointer
             && hot_state.checksum == expected_state.checksum
             && hot_state.row_count == expected_state.row_count
@@ -3104,6 +3275,39 @@ impl EngineRuntime {
             .lock()
             .expect("paged manifest cache lock should not be poisoned")
             .get(table_name, expected_state)
+    }
+
+    pub(crate) fn try_restore_deferred_tables_from_cache(
+        &mut self,
+        names: &[&str],
+        page_size: u32,
+    ) -> Result<bool> {
+        let mut restored = smallvec::SmallVec::<[String; 4]>::new();
+        for name in names {
+            let Some(canonical) = self.canonical_catalog_table_name(name) else {
+                return Ok(false);
+            };
+            if !self.deferred_tables.contains(&canonical) {
+                continue;
+            }
+            let Some(state) = self.persisted_tables.get(&canonical).copied() else {
+                return Ok(false);
+            };
+            if !state.pointer.is_table_paged_manifest() {
+                return Ok(false);
+            }
+            let Some(manifest) = self.get_cached_paged_manifest(&canonical, state) else {
+                return Ok(false);
+            };
+            self.tables_mut()
+                .insert(canonical.clone(), TableRowSource::Paged(manifest));
+            self.deferred_tables_mut().remove(&canonical);
+            restored.push(canonical);
+        }
+        if !restored.is_empty() {
+            self.rebuild_stale_indexes_for_tables(restored.as_slice(), page_size)?;
+        }
+        Ok(true)
     }
 
     pub(crate) fn cache_paged_manifest(
@@ -3118,14 +3322,38 @@ impl EngineRuntime {
             .insert(table_name, state, manifest);
     }
 
+    pub(crate) fn inherit_read_caches_from(&mut self, other: &Self) {
+        self.payload_cache = Arc::clone(&other.payload_cache);
+        self.paged_manifest_cache = Arc::clone(&other.paged_manifest_cache);
+    }
+
     pub(crate) fn remember_written_paged_manifest(
         &self,
         table_name: &str,
         state: PersistedTableState,
         manifest: Arc<TablePageManifest>,
     ) {
+        let manifest_bytes = manifest.approximate_heap_bytes();
+        if manifest_bytes > HOT_WRITTEN_PAGED_MANIFEST_MAX_BYTES {
+            return;
+        }
         if let Ok(mut hot) = self.hot_written_paged_manifest.lock() {
-            *hot = Some((table_name.to_string(), state, manifest));
+            hot.retain(|(hot_name, _, _)| hot_name != table_name);
+            let mut total_bytes: usize = hot
+                .iter()
+                .map(|(_, _, entry_manifest)| entry_manifest.approximate_heap_bytes())
+                .sum();
+            while hot.len() >= HOT_WRITTEN_PAGED_MANIFEST_MAX_SLOTS
+                || (!hot.is_empty()
+                    && total_bytes.saturating_add(manifest_bytes)
+                        > HOT_WRITTEN_PAGED_MANIFEST_MAX_BYTES)
+            {
+                let (_, _, removed) = hot.remove(0);
+                total_bytes = total_bytes.saturating_sub(removed.approximate_heap_bytes());
+            }
+            if total_bytes.saturating_add(manifest_bytes) <= HOT_WRITTEN_PAGED_MANIFEST_MAX_BYTES {
+                hot.push((table_name.to_string(), state, manifest));
+            }
         }
     }
 
@@ -3308,10 +3536,11 @@ impl EngineRuntime {
                         }
                     };
                 }
-                let resident_update_only = !delta.updated_rows.is_empty()
+                let resident_update_only = !delta.has_in_place_paged_updates
+                    && !delta.updated_rows.is_empty()
                     && delta.deleted_rows.is_empty()
                     && delta.append_count == 0;
-                let resident_delete_only = delta.updated_rows.is_empty()
+                let resident_delete_only = !delta.has_updates()
                     && !delta.deleted_rows.is_empty()
                     && delta.append_count == 0;
                 let cached_payload = if (!use_paged_row_storage
@@ -3335,7 +3564,7 @@ impl EngineRuntime {
                         self.persisted_tables_mut()
                             .insert(canonical_table_name.clone(), new_state);
                         let incremental_pk_safe =
-                            delta.updated_rows.is_empty() && delta.deleted_rows.is_empty();
+                            !delta.has_updates() && delta.deleted_rows.is_empty();
                         let pk_index_root =
                             if db.config().persistent_pk_index && incremental_pk_safe {
                                 self.refresh_paged_lookup_cache_and_incremental_pk_index(
@@ -3401,15 +3630,57 @@ impl EngineRuntime {
                     }
                     let persisted_manifest =
                         table_page_manifest_with_persisted_chunks(manifest, &persisted_chunks);
-                    let pk_index_root = self
-                        .refresh_paged_lookup_cache_and_pk_index_from_manifest(
+                    let preserve_existing_pk_index_root = db.config().persistent_pk_index
+                        && previous_state.pk_index_root.is_some()
+                        && previous_state.row_count == new_state.row_count
+                        && delta.has_in_place_paged_updates
+                        && !delta.has_non_locator_preserving_paged_mutations
+                        && delta.updated_rows.is_empty()
+                        && delta.deleted_rows.is_empty()
+                        && delta.append_count == 0;
+                    if preserve_existing_pk_index_root {
+                        let needs_locator_cache =
+                            self.should_cache_deferred_paged_row_locators(&canonical_table_name)
+                                && new_state.row_count <= 4096;
+                        if needs_locator_cache {
+                            let cache = match build_deferred_paged_row_locator_cache_from_directory(
+                                new_state,
+                                &persisted_chunks,
+                                persisted_manifest.rows.as_ref(),
+                            )? {
+                                Some(cache) => cache,
+                                None => build_deferred_paged_row_locator_cache(
+                                    new_state,
+                                    &persisted_chunks,
+                                )?,
+                            };
+                            self.deferred_paged_row_locator_caches_mut()
+                                .insert(canonical_table_name.clone(), Arc::new(cache));
+                        } else {
+                            self.deferred_paged_row_locator_caches_mut()
+                                .remove(&canonical_table_name);
+                        }
+                        install_table_pk_index_root(
+                            self,
+                            &canonical_table_name,
+                            previous_state.pk_index_root,
+                        )?;
+                    } else {
+                        let pk_index_root = self
+                            .refresh_paged_lookup_cache_and_pk_index_from_manifest(
+                                db,
+                                &canonical_table_name,
+                                new_state,
+                                &persisted_chunks,
+                                persisted_manifest.rows.as_ref(),
+                            )?;
+                        replace_table_pk_index_root(
+                            self,
                             db,
                             &canonical_table_name,
-                            new_state,
-                            &persisted_chunks,
-                            persisted_manifest.rows.as_ref(),
+                            pk_index_root,
                         )?;
-                    replace_table_pk_index_root(self, db, &canonical_table_name, pk_index_root)?;
+                    }
                     self.replace_table_row_source(
                         &canonical_table_name,
                         TableRowSource::Paged(Arc::new(persisted_manifest)),
@@ -3420,7 +3691,7 @@ impl EngineRuntime {
                 if use_paged_row_storage && previous_pointer.is_table_paged_manifest() {
                     self.overflow_chain_caches.remove(&canonical_table_name);
                     if delta.append_count > 0
-                        && delta.updated_rows.is_empty()
+                        && !delta.has_updates()
                         && delta.deleted_rows.is_empty()
                         && !row_source.has_tombstoned_rows()
                     {
@@ -3506,7 +3777,7 @@ impl EngineRuntime {
                 }
                 let data = row_source.resident_data();
                 if delta.append_count > 0
-                    && delta.updated_rows.is_empty()
+                    && !delta.has_updates()
                     && delta.deleted_rows.is_empty()
                     && previous_pointer.head_page_id != 0
                     && !use_paged_row_storage
@@ -3614,7 +3885,7 @@ impl EngineRuntime {
                 if use_paged_row_storage {
                     self.overflow_chain_caches.remove(&canonical_table_name);
                     let new_state = if delta.append_count > 0
-                        && delta.updated_rows.is_empty()
+                        && !delta.has_updates()
                         && delta.deleted_rows.is_empty()
                         && !data.has_tombstoned_rows()
                     {
@@ -3639,7 +3910,7 @@ impl EngineRuntime {
                                 db.config().page_size,
                             )?
                         }
-                    } else if delta.updated_rows.is_empty() && !delta.deleted_rows.is_empty() {
+                    } else if !delta.has_updates() && !delta.deleted_rows.is_empty() {
                         // Delete-only delta: avoid decoding values for chunks that
                         // contain no deleted rows by scanning row ids only.
                         rewrite_paged_table_from_resident_delete_only(
@@ -3676,6 +3947,7 @@ impl EngineRuntime {
                 //  3. Append-only: read old payload, append new rows
                 //  4. Full re-encode: encode every row from scratch
                 let mut resident_tombstone_locators_preserved = false;
+                let mut precomputed_tombstone_locators: Option<Int64Map<u32>> = None;
                 let (payload, dirty_byte_ranges, pk_locator_preserved) = if !delta
                     .updated_rows
                     .is_empty()
@@ -3765,12 +4037,19 @@ impl EngineRuntime {
                             )
                         }
                     } else {
-                        let payload = encode_table_payload(data)?;
+                        let payload = if !use_paged_row_storage && !resident_delete_only {
+                            let (payload, locators) =
+                                encode_table_payload_with_tombstone_locators(data)?;
+                            precomputed_tombstone_locators = Some(locators);
+                            payload
+                        } else {
+                            encode_table_payload(data)?
+                        };
                         let last = payload.len();
                         (payload, single_dirty_range(0..last), false)
                     }
                 } else if !delta.deleted_rows.is_empty()
-                    && delta.updated_rows.is_empty()
+                    && !delta.has_updates()
                     && delta.append_count == 0
                 {
                     if !db.config().paged_row_storage
@@ -4009,19 +4288,33 @@ impl EngineRuntime {
                             } else {
                                 // Fragmented payload (pre-existing tombstones):
                                 // re-encode the authoritative live rows.
-                                let payload = encode_table_payload(data)?;
+                                let payload = if !use_paged_row_storage && !resident_delete_only {
+                                    let (payload, locators) =
+                                        encode_table_payload_with_tombstone_locators(data)?;
+                                    precomputed_tombstone_locators = Some(locators);
+                                    payload
+                                } else {
+                                    encode_table_payload(data)?
+                                };
                                 let last = payload.len();
                                 (payload, single_dirty_range(0..last), false)
                             }
                         }
                         None => {
-                            let payload = encode_table_payload(data)?;
+                            let payload = if !use_paged_row_storage && !resident_delete_only {
+                                let (payload, locators) =
+                                    encode_table_payload_with_tombstone_locators(data)?;
+                                precomputed_tombstone_locators = Some(locators);
+                                payload
+                            } else {
+                                encode_table_payload(data)?
+                            };
                             let last = payload.len();
                             (payload, single_dirty_range(0..last), false)
                         }
                     }
                 } else if delta.append_count > 0
-                    && delta.updated_rows.is_empty()
+                    && !delta.has_updates()
                     && delta.deleted_rows.is_empty()
                     && previous_pointer.head_page_id != 0
                     && !data.has_tombstoned_rows()
@@ -4041,12 +4334,26 @@ impl EngineRuntime {
                         let last = payload.len();
                         (payload, single_dirty_range(0..last), false)
                     } else {
-                        let payload = encode_table_payload(data)?;
+                        let payload = if !use_paged_row_storage && !resident_delete_only {
+                            let (payload, locators) =
+                                encode_table_payload_with_tombstone_locators(data)?;
+                            precomputed_tombstone_locators = Some(locators);
+                            payload
+                        } else {
+                            encode_table_payload(data)?
+                        };
                         let last = payload.len();
                         (payload, single_dirty_range(0..last), false)
                     }
                 } else {
-                    let payload = encode_table_payload(data)?;
+                    let payload = if !use_paged_row_storage && !resident_delete_only {
+                        let (payload, locators) =
+                            encode_table_payload_with_tombstone_locators(data)?;
+                        precomputed_tombstone_locators = Some(locators);
+                        payload
+                    } else {
+                        encode_table_payload(data)?
+                    };
                     let last = payload.len();
                     (payload, single_dirty_range(0..last), false)
                 };
@@ -4075,15 +4382,12 @@ impl EngineRuntime {
                         Some(dirty_byte_ranges.as_slice()),
                     )?
                 } else {
-                    let ptr = rewrite_overflow(
+                    rewrite_overflow_with_metadata(
                         &mut store,
                         previous_pointer,
                         &payload,
                         CompressionMode::Never,
-                    )?;
-                    let cache = build_overflow_chain_cache(&store, ptr.head_page_id)?;
-                    let tail = read_uncompressed_overflow_tail(&store, ptr)?.unwrap_or_default();
-                    (ptr, cache, tail)
+                    )?
                 };
                 self.overflow_chain_caches
                     .insert(canonical_table_name.clone(), new_chain_cache);
@@ -4115,7 +4419,10 @@ impl EngineRuntime {
                     self.resident_tombstone_locators_mut()
                         .remove(&canonical_table_name);
                 } else {
-                    let locators = build_resident_tombstone_locators_from_payload(&payload)?;
+                    let locators = match precomputed_tombstone_locators {
+                        Some(locators) => locators,
+                        None => build_resident_tombstone_locators_from_payload(&payload)?,
+                    };
                     self.resident_tombstone_locators_mut()
                         .insert(canonical_table_name.clone(), Arc::new(locators));
                 }
@@ -4146,6 +4453,10 @@ impl EngineRuntime {
             for (index_name, mut mutations) in deltas {
                 if self.dirty_indexes.contains(&index_name) {
                     // The dirty-index loop rebuilds this index from scratch.
+                    continue;
+                }
+                coalesce_native_index_mutations(&mut mutations);
+                if mutations.is_empty() {
                     continue;
                 }
                 let Some(index) = self.catalog.index(&index_name).cloned() else {
@@ -4209,14 +4520,6 @@ impl EngineRuntime {
                     }
                 }
                 let use_sorted_delete = mutations.len() >= 16 && all_deletes;
-                if use_sorted_delete {
-                    mutations.sort_unstable_by(|left, right| {
-                        left.index_key
-                            .as_slice()
-                            .cmp(right.index_key.as_slice())
-                            .then_with(|| left.row_id.cmp(&right.row_id))
-                    });
-                }
                 let mut tree =
                     crate::btree::secondary::SecondaryBtree::with_root(&mut store, Some(root));
                 if use_sorted_delete {
@@ -4492,13 +4795,12 @@ impl EngineRuntime {
                     self.manifest_chain_cache = Some(new_cache);
                     ptr
                 } else {
-                    let ptr = rewrite_overflow(
+                    let (ptr, cache, _tail) = rewrite_overflow_with_metadata(
                         &mut store,
                         previous_manifest_pointer,
                         manifest,
                         CompressionMode::Never,
                     )?;
-                    let cache = build_overflow_chain_cache(&store, ptr.head_page_id)?;
                     self.manifest_chain_cache = Some(cache);
                     ptr
                 }
@@ -4866,12 +5168,8 @@ impl EngineRuntime {
     pub(super) fn take_table_row_source_for_write(&mut self, name: &str) -> Option<TableRowSource> {
         let table_name = self.canonical_catalog_table_name(name)?;
         self.paged_manifest_cache_remove(&table_name);
-        if let Ok(mut hot) = self.hot_written_paged_manifest.lock()
-            && hot
-                .as_ref()
-                .is_some_and(|(hot_name, _, _)| identifiers_equal(hot_name, &table_name))
-        {
-            *hot = None;
+        if let Ok(mut hot) = self.hot_written_paged_manifest.lock() {
+            hot.retain(|(hot_name, _, _)| !identifiers_equal(hot_name, &table_name));
         }
         self.tables_mut().remove(&table_name)
     }
@@ -4918,11 +5216,15 @@ impl EngineRuntime {
         Arc::make_mut(&mut self.deferred_paged_row_locator_caches).clear();
         clear_deferred_runtime_btree_index_cache();
         if let Ok(mut hot) = self.hot_written_paged_manifest.lock() {
-            *hot = None;
+            hot.clear();
         }
     }
 
-    pub(crate) fn remember_written_paged_manifests(&self, table_names: &[String]) {
+    pub(crate) fn snapshot_written_paged_manifests(
+        &self,
+        table_names: &[String],
+    ) -> Vec<(String, PersistedTableState, Arc<TablePageManifest>)> {
+        let mut retained = Vec::with_capacity(table_names.len());
         for table_name in table_names {
             let Some(state) = self.persisted_tables.get(table_name).copied() else {
                 continue;
@@ -4931,8 +5233,15 @@ impl EngineRuntime {
                 continue;
             };
             if state.pointer.is_table_paged_manifest() {
-                self.remember_written_paged_manifest(table_name, state, Arc::clone(manifest));
+                retained.push((table_name.clone(), state, Arc::clone(manifest)));
             }
+        }
+        retained
+    }
+
+    pub(crate) fn remember_written_paged_manifests(&self, table_names: &[String]) {
+        for (table_name, state, manifest) in self.snapshot_written_paged_manifests(table_names) {
+            self.remember_written_paged_manifest(&table_name, state, manifest);
         }
     }
 
@@ -5111,11 +5420,73 @@ impl EngineRuntime {
             return;
         }
         self.dirty_tables_mut().insert(table_name.clone());
-        self.paged_mutations
-            .entry(table_name)
+        let updated_rows = &mut self.paged_mutations.entry(table_name).or_default().updated_rows;
+        if let Some(existing) = updated_rows.get_mut(&row_id) {
+            existing.clear();
+            existing.extend_from_slice(values);
+        } else {
+            updated_rows.insert(row_id, values.to_vec());
+        }
+    }
+
+    pub(super) fn mark_resident_row_dirty_from_table(
+        &mut self,
+        table_name: &str,
+        row_index: usize,
+        row_id: i64,
+    ) {
+        if self.visible_table_is_temporary(table_name) {
+            return;
+        }
+        let Some(canonical_name) = self.canonical_catalog_table_name(table_name) else {
+            return;
+        };
+        if self.dirty_tables.contains(&canonical_name)
+            && !self.paged_mutations.contains_key(&canonical_name)
+        {
+            return;
+        }
+        let Some(TableRowSource::Resident(data)) = self.tables.get(&canonical_name) else {
+            return;
+        };
+        let Some(row) = data.rows.get(row_index) else {
+            return;
+        };
+        Arc::make_mut(&mut self.dirty_tables).insert(canonical_name.clone());
+        let updated_rows = &mut self
+            .paged_mutations
+            .entry(canonical_name)
             .or_default()
-            .updated_rows
-            .insert(row_id, values.to_vec());
+            .updated_rows;
+        if let Some(existing) = updated_rows.get_mut(&row_id) {
+            existing.clone_from(&row.values);
+        } else {
+            updated_rows.insert(row_id, row.values.clone());
+        }
+    }
+
+    pub(super) fn mark_paged_table_updated_in_place(
+        &mut self,
+        table_name: &str,
+        pk_locators_preserved: bool,
+    ) {
+        if self.visible_table_is_temporary(table_name) {
+            return;
+        }
+        let Some(table_name) = self.canonical_catalog_table_name(table_name) else {
+            return;
+        };
+        if self.dirty_tables.contains(&table_name)
+            && !self.paged_mutations.contains_key(&table_name)
+        {
+            return;
+        }
+        self.dirty_tables_mut().insert(table_name.clone());
+        let entry = self.paged_mutations.entry(table_name).or_default();
+        entry.has_in_place_paged_updates = true;
+        if !pk_locators_preserved {
+            entry.has_non_locator_preserving_paged_mutations = true;
+        }
     }
 
     pub(super) fn mark_table_row_dirty_with_original_values(
@@ -5148,7 +5519,7 @@ impl EngineRuntime {
             if let Some(delta) = self.paged_mutations.get_mut(&table_name) {
                 delta.updated_rows.remove(&row_id);
                 delta.original_rows.remove(&row_id);
-                if delta.updated_rows.is_empty()
+                if !delta.has_updates()
                     && delta.deleted_rows.is_empty()
                     && delta.append_count == 0
                 {
@@ -5211,6 +5582,27 @@ impl EngineRuntime {
         } else {
             deleted_rows.extend(row_ids.iter().copied());
         }
+    }
+
+    pub(super) fn mark_table_row_ids_deleted(&mut self, table_name: &str, row_ids: &[i64]) {
+        if row_ids.is_empty() || self.visible_table_is_temporary(table_name) {
+            return;
+        }
+        let Some(table_name) = self.canonical_catalog_table_name(table_name) else {
+            return;
+        };
+        if self.dirty_tables.contains(&table_name)
+            && !self.paged_mutations.contains_key(&table_name)
+        {
+            return;
+        }
+        self.dirty_tables_mut().insert(table_name.clone());
+        let deleted_rows = &mut self
+            .paged_mutations
+            .entry(table_name)
+            .or_default()
+            .deleted_rows;
+        deleted_rows.extend(row_ids.iter().copied());
     }
 
     pub(super) fn mark_table_row_appended(&mut self, table_name: &str) {
@@ -7760,13 +8152,20 @@ pub(crate) struct CachedThreeTableJoinPlan {
 
 pub(crate) struct PreparedThreeTableJoinPlanCache {
     cached: Mutex<Option<CachedThreeTableJoinPlan>>,
+    populated: AtomicBool,
 }
 
 impl PreparedThreeTableJoinPlanCache {
     pub(crate) fn new() -> Self {
         Self {
             cached: Mutex::new(None),
+            populated: AtomicBool::new(false),
         }
+    }
+
+    #[inline]
+    pub(crate) fn is_populated(&self) -> bool {
+        self.populated.load(Ordering::Acquire)
     }
 
     pub(crate) fn get(
@@ -7799,6 +8198,7 @@ impl PreparedThreeTableJoinPlanCache {
                 natural_order,
                 order_by,
             });
+            self.populated.store(true, Ordering::Release);
         }
     }
 }
@@ -7901,13 +8301,20 @@ pub(crate) struct CachedFilteredLeftJoinPlan {
 
 pub(crate) struct PreparedFilteredLeftJoinPlanCache {
     cached: Mutex<Option<CachedFilteredLeftJoinPlan>>,
+    populated: AtomicBool,
 }
 
 impl PreparedFilteredLeftJoinPlanCache {
     pub(crate) fn new() -> Self {
         Self {
             cached: Mutex::new(None),
+            populated: AtomicBool::new(false),
         }
+    }
+
+    #[inline]
+    pub(crate) fn is_populated(&self) -> bool {
+        self.populated.load(Ordering::Acquire)
     }
 
     pub(crate) fn get(
@@ -7942,6 +8349,7 @@ impl PreparedFilteredLeftJoinPlanCache {
                 params: params.to_vec(),
                 plan,
             });
+            self.populated.store(true, Ordering::Release);
         }
     }
 }
@@ -8964,7 +9372,7 @@ fn resident_table_should_use_paged_storage(
     }
 
     let append_only = delta.append_count > 0
-        && delta.updated_rows.is_empty()
+        && !delta.has_updates()
         && delta.deleted_rows.is_empty()
         && !data.has_tombstoned_rows();
     let mut encoded_len = if append_only && previous_state.pointer.head_page_id != 0 {

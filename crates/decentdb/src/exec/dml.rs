@@ -136,6 +136,7 @@ struct PreparedInsertApplyOptions<'a> {
     preserve_stored_row: bool,
     update_catalog_next_row_id: bool,
     paged_append_scratch: Option<&'a mut Vec<u8>>,
+    defer_dirty_mark: bool,
 }
 
 impl<'a> PreparedInsertApplyOptions<'a> {
@@ -144,6 +145,7 @@ impl<'a> PreparedInsertApplyOptions<'a> {
             preserve_stored_row,
             update_catalog_next_row_id: true,
             paged_append_scratch: None,
+            defer_dirty_mark: false,
         }
     }
 
@@ -152,14 +154,19 @@ impl<'a> PreparedInsertApplyOptions<'a> {
             preserve_stored_row: false,
             update_catalog_next_row_id: false,
             paged_append_scratch: None,
+            defer_dirty_mark: false,
         }
     }
 
-    fn caller_tracks_next_row_id_reusing(encoded_values: &'a mut Vec<u8>) -> Self {
+    fn caller_tracks_next_row_id_reusing(
+        encoded_values: &'a mut Vec<u8>,
+        defer_dirty_mark: bool,
+    ) -> Self {
         Self {
             preserve_stored_row: false,
             update_catalog_next_row_id: false,
             paged_append_scratch: Some(encoded_values),
+            defer_dirty_mark,
         }
     }
 }
@@ -177,7 +184,7 @@ pub(crate) struct PreparedSimpleUpdate {
     pub(crate) lookup: PreparedSimpleUpdateLookup,
     pub(crate) assignments: Vec<PreparedSimpleUpdateAssignment>,
     pub(crate) indexes: Vec<PreparedBtreeIndex>,
-    pub(crate) compiled_index_state_epoch: u64,
+    pub(crate) compiled_schema_cookie: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -230,23 +237,24 @@ pub(crate) struct PreparedSimpleDelete {
     pub(crate) table_name: String,
     pub(crate) table: crate::catalog::TableSchema,
     pub(crate) indexes: Vec<crate::catalog::IndexSchema>,
+    pub(crate) prepared_btree_indexes: Option<Vec<PreparedBtreeIndex>>,
     pub(crate) lookup: PreparedDeleteLookup,
     pub(crate) restrict_children: Vec<PreparedSimpleDeleteRestrictChild>,
     delete_children_by_table: DeleteChildrenByTable,
-    table_indexes_by_table: TableIndexesByTable,
+    pub(crate) table_indexes_by_table: TableIndexesByTable,
     delete_children: Vec<PreparedDeleteCascadeChild>,
     dependency_table_names: Vec<String>,
-    pub(crate) compiled_index_state_epoch: u64,
+    pub(crate) compiled_schema_cookie: u32,
 }
 
 impl PreparedSimpleDelete {
-    pub(crate) fn affected_table_names(&self) -> Vec<&str> {
-        let mut table_names = Vec::with_capacity(1 + self.dependency_table_names.len());
+    pub(crate) fn affected_table_names(&self) -> smallvec::SmallVec<[&str; 4]> {
+        let mut table_names: smallvec::SmallVec<[&str; 4]> = smallvec::SmallVec::new();
         table_names.push(self.table.name.as_str());
         for dependency in &self.dependency_table_names {
             if !table_names
                 .iter()
-                .any(|name| identifiers_equal(name, dependency))
+                .any(|name| identifiers_equal(*name, dependency))
             {
                 table_names.push(dependency.as_str());
             }
@@ -254,15 +262,15 @@ impl PreparedSimpleDelete {
         table_names
     }
 
-    pub(crate) fn required_row_source_table_names(&self) -> Vec<&str> {
-        let mut table_names = Vec::new();
+    pub(crate) fn required_row_source_table_names(&self) -> smallvec::SmallVec<[&str; 4]> {
+        let mut table_names: smallvec::SmallVec<[&str; 4]> = smallvec::SmallVec::new();
         table_names.push(self.table.name.as_str());
         if self.delete_children.is_empty() {
             for child in &self.restrict_children {
                 if child.child_index_name.is_none()
                     && !table_names
                         .iter()
-                        .any(|name| identifiers_equal(name, &child.child_table_name))
+                        .any(|name| identifiers_equal(*name, &child.child_table_name))
                 {
                     table_names.push(child.child_table_name.as_str());
                 }
@@ -272,7 +280,7 @@ impl PreparedSimpleDelete {
         for dependency in &self.dependency_table_names {
             if !table_names
                 .iter()
-                .any(|name| identifiers_equal(name, dependency))
+                .any(|name| identifiers_equal(*name, dependency))
             {
                 table_names.push(dependency.as_str());
             }
@@ -280,8 +288,8 @@ impl PreparedSimpleDelete {
         table_names
     }
 
-    pub(crate) fn child_index_hydration_targets(&self) -> Vec<(&str, &str)> {
-        let mut targets = Vec::new();
+    pub(crate) fn child_index_hydration_targets(&self) -> smallvec::SmallVec<[(&str, &str); 4]> {
+        let mut targets = smallvec::SmallVec::new();
         for child in &self.restrict_children {
             if let Some(index_name) = child.child_index_name.as_deref() {
                 push_unique_child_index_hydration_target(
@@ -329,7 +337,7 @@ type DeleteChildrenByTable = BTreeMap<String, Vec<PreparedDeleteCascadeChild>>;
 type TableIndexesByTable = BTreeMap<String, Vec<IndexSchema>>;
 
 fn push_unique_child_index_hydration_target<'a>(
-    targets: &mut Vec<(&'a str, &'a str)>,
+    targets: &mut smallvec::SmallVec<[(&'a str, &'a str); 4]>,
     table_name: &'a str,
     index_name: &'a str,
 ) {
@@ -566,9 +574,6 @@ impl EngineRuntime {
         {
             return false;
         }
-        if !statement.returning.is_empty() {
-            return false;
-        }
         if self
             .visible_view(&statement.table_name, super::NameResolutionScope::Session)
             .is_some()
@@ -582,6 +587,11 @@ impl EngineRuntime {
         let Some(table) = self.table_schema(&statement.table_name) else {
             return false;
         };
+        if !statement.returning.is_empty()
+            && try_compile_simple_returning_spec(table, &table.name, &statement.returning).is_none()
+        {
+            return false;
+        }
         if table.checks.iter().any(|_| true)
             || table
                 .columns
@@ -617,21 +627,36 @@ impl EngineRuntime {
         ) {
             return false;
         }
-        let table_indexes = self
+        if !statement.returning.is_empty()
+            && (assignment_targets_foreign_key_columns(table, &assignment_columns)
+                || assignment_targets_referenced_parent_key_columns(
+                    self,
+                    table,
+                    &assignment_columns,
+                )
+                || unique_indexes_for_table(self, table)
+                    .into_iter()
+                    .any(|index| {
+                        index_might_change_for_assignments(table, index, &assignment_columns)
+                    }))
+        {
+            return false;
+        }
+        !self
             .catalog
             .indexes
             .values()
             .filter(|index| identifiers_equal(&index.table_name, &table.name))
-            .collect::<Vec<_>>();
-        !table_indexes.iter().any(|index| {
-            !index.fresh
-                || index.kind != IndexKind::Btree
-                || index.predicate_sql.is_some()
-                || index
-                    .columns
-                    .iter()
-                    .any(|column| column.expression_sql.is_some())
-        })
+            .filter(|index| index_might_change_for_assignments(table, index, &assignment_columns))
+            .any(|index| {
+                !index.fresh
+                    || index.kind != IndexKind::Btree
+                    || index.predicate_sql.is_some()
+                    || index
+                        .columns
+                        .iter()
+                        .any(|column| column.expression_sql.is_some())
+            })
     }
 
     fn can_execute_delete_in_state_without_clone(&self, statement: &DeleteStatement) -> bool {
@@ -1205,19 +1230,30 @@ impl EngineRuntime {
             lookup,
             assignments,
             indexes,
-            compiled_index_state_epoch: self.index_state_epoch,
+            compiled_schema_cookie: self.catalog.schema_cookie,
         }))
     }
 
     pub(crate) fn can_reuse_prepared_simple_update(&self, prepared: &PreparedSimpleUpdate) -> bool {
-        // Schema cookie is validated before this is called, so the table exists.
-        // Only check if it was shadowed by a temp table.
-        !self.visible_table_is_temporary(&prepared.table_name)
-            && prepared.compiled_index_state_epoch == self.index_state_epoch
-            && prepared
-                .indexes
-                .iter()
-                .all(|index| self.prepared_btree_index_is_fresh(index))
+        if self.catalog.schema_cookie != prepared.compiled_schema_cookie
+            || self.visible_table_is_temporary(&prepared.table_name)
+            || self.table_schema(&prepared.table_name).is_none()
+        {
+            return false;
+        }
+        if !prepared
+            .indexes
+            .iter()
+            .all(|index| self.prepared_btree_index_is_fresh(index))
+        {
+            return false;
+        }
+        if let PreparedSimpleUpdateLookup::UniqueIndex { index_name, .. } = &prepared.lookup
+            && !self.runtime_btree_index_is_resident_and_fresh(index_name)
+        {
+            return false;
+        }
+        true
     }
 
     pub(crate) fn execute_prepared_simple_update(
@@ -1230,7 +1266,8 @@ impl EngineRuntime {
         let Some(row_id) = row_id else {
             return Ok(QueryResult::with_affected_rows(0));
         };
-        let mut resolved_assignments = Vec::with_capacity(prepared.assignments.len());
+        let mut resolved_assignments: SmallVec<[(usize, Value); 4]> =
+            SmallVec::with_capacity(prepared.assignments.len());
         for assignment in &prepared.assignments {
             let next_value = cast_prepared_simple_value(
                 resolve_prepared_simple_value(&assignment.value_source, params)?,
@@ -1266,7 +1303,104 @@ impl EngineRuntime {
             }
         };
 
+        let mut affected_indexes: SmallVec<[bool; 8]> =
+            SmallVec::with_capacity(prepared.indexes.len());
+        let mut any_affected_fresh_index = false;
+        for index in &prepared.indexes {
+            let fresh = self.prepared_btree_index_is_fresh(index);
+            let affected = fresh
+                && (index.predicate_expr.is_some()
+                    || index
+                        .column_indexes
+                        .iter()
+                        .any(|col| resolved_assignments.iter().any(|(c, _)| c == col))
+                    || index
+                        .covering_payload_column_indexes
+                        .iter()
+                        .any(|col| resolved_assignments.iter().any(|(c, _)| c == col)));
+            any_affected_fresh_index |= affected;
+            affected_indexes.push(affected);
+        }
+
         if !row_source_is_paged {
+            if !any_affected_fresh_index {
+                let (row_index, no_op) = {
+                    let Some(table_data) = self.table_data(&prepared.table_name) else {
+                        return Err(DbError::internal(format!(
+                            "table data for {} is missing",
+                            prepared.table_name
+                        )));
+                    };
+                    let Some(row_index) = table_data.row_index_by_id(row_id) else {
+                        return Ok(QueryResult::with_affected_rows(0));
+                    };
+                    let Some(row) = table_data.rows.get(row_index) else {
+                        return Err(DbError::internal(format!(
+                            "row index {} is invalid for {}",
+                            row_index, prepared.table_name
+                        )));
+                    };
+                    let no_op = resolved_assignments
+                        .iter()
+                        .all(|(column_index, next_value)| {
+                            row.values
+                                .get(*column_index)
+                                .is_some_and(|current| current == next_value)
+                        });
+                    (row_index, no_op)
+                };
+                if no_op {
+                    return Ok(QueryResult::with_affected_rows(1));
+                }
+                let Some(table_data) = self.table_data_mut(&prepared.table_name) else {
+                    return Err(DbError::internal(format!(
+                        "table data for {} is missing",
+                        prepared.table_name
+                    )));
+                };
+                for (column_index, next_value) in resolved_assignments {
+                    table_data
+                        .replace_value(row_index, column_index, next_value)
+                        .ok_or_else(|| {
+                            DbError::internal(format!(
+                                "column index {} or row {} is invalid for {}",
+                                column_index, row_id, prepared.table_name
+                            ))
+                        })?;
+                }
+                self.mark_resident_row_dirty_from_table(&prepared.table_name, row_index, row_id);
+                if !all_indexes_present {
+                    self.mark_indexes_stale_for_table(&prepared.table_name);
+                }
+                if self.sync_capture_active() {
+                    let sync_info = self
+                        .table_schema(prepared.table_name.as_str())
+                        .filter(|schema| !schema.temporary)
+                        .filter(|schema| self.should_record_sync_mutation_for_table(schema))
+                        .and_then(|schema| {
+                            let row = self
+                                .table_data(&prepared.table_name)
+                                .and_then(|td| td.rows.get(row_index))?;
+                            Some((
+                                schema.name.clone(),
+                                sync::build_primary_key_json(schema, &row.values),
+                                sync::build_after_json(schema, &row.values),
+                            ))
+                        });
+                    if let Some((table_name, pk, after)) = sync_info {
+                        let schema_cookie = self.catalog.schema_cookie;
+                        self.record_sync_mutation(
+                            &table_name,
+                            SyncOperation::Update,
+                            pk,
+                            Some(after),
+                            schema_cookie,
+                        );
+                    }
+                }
+                return Ok(QueryResult::with_affected_rows(1));
+            }
+
             {
                 let (row_index, no_op, current_values) = {
                     let Some(table_data) = self.table_data(&prepared.table_name) else {
@@ -1302,22 +1436,20 @@ impl EngineRuntime {
                     return Ok(QueryResult::with_affected_rows(1));
                 }
                 let mut next_values = current_values.clone();
-                for (column_index, next_value) in &resolved_assignments {
-                    let Some(slot) = next_values.get_mut(*column_index) else {
+                for (column_index, next_value) in resolved_assignments {
+                    let Some(slot) = next_values.get_mut(column_index) else {
                         return Err(DbError::internal(format!(
                             "column index {} is invalid for {}",
                             column_index, prepared.table_name
                         )));
                     };
-                    *slot = next_value.clone();
+                    *slot = next_value;
                 }
 
-                let mut indexes_remain_fresh = true;
-                if !all_indexes_present {
-                    indexes_remain_fresh = false;
-                }
-                for index in &prepared.indexes {
-                    if !self.prepared_btree_index_is_fresh(index) {
+                let mut indexes_remain_fresh = all_indexes_present;
+                for (index, affected) in prepared.indexes.iter().zip(affected_indexes.iter().copied())
+                {
+                    if !affected {
                         continue;
                     }
                     if !apply_prepared_btree_index_update_for_row_change(
@@ -1339,14 +1471,14 @@ impl EngineRuntime {
                     )));
                 };
                 table_data
-                    .replace_row_values(row_index, next_values.clone())
+                    .replace_row_values(row_index, next_values)
                     .ok_or_else(|| {
                         DbError::internal(format!(
                             "table row {} is invalid for {}",
                             row_id, prepared.table_name
                         ))
                     })?;
-                self.mark_table_row_dirty(&prepared.table_name, row_index, row_id, &next_values);
+                self.mark_resident_row_dirty_from_table(&prepared.table_name, row_index, row_id);
                 if !indexes_remain_fresh {
                     self.mark_indexes_stale_for_table(&prepared.table_name);
                 }
@@ -1355,12 +1487,15 @@ impl EngineRuntime {
                         .table_schema(prepared.table_name.as_str())
                         .filter(|schema| !schema.temporary)
                         .filter(|schema| self.should_record_sync_mutation_for_table(schema))
-                        .map(|schema| {
-                            (
+                        .and_then(|schema| {
+                            let row = self
+                                .table_data(&prepared.table_name)
+                                .and_then(|td| td.rows.get(row_index))?;
+                            Some((
                                 schema.name.clone(),
-                                sync::build_primary_key_json(schema, &next_values),
-                                sync::build_after_json(schema, &next_values),
-                            )
+                                sync::build_primary_key_json(schema, &row.values),
+                                sync::build_after_json(schema, &row.values),
+                            ))
                         });
                     if let Some((table_name, pk, after)) = sync_info {
                         let schema_cookie = self.catalog.schema_cookie;
@@ -1392,6 +1527,61 @@ impl EngineRuntime {
                 }
             };
             {
+                match manifest.row_matches_resolved_assignments(row_id, &resolved_assignments)? {
+                    Some(true) => return Ok(QueryResult::with_affected_rows(1)),
+                    None => return Ok(QueryResult::with_affected_rows(0)),
+                    Some(false) => {}
+                }
+                if resolved_assignments.len() == 1
+                    && !any_affected_fresh_index
+                    && all_indexes_present
+                    && !self.sync_capture_active()
+                {
+                    drop(manifest);
+                    let owned_manifest = self.take_owned_paged_manifest(&prepared.table_name)?;
+                    let (column_index, next_value) = &resolved_assignments[0];
+                    let (updated_manifest, applied) =
+                        super::try_apply_single_column_paged_row_update_to_owned_manifest(
+                            owned_manifest,
+                            row_id,
+                            *column_index,
+                            next_value,
+                        )?;
+                    match applied {
+                        Some(true) => {
+                            self.replace_table_row_source(
+                                &prepared.table_name,
+                                TableRowSource::Paged(Arc::new(updated_manifest)),
+                            )?;
+                            self.mark_paged_table_updated_in_place(&prepared.table_name, false);
+                            return Ok(QueryResult::with_affected_rows(1));
+                        }
+                        Some(false) => {
+                            self.replace_table_row_source(
+                                &prepared.table_name,
+                                TableRowSource::Paged(Arc::new(updated_manifest)),
+                            )?;
+                            return Ok(QueryResult::with_affected_rows(0));
+                        }
+                        None => {
+                            self.replace_table_row_source(
+                                &prepared.table_name,
+                                TableRowSource::Paged(Arc::new(updated_manifest)),
+                            )?;
+                        }
+                    }
+                } else {
+                    drop(manifest);
+                }
+                let manifest = match self.table_row_source(&prepared.table_name) {
+                    Some(TableRowSource::Paged(manifest)) => Arc::clone(manifest),
+                    _ => {
+                        return Err(DbError::internal(format!(
+                            "table data for {} is missing",
+                            prepared.table_name
+                        )));
+                    }
+                };
                 let Some(current_row) = manifest.row_by_id(row_id)? else {
                     return Ok(QueryResult::with_affected_rows(0));
                 };
@@ -1407,7 +1597,11 @@ impl EngineRuntime {
                     return Ok(QueryResult::with_affected_rows(1));
                 }
                 let mut next_values = current_row.values().to_vec();
-                let current_values = next_values.clone();
+                let current_values = if any_affected_fresh_index {
+                    next_values.clone()
+                } else {
+                    Vec::new()
+                };
                 for (column_index, next_value) in &resolved_assignments {
                     let Some(slot) = next_values.get_mut(*column_index) else {
                         return Err(DbError::internal(format!(
@@ -1417,24 +1611,25 @@ impl EngineRuntime {
                     };
                     *slot = next_value.clone();
                 }
-                let mut indexes_remain_fresh = true;
-                if !all_indexes_present {
-                    indexes_remain_fresh = false;
-                }
-                for index in &prepared.indexes {
-                    if !self.prepared_btree_index_is_fresh(index) {
-                        continue;
-                    }
-                    if !apply_prepared_btree_index_update_for_row_change(
-                        self,
-                        &prepared.table_name,
-                        index,
-                        row_id,
-                        &current_values,
-                        &next_values,
-                    )? {
-                        indexes_remain_fresh = false;
-                        break;
+                let mut indexes_remain_fresh = all_indexes_present;
+                if any_affected_fresh_index {
+                    for (index, affected) in
+                        prepared.indexes.iter().zip(affected_indexes.iter().copied())
+                    {
+                        if !affected || !self.prepared_btree_index_is_fresh(index) {
+                            continue;
+                        }
+                        if !apply_prepared_btree_index_update_for_row_change(
+                            self,
+                            &prepared.table_name,
+                            index,
+                            row_id,
+                            &current_values,
+                            &next_values,
+                        )? {
+                            indexes_remain_fresh = false;
+                            break;
+                        }
                     }
                 }
                 drop(manifest);
@@ -1456,11 +1651,10 @@ impl EngineRuntime {
                     &prepared.table_name,
                     TableRowSource::Paged(Arc::new(updated_manifest)),
                 )?;
-                self.mark_table_dirty(&prepared.table_name);
                 if !indexes_remain_fresh {
                     self.mark_indexes_stale_for_table(&prepared.table_name);
                 }
-                self.mark_table_row_dirty(&prepared.table_name, 0, row_id, &next_values);
+                self.mark_paged_table_updated_in_place(&prepared.table_name, false);
                 if self.sync_capture_active() {
                     let sync_data = self
                         .table_schema(prepared.table_name.as_str())
@@ -1593,17 +1787,23 @@ impl EngineRuntime {
             _ => table.name.clone(),
         };
 
+        let prepared_btree_indexes = indexes
+            .iter()
+            .map(|index| prepare_btree_delete_index(self, &table, index))
+            .collect::<Result<Option<Vec<_>>>>()?;
+
         Ok(Some(PreparedSimpleDelete {
             table_name: prepared_table_name,
             table,
             indexes,
+            prepared_btree_indexes,
             lookup,
             restrict_children,
             delete_children_by_table,
             table_indexes_by_table,
             delete_children,
             dependency_table_names,
-            compiled_index_state_epoch: self.index_state_epoch,
+            compiled_schema_cookie: self.catalog.schema_cookie,
         }))
     }
 
@@ -1645,10 +1845,15 @@ impl EngineRuntime {
             Some(super::CompatSchemaQualifier::Main) => format!("main.{}", table.name),
             _ => table.name.clone(),
         };
+        let prepared_btree_indexes = indexes
+            .iter()
+            .map(|index| prepare_btree_delete_index(self, &table, index))
+            .collect::<Result<Option<Vec<_>>>>()?;
         Ok(Some(PreparedSimpleDelete {
             table_name: prepared_table_name,
             table,
             indexes,
+            prepared_btree_indexes,
             lookup: PreparedDeleteLookup::RowIdRange {
                 low_source: PreparedSimpleValueSource::Literal(Value::Int64(low)),
                 high_source: PreparedSimpleValueSource::Literal(Value::Int64(high)),
@@ -1658,23 +1863,70 @@ impl EngineRuntime {
             table_indexes_by_table,
             delete_children,
             dependency_table_names,
-            compiled_index_state_epoch: self.index_state_epoch,
+            compiled_schema_cookie: self.catalog.schema_cookie,
         }))
     }
 
     pub(crate) fn can_reuse_prepared_simple_delete(&self, prepared: &PreparedSimpleDelete) -> bool {
-        // Schema cookie is validated before this is called, so the table exists.
-        // Only check temp-table shadowing and index state.
-        !self.visible_table_is_temporary(&prepared.table_name)
-            && prepared.compiled_index_state_epoch == self.index_state_epoch
-            && prepared
+        if self.catalog.schema_cookie != prepared.compiled_schema_cookie
+            || self.visible_table_is_temporary(&prepared.table_name)
+            || self.table_schema(&prepared.table_name).is_none()
+            || !prepared
                 .restrict_children
                 .iter()
                 .all(|child| !self.visible_table_is_temporary(&child.child_table_name))
-            && prepared
+            || !prepared
                 .dependency_table_names
                 .iter()
                 .all(|table_name| !self.visible_table_is_temporary(table_name))
+        {
+            return false;
+        }
+        if let PreparedDeleteLookup::Index { index_name, .. } = &prepared.lookup
+            && !self.runtime_btree_index_is_resident_and_fresh(index_name)
+        {
+            return false;
+        }
+        let child_indexes_fresh = prepared
+            .restrict_children
+            .iter()
+            .filter_map(|child| child.child_index_name.as_deref())
+            .chain(
+                prepared
+                    .delete_children
+                    .iter()
+                    .filter_map(|child| child.child_index_name.as_deref()),
+            )
+            .chain(
+                prepared
+                    .delete_children_by_table
+                    .values()
+                    .flatten()
+                    .filter_map(|child| child.child_index_name.as_deref()),
+            )
+            .all(|index_name| self.runtime_btree_index_is_resident_and_fresh(index_name));
+        if !child_indexes_fresh {
+            return false;
+        }
+        let table_indexes_fresh = match prepared.prepared_btree_indexes.as_deref() {
+            Some(prepared_indexes) => prepared_indexes
+                .iter()
+                .all(|index| self.prepared_btree_delete_index_is_fresh(index)),
+            None => self
+                .catalog
+                .indexes
+                .values()
+                .filter(|index| identifiers_equal(&index.table_name, &prepared.table.name))
+                .all(|index| index.fresh),
+        };
+        table_indexes_fresh
+            && self
+                .catalog
+                .indexes
+                .values()
+                .filter(|index| identifiers_equal(&index.table_name, &prepared.table.name))
+                .count()
+                == prepared.indexes.len()
     }
 
     pub(crate) fn execute_prepared_simple_delete(
@@ -1683,17 +1935,17 @@ impl EngineRuntime {
         params: &[Value],
         _page_size: u32,
     ) -> Result<QueryResult> {
-        let lookup_validated_live_rows =
-            !matches!(prepared.lookup, PreparedDeleteLookup::Index { .. });
-        let matching_row_ids = match &prepared.lookup {
+        let matching_row_ids: smallvec::SmallVec<[i64; 8]> = match &prepared.lookup {
             PreparedDeleteLookup::RowId(value_source) => {
                 let Value::Int64(row_id) = resolve_prepared_simple_value(value_source, params)?
                 else {
                     return Ok(QueryResult::with_affected_rows(0));
                 };
                 match self.visible_table_row_source(&prepared.table_name) {
-                    Some(row_source) if row_source.row_by_id(row_id)?.is_some() => vec![row_id],
-                    _ => Vec::new(),
+                    Some(row_source) if row_source.contains_live_row_id(row_id)? => {
+                        smallvec::smallvec![row_id]
+                    }
+                    _ => smallvec::SmallVec::new(),
                 }
             }
             PreparedDeleteLookup::RowIdRange {
@@ -1712,7 +1964,7 @@ impl EngineRuntime {
                 let Some(row_source) = self.visible_table_row_source(&prepared.table_name) else {
                     return Ok(QueryResult::with_affected_rows(0));
                 };
-                row_source.row_ids_in_range(low, high)
+                smallvec::SmallVec::from_vec(row_source.row_ids_in_range(low, high))
             }
             PreparedDeleteLookup::Index {
                 index_name,
@@ -1722,26 +1974,44 @@ impl EngineRuntime {
                 if matches!(value, Value::Null) {
                     return Ok(QueryResult::with_affected_rows(0));
                 }
+                let Some(row_source) = self.visible_table_row_source(&prepared.table_name) else {
+                    return Ok(QueryResult::with_affected_rows(0));
+                };
                 let Some(RuntimeIndex::Btree { keys, .. }) = self.index(index_name) else {
                     return Ok(QueryResult::with_affected_rows(0));
                 };
-                row_id_set_to_vec(keys.row_ids_for_value_set(&value)?)
-            }
-        };
-        let matching_row_ids = if lookup_validated_live_rows {
-            matching_row_ids
-        } else {
-            match self.visible_table_row_source(&prepared.table_name) {
-                Some(row_source) => {
-                    let mut live_row_ids = Vec::with_capacity(matching_row_ids.len());
-                    for row_id in matching_row_ids {
-                        if row_source.row_by_id(row_id)?.is_some() {
+                let mut live_row_ids = smallvec::SmallVec::<[i64; 8]>::new();
+                match keys.row_ids_for_value_set(&value)? {
+                    super::RuntimeRowIdSet::Empty => {}
+                    super::RuntimeRowIdSet::Single(row_id) => {
+                        if row_source.contains_live_row_id(row_id)? {
                             live_row_ids.push(row_id);
                         }
                     }
-                    live_row_ids
+                    super::RuntimeRowIdSet::Contiguous { start, len } => {
+                        for offset in 0..len {
+                            let row_id = start + offset as i64;
+                            if row_source.contains_live_row_id(row_id)? {
+                                live_row_ids.push(row_id);
+                            }
+                        }
+                    }
+                    super::RuntimeRowIdSet::Many(ids) => {
+                        for &row_id in ids {
+                            if row_source.contains_live_row_id(row_id)? {
+                                live_row_ids.push(row_id);
+                            }
+                        }
+                    }
+                    super::RuntimeRowIdSet::Owned(ids) => {
+                        for row_id in ids {
+                            if row_source.contains_live_row_id(row_id)? {
+                                live_row_ids.push(row_id);
+                            }
+                        }
+                    }
                 }
-                None => Vec::new(),
+                live_row_ids
             }
         };
         if matching_row_ids.is_empty() {
@@ -1848,10 +2118,160 @@ impl EngineRuntime {
             }
 
             let affected_rows = matching_row_ids.len();
-            let deleted_row_ids = matching_row_ids.iter().copied().collect::<BTreeSet<_>>();
-            let mut stale_indexes = Vec::new();
-            match self.table_row_source(&prepared.table_name).cloned() {
-                Some(TableRowSource::Resident(_)) => {
+            let is_resident = match self.table_row_source(&prepared.table_name) {
+                Some(TableRowSource::Resident(_)) => true,
+                Some(TableRowSource::Paged(_)) => false,
+                None => {
+                    return Err(DbError::internal(format!(
+                        "table data for {} is missing",
+                        prepared.table_name
+                    )));
+                }
+            };
+            let fast_prepared_indexes = if (is_resident || matching_row_ids.len() <= 8)
+                && let Some(prepared_indexes) = prepared.prepared_btree_indexes.as_deref()
+            {
+                if prepared_indexes.is_empty() {
+                    true
+                } else if prepared_indexes
+                    .iter()
+                    .all(|index| self.prepared_btree_delete_index_is_fresh(index))
+                {
+                    if is_resident {
+                        let (rows, row_indexes) = match self.table_row_source(&prepared.table_name)
+                        {
+                            Some(TableRowSource::Resident(data)) => {
+                                let mut row_indexes = smallvec::SmallVec::<[usize; 8]>::new();
+                                for &row_id in &matching_row_ids {
+                                    if let Some(row_idx) = data.row_index_by_id(row_id) {
+                                        row_indexes.push(row_idx);
+                                    }
+                                }
+                                (Arc::clone(&data.rows), row_indexes)
+                            }
+                            _ => {
+                                return Err(DbError::internal(format!(
+                                    "table data for {} is missing",
+                                    prepared.table_name
+                                )));
+                            }
+                        };
+                        for (&row_id, &row_idx) in matching_row_ids.iter().zip(row_indexes.iter())
+                        {
+                            let row_values = &rows[row_idx].values;
+                            for index in prepared_indexes {
+                                let Some(old_key) = prepared_btree_index_key_if_row_should_be_indexed(
+                                    self,
+                                    Some(&prepared.table),
+                                    &prepared.table_name,
+                                    index,
+                                    row_values,
+                                )?
+                                else {
+                                    continue;
+                                };
+                                if self.has_native_index_root(&index.name) {
+                                    self.record_native_index_delta(
+                                        &index.name,
+                                        &old_key,
+                                        row_id,
+                                        false,
+                                    )?;
+                                }
+                                if let Some(super::RuntimeIndex::Btree { keys, covering }) =
+                                    self.index_mut(&index.name)
+                                {
+                                    keys.remove_row_id(&old_key, row_id)?;
+                                    if let Some(covering) = covering.as_mut() {
+                                        covering.remove_row_id(row_id);
+                                    }
+                                }
+                            }
+                        }
+                        drop(rows);
+                    } else {
+                        let target_rows = match self.table_row_source(&prepared.table_name) {
+                            Some(TableRowSource::Paged(manifest)) => {
+                                let mut collected =
+                                    smallvec::SmallVec::<[(i64, Vec<Value>); 8]>::new();
+                                for &row_id in &matching_row_ids {
+                                    if let Some(row) = manifest.row_by_id(row_id)? {
+                                        collected.push((row_id, row.values().to_vec()));
+                                    }
+                                }
+                                collected
+                            }
+                            _ => {
+                                return Err(DbError::internal(format!(
+                                    "table data for {} is missing",
+                                    prepared.table_name
+                                )));
+                            }
+                        };
+                        for (row_id, row_values) in &target_rows {
+                            for index in prepared_indexes {
+                                let Some(old_key) = prepared_btree_index_key_if_row_should_be_indexed(
+                                    self,
+                                    Some(&prepared.table),
+                                    &prepared.table_name,
+                                    index,
+                                    row_values,
+                                )?
+                                else {
+                                    continue;
+                                };
+                                if self.has_native_index_root(&index.name) {
+                                    self.record_native_index_delta(
+                                        &index.name,
+                                        &old_key,
+                                        *row_id,
+                                        false,
+                                    )?;
+                                }
+                                if let Some(super::RuntimeIndex::Btree { keys, covering }) =
+                                    self.index_mut(&index.name)
+                                {
+                                    keys.remove_row_id(&old_key, *row_id)?;
+                                    if let Some(covering) = covering.as_mut() {
+                                        covering.remove_row_id(*row_id);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if is_resident && fast_prepared_indexes {
+                let table_data = self.table_data_mut(&prepared.table_name).ok_or_else(|| {
+                    DbError::internal(format!(
+                        "table data for {} is missing",
+                        prepared.table_name
+                    ))
+                })?;
+                table_data.mark_rows_deleted(matching_row_ids.iter());
+                self.mark_table_row_ids_deleted(&prepared.table_name, &matching_row_ids);
+            } else if !is_resident && fast_prepared_indexes {
+                let manifest = self.take_owned_paged_manifest(&prepared.table_name)?;
+                let updated_manifest = super::apply_paged_row_id_slice_deletions_to_owned_manifest(
+                    manifest,
+                    &matching_row_ids,
+                )?;
+                self.replace_table_row_source(
+                    &prepared.table_name,
+                    TableRowSource::Paged(Arc::new(updated_manifest)),
+                )?;
+                self.mark_table_row_ids_deleted(&prepared.table_name, &matching_row_ids);
+            } else {
+                let deleted_row_ids = matching_row_ids.iter().copied().collect::<BTreeSet<_>>();
+                let mut stale_indexes = Vec::new();
+                if !prepared.indexes.is_empty() {
+                    // Scope and drop any cloned Arc<TableRowSource> before calling
+                    // table_data_mut/take_owned_paged_manifest so Arc::make_mut stays zero-COW.
                     let row_source = self
                         .table_row_source(&prepared.table_name)
                         .cloned()
@@ -1868,26 +2288,17 @@ impl EngineRuntime {
                         &deleted_row_ids,
                         &row_source,
                     )?);
-                    let table_data =
-                        self.table_data_mut(&prepared.table_name).ok_or_else(|| {
-                            DbError::internal(format!(
-                                "table data for {} is missing",
-                                prepared.table_name
-                            ))
-                        })?;
+                }
+                if is_resident {
+                    let table_data = self.table_data_mut(&prepared.table_name).ok_or_else(|| {
+                        DbError::internal(format!(
+                            "table data for {} is missing",
+                            prepared.table_name
+                        ))
+                    })?;
                     table_data.mark_existing_row_set_deleted(&deleted_row_ids);
                     self.mark_table_rows_deleted(&prepared.table_name, &deleted_row_ids);
-                }
-                Some(TableRowSource::Paged(manifest)) => {
-                    let row_source = TableRowSource::Paged(manifest);
-                    stale_indexes.extend(incremental_delete_indexes_by_row_id(
-                        self,
-                        &prepared.table,
-                        &prepared.indexes,
-                        &deleted_row_ids,
-                        &row_source,
-                    )?);
-                    drop(row_source);
+                } else {
                     let manifest = self.take_owned_paged_manifest(&prepared.table_name)?;
                     let updated_manifest = super::apply_paged_row_deletions_to_owned_manifest(
                         manifest,
@@ -1899,15 +2310,9 @@ impl EngineRuntime {
                     )?;
                     self.mark_table_rows_deleted(&prepared.table_name, &deleted_row_ids);
                 }
-                None => {
-                    return Err(DbError::internal(format!(
-                        "table data for {} is missing",
-                        prepared.table_name
-                    )));
+                if !stale_indexes.is_empty() {
+                    self.mark_named_indexes_stale(&stale_indexes);
                 }
-            }
-            if !stale_indexes.is_empty() {
-                self.mark_named_indexes_stale(&stale_indexes);
             }
             self.execute_after_triggers(
                 &prepared.table_name,
@@ -2025,14 +2430,31 @@ impl EngineRuntime {
         })
     }
 
+    pub(crate) fn runtime_btree_index_is_resident_and_fresh(&self, index_name: &str) -> bool {
+        matches!(
+            self.catalog.indexes.get(index_name),
+            Some(index) if index.kind == IndexKind::Btree && index.fresh
+        ) && matches!(
+            self.index(index_name),
+            Some(super::RuntimeIndex::Btree { .. })
+        )
+    }
+
     pub(crate) fn prepared_btree_index_is_fresh(&self, prepared: &PreparedBtreeIndex) -> bool {
+        self.runtime_btree_index_is_resident_and_fresh(&prepared.name)
+    }
+
+    pub(crate) fn prepared_btree_delete_index_is_fresh(
+        &self,
+        prepared: &PreparedBtreeIndex,
+    ) -> bool {
         matches!(
             self.catalog.indexes.get(&prepared.name),
             Some(index) if index.kind == IndexKind::Btree && index.fresh
-        ) && matches!(
+        ) && (matches!(
             self.index(&prepared.name),
             Some(super::RuntimeIndex::Btree { .. })
-        )
+        ) || self.has_native_index_root(&prepared.name))
     }
 
     fn prepared_foreign_key_parent_index_is_fresh(&self, prepared: &PreparedForeignKey) -> bool {
@@ -2245,6 +2667,7 @@ impl EngineRuntime {
             cached_next_row_id,
             page_size,
             None,
+            false,
         )
     }
 
@@ -2345,6 +2768,219 @@ impl EngineRuntime {
         Ok(u64::try_from(row_count).unwrap_or(u64::MAX))
     }
 
+    pub(crate) fn can_use_resident_pk_only_batch_insert(
+        &self,
+        prepared: &PreparedSimpleInsert,
+        row_count: usize,
+    ) -> bool {
+        if prepared.use_generic_validation
+            || prepared.use_generic_index_updates
+            || !prepared.check_exprs.is_empty()
+            || !prepared.foreign_keys.is_empty()
+            || !prepared.generated_columns.is_empty()
+            || !prepared.insert_indexes.is_empty()
+            || prepared.has_auto_increment
+            || self.sync_capture_active()
+            || prepared.unique_indexes.len() != 1
+        {
+            return false;
+        }
+        let Some(pk_col) = prepared.primary_auto_row_id_column_index else {
+            return false;
+        };
+        let pk_index = &prepared.unique_indexes[0];
+        if pk_index.column_indexes.as_slice() != [pk_col]
+            || pk_index.predicate_expr.is_some()
+            || pk_index.has_covering_payload
+            || self.has_native_index_root(&pk_index.name)
+        {
+            return false;
+        }
+        if !self
+            .catalog
+            .index(&pk_index.name)
+            .is_some_and(|index| index.fresh && index.kind == IndexKind::Btree)
+        {
+            return false;
+        }
+        let Some(catalog_table_name) = prepared.catalog_table_name.as_deref() else {
+            return false;
+        };
+        if !matches!(
+            self.tables.get(catalog_table_name),
+            Some(TableRowSource::Resident(data))
+                if !data.has_tombstoned_rows()
+                    && data.row_count().saturating_add(row_count)
+                        < PAGED_TABLE_RESIDENT_APPEND_ROW_THRESHOLD
+        ) {
+            return false;
+        }
+        matches!(
+            self.index(&pk_index.name),
+            Some(RuntimeIndex::Btree {
+                keys: super::RuntimeBtreeKeys::UniqueInt64(_, deleted),
+                covering: None,
+            }) if deleted.is_empty()
+        )
+    }
+
+    pub(crate) fn execute_prepared_simple_insert_batch_resident_pk_only<F>(
+        &mut self,
+        prepared: &PreparedSimpleInsert,
+        row_count: usize,
+        params: &mut [Value],
+        build_params: &mut F,
+        cached_next_row_id: &mut i64,
+    ) -> Result<u64>
+    where
+        F: FnMut(usize, &mut [Value]) -> Result<()>,
+    {
+        if row_count == 0 {
+            return Ok(0);
+        }
+        let Some(catalog_table_name) = prepared.catalog_table_name.as_deref() else {
+            return Err(DbError::internal(
+                "resident PK batch insert requires a persistent catalog table",
+            ));
+        };
+        let Some(pk_col) = prepared.primary_auto_row_id_column_index else {
+            return Err(DbError::internal(
+                "resident PK batch insert requires a primary-key row-id column",
+            ));
+        };
+        let col_count = prepared.columns.len();
+        if params.len() < col_count {
+            return Err(DbError::sql(format!(
+                "prepared insert expected {} parameters but received {}",
+                col_count,
+                params.len()
+            )));
+        }
+        let pk_index_name = prepared.unique_indexes[0].name.as_str();
+        let table_name = prepared.table_name.as_str();
+        let mut next_row_id = *cached_next_row_id;
+        let mut appended = 0_usize;
+        let mut error_out: Option<DbError> = None;
+
+        {
+            let tables_map = Arc::make_mut(&mut self.tables);
+            let indexes_map = Arc::make_mut(&mut self.indexes);
+            let Some(TableRowSource::Resident(data_arc)) = tables_map.get_mut(catalog_table_name)
+            else {
+                return Err(DbError::internal(format!(
+                    "table row source for {table_name} is not resident"
+                )));
+            };
+            let Some(index_arc) = indexes_map.get_mut(pk_index_name) else {
+                return Err(DbError::internal(format!(
+                    "primary-key index {pk_index_name} is missing"
+                )));
+            };
+            let data = Arc::make_mut(data_arc);
+            let RuntimeIndex::Btree { keys, .. } = Arc::make_mut(index_arc) else {
+                return Err(DbError::internal(format!(
+                    "primary-key index {pk_index_name} is not a B-tree"
+                )));
+            };
+            let super::RuntimeBtreeKeys::UniqueInt64(unique_arc, _) = keys else {
+                return Err(DbError::internal(format!(
+                    "primary-key index {pk_index_name} is not UniqueInt64"
+                )));
+            };
+            let unique_keys = Arc::make_mut(unique_arc);
+            data.reserve_rows(row_count);
+
+            for row_index in 0..row_count {
+                if let Err(err) = build_params(row_index, params) {
+                    error_out = Some(err);
+                    break;
+                }
+                let mut cast_err = None;
+                for (param, column) in params[..col_count].iter_mut().zip(&prepared.columns) {
+                    if !value_matches_column_type(param, column.column_type) {
+                        let taken = std::mem::replace(param, Value::Null);
+                        match super::cast_value(taken, column.column_type) {
+                            Ok(casted) => *param = casted,
+                            Err(err) => {
+                                cast_err = Some(err);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = cast_err {
+                    error_out = Some(err);
+                    break;
+                }
+                let mut null_err = None;
+                for required in &prepared.required_columns {
+                    if matches!(params.get(required.index), Some(Value::Null)) {
+                        null_err = Some(DbError::constraint(format!(
+                            "column {}.{} may not be NULL",
+                            table_name, required.name
+                        )));
+                        break;
+                    }
+                }
+                if let Some(err) = null_err {
+                    error_out = Some(err);
+                    break;
+                }
+                let row_id = match params.get(pk_col) {
+                    Some(Value::Int64(id)) => *id,
+                    _ => {
+                        error_out = Some(DbError::constraint(format!(
+                            "primary key column {}.{} requires INT64 values",
+                            table_name, prepared.columns[pk_col].name
+                        )));
+                        break;
+                    }
+                };
+                if unique_keys.insert(row_id, row_id).is_some() {
+                    error_out = Some(DbError::constraint(format!(
+                        "unique constraint {pk_index_name} on {table_name} was violated"
+                    )));
+                    break;
+                }
+                let mut values = Vec::with_capacity(col_count);
+                for slot in &mut params[..col_count] {
+                    values.push(std::mem::replace(slot, Value::Null));
+                }
+                data.push_row(StoredRow { row_id, values });
+                if let Some(next) = row_id.checked_add(1)
+                    && next > next_row_id
+                {
+                    next_row_id = next;
+                }
+                appended += 1;
+            }
+        }
+
+        *cached_next_row_id = next_row_id;
+        if appended > 0 {
+            self.mark_catalog_table_rows_appended(catalog_table_name, appended);
+        }
+        if let Some(err) = error_out {
+            return Err(err);
+        }
+        Ok(u64::try_from(appended).unwrap_or(u64::MAX))
+    }
+
+    pub(crate) fn reserve_resident_table_rows(
+        &mut self,
+        catalog_table_name: &str,
+        additional: usize,
+    ) {
+        if additional == 0 {
+            return;
+        }
+        if let Some(TableRowSource::Resident(data)) =
+            self.tables_mut().get_mut(catalog_table_name)
+        {
+            Arc::make_mut(&mut Arc::make_mut(data).rows).reserve(additional);
+        }
+    }
+
     pub(crate) fn execute_prepared_simple_insert_positional_params_in_place_with_reusable_buffers(
         &mut self,
         prepared: &PreparedSimpleInsert,
@@ -2361,9 +2997,31 @@ impl EngineRuntime {
             cached_next_row_id,
             page_size,
             Some(encoded_values),
+            false,
         )
     }
 
+    pub(crate) fn execute_prepared_simple_insert_positional_params_in_place_with_reusable_buffers_deferred_dirty(
+        &mut self,
+        prepared: &PreparedSimpleInsert,
+        params: &mut [Value],
+        candidate: &mut Vec<Value>,
+        encoded_values: &mut Vec<u8>,
+        cached_next_row_id: &mut i64,
+        page_size: u32,
+    ) -> Result<u64> {
+        self.execute_prepared_simple_insert_positional_params_in_place_with_cached_next_row_id_mode(
+            prepared,
+            params,
+            candidate,
+            cached_next_row_id,
+            page_size,
+            Some(encoded_values),
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn execute_prepared_simple_insert_positional_params_in_place_with_cached_next_row_id_mode(
         &mut self,
         prepared: &PreparedSimpleInsert,
@@ -2372,6 +3030,7 @@ impl EngineRuntime {
         cached_next_row_id: &mut i64,
         page_size: u32,
         encoded_values: Option<&mut Vec<u8>>,
+        defer_dirty_mark: bool,
     ) -> Result<u64> {
         let table_name = prepared.table_name.as_str();
         let mut next_row_id = *cached_next_row_id;
@@ -2421,7 +3080,7 @@ impl EngineRuntime {
 
         let apply_options = encoded_values.map_or_else(
             PreparedInsertApplyOptions::caller_tracks_next_row_id,
-            PreparedInsertApplyOptions::caller_tracks_next_row_id_reusing,
+            |scratch| PreparedInsertApplyOptions::caller_tracks_next_row_id_reusing(scratch, defer_dirty_mark),
         );
         let outcome = self.apply_prepared_simple_insert_candidate_with_next_row_id_mode(
             prepared,
@@ -2575,10 +3234,12 @@ impl EngineRuntime {
         if prepared.use_generic_index_updates {
             self.apply_insert_index_updates(index_updates)?;
         }
-        if let Some(catalog_table_name) = prepared.catalog_table_name.as_deref() {
-            self.mark_catalog_table_row_appended(catalog_table_name);
-        } else {
-            self.mark_table_row_appended(table_name);
+        if !apply_options.defer_dirty_mark {
+            if let Some(catalog_table_name) = prepared.catalog_table_name.as_deref() {
+                self.mark_catalog_table_row_appended(catalog_table_name);
+            } else {
+                self.mark_table_row_appended(table_name);
+            }
         }
         Ok(PreparedInsertApplyOutcome {
             affected_rows: 1,
@@ -2596,7 +3257,7 @@ impl EngineRuntime {
         self.mark_catalog_table_rows_appended(table_name, 1);
     }
 
-    fn mark_catalog_table_rows_appended(&mut self, table_name: &str, count: usize) {
+    pub(crate) fn mark_catalog_table_rows_appended(&mut self, table_name: &str, count: usize) {
         // Persisted index snapshots are invalidated like any other row append
         // (ADR 0233/0235). The fast catalog paged-append path used to skip
         // this, so a cold insert could leave a stale snapshot published.
@@ -3107,15 +3768,231 @@ impl EngineRuntime {
             .columns
             .iter()
             .any(|column| column.generated_sql.is_some());
+        let single_col_assignment = if !has_generated_columns
+            && assignment_columns.len() == 1
+            && statement.assignments.len() == 1
+        {
+            Some(assignment_columns[0])
+        } else {
+            None
+        };
+        let simple_btree_index_cols: Option<smallvec::SmallVec<[usize; 8]>> =
+            if single_col_assignment.is_some() && !indexes_to_update.is_empty() {
+                let mut cols: smallvec::SmallVec<[usize; 8]> = smallvec::SmallVec::new();
+                let mut ok = true;
+                for index in indexes_to_update {
+                    if index.kind != IndexKind::Btree
+                        || index.predicate_sql.is_some()
+                        || !index.include_columns.is_empty()
+                    {
+                        ok = false;
+                        break;
+                    }
+                    for col in &index.columns {
+                        if col.expression_sql.is_some() {
+                            ok = false;
+                            break;
+                        }
+                        let Some(col_name) = col.column_name.as_deref() else {
+                            ok = false;
+                            break;
+                        };
+                        let Some(col_idx) = table
+                            .columns
+                            .iter()
+                            .position(|tc| identifiers_equal(&tc.name, col_name))
+                        else {
+                            ok = false;
+                            break;
+                        };
+                        if !cols.contains(&col_idx) {
+                            cols.push(col_idx);
+                        }
+                    }
+                    if !ok {
+                        break;
+                    }
+                }
+                ok.then_some(cols)
+            } else {
+                None
+            };
+        let mut scratch_old_values: Vec<Value> =
+            if single_col_assignment.is_some() && simple_btree_index_cols.is_some() {
+                vec![Value::Null; table.columns.len()]
+            } else {
+                Vec::new()
+            };
 
         for &row_id in matching_row_ids {
-            let current_row = manifest
+            let mut current_row = manifest
                 .row_by_id(row_id)?
                 .map(|row| StoredRow {
                     row_id,
                     values: row.values().to_vec(),
                 })
                 .ok_or_else(|| DbError::internal(format!("row {row_id} vanished during UPDATE")))?;
+            if let Some(col_idx) = single_col_assignment {
+                let new_val = if let Some(simple_resolved_assignments) =
+                    simple_resolved_assignments.as_ref()
+                {
+                    simple_resolved_assignments[0].1.clone()
+                } else {
+                    let assignment = &statement.assignments[0];
+                    let value = if matches!(assignment.expr, Expr::Default) {
+                        self.default_value_for_column(&table.columns[col_idx], params)?
+                    } else {
+                        let dataset =
+                            table_row_dataset(table, current_row.values.as_slice(), &table.name);
+                        self.eval_expr(
+                            &assignment.expr,
+                            &dataset,
+                            current_row.values.as_slice(),
+                            params,
+                            &std::collections::BTreeMap::new(),
+                            None,
+                        )?
+                    };
+                    super::constraints::coerce_column_value(&table.columns[col_idx], value)?
+                };
+                if current_row.values[col_idx] == new_val {
+                    affected_rows += 1;
+                    if !statement.returning.is_empty() {
+                        returning_rows.push(current_row);
+                    }
+                    continue;
+                }
+                if assignment_only_validation && !has_referencing_tables {
+                    if !table.columns[col_idx].nullable && matches!(new_val, Value::Null) {
+                        return Err(DbError::constraint(format!(
+                            "column {}.{} may not be NULL",
+                            table.name, table.columns[col_idx].name
+                        )));
+                    }
+                    if indexes_to_update.is_empty() {
+                        current_row.values[col_idx] = new_val;
+                    } else if let Some(idx_cols) = simple_btree_index_cols.as_ref() {
+                        for &c in idx_cols {
+                            scratch_old_values[c] = current_row.values[c].clone();
+                        }
+                        current_row.values[col_idx] = new_val;
+                        for (index, predicate_expr) in
+                            indexes_to_update.iter().zip(&index_predicates)
+                        {
+                            if !index.fresh {
+                                if !stale_indexes.contains(&index.name) {
+                                    stale_indexes.push(index.name.clone());
+                                }
+                                continue;
+                            }
+                            if !apply_runtime_index_update_for_row_change(
+                                self,
+                                table,
+                                index,
+                                row_id,
+                                &scratch_old_values,
+                                &current_row.values,
+                                predicate_expr.as_ref(),
+                            )? && !stale_indexes.contains(&index.name)
+                            {
+                                stale_indexes.push(index.name.clone());
+                            }
+                        }
+                        for &c in idx_cols {
+                            scratch_old_values[c] = Value::Null;
+                        }
+                    } else {
+                        let old_values = current_row.values.clone();
+                        current_row.values[col_idx] = new_val;
+                        for (index, predicate_expr) in
+                            indexes_to_update.iter().zip(&index_predicates)
+                        {
+                            if !index.fresh {
+                                if !stale_indexes.contains(&index.name) {
+                                    stale_indexes.push(index.name.clone());
+                                }
+                                continue;
+                            }
+                            if !apply_runtime_index_update_for_row_change(
+                                self,
+                                table,
+                                index,
+                                row_id,
+                                &old_values,
+                                &current_row.values,
+                                predicate_expr.as_ref(),
+                            )? && !stale_indexes.contains(&index.name)
+                            {
+                                stale_indexes.push(index.name.clone());
+                            }
+                        }
+                    }
+                    if !statement.returning.is_empty() {
+                        returning_rows.push(StoredRow {
+                            row_id,
+                            values: current_row.values.clone(),
+                        });
+                    }
+                    self.record_sync_update_for_row(table, &current_row.values);
+                    row_changes.insert(row_id, Some(current_row.values));
+                    affected_rows += 1;
+                    changed_rows += 1;
+                    continue;
+                }
+                let mut next_values = current_row.values.clone();
+                next_values[col_idx] = new_val;
+                if assignment_only_validation {
+                    validate_assigned_not_null_columns(
+                        table,
+                        assignment_columns,
+                        &next_values,
+                        &table.name,
+                    )?;
+                } else {
+                    self.validate_row(&table.name, &next_values, Some(row_id), params)?;
+                }
+                if has_referencing_tables {
+                    self.apply_parent_update_actions(
+                        &table.name,
+                        table,
+                        &current_row.values,
+                        &next_values,
+                        params,
+                        page_size,
+                    )?;
+                }
+                for (index, predicate_expr) in indexes_to_update.iter().zip(&index_predicates) {
+                    if !index.fresh {
+                        if !stale_indexes.contains(&index.name) {
+                            stale_indexes.push(index.name.clone());
+                        }
+                        continue;
+                    }
+                    if !apply_runtime_index_update_for_row_change(
+                        self,
+                        table,
+                        index,
+                        row_id,
+                        &current_row.values,
+                        &next_values,
+                        predicate_expr.as_ref(),
+                    )? && !stale_indexes.contains(&index.name)
+                    {
+                        stale_indexes.push(index.name.clone());
+                    }
+                }
+                if !statement.returning.is_empty() {
+                    returning_rows.push(StoredRow {
+                        row_id,
+                        values: next_values.clone(),
+                    });
+                }
+                self.record_sync_update_for_row(table, &next_values);
+                row_changes.insert(row_id, Some(next_values));
+                affected_rows += 1;
+                changed_rows += 1;
+                continue;
+            }
             let mut next_values = current_row.values.clone();
             if let Some(simple_resolved_assignments) = simple_resolved_assignments.as_ref() {
                 for (column_index, value) in simple_resolved_assignments {
@@ -3212,8 +4089,10 @@ impl EngineRuntime {
         }
 
         if changed_rows > 0 {
+            drop(manifest);
+            let owned_manifest = self.take_owned_paged_manifest(&table.name)?;
             let updated_manifest =
-                super::apply_paged_row_changes_to_manifest(manifest.as_ref(), &row_changes)?;
+                super::apply_paged_row_changes_to_owned_manifest(owned_manifest, &row_changes)?;
             self.replace_table_row_source(
                 &table.name,
                 TableRowSource::Paged(Arc::new(updated_manifest)),
@@ -3427,11 +4306,140 @@ impl EngineRuntime {
         params: &[Value],
         page_size: u32,
     ) -> Result<Option<QueryResult>> {
+        let Some(target_col) = table.columns.get(prepared_update.column_index) else {
+            return Err(DbError::internal(format!(
+                "column index {} is invalid for {}",
+                prepared_update.column_index, table.name
+            )));
+        };
+        if !matches!(
+            self.table_row_source(&table.name),
+            Some(TableRowSource::Paged(_))
+        ) {
+            return Ok(None);
+        }
+        let resolved_delta = resolve_prepared_simple_value(&prepared_update.delta_source, params)?;
+
+        let returning_spec = if returning.is_empty() {
+            None
+        } else {
+            try_compile_simple_returning_spec(table, &table.name, returning)
+        };
+        let simple_single_col_indexes_ok = indexes_to_update.iter().all(|index| {
+            !index.fresh
+                || (index.kind == IndexKind::Btree
+                    && index.predicate_sql.is_none()
+                    && index.include_columns.is_empty()
+                    && index.columns.len() == 1
+                    && index.columns[0].expression_sql.is_none()
+                    && index.columns[0]
+                        .column_name
+                        .as_deref()
+                        .is_some_and(|name| identifiers_equal(name, &target_col.name)))
+        });
+        let raw_fast_eligible = matches!(
+            target_col.column_type,
+            ColumnType::Int64 | ColumnType::Float64
+        ) && matches!(
+            prepared_update.op,
+            crate::sql::ast::BinaryOp::Add | crate::sql::ast::BinaryOp::Sub
+        ) && !self.sync_capture_active()
+            && !self.reactive_capture_active
+            && simple_single_col_indexes_ok
+            && (returning.is_empty() || returning_spec.is_some());
+
+        if raw_fast_eligible {
+            let need_index_changes = indexes_to_update.iter().any(|idx| idx.fresh);
+            let returning_proj = returning_spec
+                .as_ref()
+                .map(|(_, cols)| cols.as_slice());
+            let owned_manifest = self.take_owned_paged_manifest(&table.name)?;
+            let result = super::apply_raw_paged_numeric_arithmetic_update(
+                owned_manifest,
+                matching_row_ids,
+                super::PagedRawArithmeticUpdateSpec {
+                    column_index: prepared_update.column_index,
+                    column_type: target_col.column_type,
+                    nullable: target_col.nullable,
+                    op: prepared_update.op,
+                    delta: &resolved_delta,
+                    collect_index_changes: need_index_changes,
+                    returning_projection_indexes: returning_proj,
+                },
+            );
+            let (updated_manifest, raw_outcome) = match result {
+                Ok(pair) => pair,
+                Err(error) => {
+                    return Err(error);
+                }
+            };
+            self.replace_table_row_source(
+                &table.name,
+                TableRowSource::Paged(Arc::new(updated_manifest)),
+            )?;
+            if let Some(outcome) = raw_outcome {
+                if outcome.changed_rows > 0 {
+                    let mut stale_indexes: Vec<String> = Vec::new();
+                    for index in indexes_to_update {
+                        if !index.fresh && !stale_indexes.contains(&index.name) {
+                            stale_indexes.push(index.name.clone());
+                        }
+                    }
+                    if need_index_changes && !outcome.index_changes.is_empty() {
+                        let mut old_row = vec![Value::Null; table.columns.len()];
+                        let mut new_row = vec![Value::Null; table.columns.len()];
+                        for (row_id, old_val, new_val) in outcome.index_changes {
+                            old_row[prepared_update.column_index] = old_val;
+                            new_row[prepared_update.column_index] = new_val;
+                            for index in indexes_to_update {
+                                if !index.fresh {
+                                    continue;
+                                }
+                                if !apply_runtime_index_update_for_row_change(
+                                    self,
+                                    table,
+                                    index,
+                                    row_id,
+                                    &old_row,
+                                    &new_row,
+                                    None,
+                                )? && !stale_indexes.contains(&index.name)
+                                {
+                                    stale_indexes.push(index.name.clone());
+                                }
+                            }
+                        }
+                    }
+                    self.mark_paged_table_updated_in_place(
+                        &table.name,
+                        outcome.pk_locators_preserved,
+                    );
+                    if !stale_indexes.is_empty() {
+                        self.mark_named_indexes_stale(&stale_indexes);
+                    }
+                }
+                self.execute_after_triggers(
+                    &table.name,
+                    TriggerEvent::Update,
+                    outcome.affected_rows as usize,
+                    page_size,
+                )?;
+                if let Some((column_names, _)) = returning_spec {
+                    let rows = outcome
+                        .returning_rows
+                        .into_iter()
+                        .map(|(_, values)| QueryRow::new(values))
+                        .collect();
+                    return Ok(Some(QueryResult::with_rows(column_names, rows)));
+                }
+                return Ok(Some(QueryResult::with_affected_rows(outcome.affected_rows)));
+            }
+        }
+
         let Some(TableRowSource::Paged(manifest)) = self.table_row_source(&table.name).cloned()
         else {
             return Ok(None);
         };
-        let resolved_delta = resolve_prepared_simple_value(&prepared_update.delta_source, params)?;
         let mut affected_rows = 0_u64;
         let mut changed_rows = 0_u64;
         let mut row_changes = BTreeMap::new();
@@ -3513,8 +4521,10 @@ impl EngineRuntime {
         }
 
         if changed_rows > 0 {
+            drop(manifest);
+            let owned_manifest = self.take_owned_paged_manifest(&table.name)?;
             let updated_manifest =
-                super::apply_paged_row_changes_to_manifest(manifest.as_ref(), &row_changes)?;
+                super::apply_paged_row_changes_to_owned_manifest(owned_manifest, &row_changes)?;
             self.replace_table_row_source(
                 &table.name,
                 TableRowSource::Paged(Arc::new(updated_manifest)),
@@ -3652,8 +4662,10 @@ impl EngineRuntime {
         }
 
         if changed_rows > 0 {
+            drop(manifest);
+            let owned_manifest = self.take_owned_paged_manifest(&table.name)?;
             let updated_manifest =
-                super::apply_paged_row_changes_to_manifest(manifest.as_ref(), &row_changes)?;
+                super::apply_paged_row_changes_to_owned_manifest(owned_manifest, &row_changes)?;
             self.replace_table_row_source(
                 &table.name,
                 TableRowSource::Paged(Arc::new(updated_manifest)),
@@ -6109,12 +7121,11 @@ impl EngineRuntime {
     }
 }
 
-fn try_render_simple_returning(
+fn try_compile_simple_returning_spec(
     table_schema: &TableSchema,
     table_name: &str,
-    rows: &[StoredRow],
     items: &[SelectItem],
-) -> Option<QueryResult> {
+) -> Option<(Vec<String>, Vec<usize>)> {
     let mut column_names = Vec::new();
     let mut projection_indexes = Vec::new();
 
@@ -6172,6 +7183,17 @@ fn try_render_simple_returning(
             }
         }
     }
+    Some((column_names, projection_indexes))
+}
+
+fn try_render_simple_returning(
+    table_schema: &TableSchema,
+    table_name: &str,
+    rows: &[StoredRow],
+    items: &[SelectItem],
+) -> Option<QueryResult> {
+    let (column_names, projection_indexes) =
+        try_compile_simple_returning_spec(table_schema, table_name, items)?;
 
     let rows = rows
         .iter()
@@ -6519,18 +7541,17 @@ fn prepared_insert_source_direct_positional_param(
     }
 }
 
-fn prepare_btree_insert_index(
+fn prepare_btree_index_with_resident_check(
     runtime: &EngineRuntime,
     table: &crate::catalog::TableSchema,
     index: &crate::catalog::IndexSchema,
+    allow_native_root_only: bool,
 ) -> Result<Option<PreparedBtreeIndex>> {
-    if index.kind != IndexKind::Btree
-        || !index.fresh
-        || !matches!(
-            runtime.index(&index.name),
-            Some(super::RuntimeIndex::Btree { .. })
-        )
-    {
+    let available = matches!(
+        runtime.index(&index.name),
+        Some(super::RuntimeIndex::Btree { .. })
+    ) || (allow_native_root_only && runtime.has_native_index_root(&index.name));
+    if index.kind != IndexKind::Btree || !index.fresh || !available {
         return Ok(None);
     }
 
@@ -6589,6 +7610,22 @@ fn prepare_btree_insert_index(
         unique: index.unique,
         predicate_expr,
     }))
+}
+
+fn prepare_btree_insert_index(
+    runtime: &EngineRuntime,
+    table: &crate::catalog::TableSchema,
+    index: &crate::catalog::IndexSchema,
+) -> Result<Option<PreparedBtreeIndex>> {
+    prepare_btree_index_with_resident_check(runtime, table, index, false)
+}
+
+fn prepare_btree_delete_index(
+    runtime: &EngineRuntime,
+    table: &crate::catalog::TableSchema,
+    index: &crate::catalog::IndexSchema,
+) -> Result<Option<PreparedBtreeIndex>> {
+    prepare_btree_index_with_resident_check(runtime, table, index, true)
 }
 
 fn prepare_btree_index_covering_payload_column_indexes(
@@ -6755,28 +7792,6 @@ fn validate_prepared_insert(
         }
     }
     for foreign_key in &prepared.foreign_keys {
-        let child_values = foreign_key
-            .child_column_indexes
-            .iter()
-            .map(|index| {
-                row.get(*index).ok_or_else(|| {
-                    DbError::internal("prepared foreign-key column index exceeded row width")
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        if child_values
-            .iter()
-            .any(|value| matches!(value, Value::Null))
-        {
-            continue;
-        }
-        let Some(parent_index_schema) = runtime.catalog.index(&foreign_key.parent_index_name)
-        else {
-            return Err(DbError::internal(format!(
-                "runtime index {} is missing",
-                foreign_key.parent_index_name
-            )));
-        };
         let Some(super::RuntimeIndex::Btree { keys, .. }) =
             runtime.index(&foreign_key.parent_index_name)
         else {
@@ -6785,42 +7800,6 @@ fn validate_prepared_insert(
                 foreign_key.parent_index_name
             )));
         };
-        if foreign_key.parent_index_int64_key
-            && child_values.len() == 1
-            && !matches!(child_values[0], Value::Int64(_))
-        {
-            return Err(DbError::constraint(format!(
-                "foreign key on {} references missing parent row in {}",
-                prepared.table_name, foreign_key.parent_table_name
-            )));
-        }
-        let matched_row_ids = if child_values.len() == 1 {
-            keys.row_ids_for_value(child_values[0])?
-        } else {
-            let values = child_values
-                .iter()
-                .map(|value| (*value).clone())
-                .collect::<Vec<_>>();
-            {
-                let encoded = encode_composite_index_key_for_index(parent_index_schema, &values)?;
-                keys.row_ids_for_key(&RuntimeBtreeKey::Encoded(RuntimeEncodedKey::from_vec(
-                    encoded,
-                )))
-            }
-        };
-        if matched_row_ids.is_empty() {
-            return Err(DbError::constraint(format!(
-                "foreign key on {} references missing parent row in {}",
-                prepared.table_name, foreign_key.parent_table_name
-            )));
-        }
-        // The parent row source may have been re-deferred after commit
-        // (`paged_row_storage=true` with
-        // `retain_paged_row_sources_after_commit=false`). A deferred table
-        // cannot hold in-memory tombstones or pending mutations, so when the
-        // parent is clean in this transaction the persisted foreign-key index
-        // we just probed is authoritative and we can accept the match without
-        // materializing the entire parent table.
         let parent_row_source = runtime.visible_table_row_source(&foreign_key.parent_table_name);
         let parent_index_is_authoritative = match parent_row_source {
             Some(parent_rows) => {
@@ -6832,13 +7811,83 @@ fn validate_prepared_insert(
                             .paged_mutations
                             .get(&foreign_key.parent_table_name)
                             .is_some_and(|delta| {
-                                delta.updated_rows.is_empty() && delta.deleted_rows.is_empty()
+                                !delta.has_updates() && delta.deleted_rows.is_empty()
                             }))
             }
             None => !runtime
                 .dirty_tables
                 .contains(&foreign_key.parent_table_name),
         };
+        if let [child_col_idx] = foreign_key.child_column_indexes.as_slice() {
+            let child_value = row.get(*child_col_idx).ok_or_else(|| {
+                DbError::internal("prepared foreign-key column index exceeded row width")
+            })?;
+            if matches!(child_value, Value::Null) {
+                continue;
+            }
+            if foreign_key.parent_index_int64_key && !matches!(child_value, Value::Int64(_)) {
+                return Err(DbError::constraint(format!(
+                    "foreign key on {} references missing parent row in {}",
+                    prepared.table_name, foreign_key.parent_table_name
+                )));
+            }
+            let matched_row_ids = keys.row_ids_for_value_set(child_value)?;
+            if matched_row_ids.is_empty() {
+                return Err(DbError::constraint(format!(
+                    "foreign key on {} references missing parent row in {}",
+                    prepared.table_name, foreign_key.parent_table_name
+                )));
+            }
+            if parent_index_is_authoritative {
+                continue;
+            }
+            if !row_id_set_has_live_row(runtime, &foreign_key.parent_table_name, matched_row_ids)?
+            {
+                return Err(DbError::constraint(format!(
+                    "foreign key on {} references missing parent row in {}",
+                    prepared.table_name, foreign_key.parent_table_name
+                )));
+            }
+            continue;
+        }
+        let mut child_values: SmallVec<[&Value; 4]> =
+            SmallVec::with_capacity(foreign_key.child_column_indexes.len());
+        let mut has_null = false;
+        for index in &foreign_key.child_column_indexes {
+            let value = row.get(*index).ok_or_else(|| {
+                DbError::internal("prepared foreign-key column index exceeded row width")
+            })?;
+            if matches!(value, Value::Null) {
+                has_null = true;
+                break;
+            }
+            child_values.push(value);
+        }
+        if has_null {
+            continue;
+        }
+        let Some(parent_index_schema) = runtime.catalog.index(&foreign_key.parent_index_name)
+        else {
+            return Err(DbError::internal(format!(
+                "runtime index {} is missing",
+                foreign_key.parent_index_name
+            )));
+        };
+        let values = child_values
+            .iter()
+            .map(|value| (*value).clone())
+            .collect::<Vec<_>>();
+        let encoded = encode_composite_index_key_for_index(parent_index_schema, &values)?;
+        let matched_row_ids =
+            keys.row_ids_for_key(&RuntimeBtreeKey::Encoded(RuntimeEncodedKey::from_vec(
+                encoded,
+            )));
+        if matched_row_ids.is_empty() {
+            return Err(DbError::constraint(format!(
+                "foreign key on {} references missing parent row in {}",
+                prepared.table_name, foreign_key.parent_table_name
+            )));
+        }
         if parent_index_is_authoritative {
             continue;
         }
@@ -7546,6 +8595,19 @@ fn apply_prepared_btree_index_update_for_row_change(
         new_row_values,
     )?;
 
+    if old_key == new_key {
+        if old_key.is_some()
+            && let Some(super::RuntimeIndex::Btree { covering, .. }) =
+                runtime.index_mut(&index.name)
+        {
+            let covering_values = prepared_index_covering_payload_values(index, new_row_values)?;
+            if let (Some(covering), Some(values)) = (covering.as_mut(), covering_values) {
+                covering.insert_row_values(row_id, values);
+            }
+        }
+        return Ok(true);
+    }
+
     if runtime.has_native_index_root(&index.name) {
         if let Some(old_key) = old_key.as_ref() {
             runtime.record_native_index_delta(&index.name, old_key, row_id, false)?;
@@ -7560,16 +8622,6 @@ fn apply_prepared_btree_index_update_for_row_change(
     let Some(super::RuntimeIndex::Btree { keys, covering }) = runtime.index_mut(&index.name) else {
         return Ok(false);
     };
-
-    if old_key == new_key {
-        if old_key.is_some() {
-            let covering_values = prepared_index_covering_payload_values(index, new_row_values)?;
-            if let (Some(covering), Some(values)) = (covering.as_mut(), covering_values) {
-                covering.insert_row_values(row_id, values);
-            }
-        }
-        return Ok(true);
-    }
 
     if let Some(old_key) = old_key {
         keys.remove_row_id(&old_key, row_id)?;
@@ -8666,7 +9718,7 @@ where
         return Ok(row_ids.next().is_some());
     };
     for row_id in row_ids {
-        if row_source.row_by_id(row_id)?.is_some() {
+        if row_source.contains_live_row_id(row_id)? {
             return Ok(true);
         }
     }
@@ -8678,7 +9730,15 @@ fn row_id_set_has_live_row(
     table_name: &str,
     row_ids: RuntimeRowIdSet<'_>,
 ) -> Result<bool> {
-    row_ids_have_live_row(runtime, table_name, row_id_set_to_vec(row_ids))
+    match row_ids {
+        RuntimeRowIdSet::Empty => Ok(false),
+        RuntimeRowIdSet::Single(row_id) => row_ids_have_live_row(runtime, table_name, [row_id]),
+        RuntimeRowIdSet::Contiguous { start, len } => {
+            row_ids_have_live_row(runtime, table_name, (0..len).map(|offset| start + offset as i64))
+        }
+        RuntimeRowIdSet::Many(ids) => row_ids_have_live_row(runtime, table_name, ids.iter().copied()),
+        RuntimeRowIdSet::Owned(ids) => row_ids_have_live_row(runtime, table_name, ids),
+    }
 }
 
 fn remove_tombstoned_unique_btree_entries_for_key(
@@ -11637,8 +12697,8 @@ mod tests {
             Some(fk_index_name.as_str())
         );
         assert_eq!(
-            prepared.child_index_hydration_targets(),
-            vec![("reviews", fk_index_name.as_str())]
+            prepared.child_index_hydration_targets().as_slice(),
+            &[("reviews", fk_index_name.as_str())]
         );
 
         runtime

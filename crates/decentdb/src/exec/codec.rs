@@ -729,7 +729,35 @@ pub(crate) fn decode_manifest_payload<S: PageStore>(
 }
 
 pub(crate) fn encode_table_payload(data: &TableData) -> Result<Vec<u8>> {
-    encode_table_payload_with_tombstone_locators(data).map(|(payload, _)| payload)
+    let row_count = data.row_count();
+    if row_count == 0 {
+        return Ok(Vec::new());
+    }
+    let est_bytes = data.approximate_heap_bytes().max(row_count.saturating_mul(48));
+    let mut output = Vec::with_capacity(TABLE_PAYLOAD_MAGIC.len() + 4 + est_bytes);
+    output.extend_from_slice(TABLE_PAYLOAD_MAGIC);
+    encode_u32(&mut output, row_count as u32);
+    let mut encoded_row = Vec::with_capacity(64);
+    for row in data.visible_rows() {
+        encode_i64(&mut output, row.row_id);
+        Row::encode_values_into(&row.values, &mut encoded_row)?;
+        let row_body_len = encoded_row
+            .len()
+            .saturating_add(TABLE_PAYLOAD_ROW_BODY_PADDING_BYTES);
+        encode_u32(
+            &mut output,
+            u32::try_from(row_body_len)
+                .ok()
+                .filter(|len| *len < TABLE_PAYLOAD_ROW_TOMBSTONE_FLAG)
+                .ok_or_else(|| DbError::constraint("table row body length exceeds u32"))?,
+        );
+        output.extend_from_slice(&encoded_row);
+        output.extend(std::iter::repeat_n(
+            0u8,
+            row_body_len.saturating_sub(encoded_row.len()),
+        ));
+    }
+    Ok(output)
 }
 
 pub(crate) fn encode_table_payload_with_tombstone_locators(
@@ -742,7 +770,8 @@ pub(crate) fn encode_table_payload_with_tombstone_locators(
             Int64Map::with_hasher(Int64HashBuilder::default()),
         ));
     }
-    let mut output = Vec::with_capacity(TABLE_PAYLOAD_MAGIC.len() + 4 + row_count * 32);
+    let est_bytes = data.approximate_heap_bytes().max(row_count.saturating_mul(48));
+    let mut output = Vec::with_capacity(TABLE_PAYLOAD_MAGIC.len() + 4 + est_bytes);
     let mut locators = Int64Map::with_capacity_and_hasher(row_count, Int64HashBuilder::default());
     output.extend_from_slice(TABLE_PAYLOAD_MAGIC);
     encode_u32(&mut output, row_count as u32);

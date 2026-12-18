@@ -4235,20 +4235,28 @@ pub extern "C" fn ddb_stmt_rebind_text_int64_execute(
         stmt.next_row_index = 0;
         stmt.row_views.clear();
         stmt.row_i64_text_f64_views.clear();
-        let text_val = Value::Text(text.to_string());
-        let int_val = Value::Int64(int_value);
         match stmt.bindings.len() {
             0 => {
-                stmt.bindings.push(text_val);
-                stmt.bindings.push(int_val);
+                stmt.bindings.push(Value::Text(text.to_string()));
+                stmt.bindings.push(Value::Int64(int_value));
             }
             1 => {
-                stmt.bindings[0] = text_val;
-                stmt.bindings.push(int_val);
+                if let Value::Text(buf) = &mut stmt.bindings[0] {
+                    buf.clear();
+                    buf.push_str(text);
+                } else {
+                    stmt.bindings[0] = Value::Text(text.to_string());
+                }
+                stmt.bindings.push(Value::Int64(int_value));
             }
             _ => {
-                stmt.bindings[0] = text_val;
-                stmt.bindings[1] = int_val;
+                if let Value::Text(buf) = &mut stmt.bindings[0] {
+                    buf.clear();
+                    buf.push_str(text);
+                } else {
+                    stmt.bindings[0] = Value::Text(text.to_string());
+                }
+                stmt.bindings[1] = Value::Int64(int_value);
             }
         }
         execute_stmt_if_needed(stmt)?;
@@ -4279,19 +4287,23 @@ pub extern "C" fn ddb_stmt_rebind_int64_text_execute(
         stmt.row_views.clear();
         stmt.row_i64_text_f64_views.clear();
         let int_val = Value::Int64(int_value);
-        let text_val = Value::Text(text.to_string());
         match stmt.bindings.len() {
             0 => {
                 stmt.bindings.push(int_val);
-                stmt.bindings.push(text_val);
+                stmt.bindings.push(Value::Text(text.to_string()));
             }
             1 => {
                 stmt.bindings[0] = int_val;
-                stmt.bindings.push(text_val);
+                stmt.bindings.push(Value::Text(text.to_string()));
             }
             _ => {
                 stmt.bindings[0] = int_val;
-                stmt.bindings[1] = text_val;
+                if let Value::Text(buf) = &mut stmt.bindings[1] {
+                    buf.clear();
+                    buf.push_str(text);
+                } else {
+                    stmt.bindings[1] = Value::Text(text.to_string());
+                }
             }
         }
         execute_stmt_if_needed(stmt)?;

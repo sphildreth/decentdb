@@ -262,7 +262,7 @@ pub struct DbConfig {
     /// fires when there are no active readers; otherwise the WAL is allowed
     /// to keep growing until readers complete (per ADR 0019).
     ///
-    /// Default: `4096` (≈ 16 MB at the default 4 KB page size).
+    /// Default: `1000` (≈ 4 MB at the default 4 KB page size).
     ///
     /// See ADR 0137 — Size-Based Auto-Checkpoint Trigger.
     pub wal_checkpoint_threshold_pages: u32,
@@ -615,7 +615,7 @@ impl Default for DbConfig {
             temp_dir: default_temp_dir(),
             encryption: None,
             read_only: false,
-            wal_checkpoint_threshold_pages: 4096,
+            wal_checkpoint_threshold_pages: 1000,
             wal_checkpoint_threshold_bytes: 64 * 1024 * 1024,
             release_freed_memory_after_checkpoint: cfg!(all(
                 target_os = "linux",
@@ -682,7 +682,7 @@ mod tests {
         assert_eq!(config.trigram_postings_threshold, 100_000);
         assert!(!config.temp_dir.as_os_str().is_empty());
         assert!(config.encryption.is_none());
-        assert_eq!(config.wal_checkpoint_threshold_pages, 4096);
+        assert_eq!(config.wal_checkpoint_threshold_pages, 1000);
         assert_eq!(config.wal_checkpoint_threshold_bytes, 64 * 1024 * 1024);
         assert_eq!(config.wal_resident_versions_per_page, 16);
         assert!(config.defer_table_materialization);

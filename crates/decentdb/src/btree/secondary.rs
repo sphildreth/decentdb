@@ -10,6 +10,8 @@
 //! interior nodes bottom-up. Deletes never merge pages (a reader at an older
 //! snapshot may still reference them); a later rebuild compacts the tree.
 
+use std::sync::Arc;
+
 use crate::error::{DbError, Result};
 use crate::storage::page::{PageId, PageStore};
 
@@ -476,6 +478,44 @@ fn decode_page(page_id: PageId, bytes: &[u8]) -> Result<SecondaryNode> {
         }
         offsets.push(offset);
     }
+    if page_type == PAGE_TYPE_LEAF {
+        if level != 0 {
+            return Err(DbError::corruption(
+                "secondary index leaf has a non-zero level",
+            ));
+        }
+        let mut keys = Vec::with_capacity(count);
+        let mut previous_key = Vec::with_capacity(64);
+        for (index, offset) in offsets.iter().copied().enumerate() {
+            let upper = if index == 0 {
+                bytes.len()
+            } else {
+                offsets[index - 1]
+            };
+            let cell = bytes
+                .get(offset..upper)
+                .ok_or_else(|| DbError::corruption("secondary index page cell is truncated"))?;
+            let (common, consumed) = crate::record::decode_varint_u64(cell)?;
+            let common = usize::try_from(common)
+                .map_err(|_| DbError::corruption("secondary index prefix length exceeds usize"))?;
+            if common > previous_key.len() {
+                return Err(DbError::corruption(
+                    "secondary index cell prefix exceeds the previous key",
+                ));
+            }
+            let suffix = cell
+                .get(consumed..)
+                .ok_or_else(|| DbError::corruption("truncated secondary index cell key"))?;
+            previous_key.truncate(common);
+            previous_key.extend_from_slice(suffix);
+            keys.push(previous_key.clone());
+        }
+        return Ok(SecondaryNode::Leaf(LeafPage {
+            next_sibling,
+            previous_sibling: left_or_previous,
+            keys,
+        }));
+    }
     let mut cells = Vec::with_capacity(count);
     let mut previous_key: Vec<u8> = Vec::new();
     for (index, offset) in offsets.iter().copied().enumerate() {
@@ -516,23 +556,6 @@ fn decode_page(page_id: PageId, bytes: &[u8]) -> Result<SecondaryNode> {
         cells.push((key, cell.get(suffix_end..).unwrap_or_default().to_vec()));
     }
     match page_type {
-        PAGE_TYPE_LEAF => {
-            if level != 0 {
-                return Err(DbError::corruption(
-                    "secondary index leaf has a non-zero level",
-                ));
-            }
-            if cells.iter().any(|(_, extra)| !extra.is_empty()) {
-                return Err(DbError::corruption(
-                    "secondary index leaf cell has extra bytes",
-                ));
-            }
-            Ok(SecondaryNode::Leaf(LeafPage {
-                next_sibling,
-                previous_sibling: left_or_previous,
-                keys: cells.into_iter().map(|(key, _)| key).collect(),
-            }))
-        }
         PAGE_TYPE_INTERIOR => {
             if cells.is_empty() {
                 return Err(DbError::corruption(
@@ -971,6 +994,212 @@ impl<S: PageStore> SecondaryBtree<S> {
     /// `next_sibling` and merging each leaf's sorted keys with the sorted
     /// deletion keys avoids one root-to-leaf descent and leaf search per
     /// deleted entry.
+    fn try_apply_sorted_nonunique_mutations_raw(
+        &mut self,
+        ops: &[(Vec<u8>, bool)],
+    ) -> Result<bool> {
+        let Some(root_page_id) = self.root_page_id else {
+            return Ok(false);
+        };
+        if ops.is_empty() {
+            return Ok(true);
+        }
+        let page_size = self.store.page_size() as usize;
+        if page_size > u16::MAX as usize + 1 {
+            return Ok(false);
+        }
+        let mut interior_cache: std::collections::BTreeMap<PageId, Arc<[u8]>> =
+            std::collections::BTreeMap::new();
+        let mut dirty_leaves: Vec<(PageId, Vec<u8>)> = Vec::new();
+        let mut key_buf: Vec<u8> = Vec::with_capacity(64);
+        let mut old_key_buf: Vec<u8> = Vec::with_capacity(64);
+        let mut prev_written_key: Vec<u8> = Vec::with_capacity(64);
+        let mut varint_buf = [0u8; 10];
+
+        let mut i = 0_usize;
+        while i < ops.len() {
+            let leaf_page_id = raw_descend_to_leaf(
+                &self.store,
+                root_page_id,
+                &mut interior_cache,
+                &ops[i].0,
+                &mut key_buf,
+            )?;
+            let start = i;
+            i += 1;
+            while i < ops.len() {
+                let next_leaf = raw_descend_to_leaf(
+                    &self.store,
+                    root_page_id,
+                    &mut interior_cache,
+                    &ops[i].0,
+                    &mut key_buf,
+                )?;
+                if next_leaf == leaf_page_id {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let leaf_ops = &ops[start..i];
+            let leaf_bytes = self.store.read_page(leaf_page_id)?;
+            let (page_type, old_count, level, next_sibling, previous_sibling) =
+                validate_raw_page_header(leaf_page_id, &leaf_bytes)?;
+            if page_type != PAGE_TYPE_LEAF || level != 0 {
+                return Err(DbError::corruption(
+                    "secondary index leaf expected during raw mutation",
+                ));
+            }
+            let header_end = HEADER_SIZE + old_count * SLOT_SIZE;
+            let mut old_idx = 0_usize;
+            let mut old_upper = leaf_bytes.len();
+            let mut has_old = false;
+            old_key_buf.clear();
+            if old_idx < old_count {
+                let offset = raw_slot_offset(&leaf_bytes, old_idx, header_end, old_upper)?;
+                let extra =
+                    reconstruct_raw_cell(&leaf_bytes, offset, old_upper, 0, &mut old_key_buf)?;
+                if !extra.is_empty() {
+                    return Err(DbError::corruption(
+                        "secondary index leaf cell has extra bytes",
+                    ));
+                }
+                old_upper = offset;
+                old_idx += 1;
+                has_old = true;
+            }
+
+            let mut out_page = vec![0u8; page_size];
+            out_page[..8].copy_from_slice(SECONDARY_BTREE_MAGIC);
+            out_page[8] = SECONDARY_BTREE_VERSION;
+            out_page[9] = PAGE_TYPE_LEAF;
+            out_page[12..14].copy_from_slice(&0u16.to_le_bytes());
+            out_page[14..18].copy_from_slice(&next_sibling.to_le_bytes());
+            out_page[18..22].copy_from_slice(&previous_sibling.to_le_bytes());
+
+            let mut data_end = page_size;
+            let mut new_count = 0_usize;
+            let mut op_idx = 0_usize;
+            let mut changed = false;
+            prev_written_key.clear();
+
+            let mut emit = |key: &[u8]| -> bool {
+                if new_count >= MAX_CELL_COUNT {
+                    return false;
+                }
+                let common = common_prefix_len(&prev_written_key, key);
+                let cell_len = varint_len(common as u64) + (key.len() - common);
+                let slot_end = HEADER_SIZE + (new_count + 1) * SLOT_SIZE;
+                if data_end < slot_end.saturating_add(cell_len) {
+                    return false;
+                }
+                if write_encoded_cell(
+                    &mut out_page,
+                    new_count,
+                    &prev_written_key,
+                    key,
+                    None,
+                    &mut data_end,
+                    &mut varint_buf,
+                )
+                .is_err()
+                {
+                    return false;
+                }
+                prev_written_key.clear();
+                prev_written_key.extend_from_slice(key);
+                new_count += 1;
+                true
+            };
+
+            while has_old || op_idx < leaf_ops.len() {
+                let ord = match (has_old, op_idx < leaf_ops.len()) {
+                    (true, true) => old_key_buf.as_slice().cmp(leaf_ops[op_idx].0.as_slice()),
+                    (true, false) => std::cmp::Ordering::Less,
+                    (false, true) => std::cmp::Ordering::Greater,
+                    (false, false) => break,
+                };
+                match ord {
+                    std::cmp::Ordering::Less => {
+                        if !emit(&old_key_buf) {
+                            return Ok(false);
+                        }
+                        if old_idx < old_count {
+                            let offset =
+                                raw_slot_offset(&leaf_bytes, old_idx, header_end, old_upper)?;
+                            let extra = reconstruct_raw_cell(
+                                &leaf_bytes,
+                                offset,
+                                old_upper,
+                                0,
+                                &mut old_key_buf,
+                            )?;
+                            if !extra.is_empty() {
+                                return Err(DbError::corruption(
+                                    "secondary index leaf cell has extra bytes",
+                                ));
+                            }
+                            old_upper = offset;
+                            old_idx += 1;
+                        } else {
+                            has_old = false;
+                        }
+                    }
+                    std::cmp::Ordering::Equal => {
+                        if leaf_ops[op_idx].1 {
+                            if !emit(&old_key_buf) {
+                                return Ok(false);
+                            }
+                        } else {
+                            changed = true;
+                        }
+                        op_idx += 1;
+                        if old_idx < old_count {
+                            let offset =
+                                raw_slot_offset(&leaf_bytes, old_idx, header_end, old_upper)?;
+                            let extra = reconstruct_raw_cell(
+                                &leaf_bytes,
+                                offset,
+                                old_upper,
+                                0,
+                                &mut old_key_buf,
+                            )?;
+                            if !extra.is_empty() {
+                                return Err(DbError::corruption(
+                                    "secondary index leaf cell has extra bytes",
+                                ));
+                            }
+                            old_upper = offset;
+                            old_idx += 1;
+                        } else {
+                            has_old = false;
+                        }
+                    }
+                    std::cmp::Ordering::Greater => {
+                        if leaf_ops[op_idx].1 {
+                            changed = true;
+                            if !emit(&leaf_ops[op_idx].0) {
+                                return Ok(false);
+                            }
+                        }
+                        op_idx += 1;
+                    }
+                }
+            }
+            if changed {
+                let count_u16 = u16::try_from(new_count)
+                    .map_err(|_| DbError::constraint("secondary index page has too many cells"))?;
+                out_page[10..12].copy_from_slice(&count_u16.to_le_bytes());
+                dirty_leaves.push((leaf_page_id, out_page));
+            }
+        }
+
+        for (page_id, bytes) in dirty_leaves {
+            self.store.write_page_owned(page_id, bytes)?;
+        }
+        Ok(true)
+    }
+
     pub(crate) fn apply_delete_mutations_sorted<'a, I>(&mut self, mutations: I) -> Result<()>
     where
         I: IntoIterator<Item = (&'a [u8], i64)>,
@@ -978,102 +1207,27 @@ impl<S: PageStore> SecondaryBtree<S> {
         if self.root_page_id.is_none() {
             return Ok(());
         }
+        let mut ops: Vec<(Vec<u8>, bool)> = mutations
+            .into_iter()
+            .map(|(index_key, row_id)| (secondary_entry_key(index_key, row_id), false))
+            .collect();
+        if ops.is_empty() {
+            return Ok(());
+        }
+        ops.dedup_by(|right, left| left.0 == right.0);
+        if !ops.windows(2).all(|w| w[0].0 < w[1].0) {
+            ops.sort_by(|a, b| a.0.cmp(&b.0));
+            ops.dedup_by(|right, left| left.0 == right.0);
+        }
+        if self.try_apply_sorted_nonunique_mutations_raw(&ops)? {
+            return Ok(());
+        }
         let page_size = self.store.page_size() as usize;
         let mut cache: std::collections::BTreeMap<PageId, (SecondaryNode, bool)> =
             std::collections::BTreeMap::new();
-        let mut mutations = mutations.into_iter();
-        let mut pending = mutations
-            .next()
-            .map(|(index_key, row_id)| secondary_entry_key(index_key, row_id));
-        let Some(first_entry_key) = pending.as_deref() else {
-            return Ok(());
-        };
-        let page_id = cached_descend_to_leaf(
-            &self.store,
-            self.root_page_id,
-            &mut cache,
-            first_entry_key,
-            None,
-        )?;
-        let Some(mut page_id) = page_id else {
-            return Ok(());
-        };
-
-        loop {
-            let (first_key, last_key, next_sibling) = {
-                let SecondaryNode::Leaf(leaf) = cached_read_node(&self.store, &mut cache, page_id)?
-                else {
-                    return Err(DbError::internal("secondary index leaf expected"));
-                };
-                (
-                    leaf.keys.first().cloned(),
-                    leaf.keys.last().cloned(),
-                    leaf.next_sibling,
-                )
-            };
-            let Some(first_key) = first_key else {
-                if next_sibling == 0 {
-                    break;
-                }
-                page_id = next_sibling;
-                continue;
-            };
-            let last_key = last_key.ok_or_else(|| {
-                DbError::internal("secondary index leaf has a first key but no last key")
-            })?;
-            while pending
-                .as_deref()
-                .is_some_and(|key| key < first_key.as_slice())
-            {
-                pending = mutations
-                    .next()
-                    .map(|(index_key, row_id)| secondary_entry_key(index_key, row_id));
-            }
-            let Some(pending_key) = pending.as_deref() else {
-                break;
-            };
-            if pending_key > last_key.as_slice() {
-                if next_sibling == 0 {
-                    break;
-                }
-                page_id = next_sibling;
-                continue;
-            }
-
-            let SecondaryNode::Leaf(leaf) = cached_read_node_mut(&self.store, &mut cache, page_id)?
-            else {
-                return Err(DbError::internal("secondary index leaf expected"));
-            };
-            let old_keys = std::mem::take(&mut leaf.keys);
-            let mut kept = Vec::with_capacity(old_keys.len());
-            for key in old_keys {
-                loop {
-                    match pending.as_deref() {
-                        Some(pending_key) if pending_key < key.as_slice() => {
-                            pending = mutations
-                                .next()
-                                .map(|(index_key, row_id)| secondary_entry_key(index_key, row_id));
-                        }
-                        Some(pending_key) if pending_key == key.as_slice() => {
-                            pending = mutations
-                                .next()
-                                .map(|(index_key, row_id)| secondary_entry_key(index_key, row_id));
-                            break;
-                        }
-                        _ => {
-                            kept.push(key);
-                            break;
-                        }
-                    }
-                }
-            }
-            leaf.keys = kept;
-            if pending.is_none() || next_sibling == 0 {
-                break;
-            }
-            page_id = next_sibling;
+        for (entry_key, _) in ops {
+            cached_delete_entry(&self.store, self.root_page_id, &mut cache, &entry_key)?;
         }
-
         for (page_id, (node, dirty)) in cache {
             if dirty {
                 let bytes = encode_page(&node, page_size)?;
@@ -1096,6 +1250,55 @@ impl<S: PageStore> SecondaryBtree<S> {
         I: IntoIterator<Item = (&'a [u8], i64, bool)>,
     {
         let page_size = self.store.page_size() as usize;
+        if !unique && self.root_page_id.is_some() {
+            let mut ops: Vec<(Vec<u8>, bool)> = mutations
+                .into_iter()
+                .map(|(index_key, row_id, insert)| (secondary_entry_key(index_key, row_id), insert))
+                .collect();
+            if ops.is_empty() {
+                return Ok(());
+            }
+            ops.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut write = 0_usize;
+            for read in 0..ops.len() {
+                if write > 0 && ops[write - 1].0 == ops[read].0 {
+                    ops[write - 1].1 = ops[read].1;
+                } else {
+                    if write != read {
+                        ops.swap(write, read);
+                    }
+                    write += 1;
+                }
+            }
+            ops.truncate(write);
+            if self.try_apply_sorted_nonunique_mutations_raw(&ops)? {
+                return Ok(());
+            }
+            let mut cache: std::collections::BTreeMap<PageId, (SecondaryNode, bool)> =
+                std::collections::BTreeMap::new();
+            let mut path_buf: Vec<(PageId, usize)> = Vec::with_capacity(8);
+            for (entry_key, insert) in ops {
+                if insert {
+                    cached_insert_entry(
+                        &mut self.store,
+                        &mut self.root_page_id,
+                        &mut cache,
+                        &mut path_buf,
+                        page_size,
+                        entry_key,
+                    )?;
+                } else {
+                    cached_delete_entry(&self.store, self.root_page_id, &mut cache, &entry_key)?;
+                }
+            }
+            for (page_id, (node, dirty)) in cache {
+                if dirty {
+                    let bytes = encode_page(&node, page_size)?;
+                    self.store.write_page_owned(page_id, bytes)?;
+                }
+            }
+            return Ok(());
+        }
         let mut cache: std::collections::BTreeMap<PageId, (SecondaryNode, bool)> =
             std::collections::BTreeMap::new();
         let mut path_buf: Vec<(PageId, usize)> = Vec::with_capacity(8);
@@ -1136,6 +1339,56 @@ impl<S: PageStore> SecondaryBtree<S> {
             }
         }
         Ok(())
+    }
+}
+
+fn raw_descend_to_leaf<S: PageStore>(
+    store: &S,
+    root_page_id: PageId,
+    interior_cache: &mut std::collections::BTreeMap<PageId, Arc<[u8]>>,
+    target_key: &[u8],
+    key_buf: &mut Vec<u8>,
+) -> Result<PageId> {
+    let mut page_id = root_page_id;
+    loop {
+        let page_bytes = if let Some(cached) = interior_cache.get(&page_id) {
+            Arc::clone(cached)
+        } else {
+            let fetched = store.read_page(page_id)?;
+            let (page_type, _, _, _, _) = validate_raw_page_header(page_id, &fetched)?;
+            if page_type == PAGE_TYPE_LEAF {
+                return Ok(page_id);
+            }
+            interior_cache.insert(page_id, Arc::clone(&fetched));
+            fetched
+        };
+        let (page_type, count, _level, _next_sibling, left_or_previous) =
+            validate_raw_page_header(page_id, &page_bytes)?;
+        if page_type == PAGE_TYPE_LEAF {
+            return Ok(page_id);
+        }
+        let header_end = HEADER_SIZE + count * SLOT_SIZE;
+        let mut upper = page_bytes.len();
+        let mut selected_child = left_or_previous;
+        key_buf.clear();
+        for index in 0..count {
+            let offset = raw_slot_offset(&page_bytes, index, header_end, upper)?;
+            let extra = reconstruct_raw_cell(&page_bytes, offset, upper, 4, key_buf)?;
+            let child = PageId::from_le_bytes(
+                extra
+                    .get(..4)
+                    .ok_or_else(|| DbError::corruption("truncated interior cell child"))?
+                    .try_into()
+                    .unwrap_or_default(),
+            );
+            if key_buf.as_slice() <= target_key {
+                selected_child = child;
+                upper = offset;
+            } else {
+                break;
+            }
+        }
+        page_id = selected_child;
     }
 }
 
@@ -2523,6 +2776,72 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn raw_nonunique_mutations_stream_across_leaves_and_fallback_on_split() -> Result<()> {
+        let mut store = InMemoryPageStore::new(512);
+        let mut tree = SecondaryBtree::new(&mut store);
+        let mut initial = Vec::new();
+        for value in 0..200_u64 {
+            initial.push(secondary_entry_key(&value.to_be_bytes(), 1));
+        }
+        tree.bulk_build(initial.into_iter().map(Ok))?;
+
+        // Mixed deletes + inserts across multiple leaves (raw streaming path).
+        let mut ops: Vec<(Vec<u8>, i64, bool)> = Vec::new();
+        for value in (0..200_u64).step_by(5) {
+            ops.push((value.to_be_bytes().to_vec(), 1, false));
+            ops.push(((value + 1_000).to_be_bytes().to_vec(), 2, true));
+        }
+        // Duplicate key override (delete then re-insert keeps insert=true).
+        ops.push((5_u64.to_be_bytes().to_vec(), 1, true));
+        tree.apply_mutations(
+            false,
+            "idx_test",
+            "tbl",
+            ops.iter().map(|(k, id, ins)| (k.as_slice(), *id, *ins)),
+        )?;
+
+        let stats = tree.view().validate()?;
+        assert_eq!(stats.entry_count, 201);
+        assert!(
+            tree.view()
+                .get_entry(&secondary_entry_key(&5_u64.to_be_bytes(), 1))?
+                .is_some()
+        );
+        assert!(
+            tree.view()
+                .get_entry(&secondary_entry_key(&10_u64.to_be_bytes(), 1))?
+                .is_none()
+        );
+        assert!(
+            tree.view()
+                .get_entry(&secondary_entry_key(&1_010_u64.to_be_bytes(), 2))?
+                .is_some()
+        );
+
+        // Large insert batch forces leaf split fallback cleanly.
+        let mut split_ops: Vec<(Vec<u8>, i64, bool)> = Vec::new();
+        for value in 200..450_u64 {
+            split_ops.push((value.to_be_bytes().to_vec(), 3, true));
+        }
+        tree.apply_mutations(
+            false,
+            "idx_test",
+            "tbl",
+            split_ops
+                .iter()
+                .map(|(k, id, ins)| (k.as_slice(), *id, *ins)),
+        )?;
+        let stats_after = tree.view().validate()?;
+        assert_eq!(stats_after.entry_count, 451);
+        assert!(
+            tree.view()
+                .get_entry(&secondary_entry_key(&400_u64.to_be_bytes(), 3))?
+                .is_some()
+        );
         Ok(())
     }
 }

@@ -617,6 +617,63 @@ impl TablePageManifest {
         self.row_at_entry(entry)
     }
 
+    pub(crate) fn row_matches_resolved_assignments(
+        &self,
+        row_id: i64,
+        assignments: &[(usize, Value)],
+    ) -> Result<Option<bool>> {
+        let Some(entry) = self.rows.entry_by_row_id(row_id)? else {
+            return Ok(None);
+        };
+        let chunk = self.chunks.get(entry.chunk_index as usize).ok_or_else(|| {
+            DbError::corruption("paged table chunk index exceeded chunk list length")
+        })?;
+        let Some(row_bytes) = self.row_bytes_for_entry(entry, chunk)? else {
+            return Ok(None);
+        };
+        for &(column_index, ref expected) in assignments {
+            let Some((_, _, span)) = Row::locate_field_span(row_bytes, column_index)? else {
+                return Ok(Some(false));
+            };
+            let payload = &row_bytes[span.start..span.end];
+            let matched = match expected {
+                Value::Null => span.tag == crate::record::row::TAG_NULL,
+                Value::Int64(v) => {
+                    span.tag == crate::record::row::TAG_INT64
+                        && Row::decode_int64_span_payload(payload) == Some(*v)
+                }
+                Value::Float64(v) => {
+                    if span.tag == crate::record::row::TAG_FLOAT64 && payload.len() == 8 {
+                        let bits = u64::from_le_bytes(payload.try_into().unwrap_or_default());
+                        Value::Float64(f64::from_bits(bits)) == Value::Float64(*v)
+                    } else {
+                        false
+                    }
+                }
+                Value::Bool(b) => {
+                    span.tag == crate::record::row::TAG_BOOL
+                        && payload.len() == 1
+                        && (payload[0] != 0) == *b
+                }
+                Value::Text(s) => {
+                    span.tag == crate::record::row::TAG_TEXT && payload == s.as_bytes()
+                }
+                _ => false,
+            };
+            if !matched {
+                return Ok(Some(false));
+            }
+        }
+        Ok(Some(true))
+    }
+
+    pub(crate) fn contains_live_row_id(&self, row_id: i64) -> Result<bool> {
+        if !self.tombstoned_row_ids.is_empty() && self.tombstoned_row_ids.contains(&row_id) {
+            return Ok(false);
+        }
+        Ok(self.rows.entry_by_row_id(row_id)?.is_some())
+    }
+
     pub(crate) fn projected_query_rows_in_id_range(
         &self,
         low: i64,
@@ -660,6 +717,39 @@ impl TablePageManifest {
         self.rows.row_ids_in_range(low, high)
     }
 
+    pub(crate) fn projected_query_rows_window(
+        &self,
+        offset: usize,
+        take: usize,
+        descending: bool,
+        projection_indexes: &[usize],
+    ) -> Option<Vec<QueryRow>> {
+        if !self.tombstoned_row_ids.is_empty() {
+            return None;
+        }
+        let total = self.rows.len();
+        if offset >= total || take == 0 {
+            return Some(Vec::new());
+        }
+        let count = (total - offset).min(take);
+        let mut projected = Vec::with_capacity(count.min(64));
+        for index in 0..count {
+            let pos = if descending {
+                total - 1 - offset - index
+            } else {
+                offset + index
+            };
+            let entry = self.rows.entry_at(pos).ok().flatten()?;
+            let values = match self.projected_values_for_entry(entry, projection_indexes) {
+                Ok(Some(values)) => values,
+                Ok(None) => return None,
+                Err(_) => return None,
+            };
+            projected.push(QueryRow::new(values));
+        }
+        Some(projected)
+    }
+
     pub(crate) fn row_ids_window(&self, offset: usize, take: usize, descending: bool) -> Vec<i64> {
         let mut row_ids = self.rows.row_ids_window(offset, take, descending);
         if !self.tombstoned_row_ids.is_empty() {
@@ -689,7 +779,7 @@ impl TablePageManifest {
         self.projected_values_for_entry(entry, projection_indexes)
     }
 
-    fn row_bytes_for_entry<'a>(
+    pub(crate) fn row_bytes_for_entry<'a>(
         &'a self,
         entry: TablePageEntry,
         chunk: &'a TablePageManifestChunk,
@@ -820,6 +910,57 @@ impl TablePageManifest {
                 continue;
             };
             if !visitor(entry.row_id, values)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn visit_rows_matching_text_eq<F>(
+        &self,
+        column_index: usize,
+        expected_bytes: &[u8],
+        mut visitor: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&[Value]) -> Result<bool>,
+    {
+        for position in 0..self.rows.len() {
+            let Some(entry) = self.rows.entry_at(position)? else {
+                continue;
+            };
+            let Some(chunk) = self.chunks.get(entry.chunk_index as usize) else {
+                return Err(DbError::corruption(
+                    "paged table chunk index exceeded chunk list length",
+                ));
+            };
+            let Some(row_bytes) = self.row_bytes_for_entry(entry, chunk)? else {
+                continue;
+            };
+            let Some((_, _, span)) = Row::locate_field_span(row_bytes, column_index)? else {
+                continue;
+            };
+            if span.tag == crate::record::row::TAG_TEXT {
+                if &row_bytes[span.start..span.end] != expected_bytes {
+                    continue;
+                }
+            } else if span.tag == crate::record::row::TAG_TEXT_OVERFLOW {
+                let row = Row::decode(row_bytes)?;
+                let values = row.into_values();
+                let matches = matches!(
+                    values.get(column_index),
+                    Some(Value::Text(text)) if text.as_bytes() == expected_bytes
+                );
+                if matches && !visitor(&values)? {
+                    break;
+                }
+                continue;
+            } else {
+                continue;
+            }
+            let row = Row::decode(row_bytes)?;
+            let values = row.into_values();
+            if !visitor(&values)? {
                 break;
             }
         }

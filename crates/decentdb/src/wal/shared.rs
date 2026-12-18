@@ -33,21 +33,29 @@ pub(crate) fn acquire(
 
     let canonical_path = vfs.canonicalize_path(db_path)?;
     let registry = registry();
-    {
+    let existing = {
         let registry_guard = registry
             .lock()
             .map_err(|_| DbError::internal("shared wal registry lock poisoned"))?;
-        if let Some(existing) = registry_guard.get(&canonical_path).and_then(Weak::upgrade) {
-            while existing.checkpoint_pending.load(Ordering::SeqCst) {
-                thread::yield_now();
-            }
-            if process_coordinator.is_some() && existing.process_coordinator.is_none() {
-                return Err(DbError::transaction(
-                    "existing same-process WAL handle was opened without process coordination",
-                ));
-            }
-            return Ok(WalHandle { inner: existing });
+        registry_guard.get(&canonical_path).and_then(Weak::upgrade)
+    };
+    if let Some(existing) = existing {
+        if process_coordinator.is_some() && existing.process_coordinator.is_none() {
+            return Err(DbError::transaction(
+                "existing same-process WAL handle was opened without process coordination",
+            ));
         }
+        while existing.checkpoint_pending.load(Ordering::SeqCst) {
+            thread::yield_now();
+        }
+        let handle = WalHandle { inner: existing };
+        handle.register_pager(pager)?;
+        while handle.inner.checkpoint_pending.load(Ordering::SeqCst) {
+            thread::yield_now();
+        }
+        let on_disk_header = pager.header_from_disk()?;
+        pager.refresh_from_disk(on_disk_header)?;
+        return Ok(handle);
     }
 
     let handle = build_handle(
@@ -241,6 +249,7 @@ fn build_handle_from_file(
         process_coordinator,
         observed_coord_wal_generation: AtomicU64::new(observed_coord_wal_generation),
         observed_coord_checkpoint_generation: AtomicU64::new(observed_coord_checkpoint_generation),
+        attached_pagers: Mutex::new(vec![pager.downgrade()]),
     });
 
     if let Some(sidecar) = &inner.index_sidecar {

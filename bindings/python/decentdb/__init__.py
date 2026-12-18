@@ -1814,6 +1814,7 @@ class Cursor:
             recycled_stmts.add(id(slot_stmt))
             self._connection._recycle_statement(slot_sql, slot_stmt)
         self._cursor_stmt_slots.clear()
+        self._fast_repeat_cache.clear()
         self._rewrite_sql_cache.clear()
         self._metadata_cache.clear()
         self._is_direct_execute_sql_cache.clear()
@@ -2077,6 +2078,14 @@ class Cursor:
             else:
                 evict_sql, evict_stmt = self._cursor_stmt_slots.pop(0)
                 self._connection._recycle_statement(evict_sql, evict_stmt)
+                if self._fast_repeat_cache:
+                    stale_keys = [
+                        k
+                        for k, v in self._fast_repeat_cache.items()
+                        if v[2] == evict_sql
+                    ]
+                    for k in stale_keys:
+                        del self._fast_repeat_cache[k]
                 self._cursor_stmt_slots.append((self._last_sql, self._stmt))
             self._stmt = None
             self._last_sql = None
@@ -2504,7 +2513,20 @@ class Cursor:
         ):
             code = 8
         if code:
-            self._fast_repeat_cache[id(operation)] = (code, operation, self._last_sql)
+            stmt_val = self._stmt.value if self._stmt is not None else 0
+            if stmt_val:
+                self._fast_repeat_cache[id(operation)] = (
+                    code,
+                    operation,
+                    self._last_sql,
+                    int(stmt_val),
+                )
+            else:
+                self._fast_repeat_cache[id(operation)] = (
+                    code,
+                    operation,
+                    self._last_sql,
+                )
 
     def _maybe_install_zero_param_fast_repeat(self, row_count):
         if (
@@ -2523,7 +2545,11 @@ class Cursor:
             return
         sql = self._last_sql
         self._select_fast_info[sql] = (self.description, self._col_count)
-        self._fast_repeat_cache[id(operation)] = (5, operation, sql)
+        stmt_val = self._stmt.value if self._stmt is not None else 0
+        if stmt_val:
+            self._fast_repeat_cache[id(operation)] = (5, operation, sql, int(stmt_val))
+        else:
+            self._fast_repeat_cache[id(operation)] = (5, operation, sql)
 
     def _try_native_simple_dml(self, operation, sql, params, param_count):
         native = self._native_prepare_execute_simple_dml
@@ -2555,6 +2581,14 @@ class Cursor:
             else:
                 evict_sql, evict_stmt = self._cursor_stmt_slots.pop(0)
                 self._connection._recycle_statement(evict_sql, evict_stmt)
+                if self._fast_repeat_cache:
+                    stale_keys = [
+                        k
+                        for k, v in self._fast_repeat_cache.items()
+                        if v[2] == evict_sql
+                    ]
+                    for k in stale_keys:
+                        del self._fast_repeat_cache[k]
                 self._cursor_stmt_slots.append((self._last_sql, self._stmt))
             self._stmt = None
             self._last_sql = None
@@ -3268,7 +3302,7 @@ class Cursor:
         if parameters is not None and self._fast_repeat_cache:
             cached = self._fast_repeat_cache.get(id(operation))
             if cached is not None:
-                frc, op_ref, cached_sql = cached
+                frc, op_ref, cached_sql = cached[0], cached[1], cached[2]
                 if (
                     op_ref is operation
                     and self._last_sql == cached_sql
@@ -3377,7 +3411,7 @@ class Cursor:
         if parameters is None and self._fast_repeat_cache:
             cached = self._fast_repeat_cache.get(id(operation))
             if cached is not None:
-                frc, op_ref, cached_sql = cached
+                frc, op_ref, cached_sql = cached[0], cached[1], cached[2]
                 if frc == 5 and op_ref is operation:
                     stmt = self._fast_repeat_find_stmt(cached_sql)
                     if stmt is not None:
@@ -3402,7 +3436,7 @@ class Cursor:
         if parameters is not None and self._fast_repeat_cache:
             cached = self._fast_repeat_cache.get(id(operation))
             if cached is not None:
-                frc, op_ref, cached_sql = cached
+                frc, op_ref, cached_sql = cached[0], cached[1], cached[2]
                 if op_ref is operation:
                     stmt = self._fast_repeat_find_stmt(cached_sql)
                     if stmt is not None:
@@ -3558,6 +3592,7 @@ class Cursor:
         if self._is_direct_execute_sql_cached(sql):
             if self._stmt and _transaction_control_kind(sql) is None:
                 self._connection._recycle_statement(self._last_sql, self._stmt)
+                self._fast_repeat_cache.clear()
                 self._stmt = None
                 self._last_sql = None
                 self._bound_param_count = None
@@ -3722,6 +3757,7 @@ class Cursor:
 
             if self._query_active:
                 self.rowcount = -1
+                stmt_val = self._stmt.value if self._stmt is not None else 0
                 if (
                     self._prefetched_rows is not None
                     and self._native_reset_bind_int64_fetch_all_row_views is not None
@@ -3733,9 +3769,9 @@ class Cursor:
                         self._col_count,
                     )
                     self._fast_repeat_cache[id(operation)] = (
-                        4,
-                        operation,
-                        sql,
+                        (4, operation, sql, int(stmt_val))
+                        if stmt_val
+                        else (4, operation, sql)
                     )
                 elif (
                     self._prefetched_rows is not None
@@ -3747,9 +3783,9 @@ class Cursor:
                         self._col_count,
                     )
                     self._fast_repeat_cache[id(operation)] = (
-                        5,
-                        operation,
-                        sql,
+                        (5, operation, sql, int(stmt_val))
+                        if stmt_val
+                        else (5, operation, sql)
                     )
                 elif (
                     self._prefetched_rows is None
@@ -3765,9 +3801,9 @@ class Cursor:
                         self._col_count,
                     )
                     self._fast_repeat_cache[id(operation)] = (
-                        9,
-                        operation,
-                        sql,
+                        (9, operation, sql, int(stmt_val))
+                        if stmt_val
+                        else (9, operation, sql)
                     )
                 elif (
                     self._native_execute_fetchall_generic is not None
@@ -3786,9 +3822,9 @@ class Cursor:
                         self._col_count,
                     )
                     self._fast_repeat_cache[id(operation)] = (
-                        10,
-                        operation,
-                        sql,
+                        (10, operation, sql, int(stmt_val))
+                        if stmt_val
+                        else (10, operation, sql)
                     )
             else:
                 self._buffered_row = None
@@ -3802,6 +3838,7 @@ class Cursor:
                         _raise_error(code, sql=sql, params=params)
                     affected_rowcount = int(affected.value)
                 self.rowcount = affected_rowcount
+                self._setup_fast_repeat(operation, parameters)
         return self
 
     def execute_queued(
@@ -3843,16 +3880,31 @@ class Cursor:
         bound execution without aborting the batch.
         """
         self._ensure_open()
-        iterator = iter(seq_of_parameters)
-        try:
-            first_params = next(iterator)
-        except StopIteration:
-            return self
+        seq_type = type(seq_of_parameters)
+        is_exact_seq = seq_type is list or seq_type is tuple
+        if is_exact_seq:
+            if not seq_of_parameters:
+                return self
+            first_params = seq_of_parameters[0]
+            iterator = None
+        else:
+            iterator = iter(seq_of_parameters)
+            try:
+                first_params = next(iterator)
+            except StopIteration:
+                return self
+
+        def ensure_iterator():
+            nonlocal iterator
+            if iterator is None:
+                iterator = iter(seq_of_parameters)
+                next(iterator, None)
+            return iterator
 
         # Fast path for repeated positional DML binds.
         if isinstance(first_params, Mapping):
             self.execute(operation, first_params)
-            for params in iterator:
+            for params in ensure_iterator():
                 self.execute(operation, params)
             return self
 
@@ -3860,14 +3912,14 @@ class Cursor:
             expected_count = len(first_params)
         except TypeError:
             self.execute(operation, first_params)
-            for params in iterator:
+            for params in ensure_iterator():
                 self.execute(operation, params)
             return self
 
         sql, normalized_first = self._resolve_sql_and_params(operation, first_params)
-        if _is_direct_execute_sql(sql):
+        if self._is_direct_execute_sql_cached(sql):
             self.execute(operation, first_params)
-            for params in iterator:
+            for params in ensure_iterator():
                 self.execute(operation, params)
             return self
 
@@ -3878,8 +3930,9 @@ class Cursor:
 
         self._activate_statement(sql, normalized_first, expected_count)
 
+        seq_or_iter = seq_of_parameters if is_exact_seq else iterator
         fast_rowcount = self._executemany_native_generic(
-            sql, expected_count, normalized_first, iterator
+            sql, expected_count, normalized_first, seq_or_iter
         )
         if fast_rowcount is not None:
             self._col_count = 0
@@ -3890,6 +3943,7 @@ class Cursor:
             self.rowcount = fast_rowcount
             return self
 
+        iterator = ensure_iterator()
         fast_rowcount = self._executemany_i64(
             sql, expected_count, normalized_first, iterator
         )
