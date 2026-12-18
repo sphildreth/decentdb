@@ -19,7 +19,7 @@ use super::{CheckpointWalReadAhead, WalHandle};
 /// This is large enough to amortize positional-write overhead while avoiding
 /// a database-sized allocation (and a second equally large TDE encryption
 /// buffer) for full and huge checkpoints.
-pub(super) const COPYBACK_BATCH_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const COPYBACK_BATCH_BYTES: usize = 512 * 1024;
 
 #[cfg(test)]
 std::thread_local! {
@@ -192,7 +192,6 @@ pub(crate) fn checkpoint(
         copyback_latest_versions(wal, pager, safe_lsn, page_size, &latest_versions)?;
     latest_versions.clear();
     drop(latest_versions);
-    pager.invalidate_cache_after_local_checkpoint()?;
     // The header page is WAL-managed, so copyback may have just landed a
     // newer committed header (freelist head/count) on the main file. Reload
     // it so `truncate_freelist_tail` observes the committed freelist.
@@ -263,11 +262,34 @@ pub(crate) fn checkpoint(
     // against the still-larger WAL but with `pages_since_checkpoint = 0`.
     wal.inner.pages_since_checkpoint.store(0, Ordering::Release);
 
-    // Return freed heap arenas to the OS on platforms where it helps.
-    // No-op on non-Linux/non-glibc targets. ADR 0138.
-    if wal.inner.auto_checkpoint.release_freed_after_checkpoint {
-        super::platform::release_freed_heap();
+    // The final WAL durability sync is already in flight on the I/O worker.
+    // Invalidate the page cache now so this work overlaps that sync; readers
+    // are blocked by checkpoint_pending until this function returns. When no
+    // worker is used this still happens before the synchronous final sync.
+    if let Err(error) = pager.invalidate_cache_after_local_checkpoint() {
+        cleanup_error.get_or_insert(error);
     }
+
+    // Return freed heap arenas to the OS on platforms where it helps.
+    // No-op on non-Linux/non-glibc targets. ADR 0138. Run the trim on a helper
+    // thread so its brief CPU spike overlaps the final WAL durability sync;
+    // the checkpoint still waits for trim completion before returning.
+    let trim_enabled = cfg!(all(target_os = "linux", target_env = "gnu"))
+        && wal.inner.auto_checkpoint.release_freed_after_checkpoint;
+    let trim_handle = if trim_enabled {
+        match std::thread::Builder::new()
+            .name("decentdb-checkpoint-trim".into())
+            .spawn(super::platform::release_freed_heap)
+        {
+            Ok(handle) => Some(handle),
+            Err(_) => {
+                super::platform::release_freed_heap();
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let mut worker_error = None;
     let final_sync_result = if let Some(worker) = io_worker.as_mut() {
@@ -296,6 +318,9 @@ pub(crate) fn checkpoint(
         writer::sync_truncated_wal(wal)
     };
     let truncate_outcome = writer::finish_truncate_to_header(pending_truncate, final_sync_result);
+    if let Some(handle) = trim_handle {
+        let _ = handle.join();
+    }
 
     let mut final_publish_error = None;
     // The first publication above records the pre-truncation WAL end. After
@@ -305,7 +330,6 @@ pub(crate) fn checkpoint(
     if let Err(error) = wal.publish_process_checkpoint(safe_lsn, wal.latest_snapshot()) {
         final_publish_error = Some(error);
     }
-
     if let Some(error) = truncate_outcome.post_logical_error {
         return Err(error);
     }

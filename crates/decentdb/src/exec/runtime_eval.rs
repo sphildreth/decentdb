@@ -1,6 +1,7 @@
 //! Thematic extraction (mechanical split; no behavior change).
 
 use super::*;
+use crate::record::row::{Row, RowFieldSpan, TAG_NULL};
 
 pub(crate) fn window_key_from_positions(row: &[Value], positions: &[usize]) -> Result<Vec<u8>> {
     if let [position] = positions {
@@ -260,6 +261,17 @@ impl<'a> PreparedIndexKeyEval<'a> {
         &self.needed_columns
     }
 
+    /// Stored column positions in index-key order when every index column is
+    /// a plain stored column (no expressions, no INCLUDE columns).
+    pub(crate) fn plain_positions(&self) -> Option<&[usize]> {
+        self.plain_positions.as_deref()
+    }
+
+    /// Whether this index carries a partial-index predicate.
+    pub(crate) fn has_predicate(&self) -> bool {
+        self.predicate.is_some()
+    }
+
     pub(crate) fn row_satisfies(
         &self,
         runtime: &EngineRuntime,
@@ -269,6 +281,28 @@ impl<'a> PreparedIndexKeyEval<'a> {
             return Ok(true);
         };
         evaluate_compiled_index_predicate(runtime, &self.dataset, predicate, row_values)
+    }
+
+    /// Whether this index predicate can be evaluated directly from raw row
+    /// field spans without going through the generic expression evaluator.
+    pub(crate) fn raw_predicate_supported(&self) -> bool {
+        self.predicate
+            .as_ref()
+            .is_none_or(compiled_index_predicate_supported)
+    }
+
+    /// Evaluates a simple partial-index predicate from pre-extracted field
+    /// spans. `None` means the caller must decode the row values instead.
+    pub(crate) fn row_satisfies_raw_spans(
+        &self,
+        row_bytes: &[u8],
+        spans: &[RowFieldSpan],
+        needed_positions: &[usize],
+    ) -> Result<Option<bool>> {
+        let Some(predicate) = self.predicate.as_ref() else {
+            return Ok(Some(true));
+        };
+        evaluate_compiled_index_predicate_raw(row_bytes, spans, needed_positions, predicate)
     }
 
     pub(crate) fn key(
@@ -471,6 +505,78 @@ fn compile_index_predicate(expr: &Expr, table: &TableSchema) -> CompiledIndexPre
         _ => {}
     }
     CompiledIndexPredicate::Expr(expr.clone())
+}
+
+fn compiled_index_predicate_supported(predicate: &CompiledIndexPredicate) -> bool {
+    match predicate {
+        CompiledIndexPredicate::IsNotNull(_)
+        | CompiledIndexPredicate::EqualLiteral(_, _)
+        | CompiledIndexPredicate::NotEqualLiteral(_, _) => true,
+        CompiledIndexPredicate::And(terms) => terms.iter().all(compiled_index_predicate_supported),
+        CompiledIndexPredicate::Expr(_) => false,
+    }
+}
+
+fn evaluate_compiled_index_predicate_raw(
+    row_bytes: &[u8],
+    spans: &[RowFieldSpan],
+    needed_positions: &[usize],
+    predicate: &CompiledIndexPredicate,
+) -> Result<Option<bool>> {
+    let span_for = |position: usize| -> Option<&RowFieldSpan> {
+        let index = needed_positions.binary_search(&position).ok()?;
+        spans.get(index)
+    };
+    match predicate {
+        CompiledIndexPredicate::IsNotNull(position) => {
+            let Some(span) = span_for(*position) else {
+                return Ok(None);
+            };
+            Ok(Some(span.tag != TAG_NULL))
+        }
+        CompiledIndexPredicate::EqualLiteral(position, literal)
+        | CompiledIndexPredicate::NotEqualLiteral(position, literal) => {
+            if matches!(literal, Value::Null) {
+                return Ok(Some(false));
+            }
+            let Some(span) = span_for(*position) else {
+                return Ok(None);
+            };
+            if span.tag == TAG_NULL {
+                return Ok(Some(false));
+            }
+            let Some(value) = Row::decode_span_value(row_bytes, span)? else {
+                return Ok(None);
+            };
+            if matches!(value, Value::Null) {
+                return Ok(Some(false));
+            }
+            let equal = compare_values(&value, literal)? == std::cmp::Ordering::Equal;
+            let result = if matches!(predicate, CompiledIndexPredicate::EqualLiteral(..)) {
+                equal
+            } else {
+                !equal
+            };
+            Ok(Some(result))
+        }
+        CompiledIndexPredicate::And(terms) => {
+            let mut all_true = true;
+            for term in terms {
+                match evaluate_compiled_index_predicate_raw(
+                    row_bytes,
+                    spans,
+                    needed_positions,
+                    term,
+                )? {
+                    Some(true) => {}
+                    Some(false) => return Ok(Some(false)),
+                    None => all_true = false,
+                }
+            }
+            Ok(if all_true { Some(true) } else { None })
+        }
+        CompiledIndexPredicate::Expr(_) => Ok(None),
+    }
 }
 
 fn evaluate_compiled_index_predicate(
@@ -3679,5 +3785,184 @@ impl EngineRuntime {
             base_values[index] = cast_value;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PreparedIndexKeyEval;
+    use crate::catalog::{
+        ColumnSchema, ColumnType, IndexColumn, IndexKind, IndexSchema, TableSchema,
+    };
+    use crate::record::row::{Row, RowFieldSpan};
+    use crate::record::value::Value;
+    use smallvec::SmallVec;
+
+    fn column(name: &str, column_type: ColumnType) -> ColumnSchema {
+        ColumnSchema {
+            name: name.to_string(),
+            column_type,
+            spatial_type: None,
+            enum_type: None,
+            nullable: true,
+            default_sql: None,
+            generated_sql: None,
+            generated_stored: false,
+            primary_key: false,
+            unique: false,
+            auto_increment: false,
+            checks: Vec::new(),
+            foreign_key: None,
+        }
+    }
+
+    fn table() -> TableSchema {
+        TableSchema {
+            name: "t".to_string(),
+            temporary: false,
+            columns: vec![
+                column("id", ColumnType::Int64),
+                column("a", ColumnType::Int64),
+                column("b", ColumnType::Text),
+            ],
+            checks: Vec::new(),
+            foreign_keys: Vec::new(),
+            primary_key_columns: Vec::new(),
+            next_row_id: 1,
+            pk_index_root: None,
+        }
+    }
+
+    fn index(predicate_sql: &str) -> IndexSchema {
+        IndexSchema {
+            name: "ix".to_string(),
+            table_name: "t".to_string(),
+            kind: IndexKind::Btree,
+            unique: false,
+            columns: vec![IndexColumn {
+                column_name: Some("b".to_string()),
+                expression_sql: None,
+            }],
+            include_columns: Vec::new(),
+            predicate_sql: Some(predicate_sql.to_string()),
+            full_text: None,
+            fresh: true,
+            composite_key_v2: true,
+        }
+    }
+
+    fn raw_satisfies(index: &IndexSchema, table: &TableSchema, values: &[Value]) -> Option<bool> {
+        let evaluator = PreparedIndexKeyEval::new(index, table)
+            .expect("prepare evaluator")
+            .expect("supported index shape");
+        let needed = evaluator.needed_columns().to_vec();
+        let bytes = Row::new(values.to_vec()).encode().expect("encode row");
+        let mut spans = SmallVec::<[RowFieldSpan; 8]>::new();
+        Row::row_field_spans(&bytes, &needed, &mut spans).expect("extract spans");
+        evaluator
+            .row_satisfies_raw_spans(&bytes, &spans, &needed)
+            .expect("evaluate raw predicate")
+    }
+
+    #[test]
+    fn raw_predicate_matches_simple_comparisons() {
+        let table = table();
+        let not_empty = index("b <> ''");
+        assert_eq!(
+            raw_satisfies(
+                &not_empty,
+                &table,
+                &[
+                    Value::Int64(1),
+                    Value::Int64(7),
+                    Value::Text("x".to_string()),
+                ],
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            raw_satisfies(
+                &not_empty,
+                &table,
+                &[Value::Int64(1), Value::Int64(7), Value::Text(String::new()),],
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            raw_satisfies(
+                &not_empty,
+                &table,
+                &[Value::Int64(1), Value::Int64(7), Value::Null],
+            ),
+            Some(false)
+        );
+
+        let not_null = index("b IS NOT NULL");
+        assert_eq!(
+            raw_satisfies(
+                &not_null,
+                &table,
+                &[Value::Int64(1), Value::Int64(7), Value::Text(String::new()),],
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            raw_satisfies(
+                &not_null,
+                &table,
+                &[Value::Int64(1), Value::Int64(7), Value::Null],
+            ),
+            Some(false)
+        );
+
+        let combined = index("a = 7 AND b <> ''");
+        assert_eq!(
+            raw_satisfies(
+                &combined,
+                &table,
+                &[
+                    Value::Int64(1),
+                    Value::Int64(7),
+                    Value::Text("x".to_string()),
+                ],
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            raw_satisfies(
+                &combined,
+                &table,
+                &[
+                    Value::Int64(1),
+                    Value::Int64(8),
+                    Value::Text("x".to_string()),
+                ],
+            ),
+            Some(false)
+        );
+
+        let comparison = index("a > 0");
+        let evaluator = PreparedIndexKeyEval::new(&comparison, &table)
+            .expect("prepare comparison evaluator")
+            .expect("comparison serves a supported index");
+        assert!(!evaluator.raw_predicate_supported());
+    }
+
+    #[test]
+    fn span_decode_matches_encoded_values() {
+        let values = vec![
+            Value::Int64(1),
+            Value::Int64(7),
+            Value::Text("x".to_string()),
+        ];
+        let bytes = Row::new(values.clone()).encode().expect("encode row");
+        let mut spans = SmallVec::<[RowFieldSpan; 8]>::new();
+        Row::row_field_spans(&bytes, &[0, 1, 2], &mut spans).expect("extract spans");
+        for (position, expected) in values.iter().enumerate() {
+            let actual = Row::decode_span_value(&bytes, &spans[position])
+                .expect("decode span")
+                .expect("inline value");
+            assert_eq!(&actual, expected, "field {position}");
+        }
     }
 }

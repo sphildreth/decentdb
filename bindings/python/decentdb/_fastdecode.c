@@ -2932,7 +2932,6 @@ static PyObject *attr_metadata_cache = NULL;
 static PyObject *attr_last_column_batch = NULL;
 static PyObject *attr_last_operation = NULL;
 static PyObject *attr_last_fast_zero_params = NULL;
-static PyObject *attr_in_explicit_txn = NULL;
 static PyObject *attr_db = NULL;
 static PyObject *attr_stats = NULL;
 static PyObject *attr_prepare_count = NULL;
@@ -3429,13 +3428,6 @@ static PyObject *execute_first_simple_dml(PyObject *self, PyObject *args) {
         goto fail;
     }
     if (connection_closed) {
-        goto cleanup;
-    }
-    int in_explicit_txn = 0;
-    if (ddb_attr_truthy(connection, attr_in_explicit_txn, &in_explicit_txn) < 0) {
-        goto fail;
-    }
-    if (in_explicit_txn) {
         goto cleanup;
     }
     PyObject *db_obj = PyObject_GetAttr(connection, attr_db);
@@ -5526,7 +5518,6 @@ PyMODINIT_FUNC PyInit__fastdecode(void) {
     INIT_FAST_ATTR(attr_last_column_batch, "_last_column_batch");
     INIT_FAST_ATTR(attr_last_operation, "_last_operation");
     INIT_FAST_ATTR(attr_last_fast_zero_params, "_last_fast_zero_params");
-    INIT_FAST_ATTR(attr_in_explicit_txn, "_in_explicit_txn");
     INIT_FAST_ATTR(attr_db, "_db");
     INIT_FAST_ATTR(attr_stats, "_stats");
     INIT_FAST_ATTR(attr_prepare_count, "prepare_count");

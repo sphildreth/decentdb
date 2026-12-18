@@ -8,10 +8,18 @@ use std::cmp::Ordering;
 use smallvec::SmallVec;
 
 use crate::error::{DbError, Result};
+use crate::record::row::{
+    TAG_BLOB as ROW_TAG_BLOB, TAG_BOOL as ROW_TAG_BOOL, TAG_DATE as ROW_TAG_DATE,
+    TAG_DECIMAL as ROW_TAG_DECIMAL, TAG_ENUM as ROW_TAG_ENUM, TAG_FLOAT64 as ROW_TAG_FLOAT64,
+    TAG_INT64 as ROW_TAG_INT64, TAG_INTERVAL as ROW_TAG_INTERVAL, TAG_NULL as ROW_TAG_NULL,
+    TAG_TEXT as ROW_TAG_TEXT, TAG_TIME as ROW_TAG_TIME, TAG_TIMESTAMP as ROW_TAG_TIMESTAMP,
+    TAG_TIMESTAMP_TZ as ROW_TAG_TIMESTAMP_TZ, TAG_UUID as ROW_TAG_UUID,
+};
 use crate::record::value::{
     IP_FAMILY_V4, IP_FAMILY_V6, Value, compare_cidr, compare_decimal, compare_interval,
     compare_ip_addr, compare_mac_addr, normalize_decimal,
 };
+use crate::record::{decode_varint_u64, zigzag_decode_u64};
 
 const TAG_NULL: u8 = 0;
 const TAG_BOOL: u8 = 1;
@@ -182,6 +190,162 @@ pub(crate) fn encode_runtime_index_key(value: &Value) -> Result<RuntimeEncodedKe
     }
 }
 
+/// Encodes one stored row field (its row tag and payload bytes) into the
+/// canonical single-value index-key representation, appending to `output`.
+///
+/// This mirrors [`encode_runtime_index_key`] for the common stored value
+/// types without constructing a [`Value`] (and, for text/blob, without
+/// allocating an intermediate owned buffer). It returns `Ok(false)` when the
+/// field needs the generic value-decoding path, for example overflow chains
+/// or types this helper does not handle; callers must then decode the row.
+pub(crate) fn encode_row_field_value_index_key_into(
+    tag: u8,
+    payload: &[u8],
+    output: &mut Vec<u8>,
+) -> Result<bool> {
+    match tag {
+        ROW_TAG_NULL => {
+            if !payload.is_empty() {
+                return Err(DbError::corruption("NULL field must have empty payload"));
+            }
+            output.push(TAG_NULL);
+            Ok(true)
+        }
+        ROW_TAG_BOOL => {
+            let byte = match payload {
+                [0] => 0_u8,
+                [1] => 1_u8,
+                _ => return Err(DbError::corruption("BOOL payload must be 0 or 1")),
+            };
+            output.push(TAG_BOOL);
+            output.push(byte);
+            Ok(true)
+        }
+        ROW_TAG_INT64 => {
+            let (encoded, consumed) = decode_varint_u64(payload)?;
+            if consumed != payload.len() {
+                return Err(DbError::corruption("INT64 payload has trailing bytes"));
+            }
+            output.push(TAG_INT64);
+            output.extend_from_slice(&sortable_signed_bytes(zigzag_decode_u64(encoded)));
+            Ok(true)
+        }
+        ROW_TAG_FLOAT64 => {
+            let bytes: [u8; 8] = payload
+                .try_into()
+                .map_err(|_| DbError::corruption("FLOAT64 payload must be 8 bytes"))?;
+            output.push(TAG_FLOAT64);
+            output.extend_from_slice(&sortable_float_bytes(f64::from_le_bytes(bytes)));
+            Ok(true)
+        }
+        ROW_TAG_TEXT => {
+            if std::str::from_utf8(payload).is_err() {
+                return Err(DbError::corruption("TEXT payload is not valid UTF-8"));
+            }
+            output.push(TAG_TEXT);
+            output.extend_from_slice(payload);
+            Ok(true)
+        }
+        ROW_TAG_BLOB => {
+            output.push(TAG_BLOB);
+            output.extend_from_slice(payload);
+            Ok(true)
+        }
+        ROW_TAG_UUID => {
+            let bytes: [u8; 16] = payload
+                .try_into()
+                .map_err(|_| DbError::corruption("UUID payload must be 16 bytes"))?;
+            output.push(TAG_UUID);
+            output.extend_from_slice(&bytes);
+            Ok(true)
+        }
+        ROW_TAG_TIMESTAMP => {
+            let (encoded, consumed) = decode_varint_u64(payload)?;
+            if consumed != payload.len() {
+                return Err(DbError::corruption("TIMESTAMP payload has trailing bytes"));
+            }
+            output.push(TAG_TIMESTAMP);
+            output.extend_from_slice(&sortable_signed_bytes(zigzag_decode_u64(encoded)));
+            Ok(true)
+        }
+        ROW_TAG_DATE => {
+            let (encoded, consumed) = decode_varint_u64(payload)?;
+            if consumed != payload.len() {
+                return Err(DbError::corruption("DATE payload has trailing bytes"));
+            }
+            let date = i32::try_from(zigzag_decode_u64(encoded))
+                .map_err(|_| DbError::corruption("DATE payload exceeds i32 range"))?;
+            output.push(TAG_DATE);
+            output.extend_from_slice(&sortable_i32_bytes(date));
+            Ok(true)
+        }
+        ROW_TAG_TIME => {
+            let (encoded, consumed) = decode_varint_u64(payload)?;
+            if consumed != payload.len() {
+                return Err(DbError::corruption("TIME payload has trailing bytes"));
+            }
+            output.push(TAG_TIME);
+            output.extend_from_slice(&sortable_signed_bytes(zigzag_decode_u64(encoded)));
+            Ok(true)
+        }
+        ROW_TAG_TIMESTAMP_TZ => {
+            let (encoded, consumed) = decode_varint_u64(payload)?;
+            if consumed != payload.len() {
+                return Err(DbError::corruption(
+                    "TIMESTAMPTZ payload has trailing bytes",
+                ));
+            }
+            output.push(TAG_TIMESTAMP_TZ);
+            output.extend_from_slice(&sortable_signed_bytes(zigzag_decode_u64(encoded)));
+            Ok(true)
+        }
+        ROW_TAG_DECIMAL => {
+            let Some((&scale, rest)) = payload.split_first() else {
+                return Err(DbError::corruption("DECIMAL payload missing scale"));
+            };
+            let (encoded, consumed) = decode_varint_u64(rest)?;
+            if consumed != rest.len() {
+                return Err(DbError::corruption("DECIMAL payload has trailing bytes"));
+            }
+            output.push(TAG_DECIMAL);
+            output.extend_from_slice(&sortable_decimal_bytes(zigzag_decode_u64(encoded), scale));
+            Ok(true)
+        }
+        ROW_TAG_ENUM => {
+            let (enum_type_id, consumed_a) = decode_varint_u64(payload)?;
+            let (label_id, consumed_b) = decode_varint_u64(&payload[consumed_a..])?;
+            if consumed_a + consumed_b != payload.len() {
+                return Err(DbError::corruption("ENUM payload has trailing bytes"));
+            }
+            output.push(TAG_ENUM);
+            output.extend_from_slice(&sortable_unsigned_bytes(enum_type_id));
+            output.extend_from_slice(&sortable_unsigned_bytes(label_id));
+            Ok(true)
+        }
+        ROW_TAG_INTERVAL => {
+            let (months_encoded, consumed_a) = decode_varint_u64(payload)?;
+            let (days_encoded, consumed_b) = decode_varint_u64(&payload[consumed_a..])?;
+            let (micros_encoded, consumed_c) =
+                decode_varint_u64(&payload[consumed_a + consumed_b..])?;
+            if consumed_a + consumed_b + consumed_c != payload.len() {
+                return Err(DbError::corruption("INTERVAL payload has trailing bytes"));
+            }
+            let months = i32::try_from(zigzag_decode_u64(months_encoded))
+                .map_err(|_| DbError::corruption("INTERVAL months exceed i32 range"))?;
+            let days = i32::try_from(zigzag_decode_u64(days_encoded))
+                .map_err(|_| DbError::corruption("INTERVAL days exceed i32 range"))?;
+            output.push(TAG_INTERVAL);
+            output.extend_from_slice(&sortable_i32_bytes(months));
+            output.extend_from_slice(&sortable_i32_bytes(days));
+            output.extend_from_slice(&sortable_signed_bytes(zigzag_decode_u64(micros_encoded)));
+            Ok(true)
+        }
+        // Overflow chains need the page store; network/spatial types keep
+        // their existing value-decoding path.
+        _ => Ok(false),
+    }
+}
+
 /// Encodes a multi-column index key with an order-preserving, self-delimiting
 /// field framing.
 ///
@@ -215,13 +379,17 @@ pub(crate) fn composite_index_key_prefix(values: &[Value]) -> Result<Vec<u8>> {
     Ok(output)
 }
 
-fn append_wrapped_index_field(output: &mut Vec<u8>, field: &[u8]) {
-    for byte in field {
-        if *byte == 0 {
-            output.push(0);
-            output.push(1);
-        } else {
-            output.push(*byte);
+pub(crate) fn append_wrapped_index_field(output: &mut Vec<u8>, field: &[u8]) {
+    if field.iter().all(|byte| *byte != 0) {
+        output.extend_from_slice(field);
+    } else {
+        for byte in field {
+            if *byte == 0 {
+                output.push(0);
+                output.push(1);
+            } else {
+                output.push(*byte);
+            }
         }
     }
     output.push(0);

@@ -22,6 +22,56 @@ use super::*;
 pub(crate) const INDEX_BUILD_RUN_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 const INDEX_BUILD_ENTRY_OVERHEAD_BYTES: usize = 32;
 
+/// Appends one encoded index key to the bounded build buffer, spilling a
+/// sorted run when the budget is reached.
+fn push_build_entry(
+    buffer: &mut Vec<(Vec<u8>, i64)>,
+    buffer_bytes: &mut usize,
+    runs: &mut RunFiles,
+    encoded: Vec<u8>,
+    row_id: i64,
+    run_budget_bytes: usize,
+) -> Result<()> {
+    *buffer_bytes = buffer_bytes
+        .saturating_add(encoded.len())
+        .saturating_add(INDEX_BUILD_ENTRY_OVERHEAD_BYTES);
+    buffer.push((encoded, row_id));
+    if *buffer_bytes >= run_budget_bytes {
+        runs.spill(buffer)?;
+        *buffer_bytes = 0;
+    }
+    Ok(())
+}
+
+/// Evaluates one row through the generic prepared key evaluator.
+#[allow(clippy::too_many_arguments)]
+fn encode_evaluator_row(
+    evaluator: &PreparedIndexKeyEval<'_>,
+    runtime: &EngineRuntime,
+    row_id: i64,
+    values: &[Value],
+    buffer: &mut Vec<(Vec<u8>, i64)>,
+    buffer_bytes: &mut usize,
+    runs: &mut RunFiles,
+    run_budget_bytes: usize,
+) -> Result<()> {
+    if !evaluator.row_satisfies(runtime, values)? {
+        return Ok(());
+    }
+    let Some(key) = evaluator.key(runtime, values)? else {
+        return Ok(());
+    };
+    let encoded = snapshot_key_bytes(key)?;
+    push_build_entry(
+        buffer,
+        buffer_bytes,
+        runs,
+        encoded,
+        row_id,
+        run_budget_bytes,
+    )
+}
+
 /// Builds a native page-level secondary B+Tree (ADR 0236) from a table's
 /// persisted paged state using the same bounded run/spill/merge machinery as
 /// the chunk-snapshot builder.
@@ -51,24 +101,21 @@ pub(crate) fn build_native_secondary_btree_from_persisted_state<S: PageStore>(
     let mut runs = RunFiles::new(temp_dir, &index.name);
     let mut buffer: Vec<(Vec<u8>, i64)> = Vec::new();
     let mut buffer_bytes = 0usize;
-    let mut process_row = |row_id: i64, values: &[Value]| -> Result<()> {
-        if !evaluator.row_satisfies(runtime, values)? {
-            return Ok(());
-        }
-        let Some(key) = evaluator.key(runtime, values)? else {
-            return Ok(());
-        };
-        let encoded = snapshot_key_bytes(key)?;
-        buffer_bytes = buffer_bytes
-            .saturating_add(encoded.len())
-            .saturating_add(INDEX_BUILD_ENTRY_OVERHEAD_BYTES);
-        buffer.push((encoded, row_id));
-        if buffer_bytes >= run_budget_bytes {
-            runs.spill(&mut buffer)?;
-            buffer_bytes = 0;
-        }
-        Ok(())
-    };
+    // Simple plain-column indexes without a predicate can encode their key
+    // directly from stored row bytes, avoiding Value/string allocations on the
+    // hot CREATE INDEX scan. Unsupported rows fall back per row.
+    let key_span_indices: Option<Vec<usize>> = evaluator
+        .plain_positions()
+        .filter(|positions| {
+            !evaluator.has_predicate() && (positions.len() == 1 || index.composite_key_v2)
+        })
+        .map(|positions| {
+            positions
+                .iter()
+                .map(|position| projection.binary_search(position).unwrap_or(usize::MAX))
+                .collect::<Vec<_>>()
+        })
+        .filter(|indices| indices.iter().all(|index| *index != usize::MAX));
     if let Some(source) = runtime.table_row_source(&index.table_name) {
         source.visit_projected_rows(&projection, |row_id, values| {
             let mut full = vec![Value::Null; table.columns.len()];
@@ -77,7 +124,16 @@ pub(crate) fn build_native_secondary_btree_from_persisted_state<S: PageStore>(
                     *slot = value;
                 }
             }
-            process_row(row_id, &full)?;
+            encode_evaluator_row(
+                &evaluator,
+                runtime,
+                row_id,
+                &full,
+                &mut buffer,
+                &mut buffer_bytes,
+                &mut runs,
+                run_budget_bytes,
+            )?;
             Ok(true)
         })?;
     } else {
@@ -89,54 +145,147 @@ pub(crate) fn build_native_secondary_btree_from_persisted_state<S: PageStore>(
                     index.name, index.table_name
                 ))
             })?;
-        visit_persisted_table_rows_projected(
-            &*store,
-            state,
-            table.columns.len(),
-            &projection,
-            |row_id, values| process_row(row_id, values),
-        )?;
+        if let Some(key_span_indices) = key_span_indices
+            && state.pointer.is_table_paged_manifest()
+        {
+            let mut field_scratch = Vec::with_capacity(64);
+            let mut fallback_values = Vec::with_capacity(table.columns.len());
+            super::visit_paged_table_row_bytes(&*store, state, |row_id, row_bytes| {
+                let mut encoded_key = Vec::with_capacity(48);
+                let outcome = Row::encode_index_key_from_row_into(
+                    row_bytes,
+                    &projection,
+                    &key_span_indices,
+                    index.unique,
+                    index.composite_key_v2,
+                    &mut field_scratch,
+                    &mut encoded_key,
+                )?;
+                match outcome {
+                    crate::record::row::RowIndexKeyOutcome::Encoded => push_build_entry(
+                        &mut buffer,
+                        &mut buffer_bytes,
+                        &mut runs,
+                        encoded_key,
+                        row_id,
+                        run_budget_bytes,
+                    ),
+                    crate::record::row::RowIndexKeyOutcome::Skipped => Ok(()),
+                    crate::record::row::RowIndexKeyOutcome::Fallback => {
+                        drop(encoded_key);
+                        Row::decode_projection_scatter_into::<
+                            crate::storage::page::InMemoryPageStore,
+                        >(
+                            row_bytes,
+                            None,
+                            &projection,
+                            table.columns.len(),
+                            &mut fallback_values,
+                        )?;
+                        encode_evaluator_row(
+                            &evaluator,
+                            runtime,
+                            row_id,
+                            &fallback_values,
+                            &mut buffer,
+                            &mut buffer_bytes,
+                            &mut runs,
+                            run_budget_bytes,
+                        )
+                    }
+                }
+            })?;
+        } else {
+            visit_persisted_table_rows_projected(
+                &*store,
+                state,
+                table.columns.len(),
+                &projection,
+                |row_id, values| {
+                    encode_evaluator_row(
+                        &evaluator,
+                        runtime,
+                        row_id,
+                        values,
+                        &mut buffer,
+                        &mut buffer_bytes,
+                        &mut runs,
+                        run_budget_bytes,
+                    )
+                },
+            )?;
+        }
     }
     let mut tree = crate::btree::secondary::SecondaryBtree::new(store);
     let mut entry_count = 0_i64;
     let mut distinct_key_count = 0_i64;
-    let mut previous_key = Vec::new();
-    let mut have_previous_key = false;
-    let mut checked = |index: &IndexSchema, entry: Result<(Vec<u8>, i64)>| -> Result<Vec<u8>> {
-        let (key, row_id) = entry?;
-        entry_count = entry_count.saturating_add(1);
-        let new_distinct = !have_previous_key || previous_key.as_slice() != key.as_slice();
-        if new_distinct {
-            distinct_key_count = distinct_key_count.saturating_add(1);
-            previous_key.clear();
-            previous_key.extend_from_slice(&key);
-            have_previous_key = true;
-        }
-        if index.unique && !new_distinct {
-            return Err(DbError::corruption(format!(
-                "unique index {} contains duplicate keys",
-                index.name
-            )));
-        }
-        if !crate::btree::secondary::secondary_row_id_supported(row_id) {
-            return Err(DbError::constraint(
-                "row id exceeds the native secondary B+Tree row-id range",
+    if runs.is_empty() {
+        let mut entries = Vec::with_capacity(buffer.len());
+        for (key, row_id) in buffer {
+            if !crate::btree::secondary::secondary_row_id_supported(row_id) {
+                return Err(DbError::constraint(
+                    "row id exceeds the native secondary B+Tree row-id range",
+                ));
+            }
+            entry_count = entry_count.saturating_add(1);
+            entries.push(crate::btree::secondary::secondary_entry_key_from_vec(
+                key, row_id,
             ));
         }
-        let entry_key = crate::btree::secondary::secondary_entry_key(&key, row_id);
-        Ok(entry_key)
-    };
-    if runs.is_empty() {
-        buffer.sort_unstable_by(|left, right| {
-            left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1))
-        });
-        tree.bulk_build(
-            buffer
-                .into_iter()
-                .map(|entry| checked(index, Ok(entry)))
-                .collect::<Vec<_>>(),
-        )?;
+        // Sorting completed entry keys compares the row-id suffix in the same
+        // memcmp as the index key, avoiding a tuple comparator and row-id
+        // branch on every comparison.
+        entries.sort_unstable();
+        let mut previous_index_key = Vec::new();
+        let mut have_previous_index_key = false;
+        for entry in &entries {
+            let index_key = crate::btree::secondary::secondary_index_key(entry);
+            let new_distinct =
+                !have_previous_index_key || previous_index_key.as_slice() != index_key;
+            if new_distinct {
+                distinct_key_count = distinct_key_count.saturating_add(1);
+                previous_index_key.clear();
+                previous_index_key.extend_from_slice(index_key);
+                have_previous_index_key = true;
+            }
+            if index.unique && !new_distinct {
+                return Err(DbError::corruption(format!(
+                    "unique index {} contains duplicate keys",
+                    index.name
+                )));
+            }
+        }
+        tree.bulk_build(entries.into_iter().map(Ok))?;
     } else {
+        let mut previous_key = Vec::new();
+        let mut have_previous_key = false;
+        let mut checked = |index: &IndexSchema, entry: Result<(Vec<u8>, i64)>| -> Result<Vec<u8>> {
+            let (key, row_id) = entry?;
+            entry_count = entry_count.saturating_add(1);
+            let new_distinct = !have_previous_key || previous_key.as_slice() != key.as_slice();
+            if new_distinct {
+                distinct_key_count = distinct_key_count.saturating_add(1);
+                previous_key.clear();
+                previous_key.extend_from_slice(&key);
+                have_previous_key = true;
+            }
+            if index.unique && !new_distinct {
+                return Err(DbError::corruption(format!(
+                    "unique index {} contains duplicate keys",
+                    index.name
+                )));
+            }
+            if !crate::btree::secondary::secondary_row_id_supported(row_id) {
+                return Err(DbError::constraint(
+                    "row id exceeds the native secondary B+Tree row-id range",
+                ));
+            }
+            // The raw-row fast path already allocates each key with spare
+            // capacity, so appending the row-id suffix in place avoids an extra
+            // allocation and copy per entry.
+            let entry_key = crate::btree::secondary::secondary_entry_key_from_vec(key, row_id);
+            Ok(entry_key)
+        };
         runs.spill(&mut buffer)?;
         let merged = MergeIterator::new(runs.open()?)?;
         tree.bulk_build(merged.map(|entry| checked(index, entry)))?;

@@ -2307,7 +2307,7 @@ pub(crate) struct EngineRuntime {
 /// One incremental change to a native secondary B+Tree.
 #[derive(Clone, Debug)]
 pub(crate) struct NativeIndexDelta {
-    pub(crate) index_key: Vec<u8>,
+    pub(crate) index_key: RuntimeEncodedKey,
     pub(crate) row_id: i64,
     pub(crate) insert: bool,
 }
@@ -3399,15 +3399,17 @@ impl EngineRuntime {
                         self.cache_payload_remove(&canonical_table_name);
                         continue;
                     }
-                    let pk_index_root = self.refresh_paged_lookup_cache_and_pk_index_from_chunks(
-                        db,
-                        &canonical_table_name,
-                        new_state,
-                        &persisted_chunks,
-                    )?;
-                    replace_table_pk_index_root(self, db, &canonical_table_name, pk_index_root)?;
                     let persisted_manifest =
                         table_page_manifest_with_persisted_chunks(manifest, &persisted_chunks);
+                    let pk_index_root = self
+                        .refresh_paged_lookup_cache_and_pk_index_from_manifest(
+                            db,
+                            &canonical_table_name,
+                            new_state,
+                            &persisted_chunks,
+                            persisted_manifest.rows.as_ref(),
+                        )?;
+                    replace_table_pk_index_root(self, db, &canonical_table_name, pk_index_root)?;
                     self.replace_table_row_source(
                         &canonical_table_name,
                         TableRowSource::Paged(Arc::new(persisted_manifest)),
@@ -4141,7 +4143,7 @@ impl EngineRuntime {
         if !self.native_index_deltas.is_empty() || !self.dirty_indexes.is_empty() {
             let mut store = DbTxnPageStore { db };
             let deltas = std::mem::take(&mut self.native_index_deltas);
-            for (index_name, mutations) in deltas {
+            for (index_name, mut mutations) in deltas {
                 if self.dirty_indexes.contains(&index_name) {
                     // The dirty-index loop rebuilds this index from scratch.
                     continue;
@@ -4160,16 +4162,20 @@ impl EngineRuntime {
                     self.catalog_mut().native_index_roots.remove(&index_name);
                     continue;
                 }
-                // A large pure-delete batch (for example `DELETE ... WHERE id
-                // BETWEEN`) is cheaper to persist by rewriting the sorted leaf
-                // set in one bulk pass than by performing one B+Tree descent
-                // and WAL page update per row (DDB-124).
-                if mutations.len() >= 64 && mutations.iter().all(|mutation| !mutation.insert) {
+                // A pure-delete batch that removes at least as many rows as
+                // remain (for example `DELETE ... WHERE id BETWEEN` over half the
+                // table) is cheaper to persist by rewriting the sorted leaf set
+                // in one bulk pass than by one B+Tree descent and WAL page update
+                // per row (DDB-124). Smaller fractions measured faster through
+                // incremental deletes because rebuilding also reads, frees, and
+                // rewrites every index page.
+                let all_deletes = mutations.iter().all(|mutation| !mutation.insert);
+                if mutations.len() >= 64 && all_deletes {
                     let table_row_count = self
                         .persisted_tables
                         .get(&index.table_name)
                         .map_or(0, |state| state.row_count);
-                    if table_row_count > 0 && mutations.len().saturating_mul(4) >= table_row_count {
+                    if table_row_count > 0 && mutations.len() >= table_row_count {
                         let deleted_row_ids = mutations
                             .iter()
                             .map(|mutation| mutation.row_id)
@@ -4202,20 +4208,37 @@ impl EngineRuntime {
                         continue;
                     }
                 }
+                let use_sorted_delete = mutations.len() >= 16 && all_deletes;
+                if use_sorted_delete {
+                    mutations.sort_unstable_by(|left, right| {
+                        left.index_key
+                            .as_slice()
+                            .cmp(right.index_key.as_slice())
+                            .then_with(|| left.row_id.cmp(&right.row_id))
+                    });
+                }
                 let mut tree =
                     crate::btree::secondary::SecondaryBtree::with_root(&mut store, Some(root));
-                tree.apply_mutations(
-                    index.unique,
-                    &index.name,
-                    &index.table_name,
-                    mutations.iter().map(|mutation| {
-                        (
-                            mutation.index_key.as_slice(),
-                            mutation.row_id,
-                            mutation.insert,
-                        )
-                    }),
-                )?;
+                if use_sorted_delete {
+                    tree.apply_delete_mutations_sorted(
+                        mutations
+                            .iter()
+                            .map(|mutation| (mutation.index_key.as_slice(), mutation.row_id)),
+                    )?;
+                } else {
+                    tree.apply_mutations(
+                        index.unique,
+                        &index.name,
+                        &index.table_name,
+                        mutations.iter().map(|mutation| {
+                            (
+                                mutation.index_key.as_slice(),
+                                mutation.row_id,
+                                mutation.insert,
+                            )
+                        }),
+                    )?;
+                }
                 let new_root = tree.root_page_id();
                 if let Some(new_root) = new_root {
                     self.catalog_mut()
@@ -4837,11 +4860,19 @@ impl EngineRuntime {
     }
 
     /// Removes a table's row source so a write path can take unique ownership
-    /// of its manifest. The decoded-manifest cache entry is dropped first,
-    /// otherwise the cached `Arc` would force a copy-on-write clone (DDB-124).
+    /// of its manifest. The decoded-manifest and hot-written-manifest cache
+    /// entries are dropped first, otherwise their cached `Arc`s would force a
+    /// copy-on-write clone (DDB-124).
     pub(super) fn take_table_row_source_for_write(&mut self, name: &str) -> Option<TableRowSource> {
         let table_name = self.canonical_catalog_table_name(name)?;
         self.paged_manifest_cache_remove(&table_name);
+        if let Ok(mut hot) = self.hot_written_paged_manifest.lock()
+            && hot
+                .as_ref()
+                .is_some_and(|(hot_name, _, _)| identifiers_equal(hot_name, &table_name))
+        {
+            *hot = None;
+        }
         self.tables_mut().remove(&table_name)
     }
 
@@ -13776,6 +13807,79 @@ fn build_deferred_paged_row_locator_cache(
         locators,
         verified_payloads,
     })
+}
+
+/// Builds the deferred locator cache from the already-materialized manifest
+/// row directory. The directory is authoritative for the in-memory table and
+/// lets a delete-only commit avoid re-scanning every chunk payload. Falls back
+/// to the chunk scanner for dense directories and any structural mismatch.
+fn build_deferred_paged_row_locator_cache_from_directory(
+    state: PersistedTableState,
+    chunks: &[TablePageManifestChunk],
+    rows: &TablePageDirectory,
+) -> Result<Option<DeferredPagedRowLocatorCache>> {
+    let TablePageDirectory::Sparse(entries) = rows else {
+        return Ok(None);
+    };
+    let expected_locators = entries.len();
+    let mut sparse = Int64Map::with_hasher(Int64HashBuilder::default());
+    sparse.try_reserve(expected_locators).map_err(|error| {
+        DbError::internal(format!(
+            "failed to reserve {expected_locators} deferred paged row locators: {error}"
+        ))
+    })?;
+    for entry in entries.iter() {
+        let Some(chunk) = chunks.get(entry.chunk_index as usize) else {
+            return Ok(None);
+        };
+        let (pointer, checksum) = if entry.is_overlay {
+            let (Some(pointer), Some(checksum)) = (chunk.overlay_pointer, chunk.overlay_checksum)
+            else {
+                return Ok(None);
+            };
+            (pointer, checksum)
+        } else {
+            (chunk.pointer, chunk.checksum)
+        };
+        sparse.insert(
+            entry.row_id,
+            CachedPagedRowLocator {
+                pointer,
+                checksum,
+                locator: entry.locator,
+            },
+        );
+    }
+    let mut verified_payloads = HashMap::new();
+    let mut cached_payload_bytes = 0usize;
+    for chunk in chunks {
+        maybe_cache_verified_paged_chunk_payload(
+            &mut verified_payloads,
+            &mut cached_payload_bytes,
+            chunk.pointer,
+            chunk.checksum,
+            &chunk.payload,
+        );
+        if let (Some(overlay_pointer), Some(overlay_checksum), Some(overlay_payload)) = (
+            chunk.overlay_pointer,
+            chunk.overlay_checksum,
+            chunk.overlay_payload.as_ref(),
+        ) {
+            maybe_cache_verified_paged_chunk_payload(
+                &mut verified_payloads,
+                &mut cached_payload_bytes,
+                overlay_pointer,
+                overlay_checksum,
+                overlay_payload,
+            );
+        }
+    }
+    Ok(Some(DeferredPagedRowLocatorCache {
+        manifest_pointer: state.pointer,
+        manifest_checksum: state.checksum,
+        locators: DeferredPagedRowLocators::Sparse(sparse),
+        verified_payloads,
+    }))
 }
 
 fn build_row_locator_entries(payload: &[u8]) -> Result<BTreeMap<u64, Vec<u8>>> {

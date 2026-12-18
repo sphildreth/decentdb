@@ -93,14 +93,12 @@ pub(crate) fn simple_stored_column_eq_literal_predicate(
     if !generated_columns_are_stored(table) {
         return Ok(None);
     }
-    let Expr::Binary {
-        left,
-        op: BinaryOp::Eq,
-        right,
-    } = expr
-    else {
+    let Expr::Binary { left, op, right } = expr else {
         return Ok(None);
     };
+    if !matches!(op, BinaryOp::Eq | BinaryOp::NotEq) {
+        return Ok(None);
+    }
     let Some((table_qualifier, column_name, literal_value)) =
         simple_column_literal_eq(left, right).or_else(|| simple_column_literal_eq(right, left))
     else {
@@ -122,9 +120,12 @@ pub(crate) fn simple_stored_column_eq_literal_predicate(
         return Ok(Some(false));
     }
     let literal_value = constraints::coerce_column_value(column, literal_value.clone())?;
-    Ok(Some(
-        compare_values(row_value, &literal_value)? == std::cmp::Ordering::Equal,
-    ))
+    let equal = compare_values(row_value, &literal_value)? == std::cmp::Ordering::Equal;
+    Ok(Some(if *op == BinaryOp::NotEq {
+        !equal
+    } else {
+        equal
+    }))
 }
 
 pub(crate) fn simple_column_literal_eq<'a>(

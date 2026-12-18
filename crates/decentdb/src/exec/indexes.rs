@@ -540,6 +540,39 @@ impl EngineRuntime {
             Ok(None)
         }
     }
+    pub(crate) fn refresh_paged_lookup_cache_and_pk_index_from_manifest(
+        &mut self,
+        db: &crate::db::Db,
+        table_name: &str,
+        state: PersistedTableState,
+        chunk_payloads: &[TablePageManifestChunk],
+        rows: &TablePageDirectory,
+    ) -> Result<Option<PageId>> {
+        let needs_locator_cache =
+            self.should_cache_deferred_paged_row_locators(table_name) && state.row_count <= 4096;
+        if needs_locator_cache {
+            let cache = match super::build_deferred_paged_row_locator_cache_from_directory(
+                state,
+                chunk_payloads,
+                rows,
+            )? {
+                Some(cache) => cache,
+                None => super::build_deferred_paged_row_locator_cache(state, chunk_payloads)?,
+            };
+            self.deferred_paged_row_locator_caches_mut()
+                .insert(table_name.to_string(), Arc::new(cache));
+        } else {
+            self.deferred_paged_row_locator_caches_mut()
+                .remove(table_name);
+        }
+
+        if db.config().persistent_pk_index {
+            build_persistent_pk_index_root_from_chunk_payloads(db, chunk_payloads)
+        } else {
+            Ok(None)
+        }
+    }
+
     pub(crate) fn refresh_paged_lookup_cache_and_incremental_pk_index(
         &mut self,
         db: &crate::db::Db,
@@ -729,7 +762,41 @@ impl EngineRuntime {
         if !self.catalog.native_index_roots.contains_key(index_name) {
             return Ok(());
         }
-        let index_key = runtime_btree_key_bytes(key)?;
+        let index_key = match key {
+            RuntimeBtreeKey::Int64(value) => encode_runtime_index_key(&Value::Int64(*value))?,
+            RuntimeBtreeKey::Uuid(value) => encode_runtime_index_key(&Value::Uuid(*value))?,
+            RuntimeBtreeKey::Encoded(key) => key.clone(),
+        };
+        self.push_native_index_delta(index_name, index_key, row_id, insert);
+        Ok(())
+    }
+
+    pub(crate) fn record_native_index_delta_owned(
+        &mut self,
+        index_name: &str,
+        key: RuntimeBtreeKey,
+        row_id: i64,
+        insert: bool,
+    ) -> Result<()> {
+        if !self.catalog.native_index_roots.contains_key(index_name) {
+            return Ok(());
+        }
+        let index_key = match key {
+            RuntimeBtreeKey::Int64(value) => encode_runtime_index_key(&Value::Int64(value))?,
+            RuntimeBtreeKey::Uuid(value) => encode_runtime_index_key(&Value::Uuid(value))?,
+            RuntimeBtreeKey::Encoded(key) => key,
+        };
+        self.push_native_index_delta(index_name, index_key, row_id, insert);
+        Ok(())
+    }
+
+    fn push_native_index_delta(
+        &mut self,
+        index_name: &str,
+        index_key: RuntimeEncodedKey,
+        row_id: i64,
+        insert: bool,
+    ) {
         // The incrementally updated native tree no longer matches the catalog
         // statistics captured by the last snapshot build (DDB-123).
         if self.catalog_mut().index_stats.remove(index_name).is_some() {
@@ -744,7 +811,6 @@ impl EngineRuntime {
                 row_id,
                 insert,
             });
-        Ok(())
     }
 
     pub(super) fn prepare_insert_index_updates(
@@ -1024,19 +1090,5 @@ impl EngineRuntime {
             None => map_get_ci(&self.catalog.indexes, object)
                 .or_else(|| map_get_ci(&self.temp_indexes, object)),
         }
-    }
-}
-
-/// Encodes a runtime key into the memcomparable byte form used by native
-/// on-disk secondary B+Trees.
-pub(crate) fn runtime_btree_key_bytes(key: &RuntimeBtreeKey) -> Result<Vec<u8>> {
-    match key {
-        RuntimeBtreeKey::Int64(value) => {
-            Ok(encode_runtime_index_key(&Value::Int64(*value))?.to_vec())
-        }
-        RuntimeBtreeKey::Uuid(value) => {
-            Ok(encode_runtime_index_key(&Value::Uuid(*value))?.to_vec())
-        }
-        RuntimeBtreeKey::Encoded(key) => Ok(key.to_vec()),
     }
 }

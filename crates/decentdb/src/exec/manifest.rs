@@ -879,6 +879,16 @@ impl TablePageManifest {
         Ok(())
     }
 
+    pub(crate) fn row_bytes_by_id(&self, row_id: i64) -> Result<Option<&[u8]>> {
+        let Some(entry) = self.rows.entry_by_row_id(row_id)? else {
+            return Ok(None);
+        };
+        let chunk = self.chunks.get(entry.chunk_index as usize).ok_or_else(|| {
+            DbError::corruption("paged table chunk index exceeded chunk list length")
+        })?;
+        self.row_bytes_for_entry(entry, chunk)
+    }
+
     pub(crate) fn visit_row_bytes<F>(&self, mut visitor: F) -> Result<()>
     where
         F: FnMut(i64, &[u8]) -> Result<()>,

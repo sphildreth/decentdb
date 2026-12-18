@@ -19,6 +19,17 @@ passed 55/55 with zero skips. Implementation remains uncommitted; no push. See
 "Post-merge completion" at the end. The 13 durable-write/checkpoint/COW losses
 remain handed off to DDB-147/ADR 0239.
 
+**DDB-149 follow-up (2026-12-17):** The three Showdown losses assigned to
+DDB-149 are closed on 3-run smoke medians in the final code block (checkpoint
+0.9873, index build 0.9377, bulk DELETE 0.9401; the same-code iter27 block and
+the preceding final149 block also won all three). At glm52, index build improves
+to 0.6624 and checkpoint/bulk DELETE improve to 3.9874/0.9522 while checkpoint
+remains a SQLite win. Full paranoid pre-commit passed 55/55 with zero skips on
+the final code. A few near-tie read/update metrics fluctuate with the SQLite
+denominator, including the prior DDB-148 keyset metric at 1.002 at glm52; see
+the DDB-149 section for variance flags. Implementation remains uncommitted;
+DDB-149 remains in_progress for review/commit.
+
 ## Benchmark edits (logged)
 
 - **Iteration 0 (2026-12-16):** Added deterministic tie-breaker
@@ -2030,3 +2041,265 @@ benchmark artifacts live under `.tmp/` and are not committed. The ADR is
 the mission work item is DDB-148; its final completion comment carries the
 same per-metric table and validation evidence and remains in_progress for
 review/commit.
+
+# DDB-149 — Close three Showdown losses: checkpoint, B-tree index build, bulk DELETE (2026-12-17)
+
+Mission: close the three remaining Showdown losses assigned to DDB-149:
+
+- `showdown_checkpoint_s` — target from Steven's 2026-12-17 16:08 run: 117.6 ms vs 11.3 ms (10.420x)
+- `showdown_index_build_s` — 368.4 ms vs 64.6 ms (5.703x)
+- `showdown_bulk_delete_s` — 13.8 ms vs 5.6 ms (2.465x)
+
+Definition of done: all three <1.0 on 3-run smoke medians; no regression of
+currently-winning metrics at smoke or glm52; equivalence `movie=ok` and
+`showdown=ok` on every counted run; fmt/lint/targeted tests/full 55-check
+paranoid pre-commit green; ledger, final report, and DDB-149 updated.
+
+**Note on the target absolute times.** The task description's 16:08 smoke target
+times (117.6 ms checkpoint, 368.4 ms index build, 13.8 ms bulk delete) were not
+reproduced by the true-HEAD `8c38b6d` control in this session. That control
+measured 12.0-12.6 ms checkpoint, 71.9-72.4 ms index build, and 12.4 ms bulk
+delete. The acceptance criterion is the comparative ratio <1.0, and the final
+block meets it. The working tree also carries the prior DDB-148 uncommitted
+work, so the true-HEAD control is a conservative baseline; the current mission's
+changes are layered on top.
+
+## Measurement contract and controls
+
+- Smoke command: `bindings/python/.venv/bin/python bindings/python/benchmarks/bench_complex.py --workload all --json-output .tmp/perf-iterate/r7-<tag>-smoke-runN.json`
+- glm52 command: the same command with `--showdown-scale glm52` and `r7-<tag>-glm52-runN.json`.
+- Pre-change control: exported true HEAD `8c38b6d` into `.tmp/control-head`
+  with `git archive` (read-only), built that tree's native library and Python
+  extension, and ran the same benchmark with the control tree selected through
+  `PYTHONPATH`. The original control blocks are `.tmp/perf-iterate/r7-control-*`.
+- Confirmatory contemporaneous HEAD control: `.tmp/perf-iterate/r7-control2-smoke-run*`
+  (3 runs, same session, after the final candidate block). It was used to
+  distinguish target improvement from machine-state drift and to investigate
+  the `complex.orders_insert_rps` variance. The candidate working tree also
+  carries the prior DDB-148 uncommitted work; the control is the true HEAD, so
+  this is a conservative baseline.
+- Every counted run had equivalence `movie=ok`, `showdown=ok` (complex is
+  skipped by construction). The candidate smoke and glm52 blocks, the original
+  control, and the contemporaneous control all satisfy this.
+
+## Measured iterations
+
+The per-iteration JSON artifacts are retained under `.tmp/perf-iterate/r7-iter*`.
+The early iterations 1-17 explored the raw delete key path, tombstone purge,
+checkpoint overlap and cache invalidation, paged manifest cache handling, and
+the index-build single-pass changes. The late iterations 18-26 are the ones
+that produced the final retained shape; the table records the 3-run medians for
+every measured block.
+
+## Iteration table — DDB-149 (3-run medians unless noted)
+
+Smoke runs use `--workload all` at the default showdown scale. glm52 runs use `--workload all --showdown-scale glm52`. Iteration 1 is a single smoke run; iteration 4 was not run; all other rows are 3-run medians. Ratios are `decentdb_vs_sqlite` (lower is better for the three time metrics).
+
+| iter | smoke checkpoint | smoke index build | smoke bulk delete | smoke counts | glm52 checkpoint | glm52 index build | glm52 bulk delete | glm52 counts |
+|---:|---:|---:|---:|---|---:|---:|---:|---|
+| 1 | 1.0803 | 1.0616 | 2.1718 | 44/21/43 | - | - | - | - |
+| 2 | 1.0409 | 1.0346 | 2.1092 | 44/21/43 | 4.3878 | 0.8417 | 1.7867 | 50/15/43 |
+| 3 | 1.1250 | 1.0864 | 1.6473 | 41/24/43 | - | - | - | - |
+| 5 | 0.9820 | 0.9813 | 1.2283 | 49/16/43 | - | - | - | - |
+| 6 | 0.9550 | 0.9776 | 1.1902 | 49/16/43 | - | - | - | - |
+| 7 | 1.0563 | 0.9393 | 1.0402 | 48/17/43 | - | - | - | - |
+| 8 | 1.0414 | 1.0196 | 1.1505 | 47/18/43 | - | - | - | - |
+| 9 | 0.8979 | 1.0307 | 1.0280 | 46/19/43 | - | - | - | - |
+| 10 | 1.0211 | 0.9755 | 1.1565 | 47/18/43 | - | - | - | - |
+| 11 | 1.0181 | 0.9775 | 1.0156 | 47/18/43 | - | - | - | - |
+| 12 | 0.9329 | 1.0101 | 1.0709 | 47/18/43 | - | - | - | - |
+| 13 | 1.0464 | 0.9311 | 1.0911 | 46/19/43 | - | - | - | - |
+| 14 | 1.0744 | 0.9817 | 0.9928 | 47/18/43 | - | - | - | - |
+| 15 | 0.9894 | 0.9661 | 1.1485 | 49/16/43 | - | - | - | - |
+| 16 | 1.0349 | 1.0077 | 1.0224 | 46/19/43 | - | - | - | - |
+| 17 | 1.0035 | 0.9786 | 0.9797 | 48/17/43 | - | - | - | - |
+| 18 | 0.9516 | 0.9353 | 0.9428 | 52/13/43 | 3.4407 | 0.7714 | 1.2649 | 52/13/43 |
+| 19 | 1.0073 | 0.9646 | 0.9459 | 49/16/43 | 3.6743 | 0.7044 | 1.0518 | 52/13/43 |
+| 20 | 0.9284 | 0.9269 | 1.0090 | 49/16/43 | - | - | - | - |
+| 21 | 1.0477 | 0.9098 | 1.0658 | 48/17/43 | - | - | - | - |
+| 22 | 0.9007 | 0.9444 | 1.0359 | 46/19/43 | - | - | - | - |
+| 23 | 1.0028 | 0.9809 | 0.8559 | 51/14/43 | - | - | - | - |
+| 24 | 0.9974 | 0.9718 | 0.9526 | 49/16/43 | - | - | - | - |
+| 25 | 0.9230 | 1.0155 | 0.8839 | 49/16/43 | - | - | - | - |
+| 26 | 0.9244 | 0.9301 | 0.8733 | 50/15/43 | 4.3041 | 0.6873 | 0.9742 | 53/12/43 |
+| 27 | 0.9460 | 0.9300 | 0.9193 | 47/18/43 | 4.0518 | 0.7118 | 1.0184 | 51/14/43 |
+| final149 | 0.9347 | 0.9609 | 0.9719 | 50/15/43 | 4.0217 | 0.7133 | 0.9304 | 52/13/43 |
+| final149b | 0.7712 | 0.9535 | 1.0138 | 50/15/43 | 3.6501 | 0.6849 | 0.8959 | 51/14/43 |
+| final150 | 0.9873 | 0.9377 | 0.9401 | 46/19/43 | 3.9874 | 0.6624 | 0.9522 | 52/13/43 |
+
+Key late-iteration changes:
+
+- **18-20:** raw row-byte delete index maintenance, contiguous tombstone purge,
+  and checkpoint cache invalidation moved onto the final-WAL-sync overlap. The
+  background cache-clear thread used in 18-19 was removed in 20.
+- **21:** contiguous deleted-row-id membership for runtime index purge.
+- **22-23:** native B-tree delete mutations are sorted by full entry key and
+  applied with a leaf-cursor merge (`apply_delete_mutations_sorted`) instead of
+  one root-to-leaf descent per entry. The initial per-entry cursor version was
+  slower; the linear-leaf merge kept the win (iteration 23).
+- **24:** removed the VFS `sync_file_range` writeback hint after the A/B showed it
+  did not help the checkpoint; the hint methods were deleted from the final
+  code rather than left disabled.
+- **25:** reduced `COPYBACK_BATCH_BYTES` from 8 MiB to 512 KiB. The smaller
+  pipeline batch lets the copyback worker start earlier and shortens the tail
+  write while the main thread materializes the last WAL pages.
+- **26:** index build sorts completed full entry keys (`Vec<u8>`) instead of
+  `(Vec<u8>, i64)` tuples; the row-id suffix is compared in the same memcmp as
+  the index key, and the in-memory path avoids the separate tuple comparator.
+  This was the final all-target smoke block used for the report.
+- **27:** fulltext batch deletes accumulate term increments across the deleted
+  documents before touching the ordered term-count map, so repeated terms share
+  one lookup and one owned key allocation. This moved the smoke bulk DELETE from
+  the `final149b` near-loss (1.0138) to a 0.9193 win, while glm52 bulk DELETE
+  remained far below the pre-change control (1.0184 vs 1.8777) and the other
+  target requirements held. A final clean block after the full pre-commit is
+  recorded separately in the final report.
+
+## Final target results
+
+The final validation block is `.tmp/perf-iterate/r7-final150-*` (3 runs, final
+code after the second full 55/55 pre-commit). The immediately preceding block
+with the same code (`.tmp/perf-iterate/r7-iter27-*`) also won all three targets
+on smoke: checkpoint 0.9460, index build 0.9300, bulk delete 0.9193. The block
+before the fulltext batching (`.tmp/perf-iterate/r7-final149-*`) also won all
+three on smoke: 0.9347 / 0.9609 / 0.9719. The final150 block is the primary
+final evidence; the other blocks show the target wins are reproducible and that
+checkpoint remains the tightest target.
+
+### Smoke — pre-change HEAD control and final code
+
+Original pre-change control (`.tmp/perf-iterate/r7-control-smoke-run*`, 3 runs):
+checkpoint 1.2385, index build 1.1457, bulk delete 2.3462.
+Confirmatory contemporaneous control (`.tmp/perf-iterate/r7-control2-smoke-run*`, 3 runs):
+checkpoint 1.1449, index build 1.1496, bulk delete 2.1967.
+
+| metric | control2 DDB | control2 SQLite | control2 ratio | final DDB | final SQLite | final ratio | DDB time reduction vs control2 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| showdown.showdown_checkpoint_s | 12.0120 ms | 10.4921 ms | 1.1449 | 11.0478 ms | 11.1895 ms | **0.9873** | 8.0% |
+| showdown.showdown_index_build_s | 71.8854 ms | 62.5303 ms | 1.1496 | 61.2037 ms | 65.2674 ms | **0.9377** | 14.9% |
+| showdown.showdown_bulk_delete_s | 12.4549 ms | 5.6698 ms | 2.1967 | 5.1765 ms | 5.5062 ms | **0.9401** | 58.4% |
+
+Final smoke counts: **46 DecentDB wins / 19 SQLite wins / 43 ties** (108 directed
+metrics). The original control counts were 47/18/43; the contemporaneous
+control counts were 45/20/43. The final150 block wins all three target metrics.
+Its checkpoint margin is thin (0.9873); the same-code iter27 block (0.9460) and
+the preceding final149 block (0.9347) show the checkpoint win repeatedly, but
+checkpoint remains the noisiest target.
+
+### glm52 — pre-change HEAD control and final code
+
+| metric | control DDB | control SQLite | control ratio | final DDB | final SQLite | final ratio | DDB time reduction |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| showdown.showdown_checkpoint_s | 84.0740 ms | 17.1408 ms | 4.9049 | 71.8917 ms | 18.0298 ms | 3.9874 | 14.5% |
+| showdown.showdown_index_build_s | 863.6555 ms | 811.4236 ms | 1.0644 | 561.4311 ms | 847.5381 ms | **0.6624** | 35.0% |
+| showdown.showdown_bulk_delete_s | 15.8602 ms | 8.4466 ms | 1.8777 | 8.5352 ms | 8.9639 ms | **0.9522** | 46.2% |
+
+Final glm52 counts: **52 DecentDB wins / 13 SQLite wins / 43 ties** (control
+50/15/43). The glm52 requirement is index build tie/no regression (0.6624 vs
+1.0644, a clear improvement) and checkpoint/bulk DELETE improve or hold
+(3.9874 vs 4.9049 and 0.9522 vs 1.8777). All three hold. The DDB-148 target
+metrics at glm52 are tag 0.980, watchlist 0.808, upsert 0.792, substring 0.342,
+and keyset pagination 1.002 (a near-tie; it was a win in iter26 at 0.993 and in
+the DDB-148 final at 0.955). Keyset pagination is flagged for review rather than
+claimed as a clear regression.
+
+## Regression and variance analysis
+
+- **Target results:** final150 wins all three smoke targets. The preceding
+  same-code iter27 block and the pre-fulltext-batching final149 block also won
+  all three. The final150 checkpoint ratio (0.9873) is the tightest target
+  result; final149 (0.9347) and iter27 (0.9460) show the target has a
+  repeatable win.
+- **Smoke winner flips versus control2:** in DecentDB's favor, the three target
+  metrics. Against DecentDB, `movie.movie_tag_search_s` and
+  `movie.movie_update_batch_s` are near-tie read/update metrics. The tag-search
+  DDB median is 245.85 us vs control2 213.90 us; that DDB time is consistent
+  with the prior DDB-148 final (239.78 us) and no DDB-149 code path targets it.
+  The update-batch DDB median is 12.79 ms vs control2 12.08 ms, also within the
+  prior mission's block-to-block range. The three target metrics are unaffected.
+- **glm52 winner flips versus control:** the two target metrics (index build and
+  bulk DELETE) flip to DecentDB in its favor. `complex.point_lookup_p95_ms` is a
+  near-tie read metric where the control's SQLite denominator was unusually slow
+  (DDB 4.28 ms vs SQLite 4.18 ms; control DDB 3.59 ms vs SQLite 5.48 ms). The
+  DDB-148 keyset pagination metric is a near-tie (1.002) in final150. These are
+  read-measurement variance observations, not DDB-149 code paths; they are
+  flagged for review so the guardrail result is not overstated.
+- **`complex.orders_insert_rps`:** the non-alternating all-workload blocks can
+  show a higher control median (129k) than the final block (106k). The metric is
+  strongly bimodal in both states. A controlled 5-run alternating test of the
+  complex workload against HEAD produced medians **105,919 rows/s control vs
+  106,494 rows/s final** (per-run control: 131535, 131564, 105858, 105919,
+  104733; final: 105629, 131538, 105549, 127492, 106494). The final150 glm52
+  block also flipped it in DecentDB's favor, confirming the machine-state
+  bimodality. This is not a DDB-149 regression.
+- The smoke target metrics are noisy: SQLite's checkpoint median moved from
+  10.19 ms (control1) to 10.49 ms (control2) to 11.19 ms (final150); bulk DELETE's
+  SQLite median moved from 5.28 ms to 5.67 ms to 5.51 ms. The final150 target
+  wins are supported by final149 and iter27, not by a single-run outlier.
+- **No escalation:** no ADR 0239 program, WAL-format change, or durability
+  change beyond ADR 0240 was required. The checkpoint retains the ADR 0237
+  ordering: the DB copyback is durable before the WAL is truncated, and the
+  one required final WAL sync remains. The writeback-hint experiment was
+  removed. No benchmark-settings edits were made and `bench_complex.py` was
+  not modified.
+
+## Retained implementation
+
+- Raw row-span index key encoding (`RowFieldSpan`, `row_field_spans`,
+  `encode_index_key_from_spans`) and simple raw partial-index predicate
+  evaluation (`IsNotNull`, `EqualLiteral`, `NotEqualLiteral`, `And`) used by
+  both raw index maintenance and delete.
+- Bulk DELETE fast path: row-id range/index checks for foreign keys, projected
+  row decode, predicate pre-parse, raw row-byte index maintenance, paged
+  manifest deletion, deferred locator cache, and contiguous tombstone purge
+  (`DeletedRowIds`). Native B-tree delete deltas are sorted and applied by the
+  leaf-cursor merge.
+- B-tree index build: single-pass bulk build (no redundant serialized-size
+  pass), raw row-key path, per-entry key checks, and completed-entry-key sort.
+  The primary/unique key and ADR 0238 order-preserving key encodings are
+  unchanged.
+- Checkpoint: bounded 512 KiB copyback pipeline, cache invalidation overlapped
+  with the final WAL sync, and `release_freed_heap` trim on a helper thread
+  joined before checkpoint return. The deferred cache-clear thread and the VFS
+  writeback hint were removed.
+- Python driver: explicit-transaction zero-parameter simple DML is allowed to
+  use the native simple-DML path; the C extension's now-unused
+  `_in_explicit_txn` attribute interning was removed. Parameterized workloads
+  were unaffected.
+- Tests: `bulk_range_delete_updates_paged_plain_partial_and_composite_indexes`,
+  `bulk_range_delete_fk_restrict_checks_dense_child_index_ranges`,
+  `raw_predicate_matches_simple_comparisons`,
+  `span_decode_matches_encoded_values`,
+  `sorted_delete_mutations_walk_leaves_and_remove_exact_entries`, and
+  `non_unique_int64_bulk_removal_uses_contiguous_membership`.
+
+## Validation and repository state
+
+- `cargo fmt --check`: passed.
+- `cargo check -p decentdb`: passed.
+- `cargo check -p decentdb --tests`: passed.
+- `cargo lint`: passed after fixing a redundant closure in `runtime_eval.rs`.
+- Targeted tests: raw predicate (2), sorted delete merge, contiguous non-unique
+  purge, bulk range delete (3), fulltext tests (54), and all 77 checkpoint tests
+  passed.
+- Full paranoid pre-commit: PASSED, 55/55 checks, zero skips (paranoid). The
+  final run was after the full code and documentation updates; the preceding
+  code-only runs also passed 55/55.
+- Process note: more than five documented iterations were required for these
+  targets. Iterations 1-17 established the raw delete, tombstone, manifest,
+  checkpoint, and index-build improvements; the final all-target blocks were
+  iteration 27 and the final150 validation block. Each target had a sequence of
+  keepable improvements, so the
+  "10 consecutive iterations without a keepable improvement" stall did not
+  occur. No ADR 0239/durability escalation was needed.
+- `bench_complex.py` is untouched; no benchmark settings/fairness changes, no
+  durable-sync relaxation, and no git commit/push was performed. The
+  implementation, including the prior DDB-148 uncommitted changes and this
+  mission's changes, remains uncommitted.
+- DDB-149 received a completion comment (id `c79aba8e-3f44-4a19-af09-0c671e32d256`)
+  with the compact before/after tables, variance flags, and validation
+  evidence; status remains `in_progress` for review/commit. The full final
+  tables and variance analysis are in this ledger section and the final report.
+
+The per-iteration JSON artifacts and the profiling/control trees live under
+`.tmp/` and are not committed.

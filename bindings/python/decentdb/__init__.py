@@ -2531,7 +2531,7 @@ class Cursor:
             return False
         if not isinstance(operation, str) or not isinstance(params, (tuple, list)):
             return False
-        if len(params) != 0 or self._connection._in_explicit_txn:
+        if len(params) != 0:
             return False
         normalized = " ".join(sql.lower().split())
         if not normalized.startswith(("insert ", "update ", "delete ")):

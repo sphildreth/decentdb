@@ -258,23 +258,41 @@ impl FullTextIndex {
     where
         I: IntoIterator<Item = u64>,
     {
+        let FullTextIndex {
+            documents,
+            deleted_row_ids,
+            deleted_term_counts,
+            non_empty_document_count,
+            total_document_len,
+            ..
+        } = self;
+        // Accumulate term increments across the whole batch so repeated terms
+        // share one ordered-map lookup and one owned key allocation.
+        let mut term_increments: HashMap<&str, usize, FullTextBuildHasher> =
+            HashMap::with_hasher(FullTextBuildHasher::default());
         for row_id in row_ids {
-            if self.deleted_row_ids.contains(&row_id) {
+            if deleted_row_ids.contains(&row_id) {
                 continue;
             }
-            let Some(document) = self.documents.get(&row_id) else {
+            let Some(document) = documents.get(&row_id) else {
                 continue;
             };
             if document.doc_len > 0 {
-                self.non_empty_document_count = self.non_empty_document_count.saturating_sub(1);
-                self.total_document_len = self
-                    .total_document_len
-                    .saturating_sub(u64::from(document.doc_len));
+                *non_empty_document_count = non_empty_document_count.saturating_sub(1);
+                *total_document_len =
+                    total_document_len.saturating_sub(u64::from(document.doc_len));
             }
             for term in document.terms.keys() {
-                *self.deleted_term_counts.entry(term.clone()).or_default() += 1;
+                *term_increments.entry(term.as_str()).or_insert(0) += 1;
             }
-            self.deleted_row_ids.insert(row_id);
+            deleted_row_ids.insert(row_id);
+        }
+        for (term, increment) in term_increments {
+            if let Some(deleted_count) = deleted_term_counts.get_mut(term) {
+                *deleted_count = deleted_count.saturating_add(increment);
+            } else {
+                deleted_term_counts.insert(term.to_string(), increment);
+            }
         }
     }
 

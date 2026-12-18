@@ -3,9 +3,9 @@
 #[cfg(test)]
 mod tests {
     use crate::exec::{
-        EngineRuntime, Int64IdentityHasher, Int64Map, PendingIndexInsert, PersistedTableState,
-        RuntimeBtreeKey, RuntimeBtreeKeys, RuntimeEncodedPostings, RuntimeEncodedRowIds,
-        RuntimeIndex, RuntimeInt64RowIds, RuntimeRowIdSet, StoredRow,
+        EngineRuntime, Int64IdentityHasher, Int64Map, NonUniqueInt64Keys, PendingIndexInsert,
+        PersistedTableState, RuntimeBtreeKey, RuntimeBtreeKeys, RuntimeEncodedPostings,
+        RuntimeEncodedRowIds, RuntimeIndex, RuntimeInt64RowIds, RuntimeRowIdSet, StoredRow,
         TABLE_PAYLOAD_ROW_TOMBSTONE_FLAG, TableData, UniqueInt64Keys, append_table_payload,
         decode_table_payload, encode_table_payload, generated_columns_are_stored, map_get_ci,
         map_get_ci_mut, splice_deleted_rows_payload, splice_deleted_rows_payload_in_place,
@@ -1681,5 +1681,17 @@ mod tests {
         assert_eq!(general.get(&10), None);
         assert_eq!(general.get(&20), Some(200));
         assert_eq!(general.get(&30), None);
+    }
+
+    #[test]
+    fn non_unique_int64_bulk_removal_uses_contiguous_membership() {
+        let mut keys = NonUniqueInt64Keys::new();
+        for (key, row_id) in [(1, 10), (1, 11), (2, 20), (3, 30)] {
+            keys.insert_row_id(key, row_id);
+        }
+        keys.remove_row_ids(&BTreeSet::from([10, 11]));
+        assert!(keys.get(&1).is_none());
+        assert_eq!(keys.get(&2).map(|row_ids| row_ids.to_vec()), Some(vec![20]));
+        assert_eq!(keys.get(&3).map(|row_ids| row_ids.to_vec()), Some(vec![30]));
     }
 }

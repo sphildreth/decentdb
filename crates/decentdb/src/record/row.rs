@@ -1,7 +1,10 @@
 //! Row serialization for table payloads.
 
 use crate::error::{DbError, Result};
+use smallvec::SmallVec;
+
 use crate::record::compression::CompressionMode;
+use crate::record::key::{append_wrapped_index_field, encode_row_field_value_index_key_into};
 use crate::record::overflow::{OverflowPointer, read_overflow, write_overflow};
 use crate::record::value::{
     Value, cidr_payload_len, decode_cidr_payload, decode_ip_addr_payload, decode_mac_addr_payload,
@@ -13,27 +16,34 @@ use crate::record::{
 };
 use crate::storage::page::PageStore;
 
-const TAG_NULL: u8 = 0;
-const TAG_INT64: u8 = 1;
-const TAG_FLOAT64: u8 = 2;
-const TAG_BOOL: u8 = 3;
-const TAG_TEXT: u8 = 4;
-const TAG_BLOB: u8 = 5;
-const TAG_DECIMAL: u8 = 6;
-const TAG_UUID: u8 = 7;
-const TAG_TIMESTAMP: u8 = 8;
-const TAG_TEXT_OVERFLOW: u8 = 9;
-const TAG_BLOB_OVERFLOW: u8 = 10;
-const TAG_GEOMETRY: u8 = 11;
-const TAG_GEOGRAPHY: u8 = 12;
-const TAG_ENUM: u8 = 13;
-const TAG_IPADDR: u8 = 14;
-const TAG_CIDR: u8 = 15;
-const TAG_DATE: u8 = 16;
-const TAG_TIME: u8 = 17;
-const TAG_TIMESTAMP_TZ: u8 = 18;
-const TAG_INTERVAL: u8 = 19;
-const TAG_MACADDR: u8 = 20;
+pub(crate) const TAG_NULL: u8 = 0;
+pub(crate) const TAG_INT64: u8 = 1;
+pub(crate) const TAG_FLOAT64: u8 = 2;
+pub(crate) const TAG_BOOL: u8 = 3;
+pub(crate) const TAG_TEXT: u8 = 4;
+pub(crate) const TAG_BLOB: u8 = 5;
+pub(crate) const TAG_DECIMAL: u8 = 6;
+pub(crate) const TAG_UUID: u8 = 7;
+pub(crate) const TAG_TIMESTAMP: u8 = 8;
+pub(crate) const TAG_TEXT_OVERFLOW: u8 = 9;
+pub(crate) const TAG_BLOB_OVERFLOW: u8 = 10;
+pub(crate) const TAG_GEOMETRY: u8 = 11;
+pub(crate) const TAG_GEOGRAPHY: u8 = 12;
+pub(crate) const TAG_ENUM: u8 = 13;
+pub(crate) const TAG_IPADDR: u8 = 14;
+pub(crate) const TAG_CIDR: u8 = 15;
+pub(crate) const TAG_DATE: u8 = 16;
+pub(crate) const TAG_TIME: u8 = 17;
+pub(crate) const TAG_TIMESTAMP_TZ: u8 = 18;
+pub(crate) const TAG_INTERVAL: u8 = 19;
+pub(crate) const TAG_MACADDR: u8 = 20;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RowFieldSpan {
+    pub(crate) tag: u8,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Row {
@@ -73,6 +83,17 @@ impl Default for RowOverflowOptions {
             compression: CompressionMode::Auto,
         }
     }
+}
+
+/// Result of extracting an index key directly from stored row bytes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RowIndexKeyOutcome {
+    /// The key was written to the caller's output buffer.
+    Encoded,
+    /// A unique index field was NULL, so the row is not indexed.
+    Skipped,
+    /// One or more fields need the generic value-decoding path.
+    Fallback,
 }
 
 impl Row {
@@ -599,6 +620,167 @@ impl Row {
         Err(DbError::corruption(
             "equality key column exceeds stored row field count",
         ))
+    }
+
+    /// Encodes an index key directly from stored row bytes for a plain-column
+    /// index, avoiding intermediate `Value`/string allocations on the common
+    /// path. `needed_positions` is the sorted, deduplicated set of row columns
+    /// to read; `key_span_indices` maps each index column (in key order) to an
+    /// entry in that set. Returns [`RowIndexKeyOutcome::Fallback`] when the
+    /// caller must decode values instead (overflow chains, unsupported value
+    /// types, or legacy composite-key encoding).
+    pub(crate) fn row_field_spans(
+        bytes: &[u8],
+        needed_positions: &[usize],
+        spans: &mut SmallVec<[RowFieldSpan; 8]>,
+    ) -> Result<()> {
+        debug_assert!(
+            needed_positions
+                .windows(2)
+                .all(|window| window[0] < window[1])
+        );
+        spans.clear();
+        spans.resize(
+            needed_positions.len(),
+            RowFieldSpan {
+                tag: TAG_NULL,
+                start: 0,
+                end: 0,
+            },
+        );
+        let (field_count, mut offset) = decode_varint_u64(bytes)?;
+        let field_count = usize::try_from(field_count)
+            .map_err(|_| DbError::corruption("row field count exceeds usize"))?;
+        let mut next_needed = 0usize;
+        let mut field_index = 0usize;
+        while field_index < field_count && next_needed < needed_positions.len() {
+            let tag = *bytes
+                .get(offset)
+                .ok_or_else(|| DbError::corruption("truncated row field tag"))?;
+            offset += 1;
+            let (payload_len, len_bytes) = decode_varint_u64(&bytes[offset..])?;
+            offset += len_bytes;
+            let payload_len = usize::try_from(payload_len)
+                .map_err(|_| DbError::corruption("field payload length exceeds usize"))?;
+            let payload_end = checked_payload_end(offset, payload_len)?;
+            if payload_end > bytes.len() {
+                return Err(DbError::corruption("truncated row field payload"));
+            }
+            if field_index == needed_positions[next_needed] {
+                spans[next_needed] = RowFieldSpan {
+                    tag,
+                    start: offset,
+                    end: payload_end,
+                };
+                next_needed += 1;
+            }
+            offset = payload_end;
+            field_index += 1;
+        }
+        Ok(())
+    }
+
+    /// Encodes an index key directly from pre-extracted row field spans.
+    pub(crate) fn encode_index_key_from_spans(
+        bytes: &[u8],
+        spans: &[RowFieldSpan],
+        key_span_indices: &[usize],
+        unique: bool,
+        composite_v2: bool,
+        field_scratch: &mut Vec<u8>,
+        output: &mut Vec<u8>,
+    ) -> Result<RowIndexKeyOutcome> {
+        if key_span_indices.is_empty() {
+            return Ok(RowIndexKeyOutcome::Fallback);
+        }
+        if key_span_indices.len() > 1 && !composite_v2 {
+            return Ok(RowIndexKeyOutcome::Fallback);
+        }
+        if unique
+            && key_span_indices
+                .iter()
+                .any(|&span_index| spans[span_index].tag == TAG_NULL)
+        {
+            return Ok(RowIndexKeyOutcome::Skipped);
+        }
+        if key_span_indices.len() == 1 {
+            let span = spans[key_span_indices[0]];
+            output.clear();
+            if !encode_row_field_value_index_key_into(
+                span.tag,
+                &bytes[span.start..span.end],
+                output,
+            )? {
+                output.clear();
+                return Ok(RowIndexKeyOutcome::Fallback);
+            }
+            return Ok(RowIndexKeyOutcome::Encoded);
+        }
+        output.clear();
+        for &span_index in key_span_indices {
+            let span = spans[span_index];
+            field_scratch.clear();
+            if !encode_row_field_value_index_key_into(
+                span.tag,
+                &bytes[span.start..span.end],
+                field_scratch,
+            )? {
+                output.clear();
+                return Ok(RowIndexKeyOutcome::Fallback);
+            }
+            append_wrapped_index_field(output, field_scratch);
+        }
+        Ok(RowIndexKeyOutcome::Encoded)
+    }
+
+    /// Decodes one pre-extracted field span. Returns `None` for overflow
+    /// fields because resolving them requires a page store.
+    pub(crate) fn decode_span_value(bytes: &[u8], span: &RowFieldSpan) -> Result<Option<Value>> {
+        if matches!(span.tag, TAG_TEXT_OVERFLOW | TAG_BLOB_OVERFLOW) {
+            return Ok(None);
+        }
+        let payload = bytes
+            .get(span.start..span.end)
+            .ok_or_else(|| DbError::corruption("row field span exceeded row bytes"))?;
+        Self::decode_value_with_overflow::<crate::storage::page::InMemoryPageStore>(
+            span.tag, payload, None,
+        )
+        .map(Some)
+    }
+
+    /// Encodes an index key directly from stored row bytes for a plain-column
+    /// index, avoiding intermediate `Value`/string allocations on the common
+    /// path. `needed_positions` is the sorted, deduplicated set of row columns
+    /// to read; `key_span_indices` maps each index column (in key order) to an
+    /// entry in that set. Returns [`RowIndexKeyOutcome::Fallback`] when the
+    /// caller must decode values instead (overflow chains, unsupported value
+    /// types, or legacy composite-key encoding).
+    pub(crate) fn encode_index_key_from_row_into(
+        bytes: &[u8],
+        needed_positions: &[usize],
+        key_span_indices: &[usize],
+        unique: bool,
+        composite_v2: bool,
+        field_scratch: &mut Vec<u8>,
+        output: &mut Vec<u8>,
+    ) -> Result<RowIndexKeyOutcome> {
+        if key_span_indices.is_empty() {
+            return Ok(RowIndexKeyOutcome::Fallback);
+        }
+        if key_span_indices.len() > 1 && !composite_v2 {
+            return Ok(RowIndexKeyOutcome::Fallback);
+        }
+        let mut spans = SmallVec::<[RowFieldSpan; 8]>::new();
+        Self::row_field_spans(bytes, needed_positions, &mut spans)?;
+        Self::encode_index_key_from_spans(
+            bytes,
+            &spans,
+            key_span_indices,
+            unique,
+            composite_v2,
+            field_scratch,
+            output,
+        )
     }
 
     pub(crate) fn encoded_prefix_matches(bytes: &[u8], prefix: &[Value]) -> Result<bool> {
@@ -1265,7 +1447,9 @@ mod tests {
     use crate::record::value::Value;
     use crate::storage::page::InMemoryPageStore;
 
-    use super::{FastInt64Decode, Row, RowOverflowOptions, TAG_INT64, TAG_NULL, TAG_TEXT};
+    use super::{
+        FastInt64Decode, Row, RowIndexKeyOutcome, RowOverflowOptions, TAG_INT64, TAG_NULL, TAG_TEXT,
+    };
 
     fn assert_int64_decoder_parity(bytes: &[u8], column_index: usize) {
         let decoded = Row::decode_int64_at(bytes, column_index);
@@ -1918,6 +2102,104 @@ mod tests {
             (Value::Float64(left), Value::Float64(right)) => left.to_bits() == right.to_bits(),
             _ => left == right,
         }
+    }
+
+    #[test]
+    fn raw_row_index_key_matches_value_encoding() {
+        let values = vec![
+            Value::Null,
+            Value::Bool(true),
+            Value::Int64(-42),
+            Value::Float64(3.25),
+            Value::Text("Dark Shadow".to_string()),
+            Value::Blob(vec![0, 1, 2, 255]),
+            Value::Uuid([7_u8; 16]),
+            Value::DateDays(-123),
+            Value::TimeMicros(123_456),
+            Value::TimestampMicros(-789),
+            Value::TimestampTzMicros(42),
+            Value::Decimal {
+                scaled: 12_345,
+                scale: 2,
+            },
+            Value::Enum {
+                enum_type_id: 9,
+                label_id: 17,
+            },
+            Value::Interval {
+                months: -2,
+                days: 3,
+                micros: 999,
+            },
+        ];
+        let row = Row::new(values.clone());
+        let bytes = row.encode().expect("encode row");
+        let mut scratch = Vec::new();
+        let mut output = Vec::new();
+        for (position, value) in values.iter().enumerate() {
+            let expected =
+                crate::record::key::encode_runtime_index_key(value).expect("encode expected key");
+            let outcome = Row::encode_index_key_from_row_into(
+                &bytes,
+                &[position],
+                &[0],
+                false,
+                true,
+                &mut scratch,
+                &mut output,
+            )
+            .expect("encode row key");
+            assert_eq!(outcome, RowIndexKeyOutcome::Encoded, "field {position}");
+            assert_eq!(
+                output.as_slice(),
+                expected.as_slice(),
+                "field {position} encoding mismatch"
+            );
+        }
+
+        let composite_positions = [4_usize, 8, 2];
+        let composite_values = composite_positions
+            .iter()
+            .map(|position| values[*position].clone())
+            .collect::<Vec<_>>();
+        let expected = crate::record::key::encode_composite_index_key(&composite_values)
+            .expect("encode composite expected key");
+        let outcome = Row::encode_index_key_from_row_into(
+            &bytes,
+            &[2, 4, 8],
+            &[1, 2, 0],
+            false,
+            true,
+            &mut scratch,
+            &mut output,
+        )
+        .expect("encode composite row key");
+        assert_eq!(outcome, RowIndexKeyOutcome::Encoded);
+        assert_eq!(output.as_slice(), expected.as_slice());
+
+        let skipped = Row::encode_index_key_from_row_into(
+            &bytes,
+            &[0],
+            &[0],
+            true,
+            true,
+            &mut scratch,
+            &mut output,
+        )
+        .expect("unique null");
+        assert_eq!(skipped, RowIndexKeyOutcome::Skipped);
+
+        let legacy = Row::encode_index_key_from_row_into(
+            &bytes,
+            &[2, 4],
+            &[0, 1],
+            false,
+            false,
+            &mut scratch,
+            &mut output,
+        )
+        .expect("legacy composite");
+        assert_eq!(legacy, RowIndexKeyOutcome::Fallback);
     }
 
     #[test]

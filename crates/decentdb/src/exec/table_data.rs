@@ -992,6 +992,36 @@ impl TableRowSource {
         }
     }
 
+    /// Fetches a row by id with only the requested columns decoded, placed at
+    /// their original schema positions (other positions are `Value::Null`).
+    pub(crate) fn raw_row_bytes_by_id(&self, row_id: i64) -> Result<Option<&[u8]>> {
+        match self {
+            Self::Resident(_) => Ok(None),
+            Self::Paged(manifest) => manifest.row_bytes_by_id(row_id),
+        }
+    }
+
+    pub(crate) fn projected_row_values_by_id(
+        &self,
+        row_id: i64,
+        projection_indexes: &[usize],
+    ) -> Result<Option<Vec<Value>>> {
+        let Some(compact) = self.projected_values_by_id(row_id, projection_indexes)? else {
+            return Ok(None);
+        };
+        let column_count = projection_indexes.last().map_or(0, |index| index + 1);
+        let mut values = vec![Value::Null; column_count];
+        for (&index, value) in projection_indexes.iter().zip(compact) {
+            let Some(slot) = values.get_mut(index) else {
+                return Err(DbError::internal(
+                    "projected row column index exceeds projected width",
+                ));
+            };
+            *slot = value;
+        }
+        Ok(Some(values))
+    }
+
     fn projected_query_row_by_id(
         &self,
         row_id: i64,

@@ -4,13 +4,15 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::Arc;
 
+use smallvec::SmallVec;
+
 use crate::catalog::{
     ColumnType, ForeignKeyAction, ForeignKeyConstraint, IndexKind, IndexSchema, TableSchema,
     TriggerEvent, identifiers_equal,
 };
 use crate::error::{DbError, Result};
 use crate::record::key::{RuntimeEncodedKey, encode_index_key, encode_runtime_index_key};
-use crate::record::row::Row;
+use crate::record::row::{Row, RowFieldSpan, RowIndexKeyOutcome};
 use crate::record::value::Value;
 use crate::sql::ast::{
     Assignment, BinaryOp, ConflictAction, ConflictTarget, DeleteStatement, Expr, InsertSource,
@@ -23,8 +25,8 @@ use super::row::{ColumnBinding, Dataset, QueryResult, QueryRow};
 use super::{
     EngineRuntime, PAGED_TABLE_RESIDENT_APPEND_ROW_THRESHOLD, PreparedTablePageAppend,
     RuntimeBtreeKey, RuntimeIndex, RuntimeRowIdSet, StoredRow, TablePageManifest, TableRowRef,
-    TableRowSource, compare_values, compute_index_key, compute_index_values,
-    covering_payload_values_for_row, encode_composite_index_key_for_index,
+    TableRowSource, compare_values, compute_index_key, compute_index_key_with_predicate,
+    compute_index_values, covering_payload_values_for_row, encode_composite_index_key_for_index,
     generated_columns_are_stored, infer_expr_name, plain_single_text_index_column_position,
     row_satisfies_index_predicate, row_satisfies_index_predicate_with_expr,
     spatial_index_value_for_row, table_row_dataset,
@@ -1750,6 +1752,14 @@ impl EngineRuntime {
             && !self.should_record_sync_mutation_for_table(&prepared.table)
             && self.prepared_simple_delete_restrict_children_are_row_id_index_checks(prepared);
         if can_fast_delete_by_row_id {
+            let row_id_alias_index = row_id_alias_column_name(&prepared.table).and_then(|name| {
+                prepared
+                    .table
+                    .columns
+                    .iter()
+                    .position(|column| identifiers_equal(&column.name, name))
+            });
+            let contiguous_range = contiguous_row_id_range(&matching_row_ids);
             for child in &prepared.restrict_children {
                 let Some(index_name) = child.child_index_name.as_deref() else {
                     continue;
@@ -1763,6 +1773,54 @@ impl EngineRuntime {
                 let use_prefix_scan = child
                     .child_index_prefix_len
                     .is_some_and(|prefix_len| index_schema.columns.len() > prefix_len);
+                let child_parent_is_row_id = row_id_alias_index.is_some_and(|row_id_column| {
+                    child.parent_column_indexes.len() == 1
+                        && child.parent_column_indexes[0] == row_id_column
+                });
+                if child_parent_is_row_id && let Some((low, high)) = contiguous_range {
+                    if use_prefix_scan
+                        && child.child_index_prefix_len == Some(1)
+                        && index_schema.composite_key_v2
+                    {
+                        let low_prefix =
+                            crate::record::key::composite_index_key_prefix(&[Value::Int64(low)])?;
+                        let high_prefix =
+                            crate::record::key::composite_index_key_prefix(&[Value::Int64(high)])?;
+                        if let Some(high_successor) =
+                            crate::record::key::index_prefix_successor(&high_prefix)
+                        {
+                            let mut found = false;
+                            let child_table_name = child.child_table_name.as_str();
+                            keys.for_each_encoded_key_range(
+                                std::ops::Bound::Included(low_prefix.as_slice()),
+                                std::ops::Bound::Excluded(high_successor.as_slice()),
+                                false,
+                                |_, child_row_id| {
+                                    if row_ids_have_live_row(
+                                        self,
+                                        child_table_name,
+                                        [child_row_id],
+                                    )? {
+                                        found = true;
+                                        return Ok(true);
+                                    }
+                                    Ok(false)
+                                },
+                            )?;
+                            if found {
+                                return Err(DbError::constraint(format!(
+                                    "DELETE on {} violates a foreign key from {}",
+                                    prepared.table.name, child.child_table_name
+                                )));
+                            }
+                            continue;
+                        }
+                    } else if !use_prefix_scan
+                        && keys.int64_key_range_overlaps(low, high) == Some(false)
+                    {
+                        continue;
+                    }
+                }
                 for &row_id in &matching_row_ids {
                     let has_referencing_child = if use_prefix_scan {
                         row_ids_have_live_row(
@@ -9723,7 +9781,24 @@ fn apply_runtime_index_delete_for_rows(
     index: &crate::catalog::IndexSchema,
     rows: &[StoredRow],
 ) -> Result<bool> {
-    apply_runtime_index_delete_for_rows_with_predicate(runtime, table, index, rows, None, None)
+    // Parse a partial-index predicate once per index instead of once per
+    // deleted row; per-row parsing dominated bulk DELETE on tables with a
+    // partial secondary index.
+    let predicate = super::prepare_index_predicate_expr(index)?;
+    apply_runtime_index_delete_for_rows_with_predicate(
+        runtime,
+        table,
+        index,
+        rows,
+        predicate.as_ref(),
+        None,
+    )
+}
+
+struct RawBtreeDeletePlan<'a> {
+    index: &'a IndexSchema,
+    evaluator: Option<super::PreparedIndexKeyEval<'a>>,
+    key_span_indices: Vec<usize>,
 }
 
 fn incremental_delete_indexes_by_row_id(
@@ -9733,22 +9808,145 @@ fn incremental_delete_indexes_by_row_id(
     row_ids: &BTreeSet<i64>,
     row_source: &TableRowSource,
 ) -> Result<Vec<String>> {
+    // Simple plain-column B-tree indexes can be maintained directly from the
+    // stored row bytes. Partial-index predicates that compile to simple literal
+    // comparisons are evaluated from the same extracted field spans. Keep the
+    // value-decoded path for expression predicates, expression keys, and row
+    // sources that cannot expose raw row bytes.
+    let raw_path_capable = matches!(row_source, TableRowSource::Paged(_))
+        && generated_columns_are_stored(table)
+        && !table_indexes.iter().any(|index| {
+            index.fresh && matches!(index.kind, IndexKind::Trigram | IndexKind::Spatial)
+        });
+    let mut candidates = Vec::new();
+    if raw_path_capable {
+        for index in table_indexes {
+            if !index.fresh
+                || index.kind != IndexKind::Btree
+                || !runtime.has_native_index_root(&index.name)
+            {
+                continue;
+            }
+            if index.predicate_sql.is_none() {
+                let Some(positions) = super::plain_index_column_positions(index, table) else {
+                    continue;
+                };
+                if positions.len() > 1 && !index.composite_key_v2 {
+                    continue;
+                }
+                let mut needed = positions.clone();
+                needed.sort_unstable();
+                needed.dedup();
+                candidates.push((index, None, needed, positions));
+            } else {
+                let Some(evaluator) = super::PreparedIndexKeyEval::new(index, table)? else {
+                    continue;
+                };
+                if !evaluator.raw_predicate_supported() {
+                    continue;
+                }
+                let Some(positions) = evaluator.plain_positions() else {
+                    continue;
+                };
+                if positions.len() > 1 && !index.composite_key_v2 {
+                    continue;
+                }
+                let needed = evaluator.needed_columns().to_vec();
+                let positions = positions.to_vec();
+                candidates.push((index, Some(evaluator), needed, positions));
+            }
+        }
+    }
+    let needed_positions: Vec<usize> = if candidates.is_empty() {
+        Vec::new()
+    } else {
+        let mut needed = BTreeSet::new();
+        for (_, _, candidate_needed, _) in &candidates {
+            needed.extend(candidate_needed.iter().copied());
+        }
+        needed.into_iter().collect()
+    };
+    let raw_plans: Vec<RawBtreeDeletePlan<'_>> = candidates
+        .into_iter()
+        .filter_map(|(index, evaluator, _, positions)| {
+            let key_span_indices = positions
+                .iter()
+                .map(|position| needed_positions.binary_search(position).ok())
+                .collect::<Option<Vec<_>>>()?;
+            Some(RawBtreeDeletePlan {
+                index,
+                evaluator,
+                key_span_indices,
+            })
+        })
+        .collect();
+    let raw_names: BTreeSet<&str> = raw_plans
+        .iter()
+        .map(|plan| plan.index.name.as_str())
+        .collect();
+    let value_needed_indexes: Vec<&IndexSchema> = table_indexes
+        .iter()
+        .filter(|index| {
+            index.fresh
+                && match index.kind {
+                    IndexKind::Btree => {
+                        runtime.has_native_index_root(&index.name)
+                            && !raw_names.contains(index.name.as_str())
+                    }
+                    IndexKind::Trigram | IndexKind::Spatial => true,
+                    IndexKind::FullText => false,
+                }
+        })
+        .collect();
+    let cached_rows = if value_needed_indexes.is_empty() {
+        Vec::new()
+    } else if let Some(projection) =
+        delete_index_key_projection_columns(table, value_needed_indexes.iter().copied())?
+    {
+        materialize_rows_for_delete_projected(row_ids, row_source, &projection)?
+    } else {
+        materialize_rows_for_delete(row_ids, row_source)?
+    };
+
+    if !raw_plans.is_empty() {
+        apply_raw_btree_delete_plans(
+            runtime,
+            table,
+            row_ids,
+            row_source,
+            &raw_plans,
+            &needed_positions,
+        )?;
+    }
     let mut stale_indexes = Vec::new();
     for index in table_indexes {
         if !index.fresh {
             stale_indexes.push(index.name.clone());
             continue;
         }
+        let native = index.kind == IndexKind::Btree && runtime.has_native_index_root(&index.name);
+        let predicate = if native && !raw_names.contains(index.name.as_str()) {
+            super::prepare_index_predicate_expr(index)?
+        } else {
+            None
+        };
         let applied = match index.kind {
             IndexKind::Btree => {
-                let native = runtime.has_native_index_root(&index.name);
-                if native {
-                    for row_id in row_ids {
-                        if let Some(row) = row_source.row_by_id(*row_id)?
-                            && let Some(key) =
-                                compute_index_key(runtime, index, table, row.values())?
-                        {
-                            runtime.record_native_index_delta(&index.name, &key, *row_id, false)?;
+                if native && !raw_names.contains(index.name.as_str()) {
+                    for row in &cached_rows {
+                        if let Some(key) = compute_index_key_with_predicate(
+                            runtime,
+                            index,
+                            table,
+                            &row.values,
+                            predicate.as_ref(),
+                        )? {
+                            runtime.record_native_index_delta_owned(
+                                &index.name,
+                                key,
+                                row.row_id,
+                                false,
+                            )?;
                         }
                     }
                 }
@@ -9786,7 +9984,11 @@ fn incremental_delete_indexes_by_row_id(
                 apply_trigram_delete_by_row_id(runtime, table, index, row_ids, row_source)?
             }
             IndexKind::Spatial => {
-                let rows = materialize_rows_for_delete(row_ids, row_source)?;
+                let rows = if cached_rows.is_empty() {
+                    materialize_rows_for_delete(row_ids, row_source)?
+                } else {
+                    cached_rows.clone()
+                };
                 apply_runtime_index_delete_for_rows(runtime, table, index, &rows)?
             }
         };
@@ -9795,6 +9997,133 @@ fn incremental_delete_indexes_by_row_id(
         }
     }
     Ok(stale_indexes)
+}
+
+fn apply_raw_btree_delete_plans(
+    runtime: &mut EngineRuntime,
+    table: &crate::catalog::TableSchema,
+    row_ids: &BTreeSet<i64>,
+    row_source: &TableRowSource,
+    plans: &[RawBtreeDeletePlan<'_>],
+    needed_positions: &[usize],
+) -> Result<()> {
+    let mut spans = SmallVec::<[RowFieldSpan; 8]>::new();
+    let mut field_scratch = Vec::with_capacity(64);
+    let mut encoded_key = Vec::with_capacity(48);
+    for &row_id in row_ids {
+        let Some(row_bytes) = row_source.raw_row_bytes_by_id(row_id)? else {
+            let row = row_source
+                .row_by_id(row_id)?
+                .ok_or_else(|| DbError::internal(format!("row {row_id} vanished during DELETE")))?;
+            for plan in plans {
+                if let Some(evaluator) = plan.evaluator.as_ref() {
+                    if evaluator.row_satisfies(runtime, row.values())?
+                        && let Some(key) = evaluator.key(runtime, row.values())?
+                    {
+                        runtime.record_native_index_delta_owned(
+                            &plan.index.name,
+                            key,
+                            row_id,
+                            false,
+                        )?;
+                    }
+                } else if let Some(key) = compute_index_key_with_predicate(
+                    runtime,
+                    plan.index,
+                    table,
+                    row.values(),
+                    None,
+                )? {
+                    runtime.record_native_index_delta_owned(
+                        &plan.index.name,
+                        key,
+                        row_id,
+                        false,
+                    )?;
+                }
+            }
+            continue;
+        };
+        Row::row_field_spans(row_bytes, needed_positions, &mut spans)?;
+        for plan in plans {
+            let predicate = match plan.evaluator.as_ref() {
+                Some(evaluator) => {
+                    evaluator.row_satisfies_raw_spans(row_bytes, &spans, needed_positions)?
+                }
+                None => Some(true),
+            };
+            match predicate {
+                Some(false) => continue,
+                Some(true) => {}
+                None => {
+                    let Some(evaluator) = plan.evaluator.as_ref() else {
+                        continue;
+                    };
+                    let row = row_source.row_by_id(row_id)?.ok_or_else(|| {
+                        DbError::internal(format!("row {row_id} vanished during DELETE"))
+                    })?;
+                    if evaluator.row_satisfies(runtime, row.values())?
+                        && let Some(key) = evaluator.key(runtime, row.values())?
+                    {
+                        runtime.record_native_index_delta_owned(
+                            &plan.index.name,
+                            key,
+                            row_id,
+                            false,
+                        )?;
+                    }
+                    continue;
+                }
+            }
+            encoded_key.clear();
+            let outcome = Row::encode_index_key_from_spans(
+                row_bytes,
+                &spans,
+                &plan.key_span_indices,
+                plan.index.unique,
+                plan.index.composite_key_v2,
+                &mut field_scratch,
+                &mut encoded_key,
+            )?;
+            match outcome {
+                RowIndexKeyOutcome::Encoded => {
+                    let key = RuntimeEncodedKey::from_slice(&encoded_key);
+                    runtime.record_native_index_delta_owned(
+                        &plan.index.name,
+                        RuntimeBtreeKey::Encoded(key),
+                        row_id,
+                        false,
+                    )?;
+                }
+                RowIndexKeyOutcome::Skipped => {}
+                RowIndexKeyOutcome::Fallback => {
+                    let row = row_source.row_by_id(row_id)?.ok_or_else(|| {
+                        DbError::internal(format!("row {row_id} vanished during DELETE"))
+                    })?;
+                    let key = if let Some(evaluator) = plan.evaluator.as_ref() {
+                        evaluator.key(runtime, row.values())?
+                    } else {
+                        compute_index_key_with_predicate(
+                            runtime,
+                            plan.index,
+                            table,
+                            row.values(),
+                            None,
+                        )?
+                    };
+                    if let Some(key) = key {
+                        runtime.record_native_index_delta_owned(
+                            &plan.index.name,
+                            key,
+                            row_id,
+                            false,
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn apply_trigram_delete_by_row_id(
@@ -9825,6 +10154,85 @@ fn apply_trigram_delete_by_row_id(
     };
     trigram.queue_delete_documents(deletions);
     Ok(true)
+}
+
+/// Resolves the union of columns needed by plain B-tree indexes (key columns
+/// and partial-index predicate columns) for one delete batch. Returns `None`
+/// when any participating index needs the full row (expression key, INCLUDE
+/// columns, generated columns, trigram/spatial, or an unresolvable predicate).
+fn delete_index_key_projection_columns<'a, I>(
+    table: &crate::catalog::TableSchema,
+    table_indexes: I,
+) -> Result<Option<Vec<usize>>>
+where
+    I: IntoIterator<Item = &'a IndexSchema>,
+{
+    if !generated_columns_are_stored(table) {
+        return Ok(None);
+    }
+    let mut needed = std::collections::BTreeSet::new();
+    for index in table_indexes {
+        if !index.fresh {
+            continue;
+        }
+        if !matches!(index.kind, IndexKind::Btree) {
+            if matches!(index.kind, IndexKind::Trigram | IndexKind::Spatial) {
+                return Ok(None);
+            }
+            continue;
+        }
+        let Some(positions) = super::plain_index_column_positions(index, table) else {
+            return Ok(None);
+        };
+        needed.extend(positions);
+        if let Some(predicate_sql) = &index.predicate_sql {
+            let expression = crate::sql::parser::parse_expression_sql(predicate_sql)?;
+            let mut names = Vec::new();
+            if !super::collect_expr_column_names(&expression, &mut names) {
+                return Ok(None);
+            }
+            for name in names {
+                let Some(position) = super::column_position(table, &name) else {
+                    return Ok(None);
+                };
+                needed.insert(position);
+            }
+        }
+    }
+    Ok(Some(needed.into_iter().collect()))
+}
+
+fn contiguous_row_id_range(row_ids: &[i64]) -> Option<(i64, i64)> {
+    let (&first, rest) = row_ids.split_first()?;
+    if rest.is_empty() {
+        return None;
+    }
+    let mut previous = first;
+    for &row_id in rest {
+        if previous.checked_add(1) != Some(row_id) {
+            return None;
+        }
+        previous = row_id;
+    }
+    Some((first, previous))
+}
+
+fn materialize_rows_for_delete_projected(
+    row_ids: &BTreeSet<i64>,
+    row_source: &TableRowSource,
+    projection: &[usize],
+) -> Result<Vec<StoredRow>> {
+    let mut rows = Vec::with_capacity(row_ids.len());
+    for row_id in row_ids {
+        let values = row_source
+            .projected_row_values_by_id(*row_id, projection)?
+            .ok_or_else(|| DbError::internal(format!("row {row_id} vanished during DELETE")))?;
+        rows.push(StoredRow {
+            row_id: *row_id,
+            values,
+        });
+    }
+    Ok(rows)
 }
 
 fn materialize_rows_for_delete(
@@ -9903,7 +10311,12 @@ fn apply_runtime_index_delete_for_rows_with_predicate(
                         &row.values,
                         predicate_expr,
                     )? {
-                        runtime.record_native_index_delta(&index.name, &key, row.row_id, false)?;
+                        runtime.record_native_index_delta_owned(
+                            &index.name,
+                            key,
+                            row.row_id,
+                            false,
+                        )?;
                     }
                 }
                 if runtime.index(&index.name).is_none() {
