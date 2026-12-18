@@ -10,11 +10,11 @@
 //! covers both ordinary WAL writes and allocation growth. Callers that need a hard
 //! durability barrier use [`AsyncCommitState::flush_to_durable`].
 //!
-//! Shutdown is cooperative: dropping the state signals the flusher via an
-//! `AtomicBool` + `Condvar`, joins the thread, and performs a final
+//! Shutdown is cooperative: dropping the state signals the flusher via a
+//! `Mutex<bool>` + `Condvar`, joins the thread, and performs a final
 //! synchronous flush so no committed work is lost on clean close.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -23,8 +23,13 @@ use crate::error::{DbError, Result};
 use crate::vfs::VfsFile;
 
 #[cfg(test)]
+type BeforeForegroundFlushHook = Box<dyn FnOnce()>;
+
+#[cfg(test)]
 std::thread_local! {
     static FORCE_REBASE_ERROR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BEFORE_FOREGROUND_FLUSH_HOOK: std::cell::RefCell<Option<BeforeForegroundFlushHook>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -47,16 +52,17 @@ struct AsyncCommitInner {
     dirty_lsn: AtomicU64,
     /// Highest WAL LSN known to be on stable storage.
     durable_lsn: AtomicU64,
+    /// Monotonic counter incremented under `flush_lock` on each rebase so
+    /// concurrent `flush_to_durable` calls detect superseded pre-rebase targets.
+    rebase_epoch: AtomicU64,
     /// Serializes foreground barriers with the background flusher so exactly
     /// one thread decides which dirty range a physical sync covers.
     flush_lock: Mutex<()>,
-    /// Set by Drop to ask the flusher thread to exit.
-    shutdown: AtomicBool,
     /// Flush interval in milliseconds. At least 1.
     interval_ms: u32,
-    /// Wakeup channel used both to interrupt the interval sleep on shutdown
-    /// and to notify barrier waiters when `durable_lsn` advances.
-    wake: (Mutex<()>, Condvar),
+    /// Shutdown signal (`Mutex<bool>` + `Condvar`) used exclusively by `Drop` to
+    /// wake `flusher_loop` promptly out of its interval sleep.
+    shutdown: (Mutex<bool>, Condvar),
     /// Backing file the flusher operates on. Held as `Arc<dyn VfsFile>` so
     /// the flusher does not depend on `SharedWalInner`'s lifetime — the state
     /// outlives its referent in the Drop ordering of SharedWalInner.
@@ -69,10 +75,10 @@ impl AsyncCommitState {
         let inner = Arc::new(AsyncCommitInner {
             dirty_lsn: AtomicU64::new(initial_lsn),
             durable_lsn: AtomicU64::new(initial_lsn),
+            rebase_epoch: AtomicU64::new(0),
             flush_lock: Mutex::new(()),
-            shutdown: AtomicBool::new(false),
             interval_ms,
-            wake: (Mutex::new(()), Condvar::new()),
+            shutdown: (Mutex::new(false), Condvar::new()),
             file,
         });
 
@@ -97,29 +103,34 @@ impl AsyncCommitState {
         self.inner
             .dirty_lsn
             .fetch_max(new_end_lsn, Ordering::AcqRel);
-        // No notify here: the flusher polls on its interval and does not
-        // benefit from immediate wakeup. Only barrier waiters need notify,
-        // which the flusher itself issues after each successful sync.
+        // No notify here: the flusher polls on its interval and only Drop
+        // notifies the shutdown condvar.
     }
 
     /// Makes every commit acknowledged before this call durable on disk. Returns
-    /// immediately if there is nothing to flush.
+    /// `Ok(true)` if a physical WAL `sync_data` covered `dirty_lsn` in the
+    /// current rebase epoch, or `Ok(false)` if there was nothing dirty to flush
+    /// (or a concurrent checkpoint rebase superseded the pre-call WAL epoch
+    /// without a post-rebase dirty write).
     pub(crate) fn flush_to_durable(&self) -> Result<bool> {
+        let epoch_before = self.inner.rebase_epoch.load(Ordering::Acquire);
         let target = self.inner.dirty_lsn.load(Ordering::Acquire);
-        if self.inner.durable_lsn.load(Ordering::Acquire) >= target {
+        let durable_before = self.inner.durable_lsn.load(Ordering::Acquire);
+        if durable_before >= target
+            && self.inner.rebase_epoch.load(Ordering::Acquire) == epoch_before
+        {
             return Ok(false);
         }
-        let mut flushed = false;
-        while self.inner.durable_lsn.load(Ordering::Acquire) < target {
-            if self.inner.shutdown.load(Ordering::Acquire) {
-                // On shutdown the Drop path will perform a final flush; we do
-                // not want to deadlock if shutdown raced ahead of us.
-                break;
-            }
-            perform_flush(&self.inner)?;
-            flushed = true;
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_FOREGROUND_FLUSH_HOOK.with(|slot| slot.borrow_mut().take()) {
+            hook();
         }
-        Ok(flushed)
+        if perform_flush(&self.inner)? {
+            return Ok(true);
+        }
+        let epoch_after = self.inner.rebase_epoch.load(Ordering::Acquire);
+        let durable_after = self.inner.durable_lsn.load(Ordering::Acquire);
+        Ok(epoch_after == epoch_before && durable_after >= target)
     }
 
     /// Rebase async durability watermarks after a successful logical WAL
@@ -135,13 +146,9 @@ impl AsyncCommitState {
             .flush_lock
             .lock()
             .map_err(|_| DbError::internal("async-commit flush lock poisoned"))?;
+        self.inner.rebase_epoch.fetch_add(1, Ordering::AcqRel);
         self.inner.dirty_lsn.store(clean_lsn, Ordering::Release);
         self.inner.durable_lsn.store(clean_lsn, Ordering::Release);
-        let (lock, cvar) = &self.inner.wake;
-        let _guard = lock
-            .lock()
-            .map_err(|_| DbError::internal("async-commit wake lock poisoned"))?;
-        cvar.notify_all();
         Ok(())
     }
 
@@ -168,13 +175,13 @@ impl AsyncCommitState {
 
 impl Drop for AsyncCommitState {
     fn drop(&mut self) {
-        self.inner.shutdown.store(true, Ordering::Release);
         // Wake the flusher out of its interval sleep.
         {
-            let (lock, cvar) = &self.inner.wake;
-            let _guard = lock
+            let (lock, cvar) = &self.inner.shutdown;
+            let mut shutdown = lock
                 .lock()
-                .expect("async-commit wake lock should not be poisoned");
+                .expect("async-commit shutdown lock should not be poisoned");
+            *shutdown = true;
             cvar.notify_all();
         }
         // Join cleanly so the final flush below races nothing.
@@ -194,54 +201,114 @@ impl Drop for AsyncCommitState {
 
 fn flusher_loop(inner: Arc<AsyncCommitInner>) {
     let interval = Duration::from_millis(inner.interval_ms as u64);
+    let (lock, cvar) = &inner.shutdown;
     loop {
-        if inner.shutdown.load(Ordering::Acquire) {
-            return;
-        }
-        // Sleep on the condvar so shutdown can interrupt us promptly.
         {
-            let (lock, cvar) = &inner.wake;
             let guard = lock
                 .lock()
-                .expect("async-commit wake lock should not be poisoned");
-            let (_guard, _timeout) = cvar
-                .wait_timeout(guard, interval)
-                .expect("async-commit wake cvar should not be poisoned");
-        }
-        if inner.shutdown.load(Ordering::Acquire) {
-            return;
+                .expect("async-commit shutdown lock should not be poisoned");
+            let (guard, _) = cvar
+                .wait_timeout_while(guard, interval, |shutdown| !*shutdown)
+                .expect("async-commit shutdown cvar should not be poisoned");
+            if *guard {
+                return;
+            }
         }
         let _ = perform_flush(&inner);
     }
 }
 
-fn perform_flush(inner: &AsyncCommitInner) -> Result<()> {
+fn perform_flush(inner: &AsyncCommitInner) -> Result<bool> {
     let _flush_guard = inner
         .flush_lock
         .lock()
         .map_err(|_| DbError::internal("async-commit flush lock poisoned"))?;
     let target = inner.dirty_lsn.load(Ordering::Acquire);
     if inner.durable_lsn.load(Ordering::Acquire) >= target {
-        return Ok(());
+        return Ok(false);
     }
     inner.file.sync_data()?;
-    inner.durable_lsn.fetch_max(target, Ordering::AcqRel);
-    // Notify any barrier waiters.
-    let (lock, cvar) = &inner.wake;
-    let _guard = lock
-        .lock()
-        .map_err(|_| DbError::internal("async-commit wake lock poisoned"))?;
-    cvar.notify_all();
-    Ok(())
+    inner.durable_lsn.store(target, Ordering::Release);
+    Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
     use tempfile::TempDir;
 
+    use super::{AsyncCommitState, BEFORE_FOREGROUND_FLUSH_HOOK};
     use crate::config::{DbConfig, WalSyncMode};
-    use crate::vfs::faulty;
+    use crate::error::Result;
+    use crate::vfs::mem::MemVfs;
+    use crate::vfs::{FileKind, OpenMode, Vfs, VfsFile, faulty};
     use crate::{Db, DbError};
+
+    #[derive(Debug)]
+    struct CountingSyncFile {
+        inner: Arc<dyn VfsFile>,
+        sync_data_calls: AtomicUsize,
+    }
+
+    impl CountingSyncFile {
+        fn new(name: &str) -> Arc<Self> {
+            let vfs = MemVfs::default();
+            let inner = vfs
+                .open(Path::new(name), OpenMode::CreateNew, FileKind::Wal)
+                .expect("create mem wal file");
+            Arc::new(Self {
+                inner,
+                sync_data_calls: AtomicUsize::new(0),
+            })
+        }
+
+        fn sync_count(&self) -> usize {
+            self.sync_data_calls.load(Ordering::Acquire)
+        }
+    }
+
+    impl VfsFile for CountingSyncFile {
+        fn kind(&self) -> FileKind {
+            self.inner.kind()
+        }
+
+        fn path(&self) -> &Path {
+            self.inner.path()
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+            self.inner.read_at(offset, buf)
+        }
+
+        fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize> {
+            self.inner.write_at(offset, buf)
+        }
+
+        fn advise_sequential(&self) -> Result<()> {
+            self.inner.advise_sequential()
+        }
+
+        fn sync_data(&self) -> Result<()> {
+            self.sync_data_calls.fetch_add(1, Ordering::AcqRel);
+            self.inner.sync_data()
+        }
+
+        fn sync_metadata(&self) -> Result<()> {
+            self.inner.sync_metadata()
+        }
+
+        fn file_size(&self) -> Result<u64> {
+            self.inner.file_size()
+        }
+
+        fn set_len(&self, len: u64) -> Result<()> {
+            self.inner.set_len(len)
+        }
+    }
 
     struct FailpointCleanup;
 
@@ -404,5 +471,91 @@ mod tests {
                 .any(|entry| entry.label == "wal.fsync" && entry.outcome == "error"),
             "peer Db::sync skipped the low-offset WAL tail after external checkpoint rebase: {logs:?}"
         );
+    }
+
+    #[test]
+    fn rebase_and_foreground_flush_do_not_wake_background_flusher_early() {
+        let file = CountingSyncFile::new("no-early-wake.wal");
+        let state = AsyncCommitState::new(Arc::clone(&file) as Arc<dyn VfsFile>, 128, 60_000)
+            .expect("create async commit state");
+
+        state.rebase_clean_lsn(0).expect("rebase clean lsn");
+        state.note_write(64);
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(
+            file.sync_count(),
+            0,
+            "rebase_clean_lsn must not wake background flusher before interval expires"
+        );
+        assert_eq!(state.durable_lsn(), 0);
+
+        assert!(
+            state.flush_to_durable().expect("foreground flush succeeds"),
+            "foreground flush should sync post-rebase dirty tail"
+        );
+        assert_eq!(file.sync_count(), 1);
+        assert_eq!(state.durable_lsn(), 64);
+
+        state.note_write(96);
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(
+            file.sync_count(),
+            1,
+            "foreground flush must not wake background flusher before interval expires"
+        );
+        assert_eq!(state.durable_lsn(), 64);
+
+        drop(state);
+        assert_eq!(
+            file.sync_count(),
+            2,
+            "Drop must wake background flusher promptly and perform final flush"
+        );
+    }
+
+    #[test]
+    fn flush_to_durable_handles_concurrent_rebase_without_spinning_or_false_positive() {
+        let file = CountingSyncFile::new("concurrent-rebase.wal");
+        let state = Arc::new(
+            AsyncCommitState::new(Arc::clone(&file) as Arc<dyn VfsFile>, 0, 60_000)
+                .expect("create async commit state"),
+        );
+
+        state.note_write(500);
+        let state_for_hook = Arc::clone(&state);
+        BEFORE_FOREGROUND_FLUSH_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                state_for_hook
+                    .rebase_clean_lsn(100)
+                    .expect("concurrent external rebase");
+            }));
+        });
+        assert!(
+            !state
+                .flush_to_durable()
+                .expect("concurrent rebase supersedes old target cleanly"),
+            "must return false when concurrent rebase establishes an unsynced external tail"
+        );
+        assert_eq!(file.sync_count(), 0);
+        assert_eq!(state.durable_lsn(), 100);
+
+        state.note_write(600);
+        let state_for_hook = Arc::clone(&state);
+        BEFORE_FOREGROUND_FLUSH_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                state_for_hook
+                    .rebase_clean_lsn(0)
+                    .expect("concurrent truncate rebase");
+                state_for_hook.note_write(80);
+            }));
+        });
+        assert!(
+            state
+                .flush_to_durable()
+                .expect("flush covers post-rebase dirty write"),
+            "must return true when a physical sync flushed post-rebase dirty bytes"
+        );
+        assert_eq!(file.sync_count(), 1);
+        assert_eq!(state.durable_lsn(), 80);
     }
 }
