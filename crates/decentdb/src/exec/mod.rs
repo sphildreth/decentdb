@@ -15168,7 +15168,7 @@ fn persisted_row_count_cache_key(state: PersistedTableState) -> PersistedRowCoun
     }
 }
 
-fn cached_persisted_row_count(state: PersistedTableState) -> Option<usize> {
+pub(crate) fn cached_persisted_row_count(state: PersistedTableState) -> Option<usize> {
     let mut cache = PERSISTED_ROW_COUNT_CACHE
         .get_or_init(|| Mutex::new(PersistedRowCountCache::default()))
         .lock()
@@ -15218,8 +15218,13 @@ pub(crate) fn read_persisted_table_row_count<S: PageStore>(
         return Ok(0);
     }
     if !state.pointer.is_table_paged_manifest() {
+        if let Some(row_count) = cached_persisted_row_count(state) {
+            return Ok(row_count);
+        }
         let payload = read_overflow(store, state.pointer)?;
-        return read_table_payload_live_row_count_from_bytes(&payload);
+        let row_count = read_table_payload_live_row_count_from_bytes(&payload)?;
+        cache_persisted_row_count(state, row_count);
+        return Ok(row_count);
     }
 
     if let Some(row_count) = cached_persisted_row_count(state) {

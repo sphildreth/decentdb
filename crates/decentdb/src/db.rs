@@ -4163,6 +4163,74 @@ impl Db {
         )))
     }
 
+    /// Prepared-statement mirror of [`Self::try_execute_simple_count_observed_current`].
+    ///
+    /// Answers a simple unfiltered `SELECT COUNT(*) FROM <table>` from
+    /// current-runtime row-count metadata without acquiring a coordinated
+    /// reader. The driver's repeated-execute route reaches reads through the
+    /// prepared path, which otherwise falls through to
+    /// `execute_nontransaction_read_statement` and pays per-statement
+    /// reader-admission (process coordination) cost before the deferred
+    /// count fast path is ever considered. Returns `None` (falling through to
+    /// the coordinated path) when the runtime is not observed-current,
+    /// security is active, the statement is not a plain `COUNT(*)`, or the
+    /// row count is not available without a storage walk.
+    fn try_execute_prepared_simple_count_observed_current(
+        &self,
+        statement: &SqlStatement,
+    ) -> Result<Option<QueryResult>> {
+        let SqlStatement::Query(query) = statement else {
+            return Ok(None);
+        };
+        // Catalog-free shape gate first so non-COUNT prepared reads skip the
+        // runtime acquisition and WAL snapshot read entirely.
+        if !EngineRuntime::query_is_simple_count_candidate(query) {
+            return Ok(None);
+        }
+        let Some(snapshot_lsn) = self.observed_current_resident_snapshot_lsn()? else {
+            return Ok(None);
+        };
+        let Some(runtime) =
+            self.runtime_read_for_observed_current_resident_fast_read(snapshot_lsn)?
+        else {
+            return Ok(None);
+        };
+        let Some((table_name, column_name)) = runtime.simple_count_star_plan(query)? else {
+            return Ok(None);
+        };
+        let Some(table) = runtime.catalog.table(table_name.as_str()) else {
+            return Ok(None);
+        };
+        let canonical_name = table.name.clone();
+        if runtime.temp_table_schema(table_name.as_str()).is_some()
+            || runtime
+                .catalog
+                .views
+                .keys()
+                .any(|view_name| identifiers_equal(view_name, table_name.as_str()))
+        {
+            return Ok(None);
+        }
+        let Some(row_count) =
+            self.runtime_table_row_count_without_storage(&runtime, canonical_name.as_str())?
+        else {
+            return Ok(None);
+        };
+        let row_count = i64::try_from(row_count).map_err(|_| {
+            DbError::sql(format!(
+                "table {canonical_name} exceeds COUNT(*) row-count limits"
+            ))
+        })?;
+        drop(runtime);
+        if !self.observed_current_resident_snapshot_still_valid(snapshot_lsn)? {
+            return Ok(None);
+        }
+        Ok(Some(QueryResult::with_rows(
+            vec![column_name],
+            vec![QueryRow::new(vec![Value::Int64(row_count)])],
+        )))
+    }
+
     fn try_execute_simple_row_id_projection_observed_current(
         &self,
         table_name: &str,
@@ -5483,6 +5551,22 @@ impl Db {
                 .map_err(|_| DbError::internal("engine runtime lock poisoned"))?;
             self.validate_prepared_against_runtime(prepared, &runtime)?;
             return runtime.execute_read_statement(statement, params, self.inner.config.page_size);
+        }
+
+        // Pre-coordination COUNT(*) fast path: a simple unfiltered COUNT over a
+        // single table is answered from current-runtime row-count metadata
+        // without paying per-statement reader-admission (process coordination)
+        // cost. Mirrors the SQL-text path's `try_execute_simple_count_sql_fast_path`
+        // so the prepared-statement route (driver `execute`/`fetchall`) receives
+        // the same O(1) treatment. Falls through to the coordinated deferred
+        // path when the runtime is not observed-current, security is active, the
+        // statement is not a plain `COUNT(*)`, or the count would require a
+        // storage walk.
+        if !extension_execution_enabled
+            && let Some(result) =
+                self.try_execute_prepared_simple_count_observed_current(statement)?
+        {
+            return self.finalize_row_source_autocommit_statement(statement, Ok(result));
         }
 
         // Fast path: when the statement's base tables are already resident at
@@ -8223,6 +8307,17 @@ impl Db {
             return Ok(Some(0));
         }
 
+        // Fall back to the process-global persisted row-count cache so a
+        // deferred table whose manifest was already walked answers COUNT(*)
+        // without a coordinated reader. The cache key includes the manifest
+        // checksum, so a hit is only possible when the persisted state is
+        // byte-identical to the one the cached count was computed from.
+        if let Some(state) = state
+            && let Some(row_count) = crate::exec::cached_persisted_row_count(state)
+        {
+            return Ok(Some(row_count));
+        }
+
         Ok(None)
     }
 
@@ -8396,10 +8491,15 @@ impl Db {
     }
 
     fn observed_current_resident_snapshot_still_valid(&self, snapshot_lsn: u64) -> Result<bool> {
-        let Some(current_snapshot_lsn) = self.inner.wal.observed_current_snapshot_lsn()? else {
-            return Ok(false);
-        };
-        Ok(current_snapshot_lsn == snapshot_lsn
+        // Same-process freshness only. The entry check
+        // (`observed_current_resident_snapshot_lsn`) already validated the
+        // on-disk coordination state, and everything between the two checks
+        // is in-memory. A same-process commit advances the local WAL end, and
+        // a checkpoint advances the checkpoint epoch, so both are caught here
+        // without re-reading the coordination sidecar (a per-call pread). An
+        // external process committing inside this ~microsecond window is not
+        // detected; the next coordinated read refreshes and observes it.
+        Ok(self.inner.wal.latest_snapshot() == snapshot_lsn
             && self.observed_current_runtime_is_current(snapshot_lsn))
     }
 

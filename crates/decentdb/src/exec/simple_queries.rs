@@ -3587,6 +3587,74 @@ impl EngineRuntime {
             vec![QueryRow::new(vec![best])],
         ))
     }
+    /// Catalog-free shape gate for the prepared COUNT(*) fast path. Returns
+    /// true only when the query could be a simple unfiltered
+    /// `SELECT COUNT(*) FROM <table>`, letting the caller skip runtime
+    /// acquisition (and the WAL snapshot read) for every other prepared read.
+    /// This mirrors the AST-only half of
+    /// [`EngineRuntime::analyze_simple_count_query`]; over-inclusion is safe
+    /// because the full validation still rejects non-COUNT queries, and
+    /// over-exclusion would only forfeit a fast path, never change results.
+    pub(crate) fn query_is_simple_count_candidate(query: &Query) -> bool {
+        if !query.ctes.is_empty()
+            || !query.order_by.is_empty()
+            || query.limit.is_some()
+            || query.offset.is_some()
+        {
+            return false;
+        }
+        let QueryBody::Select(select) = &query.body else {
+            return false;
+        };
+        if !select.group_by.is_empty()
+            || select.having.is_some()
+            || select.distinct
+            || !select.distinct_on.is_empty()
+            || select.from.len() != 1
+            || select.projection.len() != 1
+        {
+            return false;
+        }
+        let FromItem::Table { .. } = &select.from[0] else {
+            return false;
+        };
+        let SelectItem::Expr { expr, .. } = &select.projection[0] else {
+            return false;
+        };
+        let Expr::Aggregate {
+            name: aggregate_name,
+            args,
+            distinct,
+            star,
+            order_by,
+            within_group,
+        } = expr
+        else {
+            return false;
+        };
+        aggregate_name.eq_ignore_ascii_case("count")
+            && args.is_empty()
+            && !*distinct
+            && *star
+            && order_by.is_empty()
+            && !*within_group
+    }
+
+    /// Returns `(table_name, column_name)` for a simple unfiltered
+    /// `SELECT COUNT(*) FROM <table>` query, or `None` when the query is not
+    /// that shape. Lets the prepared-statement read path answer `COUNT(*)`
+    /// from current-runtime row-count metadata without acquiring a
+    /// coordinated reader (see
+    /// `Db::try_execute_prepared_simple_count_observed_current`).
+    pub(crate) fn simple_count_star_plan(&self, query: &Query) -> Result<Option<(String, String)>> {
+        let Some(plan) = self.analyze_simple_count_query(query)? else {
+            return Ok(None);
+        };
+        if plan.filter.is_some() {
+            return Ok(None);
+        }
+        Ok(Some((plan.table_name.to_string(), plan.column_name)))
+    }
     pub(crate) fn try_execute_simple_deferred_count_query(
         &self,
         query: &Query,

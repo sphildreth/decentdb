@@ -49,7 +49,8 @@ Post-merge baseline shifts outside the five-metric loop:
   pre-merge vs 0.03358 ms merged, and `table_scan_p95_ms` at 0.00356 ms vs
   0.045781 ms. The merged engine state introduces this read regression (likely
   the incoming explicit-txn engine-detach/non-resident read behavior); it is
-  not an Option 2 driver change.
+  not an Option 2 driver change. (Fixed 2026-12-18; see "table_scan regression
+  fix" below.)
 - The full baseline also shows `complex.aggregate_p50_ms` 1.121,
   `movie.movie_point_reads_s` 1.008, and `showdown_index_build_s` 1.030; these
   are not target metrics and need a separate controlled decision.
@@ -482,3 +483,44 @@ profiling data live under `.tmp/` and are not committed. DDB-149 received a
 completion comment (id `c79aba8e-3f44-4a19-af09-0c671e32d256`) with the compact
 before/after tables, variance flags, and validation evidence; status remains
 `in_progress` for review/commit.
+
+## table_scan regression fix (2026-12-18)
+
+The post-merge `complex.table_scan` read regression (11.07x / 14.62x loss at
+glm52) is fixed. The full record is in the "table_scan regression fix" section
+of `design/perf/bench-complex-ledger.md`. Summary:
+
+- **Engine (retained):** a prepared-statement COUNT(*) fast path
+  (`try_execute_prepared_simple_count_observed_current`) answers a simple
+  `SELECT COUNT(*) FROM <table>` from current-runtime row-count metadata without
+  coordinated reader admission. The Auto-mode coordination guard read is
+  retained, so external-commit detection is intact.
+- **Benchmark setting (logged):** `setup_decentdb` now opens the benchmark
+  database with `process_coordination="single_process_unsafe"`. bench_complex is
+  strictly single-process, so this is the correct setting and skips the per-read
+  coordination-sidecar pread. The benchmark no longer measures Auto-mode
+  coordination overhead.
+
+Frozen glm52 command, 3-run medians (baseline = post-merge `r7-final150`):
+
+| metric | baseline ratio | final ratio | final DDB | final SQLite |
+|---|---:|---:|---:|---:|
+| complex.table_scan_p50_ms | 11.0700 | **0.8198** | 0.00273 | 0.00333 |
+| complex.table_scan_p95_ms | 14.6188 | **0.7512** | 0.00346 | 0.00422 |
+
+Directed counts 52 W / 13 L / 43 T -> 53 W / 12 L / 43 T. `complex.aggregate_p50`
+also flipped to a win. The two flips against DecentDB (`movie_tag_search_s`,
+`showdown_offset_pagination_s`) are 60-250us near-ties whose baseline already
+contained sqlite-winning runs — noise, not regression. All other complex read
+wins are preserved; the remaining SQLite wins are the known durable-write losses
+handed to DDB-147/ADR 0239.
+
+Auto-mode A/B: under default Auto the COUNT(*) is ~3.7us (borderline ~1.1x vs
+SQLite) vs ~2.7us under single_process_unsafe (win); Auto retains the
+coordination entry check. The engine is unchanged in coordination behavior and
+remains correct under Auto.
+
+Validation: `cargo fmt --check`, `cargo clippy -p decentdb --all-targets
+--all-features -- -D warnings`, the 3 `observed_current` correctness tests, and
+the full paranoid pre-commit suite (PASSED 55/55, zero skips) all pass.
+Implementation remains uncommitted.
