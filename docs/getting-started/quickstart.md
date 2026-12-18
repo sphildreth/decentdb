@@ -9,7 +9,7 @@ Add the published crate:
 ```bash
 cargo add decentdb
 # or pin the current release
-cargo add decentdb@3.1.0
+cargo add decentdb@3.2.0
 ```
 
 Building the crate compiles the bundled PostgreSQL parser and, with default

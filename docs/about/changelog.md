@@ -7,31 +7,102 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.2.0] - 2026-12-18
+
+This minor release adds the compact row-view C ABI and combined fetch helpers,
+ships coordinated shared-WAL auto-checkpointing and targeted DML/read fast
+paths, and includes native Python statement/result fast paths plus checkpoint
+epoch tracking fixes.
+
+**ABI:** C ABI version remains 7; this release adds functions and structs only:
+`ddb_compact_value_t` (24 bytes) and the combined
+`ddb_stmt_reset_step_fetch_row_views`,
+`ddb_stmt_rebind_values_fetch_row_views`,
+`ddb_stmt_reset_step_fetch_compact_row_views`, and
+`ddb_stmt_rebind_values_fetch_compact_row_views` helpers. Existing C ABI
+signatures and semantics are unchanged; minimum binding versions are unchanged.
+
+**File format:** database format remains 16; no migration parser is required.
+Backup format remains 1.
+
+**Bindings:** Python, .NET, Java/JDBC, DBeaver, Dart/Flutter, Node, Go, web, and
+the C ABI are versioned 3.2.0 in lockstep. The Python driver includes the native
+statement/result fast paths and the new C ABI symbols are available to C and
+native bindings.
+
+**Platforms:** no target changes. Release artifacts continue to cover Linux
+x86_64/aarch64, macOS x86_64/arm64, and Windows x86_64; Python wheels cover
+CPython 3.12-3.15.
+
+### Added
+
+- **Compact row-view C ABI and combined fetch helpers**: new 24-byte
+  `ddb_compact_value_t` cells reduce per-cell marshalling for high-frequency
+  fetch loops, and four additive helpers combine reset/rebind, execution, and
+  wide or compact row-view fetch in one call. Existing wide row-view functions
+  and their semantics are unchanged.
+- **Targeted engine fast paths** (ADR 0243, DDB-148): tag search can select the
+  table carrying the single-table equality filter as the inner-join root when
+  doing so preserves result order; a filtered inner-join parent plus left-join
+  aggregate fast path verifies functional grouping before use; literal
+  `INSERT ... ON CONFLICT` statements reuse the prepared-insert path; and cached
+  prepared reads dispatch their join plans directly. The generic executor and
+  planner remain the fallback for unsupported shapes.
+- **Native Python statement/result fast paths** (ADR 0242, DDB-148): repeated
+  parameterized SELECTs can use the native `execute_fetchall_generic` path
+  instead of per-row Python orchestration, and zero-parameter DML inside explicit
+  transactions now takes the fast path.
+- **Coordinated shared-WAL auto-checkpoint** (ADR 0244): shared-WAL file
+  databases now auto-checkpoint when no readers are active and wake the
+  background checkpointer when readers are present. Checkpoint completion
+  refreshes the shared page-zero header and invalidates cached pages on live
+  sibling in-process handles.
+
 ### Changed
 
-- Refreshed the Go toolchain to 1.27.5 in the release, dependency-platform
-  validation, and memory-safety workflows. The Go binding module minimum
-  remains Go 1.27.2.
-- Hardened the Memory Safety Nightly workflow: the sanitizer and Miri steps
-  pin `RUSTUP_TOOLCHAIN=nightly` because `rust-toolchain.toml` pins stable
-  1.100.1, and the Python Memcheck probe now installs only the `sqlalchemy`
-  extra plus pytest and psutil so NumPy/Rich extension allocations no longer
-  drown out the engine leak oracle.
-- Extended the Valgrind suppression files with narrow exceptions: glibc loader
-  bookkeeping that stays allocated when CPython `dlopen()`s extension modules
-  (`python.supp`), and process-lifetime paged manifest cache and persisted row
-  count cache allocations (`rust.supp`). All other definite and possible leaks
-  still fail the probes.
+- **Default auto-checkpoint threshold** (ADR 0244):
+  `DbConfig::default().wal_checkpoint_threshold_pages` changes from `4096` to
+  `1000` (approximately 4 MiB at the default 4 KiB page size). The 64 MiB byte
+  threshold, `WalSyncMode::Full`, and the one-required-WAL-sync-per-commit
+  contract are unchanged.
+- **Checkpoint pipeline** (ADR 0244): clean WALs take a no-op path without
+  extra fsyncs, multi-run copyback uses the pipelined I/O worker, and freed-heap
+  trimming is skipped below 4 MiB of copyback.
+- **Resident and paged DML/read efficiency** (ADR 0244): resident deletes no
+  longer deep-clone table data, detached transaction placeholders are recycled,
+  paged rewrites decode only needed chunk payloads, single-column numeric
+  arithmetic updates stay in raw page bytes when constraints permit, and
+  prepared reads skip unnecessary paged-table locking and dispatch cached join
+  plans directly.
+- **Python batching and COUNT(*) reads**: `executemany` uses stack buffers and
+  bounded batches below the glibc mmap threshold, and simple unfiltered
+  `SELECT COUNT(*)` can answer from current-runtime row-count metadata without
+  per-statement reader coordination when safe.
+- **WAL async commit flushing**: foreground durability barriers now serialize
+  with background flushes and track checkpoint rebase epochs, and shutdown uses
+  a dedicated wakeup rather than sharing the barrier notification path.
+- **Toolchain and memory-safety CI**: the Go toolchain is refreshed to 1.27.5
+  in the release, dependency-platform validation, and memory-safety workflows;
+  sanitizer and Miri steps pin `RUSTUP_TOOLCHAIN=nightly`; the Python Memcheck
+  probe installs only the `sqlalchemy` extra plus pytest and psutil; and narrow
+  Valgrind suppressions were added for glibc loader bookkeeping plus
+  process-lifetime Rust manifest and row-count caches.
 
 ### Fixed
 
-- Coverage runs no longer risk shared profile files: tests that spawn CLI
-  child processes (backup kill/resume, `serve`, `sync serve`/`relay serve`,
-  and the streaming bulk-load crash child) now give each child its own
-  `LLVM_PROFILE_FILE` target.
-- Engine unit tests that assert fast-path-specific execution paths now skip
-  themselves under `DDB_DISABLE_FAST_PATHS=1`, matching the documented
-  differential-testing convention.
+- **Checkpoint epoch tracking**: pager and runtime checkpoint epochs are now
+  tracked separately, concurrent opens refresh pager state after auto-checkpoint,
+  and readers reload deferred runtime state when an auto-checkpoint advances the
+  snapshot even if the post-checkpoint LSN matches the pre-checkpoint LSN.
+- **Async WAL commit barrier races**: a durability barrier that overlaps a
+  checkpoint rebase no longer treats the superseded pre-rebase target as
+  durable, and shutdown cannot race foreground barrier notification.
+- **Coverage profile isolation**: tests that spawn CLI child processes (backup
+  kill/resume, `serve`, `sync serve`/`relay serve`, and the streaming bulk-load
+  crash child) now give each child its own `LLVM_PROFILE_FILE` target.
+- **Fast-path test gating**: engine unit tests that assert fast-path-specific
+  execution paths now skip themselves under `DDB_DISABLE_FAST_PATHS=1`, matching
+  the documented differential-testing convention.
 
 ## [3.1.1] - 2026-12-15
 

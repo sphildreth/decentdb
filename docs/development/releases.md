@@ -111,7 +111,7 @@ File `nuget-manual.yml` if you use it.
 
 ## crates.io publication
 
-The `decentdb` engine crate is published to crates.io (currently 3.1.0, first
+The `decentdb` engine crate is published to crates.io (currently 3.2.0, first
 published 2026-12-08). The CLI, migration, benchmark, and former parser wrapper
 crates are unpublished internals. Check the live version with:
 
@@ -143,7 +143,7 @@ curl -sSI https://docs.rs/decentdb | head -n 1
 ## PyPI publication
 
 The Python driver is published to PyPI as the `decentdb` package (currently
-3.1.0, first real release 2026-12-13). It is a required release destination
+3.2.0, first real release 2026-12-13). It is a required release destination
 alongside crates.io and NuGet, not an optional follow-up. Check the live
 version with:
 
