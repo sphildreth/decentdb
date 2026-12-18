@@ -3264,7 +3264,8 @@ impl EngineRuntime {
         expected_state: PersistedTableState,
     ) -> Option<Arc<TablePageManifest>> {
         if let Ok(hot) = self.hot_written_paged_manifest.lock()
-            && let Some((_, hot_state, hot_manifest)) = hot.iter().find(|(hot_name, _, _)| hot_name == table_name)
+            && let Some((_, hot_state, hot_manifest)) =
+                hot.iter().find(|(hot_name, _, _)| hot_name == table_name)
             && hot_state.pointer == expected_state.pointer
             && hot_state.checksum == expected_state.checksum
             && hot_state.row_count == expected_state.row_count
@@ -3639,9 +3640,9 @@ impl EngineRuntime {
                         && delta.deleted_rows.is_empty()
                         && delta.append_count == 0;
                     if preserve_existing_pk_index_root {
-                        let needs_locator_cache =
-                            self.should_cache_deferred_paged_row_locators(&canonical_table_name)
-                                && new_state.row_count <= 4096;
+                        let needs_locator_cache = self
+                            .should_cache_deferred_paged_row_locators(&canonical_table_name)
+                            && new_state.row_count <= 4096;
                         if needs_locator_cache {
                             let cache = match build_deferred_paged_row_locator_cache_from_directory(
                                 new_state,
@@ -5420,7 +5421,11 @@ impl EngineRuntime {
             return;
         }
         self.dirty_tables_mut().insert(table_name.clone());
-        let updated_rows = &mut self.paged_mutations.entry(table_name).or_default().updated_rows;
+        let updated_rows = &mut self
+            .paged_mutations
+            .entry(table_name)
+            .or_default()
+            .updated_rows;
         if let Some(existing) = updated_rows.get_mut(&row_id) {
             existing.clear();
             existing.extend_from_slice(values);
@@ -5519,9 +5524,7 @@ impl EngineRuntime {
             if let Some(delta) = self.paged_mutations.get_mut(&table_name) {
                 delta.updated_rows.remove(&row_id);
                 delta.original_rows.remove(&row_id);
-                if !delta.has_updates()
-                    && delta.deleted_rows.is_empty()
-                    && delta.append_count == 0
+                if !delta.has_updates() && delta.deleted_rows.is_empty() && delta.append_count == 0
                 {
                     self.paged_mutations.remove(&table_name);
                     self.dirty_tables_mut().remove(&table_name);

@@ -1441,7 +1441,10 @@ mod tests {
             prepared.child_index_hydration_targets().as_slice(),
             &[] as &[(&str, &str)]
         );
-        assert_eq!(prepared.affected_table_names().as_slice(), &["parent", "child"]);
+        assert_eq!(
+            prepared.affected_table_names().as_slice(),
+            &["parent", "child"]
+        );
     }
 
     #[test]
@@ -2106,15 +2109,17 @@ mod tests {
         for i in 1..=2_500_i64 {
             let votes = match i {
                 1 => Value::Null,
-                2 => Value::Int64(63),   // zigzag(63)=126 -> zigzag(64)=128 (1 byte -> 2 bytes)
-                3 => Value::Int64(64),   // zigzag(64)=128 -> zigzag(63)=126 (2 bytes -> 1 byte)
+                2 => Value::Int64(63), // zigzag(63)=126 -> zigzag(64)=128 (1 byte -> 2 bytes)
+                3 => Value::Int64(64), // zigzag(64)=128 -> zigzag(63)=126 (2 bytes -> 1 byte)
                 _ => Value::Int64(100 + i),
             };
             db.execute_with_params(
                 "INSERT INTO movies VALUES ($1, $2, $3, $4)",
                 &[
                     Value::Int64(i),
-                    Value::Text(format!("Movie Title Padding String Number {i} to force multi chunk layout")),
+                    Value::Text(format!(
+                        "Movie Title Padding String Number {i} to force multi chunk layout"
+                    )),
                     votes,
                     Value::Float64(7.5 + (i % 10) as f64 * 0.1),
                 ],
@@ -2158,10 +2163,14 @@ mod tests {
             .expect("update rating returning");
         assert_eq!(ret.rows().len(), 100);
         assert_eq!(ret.rows()[0].values()[0], Value::Int64(1));
-        assert!((match ret.rows()[0].values()[1] {
-            Value::Float64(v) => v,
-            _ => panic!("expected Float64"),
-        } - 7.61).abs() < 1e-12);
+        assert!(
+            (match ret.rows()[0].values()[1] {
+                Value::Float64(v) => v,
+                _ => panic!("expected Float64"),
+            } - 7.61)
+                .abs()
+                < 1e-12
+        );
 
         // Update + revert in one transaction to exercise lazy previous-chunk checksum reuse on commit.
         db.begin_transaction().expect("begin revert txn");

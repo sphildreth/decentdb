@@ -5,9 +5,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::thread;
 
 use crate::config::DbConfig;
 use crate::error::{DbError, Result};
@@ -45,14 +44,9 @@ pub(crate) fn acquire(
                 "existing same-process WAL handle was opened without process coordination",
             ));
         }
-        while existing.checkpoint_pending.load(Ordering::SeqCst) {
-            thread::yield_now();
-        }
         let handle = WalHandle { inner: existing };
         handle.register_pager(pager)?;
-        while handle.inner.checkpoint_pending.load(Ordering::SeqCst) {
-            thread::yield_now();
-        }
+        let _reader = handle.begin_reader()?;
         let on_disk_header = pager.header_from_disk()?;
         pager.refresh_from_disk(on_disk_header)?;
         return Ok(handle);

@@ -129,7 +129,9 @@ impl Db {
         {
             return Ok(None);
         }
-        if runtime.temp_table_schema(plan.table_name.as_str()).is_some()
+        if runtime
+            .temp_table_schema(plan.table_name.as_str())
+            .is_some()
             || runtime
                 .catalog
                 .views
@@ -176,8 +178,8 @@ impl Db {
         let Some(plan) = prepared.simple_ordered_row_id_projection.as_ref() else {
             return Ok(None);
         };
-        let Some(runtime) =
-            self.try_resident_read_for_prepared_table_statement(prepared, plan.table_name.as_str())?
+        let Some(runtime) = self
+            .try_resident_read_for_prepared_table_statement(prepared, plan.table_name.as_str())?
         else {
             return Ok(None);
         };
@@ -1247,8 +1249,7 @@ impl Db {
     pub(crate) fn prepared_delete_all_index_hydration_targets<'a>(
         prepared_delete: &'a PreparedSimpleDelete,
     ) -> smallvec::SmallVec<[(&'a str, &'a str); 8]> {
-        let mut targets: smallvec::SmallVec<[(&'a str, &'a str); 8]> =
-            smallvec::SmallVec::new();
+        let mut targets: smallvec::SmallVec<[(&'a str, &'a str); 8]> = smallvec::SmallVec::new();
         for target in prepared_delete.child_index_hydration_targets() {
             if !targets.contains(&target) {
                 targets.push(target);

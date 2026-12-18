@@ -254,7 +254,7 @@ impl PreparedSimpleDelete {
         for dependency in &self.dependency_table_names {
             if !table_names
                 .iter()
-                .any(|name| identifiers_equal(*name, dependency))
+                .any(|name| identifiers_equal(name, dependency))
             {
                 table_names.push(dependency.as_str());
             }
@@ -270,7 +270,7 @@ impl PreparedSimpleDelete {
                 if child.child_index_name.is_none()
                     && !table_names
                         .iter()
-                        .any(|name| identifiers_equal(*name, &child.child_table_name))
+                        .any(|name| identifiers_equal(name, &child.child_table_name))
                 {
                     table_names.push(child.child_table_name.as_str());
                 }
@@ -280,7 +280,7 @@ impl PreparedSimpleDelete {
         for dependency in &self.dependency_table_names {
             if !table_names
                 .iter()
-                .any(|name| identifiers_equal(*name, dependency))
+                .any(|name| identifiers_equal(name, dependency))
             {
                 table_names.push(dependency.as_str());
             }
@@ -1447,7 +1447,10 @@ impl EngineRuntime {
                 }
 
                 let mut indexes_remain_fresh = all_indexes_present;
-                for (index, affected) in prepared.indexes.iter().zip(affected_indexes.iter().copied())
+                for (index, affected) in prepared
+                    .indexes
+                    .iter()
+                    .zip(affected_indexes.iter().copied())
                 {
                     if !affected {
                         continue;
@@ -1613,8 +1616,10 @@ impl EngineRuntime {
                 }
                 let mut indexes_remain_fresh = all_indexes_present;
                 if any_affected_fresh_index {
-                    for (index, affected) in
-                        prepared.indexes.iter().zip(affected_indexes.iter().copied())
+                    for (index, affected) in prepared
+                        .indexes
+                        .iter()
+                        .zip(affected_indexes.iter().copied())
                     {
                         if !affected || !self.prepared_btree_index_is_fresh(index) {
                             continue;
@@ -2156,17 +2161,17 @@ impl EngineRuntime {
                                 )));
                             }
                         };
-                        for (&row_id, &row_idx) in matching_row_ids.iter().zip(row_indexes.iter())
-                        {
+                        for (&row_id, &row_idx) in matching_row_ids.iter().zip(row_indexes.iter()) {
                             let row_values = &rows[row_idx].values;
                             for index in prepared_indexes {
-                                let Some(old_key) = prepared_btree_index_key_if_row_should_be_indexed(
-                                    self,
-                                    Some(&prepared.table),
-                                    &prepared.table_name,
-                                    index,
-                                    row_values,
-                                )?
+                                let Some(old_key) =
+                                    prepared_btree_index_key_if_row_should_be_indexed(
+                                        self,
+                                        Some(&prepared.table),
+                                        &prepared.table_name,
+                                        index,
+                                        row_values,
+                                    )?
                                 else {
                                     continue;
                                 };
@@ -2210,13 +2215,14 @@ impl EngineRuntime {
                         };
                         for (row_id, row_values) in &target_rows {
                             for index in prepared_indexes {
-                                let Some(old_key) = prepared_btree_index_key_if_row_should_be_indexed(
-                                    self,
-                                    Some(&prepared.table),
-                                    &prepared.table_name,
-                                    index,
-                                    row_values,
-                                )?
+                                let Some(old_key) =
+                                    prepared_btree_index_key_if_row_should_be_indexed(
+                                        self,
+                                        Some(&prepared.table),
+                                        &prepared.table_name,
+                                        index,
+                                        row_values,
+                                    )?
                                 else {
                                     continue;
                                 };
@@ -2248,10 +2254,7 @@ impl EngineRuntime {
             };
             if is_resident && fast_prepared_indexes {
                 let table_data = self.table_data_mut(&prepared.table_name).ok_or_else(|| {
-                    DbError::internal(format!(
-                        "table data for {} is missing",
-                        prepared.table_name
-                    ))
+                    DbError::internal(format!("table data for {} is missing", prepared.table_name))
                 })?;
                 table_data.mark_rows_deleted(matching_row_ids.iter());
                 self.mark_table_row_ids_deleted(&prepared.table_name, &matching_row_ids);
@@ -2290,12 +2293,13 @@ impl EngineRuntime {
                     )?);
                 }
                 if is_resident {
-                    let table_data = self.table_data_mut(&prepared.table_name).ok_or_else(|| {
-                        DbError::internal(format!(
-                            "table data for {} is missing",
-                            prepared.table_name
-                        ))
-                    })?;
+                    let table_data =
+                        self.table_data_mut(&prepared.table_name).ok_or_else(|| {
+                            DbError::internal(format!(
+                                "table data for {} is missing",
+                                prepared.table_name
+                            ))
+                        })?;
                     table_data.mark_existing_row_set_deleted(&deleted_row_ids);
                     self.mark_table_rows_deleted(&prepared.table_name, &deleted_row_ids);
                 } else {
@@ -2974,8 +2978,7 @@ impl EngineRuntime {
         if additional == 0 {
             return;
         }
-        if let Some(TableRowSource::Resident(data)) =
-            self.tables_mut().get_mut(catalog_table_name)
+        if let Some(TableRowSource::Resident(data)) = self.tables_mut().get_mut(catalog_table_name)
         {
             Arc::make_mut(&mut Arc::make_mut(data).rows).reserve(additional);
         }
@@ -3080,7 +3083,12 @@ impl EngineRuntime {
 
         let apply_options = encoded_values.map_or_else(
             PreparedInsertApplyOptions::caller_tracks_next_row_id,
-            |scratch| PreparedInsertApplyOptions::caller_tracks_next_row_id_reusing(scratch, defer_dirty_mark),
+            |scratch| {
+                PreparedInsertApplyOptions::caller_tracks_next_row_id_reusing(
+                    scratch,
+                    defer_dirty_mark,
+                )
+            },
         );
         let outcome = self.apply_prepared_simple_insert_candidate_with_next_row_id_mode(
             prepared,
@@ -4350,9 +4358,7 @@ impl EngineRuntime {
 
         if raw_fast_eligible {
             let need_index_changes = indexes_to_update.iter().any(|idx| idx.fresh);
-            let returning_proj = returning_spec
-                .as_ref()
-                .map(|(_, cols)| cols.as_slice());
+            let returning_proj = returning_spec.as_ref().map(|(_, cols)| cols.as_slice());
             let owned_manifest = self.take_owned_paged_manifest(&table.name)?;
             let result = super::apply_raw_paged_numeric_arithmetic_update(
                 owned_manifest,
@@ -4396,13 +4402,7 @@ impl EngineRuntime {
                                     continue;
                                 }
                                 if !apply_runtime_index_update_for_row_change(
-                                    self,
-                                    table,
-                                    index,
-                                    row_id,
-                                    &old_row,
-                                    &new_row,
-                                    None,
+                                    self, table, index, row_id, &old_row, &new_row, None,
                                 )? && !stale_indexes.contains(&index.name)
                                 {
                                     stale_indexes.push(index.name.clone());
@@ -7841,8 +7841,7 @@ fn validate_prepared_insert(
             if parent_index_is_authoritative {
                 continue;
             }
-            if !row_id_set_has_live_row(runtime, &foreign_key.parent_table_name, matched_row_ids)?
-            {
+            if !row_id_set_has_live_row(runtime, &foreign_key.parent_table_name, matched_row_ids)? {
                 return Err(DbError::constraint(format!(
                     "foreign key on {} references missing parent row in {}",
                     prepared.table_name, foreign_key.parent_table_name
@@ -7878,10 +7877,9 @@ fn validate_prepared_insert(
             .map(|value| (*value).clone())
             .collect::<Vec<_>>();
         let encoded = encode_composite_index_key_for_index(parent_index_schema, &values)?;
-        let matched_row_ids =
-            keys.row_ids_for_key(&RuntimeBtreeKey::Encoded(RuntimeEncodedKey::from_vec(
-                encoded,
-            )));
+        let matched_row_ids = keys.row_ids_for_key(&RuntimeBtreeKey::Encoded(
+            RuntimeEncodedKey::from_vec(encoded),
+        ));
         if matched_row_ids.is_empty() {
             return Err(DbError::constraint(format!(
                 "foreign key on {} references missing parent row in {}",
@@ -9733,10 +9731,14 @@ fn row_id_set_has_live_row(
     match row_ids {
         RuntimeRowIdSet::Empty => Ok(false),
         RuntimeRowIdSet::Single(row_id) => row_ids_have_live_row(runtime, table_name, [row_id]),
-        RuntimeRowIdSet::Contiguous { start, len } => {
-            row_ids_have_live_row(runtime, table_name, (0..len).map(|offset| start + offset as i64))
+        RuntimeRowIdSet::Contiguous { start, len } => row_ids_have_live_row(
+            runtime,
+            table_name,
+            (0..len).map(|offset| start + offset as i64),
+        ),
+        RuntimeRowIdSet::Many(ids) => {
+            row_ids_have_live_row(runtime, table_name, ids.iter().copied())
         }
-        RuntimeRowIdSet::Many(ids) => row_ids_have_live_row(runtime, table_name, ids.iter().copied()),
         RuntimeRowIdSet::Owned(ids) => row_ids_have_live_row(runtime, table_name, ids),
     }
 }

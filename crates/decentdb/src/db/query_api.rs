@@ -131,8 +131,9 @@ pub(super) fn parse_simple_ordered_limit_offset_select_sql(
     if !trimmed.is_ascii() || trimmed.len() <= 7 || !trimmed[..7].eq_ignore_ascii_case("select ") {
         return None;
     }
-    let from_index = find_ascii_case_insensitive(trimmed, " from ")?;
-    let projection_sql = trimmed[7..from_index].trim();
+    let after_select = &trimmed[7..];
+    let from_index = find_ascii_case_insensitive(after_select, " from ")?;
+    let projection_sql = after_select[..from_index].trim();
     if projection_sql.is_empty()
         || projection_sql == "*"
         || contains_ascii_case_insensitive(projection_sql, "distinct ")
@@ -153,7 +154,7 @@ pub(super) fn parse_simple_ordered_limit_offset_select_sql(
             alias: None,
         });
     }
-    let after_from = trimmed[from_index + 6..].trim();
+    let after_from = after_select[from_index + 6..].trim();
     let order_marker = " order by ";
     let order_index = find_ascii_case_insensitive(after_from, order_marker)?;
     let table_ident = after_from[..order_index].trim();

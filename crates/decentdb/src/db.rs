@@ -1077,6 +1077,7 @@ struct DbInner {
     last_runtime_lsn: AtomicU64,
     writer_last_commit_lsn: AtomicU64,
     last_seen_checkpoint_epoch: AtomicU64,
+    last_pager_checkpoint_epoch: AtomicU64,
     last_explicit_checkpoint_epoch: AtomicU64,
     sql_write_lock: Mutex<()>,
     sql_txn: Mutex<SqlTxnSlot>,
@@ -2491,11 +2492,11 @@ impl Db {
 
     fn refresh_pager_after_checkpoint(&self) -> Result<()> {
         let latest_checkpoint_epoch = self.inner.wal.checkpoint_epoch();
-        let last_seen_checkpoint_epoch = self
+        let last_pager_checkpoint_epoch = self
             .inner
-            .last_seen_checkpoint_epoch
+            .last_pager_checkpoint_epoch
             .load(Ordering::Acquire);
-        if latest_checkpoint_epoch == last_seen_checkpoint_epoch {
+        if latest_checkpoint_epoch == last_pager_checkpoint_epoch {
             return Ok(());
         }
 
@@ -2505,7 +2506,7 @@ impl Db {
             self.inner.pager.refresh_from_disk(on_disk_header)?;
         }
         self.inner
-            .last_seen_checkpoint_epoch
+            .last_pager_checkpoint_epoch
             .store(latest_checkpoint_epoch, Ordering::Release);
         Ok(())
     }
@@ -2674,10 +2675,10 @@ impl Db {
         let pages: Vec<_> = pages.into_iter().collect();
         let max_page_count = self.inner.wal.max_page_count().max(max_page_id);
         let checkpoint_epoch_before = self.inner.wal.checkpoint_epoch();
-        let committed_lsn = self
-            .inner
-            .wal
-            .commit_pages(&self.inner.pager, pages, max_page_count)?;
+        let committed_lsn =
+            self.inner
+                .wal
+                .commit_pages(&self.inner.pager, pages, max_page_count)?;
         let checkpoint_epoch_after = self.inner.wal.checkpoint_epoch();
         if checkpoint_epoch_after != checkpoint_epoch_before {
             self.inner
@@ -2903,6 +2904,9 @@ impl Db {
         {
             self.inner
                 .last_seen_checkpoint_epoch
+                .store(checkpoint_epoch, Ordering::Release);
+            self.inner
+                .last_pager_checkpoint_epoch
                 .store(checkpoint_epoch, Ordering::Release);
             self.inner
                 .last_runtime_lsn
@@ -5261,7 +5265,8 @@ impl Db {
             }
         }
 
-        let (mut runtime, runtime_lsn) = if freshly_initialized_empty_wal {
+        let (mut runtime, runtime_lsn, runtime_checkpoint_epoch) = if freshly_initialized_empty_wal
+        {
             // `create_with_vfs` just wrote the newly constructed empty catalog
             // root page. With no recovered WAL frames there is no persisted
             // runtime to discover, so avoid reader admission and decoding a
@@ -5269,10 +5274,12 @@ impl Db {
             (
                 EngineRuntime::from_config(schema_cookie, &effective_config),
                 0,
+                wal.checkpoint_epoch(),
             )
         } else {
             let reader = wal.begin_reader_with_pager(&pager)?;
             let snapshot_lsn = reader.snapshot_lsn();
+            let checkpoint_epoch = wal.checkpoint_epoch();
             let runtime_schema_cookie =
                 Self::schema_cookie_at_storage_snapshot(&pager, &wal, snapshot_lsn)?;
             let runtime = EngineRuntime::load_from_storage_at_snapshot(
@@ -5283,7 +5290,7 @@ impl Db {
                 snapshot_lsn,
             )?;
             drop(reader);
-            (runtime, snapshot_lsn)
+            (runtime, snapshot_lsn, checkpoint_epoch)
         };
         let runtime_schema_cookie = runtime.catalog.schema_cookie;
         if !freshly_initialized_empty_wal
@@ -5315,7 +5322,8 @@ impl Db {
         }
 
         let catalog = CatalogHandle::new(runtime.catalog.as_ref().clone());
-        let last_seen_checkpoint_epoch = wal.checkpoint_epoch();
+        let last_seen_checkpoint_epoch = runtime_checkpoint_epoch;
+        let last_pager_checkpoint_epoch = wal.checkpoint_epoch();
         let reactive_registry_key = open_lock_key.clone();
         let busy_timeout_ms = effective_config.write_queue_default_timeout_ms;
         let mut parsed_plan_cache_config = effective_config.plan_cache.clone();
@@ -5342,6 +5350,7 @@ impl Db {
                 last_runtime_lsn: AtomicU64::new(runtime_lsn),
                 writer_last_commit_lsn: AtomicU64::new(0),
                 last_seen_checkpoint_epoch: AtomicU64::new(last_seen_checkpoint_epoch),
+                last_pager_checkpoint_epoch: AtomicU64::new(last_pager_checkpoint_epoch),
                 last_explicit_checkpoint_epoch: AtomicU64::new(0),
                 sql_write_lock: Mutex::new(()),
                 sql_txn: Mutex::new(SqlTxnSlot::None),
@@ -6442,8 +6451,7 @@ impl Db {
                                     }
                                 };
                             } else {
-                                let defer_dirty_mark =
-                                    prepared_insert.catalog_table_name.is_some();
+                                let defer_dirty_mark = prepared_insert.catalog_table_name.is_some();
                                 if let Some(table_name) =
                                     prepared_insert.catalog_table_name.as_deref()
                                 {
@@ -6765,10 +6773,8 @@ impl Db {
                     Arc::clone(cache),
                     query_ref as *const _ as usize,
                 );
-                let result = runtime.try_execute_three_table_indexed_join_projection_query(
-                    query,
-                    params,
-                )?;
+                let result =
+                    runtime.try_execute_three_table_indexed_join_projection_query(query, params)?;
                 drop(runtime);
                 if let Some(result) = result {
                     return self.finalize_prepared_resident_read_autocommit_statement(
@@ -6792,10 +6798,8 @@ impl Db {
                     Arc::clone(cache),
                     query_ref as *const _ as usize,
                 );
-                let result = runtime.try_execute_filtered_inner_parent_left_join_aggregate_query(
-                    query,
-                    params,
-                )?;
+                let result = runtime
+                    .try_execute_filtered_inner_parent_left_join_aggregate_query(query, params)?;
                 drop(runtime);
                 if let Some(result) = result {
                     return self.finalize_prepared_resident_read_autocommit_statement(
@@ -8683,12 +8687,13 @@ impl Db {
 
     fn restore_runtime_from_storage(&self, runtime: &mut EngineRuntime) -> Result<()> {
         let schema_cookie = self.current_schema_cookie()?;
-        let (mut restored, restored_lsn) = EngineRuntime::load_from_storage(
-            &self.inner.pager,
-            &self.inner.wal,
-            schema_cookie,
-            &self.inner.config,
-        )?;
+        let (mut restored, restored_lsn, restored_checkpoint_epoch) =
+            EngineRuntime::load_from_storage(
+                &self.inner.pager,
+                &self.inner.wal,
+                schema_cookie,
+                &self.inner.config,
+            )?;
         restored.set_audit_context_handle(Arc::clone(&self.inner.audit_context));
         self.apply_temp_state_to_runtime(&mut restored)?;
         self.inner
@@ -8698,16 +8703,27 @@ impl Db {
         self.inner
             .last_runtime_lsn
             .store(restored_lsn, Ordering::Release);
+        self.inner
+            .last_seen_checkpoint_epoch
+            .store(restored_checkpoint_epoch, Ordering::Release);
+        self.inner
+            .last_pager_checkpoint_epoch
+            .store(restored_checkpoint_epoch, Ordering::Release);
         Ok(())
     }
 
     fn refresh_engine_from_snapshot(&self, snapshot_lsn: u64) -> Result<()> {
         let latest_checkpoint_epoch = self.inner.wal.checkpoint_epoch();
-        let mut last_seen_checkpoint_epoch = self
+        let last_seen_checkpoint_epoch = self
             .inner
             .last_seen_checkpoint_epoch
             .load(Ordering::Acquire);
         let last_runtime_lsn = self.inner.last_runtime_lsn.load(Ordering::Acquire);
+        if snapshot_lsn == last_runtime_lsn && latest_checkpoint_epoch == last_seen_checkpoint_epoch
+        {
+            return Ok(());
+        }
+
         let writer_last_commit_lsn = self.inner.writer_last_commit_lsn.load(Ordering::Acquire);
         let last_explicit_checkpoint_epoch = self
             .inner
@@ -8722,13 +8738,8 @@ impl Db {
                 self.inner.pager.refresh_from_disk(on_disk_header)?;
             }
             self.inner
-                .last_seen_checkpoint_epoch
+                .last_pager_checkpoint_epoch
                 .store(latest_checkpoint_epoch, Ordering::Release);
-            last_seen_checkpoint_epoch = latest_checkpoint_epoch;
-        }
-        if snapshot_lsn == last_runtime_lsn && latest_checkpoint_epoch == last_seen_checkpoint_epoch
-        {
-            return Ok(());
         }
 
         if last_runtime_lsn > 0
@@ -8748,6 +8759,9 @@ impl Db {
             self.inner
                 .last_runtime_lsn
                 .store(snapshot_lsn, Ordering::Release);
+            self.inner
+                .last_seen_checkpoint_epoch
+                .store(latest_checkpoint_epoch, Ordering::Release);
             return Ok(());
         }
 
@@ -8828,14 +8842,24 @@ impl Db {
             return Ok(());
         }
 
-        let cached_header = self.inner.pager.header_snapshot()?;
-        let on_disk_header = self.inner.pager.header_from_disk()?;
-        if on_disk_header.last_checkpoint_lsn != cached_header.last_checkpoint_lsn {
-            self.inner.pager.refresh_from_disk(on_disk_header.clone())?;
-        }
-        self.inner
-            .last_seen_checkpoint_epoch
-            .store(latest_checkpoint_epoch, Ordering::Release);
+        let header = if self
+            .inner
+            .last_pager_checkpoint_epoch
+            .load(Ordering::Acquire)
+            != latest_checkpoint_epoch
+        {
+            let cached_header = self.inner.pager.header_snapshot()?;
+            let on_disk_header = self.inner.pager.header_from_disk()?;
+            if on_disk_header.last_checkpoint_lsn != cached_header.last_checkpoint_lsn {
+                self.inner.pager.refresh_from_disk(on_disk_header.clone())?;
+            }
+            self.inner
+                .last_pager_checkpoint_epoch
+                .store(latest_checkpoint_epoch, Ordering::Release);
+            on_disk_header
+        } else {
+            self.inner.pager.header_snapshot()?
+        };
 
         let last_runtime_lsn = self.inner.last_runtime_lsn.load(Ordering::Acquire);
         let writer_last_commit_lsn = self.inner.writer_last_commit_lsn.load(Ordering::Acquire);
@@ -8848,12 +8872,15 @@ impl Db {
             && last_runtime_lsn >= writer_last_commit_lsn
             && snapshot_lsn == 0
             && last_explicit_checkpoint_epoch == latest_checkpoint_epoch
-            && on_disk_header.last_checkpoint_lsn == last_runtime_lsn
-            && on_disk_header.last_checkpoint_lsn >= writer_last_commit_lsn
+            && header.last_checkpoint_lsn == last_runtime_lsn
+            && header.last_checkpoint_lsn >= writer_last_commit_lsn
         {
             self.inner
                 .last_runtime_lsn
                 .store(snapshot_lsn, Ordering::Release);
+            self.inner
+                .last_seen_checkpoint_epoch
+                .store(latest_checkpoint_epoch, Ordering::Release);
         }
         Ok(())
     }
@@ -8890,7 +8917,7 @@ impl Db {
                 self.inner.pager.refresh_from_disk(on_disk_header)?;
             }
             self.inner
-                .last_seen_checkpoint_epoch
+                .last_pager_checkpoint_epoch
                 .store(latest_checkpoint_epoch, Ordering::Release);
         }
 
@@ -8914,16 +8941,20 @@ impl Db {
             self.inner
                 .last_runtime_lsn
                 .store(latest_lsn, Ordering::Release);
+            self.inner
+                .last_seen_checkpoint_epoch
+                .store(latest_checkpoint_epoch, Ordering::Release);
             return Ok(());
         }
 
         let schema_cookie = self.current_schema_cookie()?;
-        let (mut runtime, runtime_lsn) = EngineRuntime::load_from_storage(
-            &self.inner.pager,
-            &self.inner.wal,
-            schema_cookie,
-            &self.inner.config,
-        )?;
+        let (mut runtime, runtime_lsn, runtime_checkpoint_epoch) =
+            EngineRuntime::load_from_storage(
+                &self.inner.pager,
+                &self.inner.wal,
+                schema_cookie,
+                &self.inner.config,
+            )?;
         runtime.set_audit_context_handle(Arc::clone(&self.inner.audit_context));
         self.apply_temp_state_to_runtime(&mut runtime)?;
         self.inner
@@ -8938,6 +8969,12 @@ impl Db {
         self.inner
             .last_runtime_lsn
             .store(runtime_lsn, Ordering::Release);
+        self.inner
+            .last_seen_checkpoint_epoch
+            .store(runtime_checkpoint_epoch, Ordering::Release);
+        self.inner
+            .last_pager_checkpoint_epoch
+            .store(runtime_checkpoint_epoch, Ordering::Release);
         Ok(())
     }
 
@@ -9309,24 +9346,24 @@ impl Db {
             }
             if paged_count <= AUTOCOMMIT_PAGED_ROW_SOURCE_MAX_RESIDENT {
                 let mut missing = false;
-                if let Ok(residency) = self.inner.read_only_paged_row_source_residency.lock() {
-                    if residency.table_touch_generation.len() <= paged_count {
-                        for name in names {
-                            if let Some(table_name) = runtime.canonical_catalog_table_name(name)
-                                && runtime
-                                    .persisted_tables
-                                    .get(&table_name)
-                                    .is_some_and(|s| s.pointer.is_table_paged_manifest())
-                                && runtime.table_row_source(&table_name).is_some()
-                                && !residency.table_touch_generation.contains_key(&table_name)
-                            {
-                                missing = true;
-                                break;
-                            }
+                if let Ok(residency) = self.inner.read_only_paged_row_source_residency.lock()
+                    && residency.table_touch_generation.len() <= paged_count
+                {
+                    for name in names {
+                        if let Some(table_name) = runtime.canonical_catalog_table_name(name)
+                            && runtime
+                                .persisted_tables
+                                .get(&table_name)
+                                .is_some_and(|s| s.pointer.is_table_paged_manifest())
+                            && runtime.table_row_source(&table_name).is_some()
+                            && !residency.table_touch_generation.contains_key(&table_name)
+                        {
+                            missing = true;
+                            break;
                         }
-                        if !missing {
-                            return Ok(());
-                        }
+                    }
+                    if !missing {
+                        return Ok(());
                     }
                 }
             }
@@ -9824,30 +9861,28 @@ impl Db {
             if paged_count == 0 {
                 return Ok(false);
             }
-            if paged_count <= AUTOCOMMIT_PAGED_ROW_SOURCE_MAX_RESIDENT {
-                if let Ok(residency) = self.inner.read_only_paged_row_source_residency.lock() {
-                    if residency.table_touch_generation.len() <= paged_count {
-                        let mut any_touched = false;
-                        let mut missing = false;
-                        for base_table in base_tables {
-                            if let Some(table_name) =
-                                runtime.canonical_catalog_table_name(base_table)
-                                && runtime
-                                    .persisted_tables
-                                    .get(&table_name)
-                                    .is_some_and(|s| s.pointer.is_table_paged_manifest())
-                            {
-                                any_touched = true;
-                                if !residency.table_touch_generation.contains_key(&table_name) {
-                                    missing = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if !missing {
-                            return Ok(any_touched);
+            if paged_count <= AUTOCOMMIT_PAGED_ROW_SOURCE_MAX_RESIDENT
+                && let Ok(residency) = self.inner.read_only_paged_row_source_residency.lock()
+                && residency.table_touch_generation.len() <= paged_count
+            {
+                let mut any_touched = false;
+                let mut missing = false;
+                for base_table in base_tables {
+                    if let Some(table_name) = runtime.canonical_catalog_table_name(base_table)
+                        && runtime
+                            .persisted_tables
+                            .get(&table_name)
+                            .is_some_and(|s| s.pointer.is_table_paged_manifest())
+                    {
+                        any_touched = true;
+                        if !residency.table_touch_generation.contains_key(&table_name) {
+                            missing = true;
+                            break;
                         }
                     }
+                }
+                if !missing {
+                    return Ok(any_touched);
                 }
             }
             let mut touched_tables = BTreeSet::new();
@@ -9934,7 +9969,8 @@ impl Db {
                     .map_err(|_| {
                         DbError::internal("read-only paged row source residency lock poisoned")
                     })?;
-                if residency.table_touch_generation.len() <= AUTOCOMMIT_PAGED_ROW_SOURCE_MAX_RESIDENT
+                if residency.table_touch_generation.len()
+                    <= AUTOCOMMIT_PAGED_ROW_SOURCE_MAX_RESIDENT
                     && base_tables
                         .iter()
                         .all(|name| residency.table_touch_generation.contains_key(name))

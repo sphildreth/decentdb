@@ -668,10 +668,13 @@ impl TablePageManifest {
     }
 
     pub(crate) fn contains_live_row_id(&self, row_id: i64) -> Result<bool> {
-        if !self.tombstoned_row_ids.is_empty() && self.tombstoned_row_ids.contains(&row_id) {
+        let Some(entry) = self.rows.entry_by_row_id(row_id)? else {
             return Ok(false);
-        }
-        Ok(self.rows.entry_by_row_id(row_id)?.is_some())
+        };
+        let chunk = self.chunks.get(entry.chunk_index as usize).ok_or_else(|| {
+            DbError::corruption("paged table chunk index exceeded chunk list length")
+        })?;
+        Ok(self.row_bytes_for_entry(entry, chunk)?.is_some())
     }
 
     pub(crate) fn projected_query_rows_in_id_range(
@@ -693,9 +696,10 @@ impl TablePageManifest {
                 break;
             }
             position = position.saturating_add(1);
-            if self.tombstoned_row_ids.contains(&entry.row_id) {
+            let chunk = self.chunks.get(entry.chunk_index as usize)?;
+            let Some(row_bytes) = self.row_bytes_for_entry(entry, chunk).ok()? else {
                 continue;
-            }
+            };
             if skipped < offset {
                 skipped += 1;
                 continue;
@@ -703,11 +707,10 @@ impl TablePageManifest {
             if projected.len() >= limit {
                 break;
             }
-            let values = match self.projected_values_for_entry(entry, projection_indexes) {
-                Ok(Some(values)) => values,
-                Ok(None) => continue,
-                Err(_) => return None,
-            };
+            let values = Row::decode_projection_sorted_unique_with_overflow::<
+                page::InMemoryPageStore,
+            >(row_bytes, None, projection_indexes)
+            .ok()?;
             projected.push(QueryRow::new(values));
         }
         Some(projected)

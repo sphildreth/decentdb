@@ -1359,12 +1359,8 @@ impl EngineRuntime {
         crate::cancel::check_statement_cancelled()?;
         let mut sort_error = None;
         candidates.sort_by(|(_, left), (_, right)| {
-            match compare_query_rows_by_projection_order(
-                Some(self),
-                left,
-                right,
-                &compact_order_by,
-            ) {
+            match compare_query_rows_by_projection_order(Some(self), left, right, &compact_order_by)
+            {
                 Ok(ordering) => ordering,
                 Err(error) => {
                     if sort_error.is_none() {

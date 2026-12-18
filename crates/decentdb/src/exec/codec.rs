@@ -733,7 +733,9 @@ pub(crate) fn encode_table_payload(data: &TableData) -> Result<Vec<u8>> {
     if row_count == 0 {
         return Ok(Vec::new());
     }
-    let est_bytes = data.approximate_heap_bytes().max(row_count.saturating_mul(48));
+    let est_bytes = data
+        .approximate_heap_bytes()
+        .max(row_count.saturating_mul(48));
     let mut output = Vec::with_capacity(TABLE_PAYLOAD_MAGIC.len() + 4 + est_bytes);
     output.extend_from_slice(TABLE_PAYLOAD_MAGIC);
     encode_u32(&mut output, row_count as u32);
@@ -770,7 +772,9 @@ pub(crate) fn encode_table_payload_with_tombstone_locators(
             Int64Map::with_hasher(Int64HashBuilder::default()),
         ));
     }
-    let est_bytes = data.approximate_heap_bytes().max(row_count.saturating_mul(48));
+    let est_bytes = data
+        .approximate_heap_bytes()
+        .max(row_count.saturating_mul(48));
     let mut output = Vec::with_capacity(TABLE_PAYLOAD_MAGIC.len() + 4 + est_bytes);
     let mut locators = Int64Map::with_capacity_and_hasher(row_count, Int64HashBuilder::default());
     output.extend_from_slice(TABLE_PAYLOAD_MAGIC);

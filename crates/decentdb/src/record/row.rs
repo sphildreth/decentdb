@@ -702,15 +702,16 @@ impl Row {
                     .get(offset)
                     .ok_or_else(|| DbError::corruption("truncated row field tag"))?;
                 offset += 1;
-                let (payload_len, len_bytes) =
-                    if let Some(&b) = bytes.get(offset) && b & 0x80 == 0 {
-                        (usize::from(b), 1)
-                    } else {
-                        let (v, n) = decode_varint_u64(&bytes[offset..])?;
-                        let v = usize::try_from(v)
-                            .map_err(|_| DbError::corruption("field payload length exceeds usize"))?;
-                        (v, n)
-                    };
+                let (payload_len, len_bytes) = if let Some(&b) = bytes.get(offset)
+                    && b & 0x80 == 0
+                {
+                    (usize::from(b), 1)
+                } else {
+                    let (v, n) = decode_varint_u64(&bytes[offset..])?;
+                    let v = usize::try_from(v)
+                        .map_err(|_| DbError::corruption("field payload length exceeds usize"))?;
+                    (v, n)
+                };
                 offset += len_bytes;
                 let payload_end = checked_payload_end(offset, payload_len)?;
                 if payload_end > bytes.len() {

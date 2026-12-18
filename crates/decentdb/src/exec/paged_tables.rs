@@ -237,13 +237,7 @@ pub(crate) fn apply_paged_chunk_row_update(
 ) -> Result<bool> {
     let mut encoded_values = Vec::with_capacity(128);
     Row::encode_values_into(next_values, &mut encoded_values)?;
-    apply_paged_chunk_encoded_row_update(
-        sparse,
-        chunks,
-        tombstoned_row_ids,
-        entry,
-        &encoded_values,
-    )
+    apply_paged_chunk_encoded_row_update(sparse, chunks, tombstoned_row_ids, entry, &encoded_values)
 }
 
 pub(crate) fn apply_paged_chunk_encoded_row_update(
@@ -384,7 +378,9 @@ fn prepare_raw_arithmetic_delta(
         _ => return None,
     };
     match (column_type, delta) {
-        (ColumnType::Int64, Value::Int64(d)) => Some(RawArithmeticDelta::Int64 { op_add, delta: *d }),
+        (ColumnType::Int64, Value::Int64(d)) => {
+            Some(RawArithmeticDelta::Int64 { op_add, delta: *d })
+        }
         (ColumnType::Float64, Value::Float64(d)) => {
             Some(RawArithmeticDelta::Float64 { op_add, delta: *d })
         }
@@ -396,13 +392,15 @@ fn prepare_raw_arithmetic_delta(
     }
 }
 
+type RawArithmeticCellResult = (usize, usize, Value, Value, usize, bool);
+
 fn compute_raw_arithmetic_cell(
     row_bytes: &[u8],
     column_index: usize,
     nullable: bool,
     raw_delta: RawArithmeticDelta,
     encoded_buf: &mut [u8; 16],
-) -> Result<Option<(usize, usize, Value, Value, usize, bool)>> {
+) -> Result<Option<RawArithmeticCellResult>> {
     let Some((field_start, field_end, span)) = Row::locate_field_span(row_bytes, column_index)?
     else {
         return Ok(None);
@@ -510,11 +508,10 @@ fn project_raw_returning_row(
     updated_column_index: usize,
     updated_value: &Value,
 ) -> Result<Option<Vec<Value>>> {
-    let mut values = match Row::decode_projection_with_overflow::<crate::storage::page::InMemoryPageStore>(
-        row_bytes,
-        None,
-        projection_indexes,
-    ) {
+    let mut values = match Row::decode_projection_with_overflow::<
+        crate::storage::page::InMemoryPageStore,
+    >(row_bytes, None, projection_indexes)
+    {
         Ok(v) => v,
         Err(_) => return Ok(None),
     };
@@ -576,7 +573,8 @@ pub(crate) fn apply_raw_paged_numeric_arithmetic_update(
     matching_row_ids: &[i64],
     spec: PagedRawArithmeticUpdateSpec<'_>,
 ) -> Result<(TablePageManifest, Option<PagedRawArithmeticUpdateOutcome>)> {
-    let Some(raw_delta) = prepare_raw_arithmetic_delta(spec.column_type, spec.op, spec.delta) else {
+    let Some(raw_delta) = prepare_raw_arithmetic_delta(spec.column_type, spec.op, spec.delta)
+    else {
         return Ok((manifest, None));
     };
     if matching_row_ids.is_empty() {
@@ -639,9 +637,10 @@ pub(crate) fn apply_raw_paged_numeric_arithmetic_update(
             })
         })
     } else {
-        manifest.chunks.iter().any(|chunk| {
-            chunk.overlay_payload.is_some() || !chunk.tombstoned_row_ids.is_empty()
-        })
+        manifest
+            .chunks
+            .iter()
+            .any(|chunk| chunk.overlay_payload.is_some() || !chunk.tombstoned_row_ids.is_empty())
     };
     if need_overlay_fold {
         let sparse = Arc::make_mut(&mut manifest.rows).sparse_rows_mut()?;
@@ -691,19 +690,15 @@ pub(crate) fn apply_raw_paged_numeric_arithmetic_update(
     let chunks_len = manifest.chunks.len();
 
     let mut target_cursor = 0usize;
-    let chunk_indices_iter_len = if is_targeted {
-        touched_chunks.len()
+    let all_chunk_indices: Vec<usize>;
+    let chunk_indices: &[usize] = if is_targeted {
+        &touched_chunks
     } else {
-        chunks_len
+        all_chunk_indices = (0..chunks_len).collect();
+        &all_chunk_indices
     };
 
-    for step_idx in 0..chunk_indices_iter_len {
-        let chunk_index = if is_targeted {
-            touched_chunks[step_idx]
-        } else {
-            step_idx
-        };
-
+    for &chunk_index in chunk_indices {
         let chunk_targets_range = if is_targeted {
             let start = target_cursor;
             while target_cursor < targeted_entries.len()
@@ -839,12 +834,20 @@ pub(crate) fn apply_raw_paged_numeric_arithmetic_update(
                                         rebuild_locators.push((
                                             prior_id,
                                             RowLocatorV1 {
-                                                byte_offset: u32::try_from(prior_off).map_err(|_| {
-                                                    DbError::constraint("row locator offset exceeds u32")
-                                                })?,
-                                                byte_len: u32::try_from(prior_len).map_err(|_| {
-                                                    DbError::constraint("row locator length exceeds u32")
-                                                })?,
+                                                byte_offset: u32::try_from(prior_off).map_err(
+                                                    |_| {
+                                                        DbError::constraint(
+                                                            "row locator offset exceeds u32",
+                                                        )
+                                                    },
+                                                )?,
+                                                byte_len: u32::try_from(prior_len).map_err(
+                                                    |_| {
+                                                        DbError::constraint(
+                                                            "row locator length exceeds u32",
+                                                        )
+                                                    },
+                                                )?,
                                             },
                                         ));
                                     }
@@ -853,10 +856,11 @@ pub(crate) fn apply_raw_paged_numeric_arithmetic_update(
                                 }
                                 let out = rebuild_buf.as_mut().expect("rebuild buffer initialized");
                                 if entry_start > copied_up_to {
-                                    out.extend_from_slice(&payload_slice[copied_up_to..entry_start]);
+                                    out.extend_from_slice(
+                                        &payload_slice[copied_up_to..entry_start],
+                                    );
                                 }
-                                let new_row_bytes_len =
-                                    row_bytes_len - old_field_len + new_len;
+                                let new_row_bytes_len = row_bytes_len - old_field_len + new_len;
                                 encode_i64(out, row_id);
                                 encode_u32(
                                     out,
@@ -872,12 +876,13 @@ pub(crate) fn apply_raw_paged_numeric_arithmetic_update(
                                 rebuild_locators.push((
                                     row_id,
                                     RowLocatorV1 {
-                                        byte_offset: u32::try_from(out_row_bytes_offset)
-                                            .map_err(|_| {
+                                        byte_offset: u32::try_from(out_row_bytes_offset).map_err(
+                                            |_| {
                                                 DbError::constraint(
                                                     "row locator offset exceeds u32",
                                                 )
-                                            })?,
+                                            },
+                                        )?,
                                         byte_len: u32::try_from(new_row_bytes_len).map_err(
                                             |_| {
                                                 DbError::constraint(
@@ -961,10 +966,7 @@ pub(crate) fn apply_raw_paged_numeric_arithmetic_update(
     }
 
     let returning_rows = if spec.returning_projection_indexes.is_some() {
-        ordered_returning
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
+        ordered_returning.into_iter().flatten().collect::<Vec<_>>()
     } else {
         Vec::new()
     };
@@ -2515,11 +2517,8 @@ pub(crate) fn rewrite_paged_table_from_manifest<S: PageStore>(
                     (Some(pointer), Some(checksum))
                 }
                 (Some(overlay_payload), _, _) => {
-                    let pointer = write_overflow(
-                        store,
-                        overlay_payload.as_slice(),
-                        CompressionMode::Never,
-                    )?;
+                    let pointer =
+                        write_overflow(store, overlay_payload.as_slice(), CompressionMode::Never)?;
                     let checksum = current_overlay_checksum.ok_or_else(|| {
                         DbError::internal("overlay checksum missing for paged table chunk")
                     })?;
@@ -2561,7 +2560,8 @@ pub(crate) fn rewrite_paged_table_from_manifest<S: PageStore>(
     let can_reuse_previous_bytes = !previous_chunks.is_empty()
         && previous_state.pointer.head_page_id != 0
         && previous_state.pointer.is_table_paged_manifest();
-    let mut decoded_previous_cache: Vec<Option<(Vec<u8>, Option<Vec<u8>>)>> = Vec::new();
+    type DecodedPreviousChunk = (Vec<u8>, Option<Vec<u8>>);
+    let mut decoded_previous_cache: Vec<Option<DecodedPreviousChunk>> = Vec::new();
 
     for (slot_idx, &(_, current_chunk)) in active_chunks.iter().enumerate() {
         if slots[slot_idx].is_some() {
@@ -2579,7 +2579,8 @@ pub(crate) fn rewrite_paged_table_from_manifest<S: PageStore>(
                     || chunk_state.pointer.head_page_id == 0
                     || chunk_state.checksum != checksum
                     || chunk_state.row_count != current_chunk.row_count
-                    || chunk_state.tombstoned_row_ids.len() != current_chunk.tombstoned_row_ids.len()
+                    || chunk_state.tombstoned_row_ids.len()
+                        != current_chunk.tombstoned_row_ids.len()
                     || !chunk_state
                         .tombstoned_row_ids
                         .iter()

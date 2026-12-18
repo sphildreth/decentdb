@@ -152,6 +152,9 @@ fn multi_run_non_contiguous_pipelined_checkpoint_preserves_all_pages() {
     for (pid, marker) in expected_pages {
         let page = reopened.read_page(pid).unwrap();
         let actual = u64::from_le_bytes(page[..8].try_into().unwrap());
-        assert_eq!(actual, marker, "page {pid} content mismatch after multi-run pipelined checkpoint");
+        assert_eq!(
+            actual, marker,
+            "page {pid} content mismatch after multi-run pipelined checkpoint"
+        );
     }
 }

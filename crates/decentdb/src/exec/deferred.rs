@@ -323,13 +323,14 @@ impl EngineRuntime {
         wal: &WalHandle,
         schema_cookie: u32,
         config: &crate::config::DbConfig,
-    ) -> Result<(Self, u64)> {
+    ) -> Result<(Self, u64, u64)> {
         let reader = wal.begin_reader_with_pager(pager)?;
         let snapshot_lsn = reader.snapshot_lsn();
+        let checkpoint_epoch = wal.checkpoint_epoch();
         let runtime =
             Self::load_from_storage_at_snapshot(pager, wal, schema_cookie, config, snapshot_lsn)?;
         drop(reader);
-        Ok((runtime, snapshot_lsn))
+        Ok((runtime, snapshot_lsn, checkpoint_epoch))
     }
     pub(crate) fn load_from_storage_at_snapshot(
         pager: &PagerHandle,

@@ -190,8 +190,7 @@ fn run_checkpoint_if_needed(wal: &WalHandle, pager: &PagerHandle) -> Result<()> 
     if wal.inner.checkpoint_pending.load(Ordering::Acquire) {
         return Ok(());
     }
-    if wal.inner.reader_registry.active_reader_count()? > 0
-        || wal.retained_snapshot_lsn().is_some()
+    if wal.inner.reader_registry.active_reader_count()? > 0 || wal.retained_snapshot_lsn().is_some()
     {
         return Ok(());
     }
