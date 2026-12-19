@@ -5,7 +5,7 @@ This page collects the current Python embedded comparison charts and a plain-lan
 ## Benchmark snapshot metadata
 
 <!-- BENCHMARK_AUTOGEN_METADATA_START -->
-- Document updated: 2026-12-14 15:13:11 UTC
+- Document updated: 2026-12-19 00:30:03 UTC
 - Ranking snapshot: final sweep point at `500` operations from the exported benchmark bundles in `docs/assets/benchmarks/python-embedded-compare/`
 <!-- BENCHMARK_AUTOGEN_METADATA_END -->
 
@@ -90,14 +90,14 @@ The summary table below uses the latest sweep point shown in the charts: `500` o
 <!-- BENCHMARK_AUTOGEN_SUMMARY_START -->
 | Workload | Benchmark | Leader at 500 ops | Leader mean latency (us/op) | DecentDB mean latency (us/op) | DecentDB rank | Reading |
 | --- | --- | --- | ---: | ---: | --- | --- |
-| Workload C | Full scan | DecentDB | 232.76 | 232.76 | 1st of 6 | Leading |
-| Workload C | Point select | DecentDB | 3.03 | 3.03 | 1st of 6 | Leading |
-| Workload A | Point select | DecentDB | 2.98 | 2.98 | 1st of 6 | Leading |
-| Workload A | Aggregate | SQLite_wal_full | 39.85 | 94.90 | 2nd of 6 | Near the front |
-| Workload A | Join | SQLite_wal_full | 21.00 | 176.97 | 2nd of 6 | Near the front |
-| Workload A | Range scan | SQLite_wal_full | 3.25 | 167.68 | 5th of 6 | Trailing |
-| Workload A | Delete | H2(JDBC) | 27.33 | 178.88 | 5th of 6 | Trailing |
-| Workload A | Update | H2(JDBC) | 39.10 | 261.97 | 5th of 6 | Trailing |
+| Workload C | Full scan | DecentDB | 352.84 | 352.84 | 1st of 6 | Leading |
+| Workload C | Point select | DecentDB | 4.42 | 4.42 | 1st of 6 | Leading |
+| Workload A | Point select | DecentDB | 4.49 | 4.49 | 1st of 6 | Leading |
+| Workload A | Aggregate | SQLite_wal_full | 58.04 | 64.54 | 2nd of 6 | Near the front |
+| Workload A | Join | SQLite_wal_full | 29.57 | 242.21 | 2nd of 6 | Near the front |
+| Workload A | Range scan | SQLite_wal_full | 6.05 | 6.75 | 2nd of 6 | Near the front |
+| Workload A | Delete | H2(JDBC) | 144.22 | 372.07 | 5th of 6 | Trailing |
+| Workload A | Update | H2(JDBC) | 57.14 | 332.22 | 5th of 6 | Trailing |
 <!-- BENCHMARK_AUTOGEN_SUMMARY_END -->
 
 Notes:
