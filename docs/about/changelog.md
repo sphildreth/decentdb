@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Grouped `SELECT` queries now apply `ORDER BY` expressions that match
+  projection items, including ordinals resolved to aggregate expressions, on
+  the generic executor path. Previously `ORDER BY SUM(...)` or `ORDER BY 2`
+  could leave group output in insertion order when `DDB_DISABLE_FAST_PATHS=1`
+  or security rules forced generic dispatch.
+- Hardened the nightly test suites: the browser transport benchmark compares
+  post-warm-up sample medians, fast-path-specific generic-executor assertions
+  adapt to `DDB_DISABLE_FAST_PATHS=1`, and the streaming bulk-load RSS and
+  timing gates are skipped under sanitizer/profiling instrumentation.
+
 ## [3.2.0] - 2026-12-18
 
 This minor release adds the compact row-view C ABI and combined fetch helpers,

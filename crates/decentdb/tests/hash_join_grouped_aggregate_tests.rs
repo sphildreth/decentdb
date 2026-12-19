@@ -91,6 +91,9 @@ fn hash_join_grouped_aggregate_tracks_writes() {
 
 #[test]
 fn hash_join_grouped_aggregate_is_reported_as_fast_path() {
+    if std::env::var_os("DDB_DISABLE_FAST_PATHS").is_some() {
+        return;
+    }
     let (_dir, db) = open();
     let lines: Vec<String> = db
         .execute(

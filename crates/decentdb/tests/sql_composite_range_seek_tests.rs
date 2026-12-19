@@ -226,9 +226,14 @@ fn runtime_explain_prefers_composite_range_and_elides_sort() {
         &db,
         "SELECT id FROM orders WHERE customer_id = 1 AND id <= 1000 ORDER BY id",
     );
+    let expected_path = if std::env::var_os("DDB_DISABLE_FAST_PATHS").is_some() {
+        "generic (fast paths disabled)"
+    } else {
+        "fast-path simple_filtered_projection"
+    };
     assert!(
-        analyzed.contains("fast-path simple_filtered_projection"),
-        "expected resident runtime fast path, got:\n{analyzed}"
+        analyzed.contains(expected_path),
+        "expected {expected_path:?} execution path, got:\n{analyzed}"
     );
     for sql in [
         "SELECT id FROM orders WHERE customer_id = 1 AND id <= 1000 ORDER BY id",

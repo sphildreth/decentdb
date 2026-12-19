@@ -64,7 +64,15 @@ fn explain_analyze_reports_simple_count_path_and_rows() {
             .unwrap(),
     );
     let path = path_line(&lines);
-    assert!(path.contains("simple_count"), "unexpected path: {path}");
+    let expected_path = if std::env::var_os("DDB_DISABLE_FAST_PATHS").is_some() {
+        "generic (fast paths disabled)"
+    } else {
+        "simple_count"
+    };
+    assert!(
+        path.contains(expected_path),
+        "expected {expected_path:?} path, got: {path}"
+    );
     assert!(lines.iter().any(|line| line == "Actual Rows: 1"));
     assert!(lines.iter().any(|line| line.starts_with("Actual Time:")));
     assert!(lines.iter().any(|line| line == "ANALYZE true"));
@@ -91,10 +99,16 @@ fn explain_analyze_reports_index_projection_group_join_and_fulltext_paths() {
             "full-text",
         ),
     ];
+    let fast_paths_disabled = std::env::var_os("DDB_DISABLE_FAST_PATHS").is_some();
     for (sql, expected) in cases {
         let direct_rows = db.execute(sql).unwrap().rows().len();
         let lines = explain_lines(&db.execute(&format!("EXPLAIN ANALYZE {sql}")).unwrap());
         let path = path_line(&lines);
+        let expected = if fast_paths_disabled {
+            "generic (fast paths disabled)"
+        } else {
+            expected
+        };
         assert!(
             path.contains(expected),
             "expected {expected:?} in path for {sql}, got {path}"

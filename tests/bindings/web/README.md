@@ -59,9 +59,11 @@ npm run browser:bench
 
 The benchmark exercises cold open, warm reopen, first query, prepared point
 lookups, insert transaction batches, export/import, package asset sizes, and
-binary and JSON result transports against the same large-result shape. It
-reports timing, row count, and WASM memory samples and includes broad guardrails
-for startup/query regressions and binary-vs-JSON result transport.
+binary and JSON result transports against the same large-result shape. It warms
+each result transport, times several large-result queries, and reports the
+median plus the individual samples, row count, and WASM memory samples.
+Guardrails cover startup/query regressions and binary-vs-JSON result transport
+using the sample median so one noisy run does not fail the nightly.
 
 ## SQL parity corpus
 

@@ -22,6 +22,17 @@ function urls() {
   };
 }
 
+const DEFAULT_QUERY_SAMPLES = 5;
+
+function median(values) {
+  const sorted = [...values].sort((left, right) => left - right);
+  const middle = Math.floor(sorted.length / 2);
+  if (sorted.length % 2 === 0) {
+    return (sorted[middle - 1] + sorted[middle]) / 2;
+  }
+  return sorted[middle];
+}
+
 function valuesSql(start, count) {
   const rows = [];
   for (let index = 0; index < count; index += 1) {
@@ -84,10 +95,20 @@ async function runOne(transport, options) {
     });
     const insertTransactionMs = performance.now() - insertStart;
 
+    const querySql = `SELECT id, name FROM ${TABLE} ORDER BY id ASC`;
     const before = await db.metrics();
-    const start = performance.now();
-    const result = await db.query(`SELECT id, name FROM ${TABLE} ORDER BY id ASC`);
-    const durationMs = performance.now() - start;
+    // Warm the engine and result decoder so the first timed sample does not
+    // pay one-time JIT and decoder startup costs.
+    await db.query(querySql);
+    const sampleCount = Math.max(1, Math.floor(options.querySamples ?? DEFAULT_QUERY_SAMPLES));
+    const durationSamplesMs = [];
+    let result = null;
+    for (let sample = 0; sample < sampleCount; sample += 1) {
+      const start = performance.now();
+      result = await db.query(querySql);
+      durationSamplesMs.push(performance.now() - start);
+    }
+    const durationMs = median(durationSamplesMs);
     const after = await db.metrics();
     const exportStart = performance.now();
     const exported = await db.export();
@@ -128,6 +149,7 @@ async function runOne(transport, options) {
       transport,
       rowCount: result.rowCount,
       durationMs,
+      durationSamplesMs,
       coldOpenMs,
       warmOpenMs,
       firstQueryMs,
@@ -169,16 +191,18 @@ globalThis.__runDecentDBWebTransportBench = async function (options = {}) {
   const rowCount = options.rowCount ?? 2_000;
   const lookupCount = options.lookupCount ?? 100;
   const insertCount = options.insertCount ?? 100;
+  const querySamples = Math.max(1, Math.floor(options.querySamples ?? DEFAULT_QUERY_SAMPLES));
   const scenarioId = options.scenarioId ?? Date.now().toString();
   const sizes = await assetSizes();
-  const binary = await runOne("binary", { rowCount, lookupCount, insertCount, scenarioId });
+  const binary = await runOne("binary", { rowCount, lookupCount, insertCount, querySamples, scenarioId });
   log(`binary rows=${binary.rowCount} durationMs=${binary.durationMs.toFixed(2)} wasmMemoryAfter=${binary.wasmMemoryAfter ?? "unknown"}`);
-  const json = await runOne("json", { rowCount, lookupCount, insertCount, scenarioId });
+  const json = await runOne("json", { rowCount, lookupCount, insertCount, querySamples, scenarioId });
   log(`json rows=${json.rowCount} durationMs=${json.durationMs.toFixed(2)} wasmMemoryAfter=${json.wasmMemoryAfter ?? "unknown"}`);
   return {
     rowCount,
     lookupCount,
     insertCount,
+    querySamples,
     assetSizes: sizes,
     binary,
     json,

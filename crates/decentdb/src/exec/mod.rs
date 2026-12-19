@@ -6776,7 +6776,25 @@ impl EngineRuntime {
                     return Ok(dataset);
                 }
                 if select_requires_grouped_evaluation(self, select)? {
-                    self.evaluate_select(select, params, &ctes)?
+                    let projection_order_by =
+                        projection_order_by_plan(&query.order_by, &select.projection);
+                    let mut grouped = self.evaluate_select(select, params, &ctes)?;
+                    if let Some(order_by_plan) = projection_order_by.as_deref() {
+                        if let Some(bounded_row_count) = bounded_row_count
+                            && bounded_row_count > 0
+                            && grouped.rows.len() > bounded_row_count.saturating_mul(4)
+                        {
+                            retain_bounded_top_k_rows_by_projection_order(
+                                Some(self),
+                                grouped.rows_mut(),
+                                order_by_plan,
+                                bounded_row_count,
+                            )?;
+                        }
+                        sort_dataset_by_projection_order(Some(self), &mut grouped, order_by_plan)?;
+                        sorted_during_select = true;
+                    }
+                    grouped
                 } else {
                     let projection_order_by =
                         projection_order_by_plan(&query.order_by, &select.projection);
@@ -7056,13 +7074,31 @@ impl EngineRuntime {
                     return Ok(dataset);
                 }
                 if select_requires_grouped_evaluation(self, select)? {
-                    self.evaluate_select_with_outer(
+                    let projection_order_by =
+                        projection_order_by_plan(&query.order_by, &select.projection);
+                    let mut grouped = self.evaluate_select_with_outer(
                         select,
                         params,
                         &ctes,
                         outer_dataset,
                         outer_row,
-                    )?
+                    )?;
+                    if let Some(order_by_plan) = projection_order_by.as_deref() {
+                        if let Some(bounded_row_count) = bounded_row_count
+                            && bounded_row_count > 0
+                            && grouped.rows.len() > bounded_row_count.saturating_mul(4)
+                        {
+                            retain_bounded_top_k_rows_by_projection_order(
+                                Some(self),
+                                grouped.rows_mut(),
+                                order_by_plan,
+                                bounded_row_count,
+                            )?;
+                        }
+                        sort_dataset_by_projection_order(Some(self), &mut grouped, order_by_plan)?;
+                        sorted_during_select = true;
+                    }
+                    grouped
                 } else {
                     let projection_order_by =
                         projection_order_by_plan(&query.order_by, &select.projection);
