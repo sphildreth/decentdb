@@ -14,7 +14,7 @@ import (
 	"sort"
 	"time"
 
-	_ "github.com/sphildreth/decentdb/bindings/go/decentdb-go"
+	_ "github.com/sphildreth/decentdb/bindings/go/decentdb-go/v3"
 	_ "modernc.org/sqlite"
 )
 

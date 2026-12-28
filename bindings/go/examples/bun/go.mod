@@ -3,7 +3,7 @@ module github.com/sphildreth/decentdb/bindings/go/examples/bun
 go 1.27.2
 
 require (
-	github.com/sphildreth/decentdb/bindings/go/decentdb-go v0.0.0
+	github.com/sphildreth/decentdb/bindings/go/decentdb-go/v3 v3.0.0
 	github.com/uptrace/bun v1.3.0
 	github.com/uptrace/bun/dialect/pgdialect v1.3.0
 )
@@ -17,4 +17,4 @@ require (
 	golang.org/x/sys v0.50.0 // indirect
 )
 
-replace github.com/sphildreth/decentdb/bindings/go/decentdb-go => ../../decentdb-go
+replace github.com/sphildreth/decentdb/bindings/go/decentdb-go/v3 => ../../decentdb-go

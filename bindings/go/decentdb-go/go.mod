@@ -1,4 +1,4 @@
-module github.com/sphildreth/decentdb/bindings/go/decentdb-go
+module github.com/sphildreth/decentdb/bindings/go/decentdb-go/v3
 
 go 1.27.2
 

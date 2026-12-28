@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Automated Go module publishing (`go-publish.yml`)**: GitHub Releases now
+  verify Go Semantic Import Versioning parity, run `go vet` and `go test` on
+  `bindings/go/decentdb-go`, push the unified `bindings/go/decentdb-go/vX.Y.Z`
+  submodule tag, and warm `proxy.golang.org` for `go get` and `pkg.go.dev`.
+- **Linux/macOS C header and `pkg-config` packaging**: Linux and macOS release
+  archives now stage `include/decentdb.h` and `lib/pkgconfig/decentdb.pc`
+  alongside `libdecentdb.so` / `libdecentdb.dylib`.
+
+### Changed
+
+- **Go module path aligned to unified `/v3` versioning**:
+  `bindings/go/decentdb-go` (plus its benchmarks, Bun example, and Go API docs)
+  now uses `module github.com/sphildreth/decentdb/bindings/go/decentdb-go/v3`
+  so Go module tags track DecentDB's unified `v3.x.y` releases.
+
 ### Fixed
 
 - Grouped `SELECT` queries now apply `ORDER BY` expressions that match

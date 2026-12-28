@@ -1,0 +1,168 @@
+name: Publish Go Module
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional version override (defaults to release tag or Cargo.toml [workspace.package].version)"
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: "Run validation without creating or pushing the Go module tag"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: go-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CI: "true"
+      MODULE_DIR: bindings/go/decentdb-go
+      BASE_MODULE_PATH: github.com/sphildreth/decentdb/bindings/go/decentdb-go
+    steps:
+      - name: Checkout release ref
+        uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event_name == 'release' && github.event.release.tag_name || github.ref }}
+
+      - name: Resolve Go module version and verify SIV parity
+        id: version
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || '' }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_VERSION}" ]; then
+            RAW_VERSION="${INPUT_VERSION}"
+          elif [ -n "${RELEASE_TAG}" ]; then
+            RAW_VERSION="${RELEASE_TAG}"
+          else
+            RAW_VERSION="$(python3 -c '
+          import tomllib
+          with open("Cargo.toml", "rb") as f:
+              data = tomllib.load(f)
+          ws = data.get("workspace", {}).get("package", {})
+          pkg = data.get("package", {})
+          ver = ws.get("version") or pkg.get("version")
+          if not ver:
+              raise SystemExit("version not found in Cargo.toml")
+          print(ver)
+          ')"
+          fi
+          VERSION="${RAW_VERSION#v}"
+          if ! [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid SemVer version '${VERSION}'."
+            exit 1
+          fi
+
+          MODULE_PATH="$(awk '/^module /{print $2; exit}' "${MODULE_DIR}/go.mod")"
+          MAJOR="${VERSION%%.*}"
+          if [ "${MAJOR}" -ge 2 ]; then
+            EXPECTED_PATH="${BASE_MODULE_PATH}/v${MAJOR}"
+          else
+            EXPECTED_PATH="${BASE_MODULE_PATH}"
+          fi
+          if [ "${MODULE_PATH}" != "${EXPECTED_PATH}" ]; then
+            echo "::error::Go Semantic Import Versioning mismatch: ${MODULE_DIR}/go.mod declares '${MODULE_PATH}', but version v${VERSION} requires '${EXPECTED_PATH}'. Bump the /vN suffix in go.mod and Go imports before cutting a new major release."
+            exit 1
+          fi
+
+          TAG="${MODULE_DIR}/v${VERSION}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "module_path=${MODULE_PATH}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Target Go module: ${MODULE_PATH}@v${VERSION} (tag: ${TAG})"
+
+      - name: Check whether Go module tag already exists
+        id: exists
+        shell: bash
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "Tag ${TAG} already exists; skipping build and tagging." >> "$GITHUB_STEP_SUMMARY"
+            echo "tagged=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "tagged=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Rust
+        if: steps.exists.outputs.tagged != 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        if: steps.exists.outputs.tagged != 'true'
+        uses: Swatinem/rust-cache@v2.9.2
+
+      - name: Set up Go
+        if: steps.exists.outputs.tagged != 'true'
+        uses: actions/setup-go@v7.0.0
+        with:
+          go-version-file: bindings/go/decentdb-go/go.mod
+          cache-dependency-path: bindings/go/decentdb-go/go.sum
+
+      - name: Build native library (release)
+        if: steps.exists.outputs.tagged != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p decentdb --release
+
+      - name: Vet and test Go module
+        if: steps.exists.outputs.tagged != 'true'
+        working-directory: bindings/go/decentdb-go
+        shell: bash
+        run: |
+          set -euo pipefail
+          go vet ./...
+          go test -count=1 ./...
+
+      - name: Create and push Go module tag
+        if: steps.exists.outputs.tagged != 'true' && (github.event_name == 'release' || inputs.dry_run == false)
+        shell: bash
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "${TAG}" -m "Release ${TAG}"
+          git push origin "${TAG}"
+          echo "Created and pushed tag ${TAG}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Warm proxy.golang.org
+        if: steps.exists.outputs.tagged == 'true' || github.event_name == 'release' || inputs.dry_run == false
+        shell: bash
+        env:
+          MODULE_PATH: ${{ steps.version.outputs.module_path }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          URL="https://proxy.golang.org/${MODULE_PATH}/@v/v${VERSION}.info"
+          echo "Warming ${URL}"
+          for attempt in 1 2 3 4 5; do
+            if BODY="$(curl -fsSL "${URL}")"; then
+              echo "${BODY}"
+              echo "Warmed proxy.golang.org for ${MODULE_PATH}@v${VERSION}: \`${BODY}\`" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "Attempt ${attempt} failed; waiting before retry..."
+            sleep $((attempt * 5))
+          done
+          echo "::error::Failed to warm proxy.golang.org at ${URL}"
+          exit 1

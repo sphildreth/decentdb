@@ -352,13 +352,26 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p dist
+          mkdir -p dist dist/include dist/lib/pkgconfig
           cp -v target/release/decentdb dist/
           cp -v target/release/decentdb-migrate dist/
           cp -v target/release/libdecentdb.so dist/libdecentdb.so 2>/dev/null || true
           cp -v target/release/libdecentdb.dylib dist/libdecentdb.dylib 2>/dev/null || true
           cp -v target/release/libdecentdb_jni.so dist/ 2>/dev/null || true
           cp -v target/release/libdecentdb_jni.dylib dist/ 2>/dev/null || true
+          cp -v include/decentdb.h dist/include/decentdb.h
+          cat > dist/lib/pkgconfig/decentdb.pc <<EOF
+          prefix=/usr/local
+          exec_prefix=\${prefix}
+          libdir=\${exec_prefix}/lib
+          includedir=\${prefix}/include
+
+          Name: decentdb
+          Description: DecentDB embedded SQL database C library
+          Version: ${PACKAGE_TAG#v}
+          Libs: -L\${libdir} -ldecentdb
+          Cflags: -I\${includedir}
+          EOF
 
       - name: Stage artifacts (Windows)
         if: runner.os == 'Windows'

@@ -1,15 +1,40 @@
 # decentdb-go
 
+[![Go Reference](https://pkg.go.dev/badge/github.com/sphildreth/decentdb/bindings/go/decentdb-go/v3.svg)](https://pkg.go.dev/github.com/sphildreth/decentdb/bindings/go/decentdb-go/v3)
+
 Go `database/sql` driver for DecentDB.
 
 ## Install
 
 ```bash
-go get github.com/sphildreth/decentdb/bindings/go/decentdb-go
+go get github.com/sphildreth/decentdb/bindings/go/decentdb-go/v3
 ```
 
-The driver loads the DecentDB shared library at runtime; build it with
-`cargo build -p decentdb` or install a release bundle that includes it.
+The driver links the DecentDB shared library via cgo. Install the native
+library from a [GitHub Release](https://github.com/sphildreth/decentdb/releases)
+archive (Linux/macOS archives include `include/decentdb.h` and
+`lib/pkgconfig/decentdb.pc`):
+
+```bash
+# Linux example (adjust filename for your release/arch)
+sudo install -m 0755 libdecentdb.so /usr/local/lib/
+sudo install -m 0644 include/decentdb.h /usr/local/include/
+sudo install -m 0644 lib/pkgconfig/decentdb.pc /usr/local/lib/pkgconfig/
+sudo ldconfig
+```
+
+With the library installed in `/usr/local/lib`, `go build` works with no extra
+environment variables. For macOS, copy `libdecentdb.dylib` to `/usr/local/lib/`
+(or `/opt/homebrew/lib/`).
+
+If you prefer a non-system directory (for example a local
+`cargo build -p decentdb --release` checkout), point cgo and the dynamic loader
+at it:
+
+```bash
+export CGO_LDFLAGS="-L/path/to/lib -Wl,-rpath,/path/to/lib"
+export LD_LIBRARY_PATH="/path/to/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+```
 
 ## Type notes
 
