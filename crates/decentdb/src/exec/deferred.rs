@@ -313,10 +313,14 @@ impl EngineRuntime {
 
         freed
     }
-    #[cfg(test)]
-    pub(crate) fn has_deferred_paged_row_locator_cache_for_tests(&self, table_name: &str) -> bool {
+    pub(crate) fn has_deferred_paged_row_locator_cache(&self, table_name: &str) -> bool {
         self.deferred_paged_row_locator_caches
             .contains_key(table_name)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_deferred_paged_row_locator_cache_for_tests(&self, table_name: &str) -> bool {
+        self.has_deferred_paged_row_locator_cache(table_name)
     }
     pub(crate) fn load_from_storage(
         pager: &PagerHandle,
@@ -1364,7 +1368,7 @@ impl EngineRuntime {
         store: &S,
         table_row_readers: &[DeferredViewTableRowReader<'_>],
         join_steps: &[DeferredViewJoinStep],
-        join_keys: &[&RuntimeBtreeKeys],
+        join_keys: &[DeferredViewJoinKeys<'_>],
         key_projection_indexes: &[Option<usize>],
         table_projections: &[DeferredViewTableProjection],
         projection_indexes: &[DeferredViewProjectionSource],

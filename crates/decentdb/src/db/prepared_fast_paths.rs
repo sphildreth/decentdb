@@ -243,7 +243,7 @@ impl Db {
 
         let reader = self.inner.wal.begin_reader_with_pager(&self.inner.pager)?;
         let snapshot_lsn = reader.snapshot_lsn();
-        if let Some(runtime) = self.runtime_read_for_prepared_row_sources_at_snapshot(
+        if let Some(runtime) = self.runtime_read_for_prepared_deferred_point_at_snapshot(
             &[plan.table_name.as_str()],
             snapshot_lsn,
         )? {

@@ -23,8 +23,8 @@ use crate::storage::page::{PageId, PageStore};
 
 use crate::exec::dml::{
     PreparedInsertColumn, PreparedInsertValueSource, PreparedSimpleInsert,
-    prepared_unconditional_index_fast_path_count,
-    reset_prepared_unconditional_index_fast_path_count,
+    buffered_paged_insert_row_count, prepared_unconditional_index_fast_path_count,
+    reset_buffered_paged_insert_row_count, reset_prepared_unconditional_index_fast_path_count,
 };
 use crate::sql::parser::parse_sql_statement;
 use crate::{BulkLoadOptions, Db, QueuedWriteOptions, Value, WalSyncMode};

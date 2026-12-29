@@ -1043,7 +1043,8 @@ impl ProcessCoordinator {
         // Grow the sidecar before taking the initialization lock so the lock
         // range exists and no truncate/extend happens under a Windows range
         // lock.
-        if self.inner.file.file_size()? < SIDECAR_LEN {
+        let original_len = self.inner.file.file_size()?;
+        if original_len < SIDECAR_LEN {
             self.inner.file.set_len(SIDECAR_LEN)?;
         }
         let _init = lock_range_with_timeout(
@@ -1053,13 +1054,32 @@ impl ProcessCoordinator {
             true,
             self.inner.timeout,
         )?;
+        if original_len == 0 {
+            // Brand-new sidecar: publish the header and all empty reader
+            // slots in one write. The freshly extended lock region is already
+            // zeroed, so there is no stale state to read back first.
+            let mut bytes = [0_u8; HEADER_LEN as usize + READER_SLOTS_BYTES];
+            let header = encode_header(&self.initial_header());
+            bytes[..HEADER_LEN as usize].copy_from_slice(&header);
+            let empty_slot = encode_reader_slot(empty_reader_slot_record());
+            for slot in bytes[HEADER_LEN as usize..]
+                .as_chunks_mut::<{ READER_SLOT_LEN as usize }>()
+                .0
+            {
+                slot.copy_from_slice(&empty_slot);
+            }
+            write_all_at(self.inner.file.as_ref(), 0, &bytes)?;
+            return Ok(());
+        }
         let header = self.initial_header();
         let rebuild = match self.read_header() {
             Ok(header) => self.validate_header_identity(&header).is_err(),
             Err(_) => true,
         };
         if rebuild {
-            self.inner.file.set_len(SIDECAR_LEN)?;
+            if original_len > SIDECAR_LEN {
+                self.inner.file.set_len(SIDECAR_LEN)?;
+            }
             self.write_header(&header)?;
             self.clear_all_reader_slots_bulk()?;
         }

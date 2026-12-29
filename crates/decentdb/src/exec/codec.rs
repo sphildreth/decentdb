@@ -331,6 +331,7 @@ pub(crate) fn encode_manifest_payload_with_offsets(
     let mut table_next_row_id_offsets = BTreeMap::new();
     let mut table_state_offsets = BTreeMap::new();
     let mut table_pk_index_root_offsets = BTreeMap::new();
+    let mut table_stats_row_count_offsets = BTreeMap::new();
     output.extend_from_slice(MANIFEST_PAYLOAD_MAGIC);
     encode_u32(&mut output, runtime.catalog.schema_cookie);
     encode_u32(&mut output, runtime.catalog.tables.len() as u32);
@@ -416,6 +417,7 @@ pub(crate) fn encode_manifest_payload_with_offsets(
     encode_u32(&mut output, table_stats.len() as u32);
     for (name, stats) in table_stats {
         encode_string(&mut output, name)?;
+        table_stats_row_count_offsets.insert(name.clone(), output.len());
         encode_i64(&mut output, stats.row_count);
     }
 
@@ -456,6 +458,7 @@ pub(crate) fn encode_manifest_payload_with_offsets(
         table_next_row_id_offsets,
         table_state_offsets,
         table_pk_index_root_offsets,
+        table_stats_row_count_offsets,
     })
 }
 

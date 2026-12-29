@@ -43,6 +43,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Deferred grouped join counts avoid parent-table materialization**: Indexed grouped counts now stream parent rows from persisted paged tables, and bounded top-N grouped counts use the parent key for tie-breaking, delegate display-column decoding to the finalist rows, and reuse cached parent manifests when available. Large join-group queries no longer load the whole parent table before returning the top rows.
+- **Deferred view reads no longer materialize base tables**: Three-table view lookups and limits now probe persisted native secondary B-trees and cached paged chunks directly, including an observed-current memory-only path for warm data. Short `SELECT ... FROM <view> LIMIT n` reads use a narrow pre-parsed fast path, and deferred base tables stay deferred after the query.
+- **Buffered paged inserts and exact persisted row counts**: Prepared `INSERT` batches now stage validated rows, append page-backed rows in bulk, and update runtime B-tree indexes in batch; non-sequential or duplicate primary-key batches fall back to per-row execution. Seeded paged tables persist exact row counts in the existing optional `table_stats` section, letting `COUNT(*)` and observed-current row-id projections stay O(1) after reopen. Zero-row tables no longer emit empty `table_stats` entries, keeping schema-only commits compact.
+- **Fenced observed-current reads and checkpoint-current runtimes**: Deferred row-id/count reads now hold the process reader-admission gate only for the read itself, without publishing a reader slot, and prepared simple row-id point lookups keep large deferred tables on the persisted-index path instead of loading row sources (small tables retain the bounded resident path). Explicit checkpoints mark the runtime current even when a background auto-checkpoint already drained the WAL. Simple count/limit/row-id reads use narrow pre-parsed dispatch, and resident-parent grouped top-N counts use the parent rowid as the tie key when the group starts with the primary key.
+- **Adaptive deferred-storage caches and tiny-database heap release**: Small databases release their hot written-manifest cache after large commits and avoid retaining chunk-prefix caches in the steady-state working set; larger databases retain a bounded manifest read cache. Explicit checkpoints warm compact row-locator caches for small dimension tables, and freed heap is released for tiny databases (up to 2 MiB) or checkpoints with at least 4 MiB of copyback, preserving movie/showdown checkpoint latency. Fresh WAL creation skips the redundant on-disk header refresh.
 - **Go module path aligned to unified `/v3` versioning**:
   `bindings/go/decentdb-go` (plus its benchmarks, Bun example, and Go API docs)
   now uses `module github.com/sphildreth/decentdb/bindings/go/decentdb-go/v3`
@@ -50,6 +55,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Explicit checkpoints that follow an auto-checkpointed/truncated WAL now mark the runtime current, keeping subsequent observed-current `COUNT(*)` and point reads on the fast path while preserving reader-admission safety.
 - Grouped `SELECT` queries now apply `ORDER BY` expressions that match
   projection items, including ordinals resolved to aggregate expressions, on
   the generic executor path. Previously `ORDER BY SUM(...)` or `ORDER BY 2`

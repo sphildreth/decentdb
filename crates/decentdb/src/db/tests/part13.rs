@@ -1,5 +1,5 @@
 #[test]
-fn reopened_deferred_rowid_projection_keeps_reader_backed_path() -> Result<()> {
+fn reopened_deferred_rowid_projection_keeps_fenced_reader_protection() -> Result<()> {
     let temp = TempDir::new().expect("tempdir");
     let path = temp.path().join("resident-fast-read-reopen.ddb");
     let counts = Arc::new(FastReadCoordinationCounts::default());
@@ -21,13 +21,14 @@ fn reopened_deferred_rowid_projection_keeps_reader_backed_path() -> Result<()> {
         &[Value::Int64(1)],
     )?;
     assert_eq!(artist.rows()[0].values()[1], Value::Text("Ada".to_string()));
-    assert!(
-        counts.coordination_writes.load(AtomicOrdering::Acquire) > 0,
-        "deferred storage-backed row lookup must retain reader protection"
+    assert_eq!(
+        counts.coordination_writes.load(AtomicOrdering::Acquire),
+        0,
+        "deferred storage-backed row lookup must not publish a process reader slot"
     );
     assert!(
         counts.coordination_locks.load(AtomicOrdering::Acquire) > 0,
-        "deferred storage-backed row lookup must take a process reader slot"
+        "deferred storage-backed row lookup must take the shared reader-admission fence"
     );
     Ok(())
 }

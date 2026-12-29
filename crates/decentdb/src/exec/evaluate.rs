@@ -1362,6 +1362,31 @@ impl EngineRuntime {
         }
         Ok(masks)
     }
+    /// Returns whether either security catalog table is visible at all.
+    ///
+    /// Observed-current fast reads use this as a cheap guard before the more
+    /// expensive deferred-security and row-scan checks. Temporary security
+    /// tables remain supported by falling back to the visible-source lookup
+    /// when any temporary schema exists.
+    pub(crate) fn has_security_tables(&self) -> bool {
+        if self
+            .catalog
+            .table(crate::security::POLICIES_TABLE)
+            .is_some()
+            || self.catalog.table(crate::security::MASKS_TABLE).is_some()
+        {
+            return true;
+        }
+        if self.temp_tables.is_empty() && self.temp_views.is_empty() {
+            return false;
+        }
+        self.visible_table_row_source(crate::security::POLICIES_TABLE)
+            .is_some()
+            || self
+                .visible_table_row_source(crate::security::MASKS_TABLE)
+                .is_some()
+    }
+
     pub(crate) fn security_rules_active(&self) -> Result<bool> {
         if let Some(row_source) = self.visible_table_row_source(crate::security::POLICIES_TABLE) {
             for row in row_source.rows() {

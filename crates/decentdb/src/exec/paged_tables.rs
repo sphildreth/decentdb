@@ -1088,6 +1088,23 @@ pub(crate) fn patch_manifest_table_state(
     Ok(())
 }
 
+pub(crate) fn patch_manifest_table_stats_row_count(
+    payload: &mut [u8],
+    offset: usize,
+    row_count: i64,
+) -> Result<()> {
+    let end = offset
+        .checked_add(8)
+        .ok_or_else(|| DbError::internal("manifest table_stats row_count offset overflow"))?;
+    if end > payload.len() {
+        return Err(DbError::internal(
+            "manifest table_stats row_count offset exceeded payload length",
+        ));
+    }
+    payload[offset..end].copy_from_slice(&row_count.to_le_bytes());
+    Ok(())
+}
+
 pub(crate) fn patch_manifest_table_pk_index_root(
     payload: &mut [u8],
     offset: usize,
@@ -3626,6 +3643,23 @@ impl EngineRuntime {
                             .table_pk_index_root_offsets
                             .contains_key(table_name)
                     })
+                    && template.table_stats_row_count_offsets.len()
+                        == self
+                            .catalog
+                            .table_stats
+                            .keys()
+                            .filter(|table_name| self.catalog.tables.contains_key(*table_name))
+                            .count()
+                    && self
+                        .catalog
+                        .table_stats
+                        .keys()
+                        .filter(|table_name| self.catalog.tables.contains_key(*table_name))
+                        .all(|table_name| {
+                            template
+                                .table_stats_row_count_offsets
+                                .contains_key(table_name)
+                        })
             });
 
         if !use_template {
@@ -3635,6 +3669,7 @@ impl EngineRuntime {
                 table_next_row_id_offsets: encoded.table_next_row_id_offsets,
                 table_state_offsets: encoded.table_state_offsets,
                 table_pk_index_root_offsets: encoded.table_pk_index_root_offsets,
+                table_stats_row_count_offsets: encoded.table_stats_row_count_offsets,
                 bytes: encoded.bytes,
             });
         }
@@ -3676,6 +3711,19 @@ impl EngineRuntime {
                     ))
                 })?;
             patch_manifest_table_pk_index_root(&mut template.bytes, *offset, pk_index_root)?;
+        }
+        for (table_name, offset) in &template.table_stats_row_count_offsets {
+            let row_count = self
+                .catalog
+                .table_stats
+                .get(table_name)
+                .map(|stats| stats.row_count)
+                .ok_or_else(|| {
+                    DbError::internal(format!(
+                        "manifest table_stats row_count offset referenced unknown table {table_name}"
+                    ))
+                })?;
+            patch_manifest_table_stats_row_count(&mut template.bytes, *offset, row_count)?;
         }
         Ok(template.bytes.as_slice())
     }
