@@ -1043,8 +1043,7 @@ impl ProcessCoordinator {
         // Grow the sidecar before taking the initialization lock so the lock
         // range exists and no truncate/extend happens under a Windows range
         // lock.
-        let original_len = self.inner.file.file_size()?;
-        if original_len < SIDECAR_LEN {
+        if self.inner.file.file_size()? < SIDECAR_LEN {
             self.inner.file.set_len(SIDECAR_LEN)?;
         }
         let _init = lock_range_with_timeout(
@@ -1054,13 +1053,21 @@ impl ProcessCoordinator {
             true,
             self.inner.timeout,
         )?;
-        if original_len == 0 {
-            // Brand-new sidecar: publish the header and all empty reader
-            // slots in one write. The freshly extended lock region is already
-            // zeroed, so there is no stale state to read back first.
+        // Always inspect the header *under* `_init` so racing openers on a
+        // brand-new sidecar cannot observe `len == 0` pre-lock and overwrite an
+        // already-initialized header or active reader slots.
+        let header = self.initial_header();
+        let rebuild = match self.read_header() {
+            Ok(existing) => self.validate_header_identity(&existing).is_err(),
+            Err(_) => true,
+        };
+        if rebuild {
+            if self.inner.file.file_size()? > SIDECAR_LEN {
+                self.inner.file.set_len(SIDECAR_LEN)?;
+            }
             let mut bytes = [0_u8; HEADER_LEN as usize + READER_SLOTS_BYTES];
-            let header = encode_header(&self.initial_header());
-            bytes[..HEADER_LEN as usize].copy_from_slice(&header);
+            let encoded_header = encode_header(&header);
+            bytes[..HEADER_LEN as usize].copy_from_slice(&encoded_header);
             let empty_slot = encode_reader_slot(empty_reader_slot_record());
             for slot in bytes[HEADER_LEN as usize..]
                 .as_chunks_mut::<{ READER_SLOT_LEN as usize }>()
@@ -1069,19 +1076,6 @@ impl ProcessCoordinator {
                 slot.copy_from_slice(&empty_slot);
             }
             write_all_at(self.inner.file.as_ref(), 0, &bytes)?;
-            return Ok(());
-        }
-        let header = self.initial_header();
-        let rebuild = match self.read_header() {
-            Ok(header) => self.validate_header_identity(&header).is_err(),
-            Err(_) => true,
-        };
-        if rebuild {
-            if original_len > SIDECAR_LEN {
-                self.inner.file.set_len(SIDECAR_LEN)?;
-            }
-            self.write_header(&header)?;
-            self.clear_all_reader_slots_bulk()?;
         }
         // The coordination sidecar contains live-process coordination state,
         // not authoritative database content. If a crash loses a create or
@@ -1165,17 +1159,6 @@ impl ProcessCoordinator {
 
     fn clear_reader_slot(&self, slot: u16) -> Result<()> {
         self.write_reader_slot(slot, empty_reader_slot_record())
-    }
-
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    fn clear_all_reader_slots_bulk(&self) -> Result<()> {
-        const SLOT_BYTES: usize = READER_SLOT_COUNT as usize * READER_SLOT_LEN as usize;
-        let encoded = encode_reader_slot(empty_reader_slot_record());
-        let mut bytes = [0_u8; SLOT_BYTES];
-        for chunk in bytes.as_chunks_mut::<{ READER_SLOT_LEN as usize }>().0 {
-            chunk.copy_from_slice(&encoded);
-        }
-        write_all_at(self.inner.file.as_ref(), HEADER_LEN, &bytes)
     }
 
     fn publish_writer_owner_if_required(&self, active: bool) -> Result<()> {
@@ -3373,5 +3356,64 @@ mod tests {
             .snapshot()
             .expect("header must remain readable after failed publish_commit");
         assert_eq!(header.wal_end_lsn, 1_024);
+    }
+
+    #[test]
+    fn initialize_or_rebuild_under_lock_preserves_header_and_active_reader_slots() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let db_path = temp.path().join("init-race.ddb");
+        let vfs = VfsHandle::for_path(&db_path);
+        let database_header = DatabaseHeader::new(4096);
+
+        let first = open_test_coordinator(&vfs, &db_path, &database_header, 2_000);
+        first.publish_commit(4_096).expect("publish initial commit");
+        let reader_guard = first
+            .begin_reader(4_096, 1)
+            .expect("register active reader slot");
+        let before = first.snapshot().expect("snapshot before racing init");
+
+        // Re-running initialize_or_rebuild directly simulates a second opener
+        // that passed the pre-lock size check before the first opener wrote.
+        let second = open_test_coordinator(&vfs, &db_path, &database_header, 2_000);
+        second
+            .initialize_or_rebuild()
+            .expect("racing initialize_or_rebuild must preserve valid sidecar");
+
+        let after = first.snapshot().expect("snapshot after racing init");
+        assert_eq!(after.wal_end_lsn, before.wal_end_lsn);
+        assert_eq!(after.wal_generation, before.wal_generation);
+        let retention = first
+            .scan_reader_retention()
+            .expect("scan active reader slots");
+        assert_eq!(retention.active_count, 1);
+
+        // Concurrent opens on a brand-new sidecar path must all converge safely.
+        let race_path = temp.path().join("init-concurrent.ddb");
+        let race_vfs = VfsHandle::for_path(&race_path);
+        let race_header = DatabaseHeader::new(4096);
+        let barrier = Arc::new(std::sync::Barrier::new(6));
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let vfs_clone = race_vfs.clone();
+            let path_clone = race_path.clone();
+            let header_clone = race_header.clone();
+            let barrier_clone = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier_clone.wait();
+                let coord = open_test_coordinator(&vfs_clone, &path_clone, &header_clone, 5_000);
+                coord.snapshot().expect("valid header after race")
+            }));
+        }
+        let mut snapshots = Vec::new();
+        for handle in handles {
+            snapshots.push(handle.join().expect("opener thread succeeded"));
+        }
+        assert!(
+            snapshots
+                .iter()
+                .all(|snap| snap.database_id == race_header.database_id)
+        );
+
+        drop(reader_guard);
     }
 }

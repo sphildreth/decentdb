@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.3.0] - 2026-12-29
+
+This minor release adds engine `BEGIN IMMEDIATE` and structured retryable
+transaction conflict diagnostics, Python retry helpers (`retrying_transaction`,
+`immediate_transaction`, `BusyError`, `TransactionConflictError`), an
+engine-level streaming `QueryCursor`, major multi-scale query/seeding/RSS
+performance improvements, a CI SQLite regression gate, automated Go module
+publishing, and multiple cross-process coordination reliability fixes.
+
+**ABI:** C ABI version remains 7; existing C ABI signatures and semantics are
+unchanged.
+
+**File format:** database format remains 16; no migration parser is required.
+Backup format remains 1.
+
+**Bindings:** Python, .NET, Java/JDBC, DBeaver, Dart/Flutter, Node, Go, web, and
+the C ABI are versioned 3.3.0 in lockstep.
+
 ### Added
 
 - **Automated Go module publishing (`go-publish.yml`)**: GitHub Releases now
@@ -80,6 +98,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `checkpoint_epoch` alongside `base_lsn`, preventing stale runtime snapshots
   and `paged table manifest checksum mismatch` errors across post-checkpoint
   LSN ABA collisions.
+- `ProcessCoordinator::initialize_or_rebuild` now validates the coordination
+  sidecar header unconditionally under the initialization lock before writing,
+  preventing concurrent openers on a brand-new sidecar from overwriting an
+  already-initialized header or active reader slots.
 
 ## [3.2.0] - 2026-12-18
 
