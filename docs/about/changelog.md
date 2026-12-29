@@ -69,6 +69,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `load_deferred_tables_filtered` in `exec/deferred.rs`.
 - Defaulted `bench_complex.py --db-prefix` to `.tmp/bench_complex` and removed
   stray `bench_complex_*_decentdb.ddb.coord` sidecar files from the repo root.
+- Cross-process checkpoint refresh (`wal::refresh_from_coordination`) now
+  increments `checkpoint_epoch` and deferred transaction upgrades check
+  `checkpoint_epoch` alongside `base_lsn`, preventing stale runtime snapshots
+  and `paged table manifest checksum mismatch` errors across post-checkpoint
+  LSN ABA collisions.
 
 ## [3.2.0] - 2026-12-18
 

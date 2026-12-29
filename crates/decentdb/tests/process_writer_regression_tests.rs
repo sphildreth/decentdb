@@ -619,8 +619,12 @@ fn randomized_multiprocess_stress_with_readers_writers_and_checkpoints() {
             .env(STRESS_OPS, ops_per_worker.to_string());
         children.push(command.spawn().unwrap());
     }
+    let mut statuses = Vec::with_capacity(children.len());
     for mut child in children {
-        assert!(child.wait().unwrap().success(), "stress worker failed");
+        statuses.push(child.wait().unwrap());
+    }
+    for (worker, status) in statuses.iter().enumerate() {
+        assert!(status.success(), "stress worker {worker} failed: {status}");
     }
 
     let mut total_rows = 0_i64;
@@ -640,6 +644,53 @@ fn randomized_multiprocess_stress_with_readers_writers_and_checkpoints() {
     assert_eq!(result.rows()[0].values()[0], Value::Int64(total_rows));
     assert_eq!(result.rows()[0].values()[1], Value::Int64(total_sum));
     let check = db.execute("PRAGMA integrity_check").unwrap();
+    assert_eq!(
+        check.rows().first().and_then(|r| r.values().first()),
+        Some(&Value::Text("ok".into())),
+        "integrity_check failed: {check:?}"
+    );
+}
+
+#[test]
+fn cross_process_checkpoint_and_same_lsn_commit_does_not_serve_stale_runtime() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("coord-checkpoint-epoch.ddb");
+    let setup = Db::open_or_create(&path, multiprocess_config()).unwrap();
+    setup
+        .execute("CREATE TABLE items(id INTEGER PRIMARY KEY, val TEXT NOT NULL)")
+        .unwrap();
+    setup
+        .execute("INSERT INTO items VALUES (1, 'one')")
+        .unwrap();
+    drop(setup);
+
+    let reader = Db::open_or_create(&path, multiprocess_config()).unwrap();
+    let writer = Db::open_or_create(&path, multiprocess_config()).unwrap();
+
+    // Prime reader's runtime and checkpoint epoch.
+    assert_eq!(
+        reader.execute("SELECT COUNT(*) FROM items").unwrap().rows()[0].values()[0],
+        Value::Int64(1)
+    );
+
+    // Writer checkpoints and inserts identical-shape rows so post-checkpoint
+    // WAL offsets can collide with prior LSNs.
+    writer.checkpoint().unwrap();
+    writer
+        .execute("INSERT INTO items VALUES (2, 'two')")
+        .unwrap();
+    writer.checkpoint().unwrap();
+    writer
+        .execute("INSERT INTO items VALUES (3, 'tre')")
+        .unwrap();
+
+    // Reader must observe the new checkpoint epoch, refresh its runtime, and
+    // pass integrity_check without serving stale manifest pointers.
+    assert_eq!(
+        reader.execute("SELECT COUNT(*) FROM items").unwrap().rows()[0].values()[0],
+        Value::Int64(3)
+    );
+    let check = reader.execute("PRAGMA integrity_check").unwrap();
     assert_eq!(
         check.rows().first().and_then(|r| r.values().first()),
         Some(&Value::Text("ok".into())),

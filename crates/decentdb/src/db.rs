@@ -11045,7 +11045,9 @@ impl Db {
             self.begin_autocommit_process_write_scope()?
         };
         let latest = self.inner.wal.latest_snapshot();
-        if latest != state.base_lsn {
+        if latest != state.base_lsn
+            || self.inner.wal.checkpoint_epoch() != state.base_checkpoint_epoch
+        {
             if state.has_read || !state.savepoints.is_empty() {
                 return Err(DbError::transaction_conflict(
                     "transaction conflict: WAL advanced after this transaction read its snapshot; retry",
