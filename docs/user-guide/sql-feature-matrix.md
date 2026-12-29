@@ -767,7 +767,7 @@ FROM employees;
 | Feature | DecentDB | SQLite | PostgreSQL | DuckDB |
 |---------|----------|--------|------------|--------|
 | BEGIN | ✅ | ✅ | ✅ | ✅ |
-| BEGIN IMMEDIATE | ✅ (treated as BEGIN) | ✅ | ❌ | ❌ |
+| BEGIN IMMEDIATE | ✅ (acquires writer lock at BEGIN) | ✅ | ❌ | ❌ |
 | COMMIT | ✅ | ✅ | ✅ | ✅ |
 | ROLLBACK | ✅ | ✅ | ✅ | ✅ |
 | SAVEPOINT | ✅ | ✅ | ✅ | ❌ |

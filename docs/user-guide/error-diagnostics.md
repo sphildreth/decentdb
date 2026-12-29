@@ -89,6 +89,15 @@ An error response contains:
 - Verify lifecycle transitions around nested transaction operations.
 - Keep savepoint and autocommit handling consistent per command path.
 
+## <a id="errors/transaction-conflict"></a> `errors/transaction-conflict`
+
+- A deferred read-then-write transaction detected that another process
+  committed after its snapshot was read (`SQLSTATE 40001`, retryable).
+- Roll back and retry with jittered backoff, or start the transaction with
+  `BEGIN IMMEDIATE` (`Db::begin_immediate_transaction` in Rust, or
+  `conn.immediate_transaction()` / `conn.retrying_transaction(...)` in Python)
+  so the cross-process writer lock is acquired before taking the snapshot.
+
 ## <a id="errors/queue-write-timeout"></a> `errors/queue-write-timeout`
 
 - Reduce burst concurrency or increase queue timeout in a controlled retry policy.

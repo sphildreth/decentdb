@@ -120,7 +120,7 @@ decentdb-pgbak-import dump.sql output.ddb
 
 | Area | Details |
 | --- | --- |
-| Concurrency | Single writer + multiple concurrent snapshot-isolated readers; optional multi-process WAL coordination (`process_coordination="required"`) and bounded write queue with group commit (`write_queue_enabled=True`) |
+| Concurrency | Single writer + multiple concurrent snapshot-isolated readers; optional multi-process WAL coordination (`process_coordination="required"`, `busy_timeout_ms`), `BEGIN IMMEDIATE`, `BusyError`/`TransactionConflictError` with `is_retryable`, `conn.immediate_transaction()`, `conn.retrying_transaction()`, and bounded write queue with group commit (`write_queue_enabled=True`) |
 | Native Types | `INTEGER`, `REAL`, `TEXT`, `BLOB`, `BOOLEAN`, `DECIMAL`, `UUID`, `DATE`, `TIME`, `TIMESTAMPTZ`, `INTERVAL`, `ENUM`, `INET`/`CIDR`, `MACADDR` |
 | Indexing & Search | B+Tree indexes, composite & partial indexes, built-in BM25 full-text search, trigram indexes for fast `LIKE '%substr%'` queries |
 | SQL Features | Joins, CTEs & recursive CTEs, window functions (`ROW_NUMBER`, `RANK`, `LAG`, moving frames), `RETURNING`, `ON CONFLICT` upsert, views, triggers, statistical aggregates |
