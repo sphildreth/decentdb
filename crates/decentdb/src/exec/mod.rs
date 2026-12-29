@@ -3041,19 +3041,6 @@ impl EngineRuntime {
         self.tracing = Some(tracing);
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn drain_index_usage(&self) {
-        let events = crate::tracing::index_usage::drain_local_index_usage();
-        if events.is_empty() {
-            return;
-        }
-        if let Some(tracing) = self.tracing.as_ref() {
-            for (table_name, index_name, index_kind, kind) in events {
-                tracing.record_index_usage(&table_name, &index_name, &index_kind, kind);
-            }
-        }
-    }
-
     pub(crate) fn mutation_capture_active(&self) -> bool {
         self.sync_capture_active || self.reactive_capture_active
     }

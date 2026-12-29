@@ -3304,4 +3304,54 @@ mod tests {
 
         crate::vfs::faulty::clear_failpoints().expect("clear failpoints");
     }
+
+    #[test]
+    fn publish_commit_rejects_empty_and_failpoint_preserves_header() {
+        let _failpoint_guard = crate::vfs::faulty::test_failpoint_lock()
+            .lock()
+            .expect("failpoint test lock");
+        crate::vfs::faulty::clear_failpoints().expect("clear failpoints");
+
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let db_path = temp.path().join("publish-commit-failpoint.ddb");
+        let counts = Arc::new(CoordinationIoCounts::default());
+        let counting: Arc<dyn crate::vfs::Vfs> = Arc::new(CountingCoordinationVfs::new(counts));
+        let vfs = VfsHandle::from_vfs(Arc::new(crate::vfs::faulty::FaultyVfs::wrap(counting)));
+        let database_header = DatabaseHeader::new(4096);
+        let coordinator = ProcessCoordinator::open(
+            &vfs,
+            &db_path,
+            &database_header,
+            ProcessCoordinationMode::Required,
+            1_000,
+        )
+        .expect("open coordinator")
+        .expect("required coordinator");
+
+        let empty_err = coordinator
+            .publish_commit(0)
+            .expect_err("empty wal_end_lsn must be rejected");
+        assert!(empty_err.to_string().contains("empty WAL end position"));
+
+        coordinator
+            .publish_commit(1_024)
+            .expect("initial commit publish");
+
+        crate::vfs::faulty::install_failpoint(crate::vfs::faulty::Failpoint {
+            label: "coord.write".to_string(),
+            trigger_on: 1,
+            action: crate::vfs::faulty::FailAction::Error,
+        })
+        .expect("install coord.write failpoint");
+        let err = coordinator
+            .publish_commit(2_048)
+            .expect_err("failpoint must surface I/O error");
+        assert!(matches!(err, DbError::Io { .. }));
+        crate::vfs::faulty::clear_failpoints().expect("clear failpoints");
+
+        let header = coordinator
+            .snapshot()
+            .expect("header must remain readable after failed publish_commit");
+        assert_eq!(header.wal_end_lsn, 1_024);
+    }
 }

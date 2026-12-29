@@ -92,10 +92,13 @@ use sha2::{Digest, Sha256};
 
 mod audit;
 mod branches;
+mod cursor;
 mod open;
 mod query_api;
 mod schema;
 mod sync_api;
+
+pub use cursor::QueryCursor;
 
 mod branch_ops;
 mod persisted_search;
@@ -2050,6 +2053,47 @@ impl Db {
         Ok(())
     }
 
+    /// Begins an explicit SQL transaction and immediately acquires the
+    /// cross-process writer lock before taking the snapshot (`BEGIN IMMEDIATE` /
+    /// `BEGIN EXCLUSIVE`). This prevents read-then-write snapshot conflicts
+    /// against concurrent writer processes.
+    pub fn begin_immediate_transaction(&self) -> Result<()> {
+        {
+            let txn = self
+                .inner
+                .sql_txn
+                .lock()
+                .map_err(|_| DbError::internal("SQL transaction lock poisoned"))?;
+            if !matches!(*txn, SqlTxnSlot::None) {
+                return Err(DbError::transaction(
+                    "SQL transaction is already active on this handle",
+                ));
+            }
+        }
+        let writer = if self.inner.config.process_coordination
+            == crate::config::ProcessCoordinationMode::SingleProcessUnsafe
+        {
+            None
+        } else {
+            self.begin_autocommit_process_write_scope()?
+        };
+        let mut state = self.build_sql_txn_state()?;
+        state.process_writer = writer;
+        let mut txn = self
+            .inner
+            .sql_txn
+            .lock()
+            .map_err(|_| DbError::internal("SQL transaction lock poisoned"))?;
+        if !matches!(*txn, SqlTxnSlot::None) {
+            return Err(DbError::transaction(
+                "SQL transaction is already active on this handle",
+            ));
+        }
+        *txn = SqlTxnSlot::Shared(Box::new(state));
+        self.inner.sql_txn_active.store(true, Ordering::Release);
+        Ok(())
+    }
+
     /// Commits the current explicit SQL transaction.
     pub fn commit_transaction(&self) -> Result<u64> {
         let state = {
@@ -3557,6 +3601,10 @@ impl Db {
                 match control {
                     TransactionControl::Begin => {
                         self.begin_transaction()?;
+                        self.inner.tracing.mark_in_transaction();
+                    }
+                    TransactionControl::BeginImmediate => {
+                        self.begin_immediate_transaction()?;
                         self.inner.tracing.mark_in_transaction();
                     }
                     TransactionControl::Commit => {
@@ -7589,6 +7637,7 @@ impl Db {
             Err(error) => {
                 self.restore_runtime_from_storage(&mut runtime)?;
                 return if matches!(&error, DbError::Transaction { message } if message.starts_with("transaction conflict: WAL advanced"))
+                    || error.diagnostic().subcode == crate::error::SUBCODE_TRANSACTION_CONFLICT
                 {
                     Ok(())
                 } else {
@@ -10987,8 +11036,9 @@ impl Db {
         if state.engine_detached {
             return Ok(());
         }
-        let writer = if self.inner.config.process_coordination
-            == crate::config::ProcessCoordinationMode::SingleProcessUnsafe
+        let acquired_writer = if state.process_writer.is_some()
+            || self.inner.config.process_coordination
+                == crate::config::ProcessCoordinationMode::SingleProcessUnsafe
         {
             None
         } else {
@@ -10997,7 +11047,7 @@ impl Db {
         let latest = self.inner.wal.latest_snapshot();
         if latest != state.base_lsn {
             if state.has_read || !state.savepoints.is_empty() {
-                return Err(DbError::transaction(
+                return Err(DbError::transaction_conflict(
                     "transaction conflict: WAL advanced after this transaction read its snapshot; retry",
                 ));
             }
@@ -11020,8 +11070,10 @@ impl Db {
         // the first mutation so COW does not clone a million-row table or
         // index on every statement.
         self.detach_shared_sql_txn_engine(state)?;
-        // `None` means coordination is inactive; there is no guard to retain.
-        state.process_writer = writer;
+        // Keep any pre-acquired BEGIN IMMEDIATE guard or install the newly acquired one.
+        if acquired_writer.is_some() {
+            state.process_writer = acquired_writer;
+        }
         Ok(())
     }
 

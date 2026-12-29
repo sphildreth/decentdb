@@ -16,6 +16,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Linux/macOS C header and `pkg-config` packaging**: Linux and macOS release
   archives now stage `include/decentdb.h` and `lib/pkgconfig/decentdb.pc`
   alongside `libdecentdb.so` / `libdecentdb.dylib`.
+- **Engine `BEGIN IMMEDIATE` & structured transaction conflict diagnostics
+  (`DDB-136`, `DDB-142`)**: Added `TransactionControl::BeginImmediate`,
+  `Db::begin_immediate_transaction`, `SUBCODE_TRANSACTION_CONFLICT`
+  (`transaction.conflict`, `retryable: true`, `SQLSTATE 40001`), and
+  `DbError::transaction_conflict`. Cross-process coordination now has a
+  randomized multi-process stress test, `publish_commit` failpoint coverage,
+  and a Linux/macOS/Windows CI matrix.
+- **Python retryable errors & transaction helpers (`DDB-142`)**: Added
+  `BusyError`, `TransactionConflictError`, `Error.is_retryable`,
+  `is_retryable_error`, `Connection.immediate_transaction`,
+  `Connection.retrying_transaction`, `run_in_transaction`, and the
+  `busy_timeout_ms` alias. `BEGIN IMMEDIATE` / `BEGIN EXCLUSIVE` now route to
+  the native engine instead of being downgraded to deferred `BEGIN`, and failed
+  `commit()`/`rollback()` calls leave the connection usable.
+- **Streaming `QueryCursor` (`DDB-84`)**: Added `QueryCursor`,
+  `Db::execute_cursor`, and `PreparedStatement::execute_cursor` with lazy
+  chunk-at-a-time streaming for paged and resident single-table scans,
+  bounded `fetch_chunk(n)`, snapshot isolation, and immediate reader release on
+  early drop.
+- **CI SQLite correctness & latency regression gate (`DDB-143`)**: Added
+  `scripts/ci_sqlite_regression_gate.py` (wired into `.github/workflows/ci.yml`)
+  and `docs/about/sqlite-comparison.md` to guard qualified `GROUP BY`, JOIN,
+  window, `DISTINCT`, multi-process ledger conservation, and point-hit /
+  point-miss / range / grouped / bulk latency against `sqlite3`.
 
 ### Changed
 
@@ -35,6 +59,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   post-warm-up sample medians, fast-path-specific generic-executor assertions
   adapt to `DDB_DISABLE_FAST_PATHS=1`, and the streaming bulk-load RSS and
   timing gates are skipped under sanitizer/profiling instrumentation.
+- Replaced all 12 silent `compare_values(...).unwrap_or(Ordering::Equal)` calls
+  in `exec/expressions.rs` and `exec/runtime_eval.rs` with panic-safe checked
+  sort/dedup helpers (`sort_values_checked`, `sort_and_dedup_values_checked`)
+  so incomparable types return typed SQL errors instead of silently collapsing
+  distinct values (`DDB-17`).
+- Removed unused `#[allow(dead_code)]` helpers from `exec/dml.rs` and
+  `exec/mod.rs` and removed the stale `#[allow(dead_code)]` attribute on
+  `load_deferred_tables_filtered` in `exec/deferred.rs`.
+- Defaulted `bench_complex.py --db-prefix` to `.tmp/bench_complex` and removed
+  stray `bench_complex_*_decentdb.ddb.coord` sidecar files from the repo root.
 
 ## [3.2.0] - 2026-12-18
 

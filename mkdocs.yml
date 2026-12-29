@@ -110,6 +110,7 @@ nav:
     - Road to RTM (retired): design/road-to-rtm.md
     - ADRs: design/adr.md
   - About:
+    - SQLite Comparison Guide: about/sqlite-comparison.md
     - License: about/license.md
     - Changelog: about/changelog.md
 

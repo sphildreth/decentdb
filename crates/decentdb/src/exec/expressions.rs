@@ -171,10 +171,7 @@ pub(super) fn aggregate_numeric(
         }
     }
     if distinct {
-        values.sort_by(|a, b| compare_values(a, b).unwrap_or(std::cmp::Ordering::Equal));
-        values.dedup_by(|a, b| {
-            compare_values(a, b).unwrap_or(std::cmp::Ordering::Equal) == std::cmp::Ordering::Equal
-        });
+        sort_and_dedup_values_checked(&mut values)?;
         for value in values {
             state.add(&value)?;
         }
@@ -204,10 +201,7 @@ pub(super) fn aggregate_variance(
     }
 
     if distinct {
-        values.sort_by(|a, b| compare_values(a, b).unwrap_or(std::cmp::Ordering::Equal));
-        values.dedup_by(|a, b| {
-            compare_values(a, b).unwrap_or(std::cmp::Ordering::Equal) == std::cmp::Ordering::Equal
-        });
+        sort_and_dedup_values_checked(&mut values)?;
     }
 
     let mut count = 0_u64;
@@ -380,7 +374,7 @@ pub(super) fn aggregate_mode(
     if values.is_empty() {
         return Ok(Value::Null);
     }
-    values.sort_by(|left, right| compare_values(left, right).unwrap_or(std::cmp::Ordering::Equal));
+    sort_values_checked(&mut values)?;
     if descending {
         values.reverse();
     }
@@ -390,8 +384,7 @@ pub(super) fn aggregate_mode(
     while index < values.len() {
         let mut end = index + 1;
         while end < values.len()
-            && compare_values(&values[index], &values[end]).unwrap_or(std::cmp::Ordering::Equal)
-                == std::cmp::Ordering::Equal
+            && compare_values(&values[index], &values[end])? == std::cmp::Ordering::Equal
         {
             end += 1;
         }
@@ -427,10 +420,7 @@ pub(super) fn aggregate_bool(
     }
 
     if distinct {
-        values.sort_by(|a, b| compare_values(a, b).unwrap_or(std::cmp::Ordering::Equal));
-        values.dedup_by(|a, b| {
-            compare_values(a, b).unwrap_or(std::cmp::Ordering::Equal) == std::cmp::Ordering::Equal
-        });
+        sort_and_dedup_values_checked(&mut values)?;
     }
 
     let mut saw_non_null = false;
@@ -6079,6 +6069,89 @@ pub(super) fn compare_ascii_nocase(left: &str, right: &str) -> std::cmp::Orderin
         .cmp(right.bytes().map(|byte| byte.to_ascii_lowercase()))
 }
 
+/// Sorts `values` using [`compare_values`], returning the first comparison error
+/// instead of silently treating incomparable values as equal.
+pub(super) fn sort_values_checked(values: &mut [Value]) -> Result<()> {
+    let len = values.len();
+    if len <= 1 {
+        return Ok(());
+    }
+    // Check adjacent incomparable elements early for the common small-slice case
+    // and perform a stable bottom-up merge sort so Rust's `sort_by` never panics
+    // on a partial/erroring comparator.
+    if len <= 16 {
+        for i in 1..len {
+            let mut j = i;
+            while j > 0 {
+                if compare_values(&values[j - 1], &values[j])? == std::cmp::Ordering::Greater {
+                    values.swap(j - 1, j);
+                    j -= 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        return Ok(());
+    }
+    let mut order: Vec<usize> = (0..len).collect();
+    let mut scratch: Vec<usize> = Vec::with_capacity(len);
+    let mut width = 1_usize;
+    while width < len {
+        scratch.clear();
+        let mut left = 0_usize;
+        while left < len {
+            let mid = (left + width).min(len);
+            let right = (mid + width).min(len);
+            let mut i = left;
+            let mut j = mid;
+            while i < mid && j < right {
+                if compare_values(&values[order[i]], &values[order[j]])?
+                    == std::cmp::Ordering::Greater
+                {
+                    scratch.push(order[j]);
+                    j += 1;
+                } else {
+                    scratch.push(order[i]);
+                    i += 1;
+                }
+            }
+            scratch.extend_from_slice(&order[i..mid]);
+            scratch.extend_from_slice(&order[j..right]);
+            left = right;
+        }
+        std::mem::swap(&mut order, &mut scratch);
+        width *= 2;
+    }
+    let mut sorted = Vec::with_capacity(len);
+    for idx in order {
+        sorted.push(std::mem::replace(&mut values[idx], Value::Null));
+    }
+    for (slot, val) in values.iter_mut().zip(sorted) {
+        *slot = val;
+    }
+    Ok(())
+}
+
+/// Sorts and deduplicates `values` using [`compare_values`], propagating any
+/// comparison error instead of silently collapsing incomparable values.
+pub(super) fn sort_and_dedup_values_checked(values: &mut Vec<Value>) -> Result<()> {
+    sort_values_checked(values)?;
+    if values.len() <= 1 {
+        return Ok(());
+    }
+    let mut write_idx = 1_usize;
+    for read_idx in 1..values.len() {
+        if compare_values(&values[write_idx - 1], &values[read_idx])? != std::cmp::Ordering::Equal {
+            if write_idx != read_idx {
+                values.swap(write_idx, read_idx);
+            }
+            write_idx += 1;
+        }
+    }
+    values.truncate(write_idx);
+    Ok(())
+}
+
 pub(super) fn compare_values(left: &Value, right: &Value) -> Result<std::cmp::Ordering> {
     use std::cmp::Ordering;
     if let Some(ordering) = compare_numeric_text_values(left, right) {
@@ -6514,4 +6587,56 @@ pub(super) fn deduplicate_rows(rows: Vec<Vec<Value>>) -> Result<Vec<Vec<Value>>>
         seen.entry(row_identity(&row)?).or_insert(row);
     }
     Ok(seen.into_values().collect())
+}
+
+#[cfg(test)]
+mod sort_checked_tests {
+    use super::*;
+
+    #[test]
+    fn sort_and_dedup_small_and_large_comparable_values() {
+        let mut small = vec![
+            Value::Int64(5),
+            Value::Int64(2),
+            Value::Int64(5),
+            Value::Null,
+            Value::Int64(1),
+            Value::Null,
+        ];
+        sort_and_dedup_values_checked(&mut small).expect("comparable values sort");
+        assert_eq!(
+            small,
+            vec![
+                Value::Null,
+                Value::Int64(1),
+                Value::Int64(2),
+                Value::Int64(5)
+            ]
+        );
+
+        let mut large: Vec<Value> = (0..40_i64).rev().map(|n| Value::Int64(n % 10)).collect();
+        sort_and_dedup_values_checked(&mut large).expect("large comparable values sort");
+        let expected: Vec<Value> = (0..10_i64).map(Value::Int64).collect();
+        assert_eq!(large, expected);
+    }
+
+    #[test]
+    fn sort_and_dedup_propagates_incomparable_type_errors() {
+        let mut mixed_small = vec![Value::Bool(true), Value::Int64(1)];
+        let err = sort_and_dedup_values_checked(&mut mixed_small)
+            .expect_err("incomparable types must return an error instead of collapsing");
+        assert!(
+            matches!(err, DbError::Sql { .. }),
+            "unexpected error variant: {err:?}"
+        );
+
+        let mut mixed_large: Vec<Value> = (0..20_i64).map(Value::Int64).collect();
+        mixed_large.push(Value::Blob(vec![1, 2, 3]));
+        let err_large = sort_values_checked(&mut mixed_large)
+            .expect_err("large incomparable slice must return an error");
+        assert!(
+            matches!(err_large, DbError::Sql { .. }),
+            "unexpected error variant: {err_large:?}"
+        );
+    }
 }

@@ -32,6 +32,7 @@ const _PHASE1_SUBCODES: &[&str] = &[
     SUBCODE_TRANSACTION_UNKNOWN,
     SUBCODE_TRANSACTION_NO_ACTIVE,
     SUBCODE_TRANSACTION_INVALID_STATE,
+    SUBCODE_TRANSACTION_CONFLICT,
     SUBCODE_QUEUE_WRITE_TIMEOUT,
     SUBCODE_QUEUE_CANCELED,
     SUBCODE_QUEUE_FULL,
@@ -86,6 +87,7 @@ pub const SUBCODE_CONSTRAINT_FOREIGN_KEY: &str = "constraint.foreign_key";
 pub const SUBCODE_TRANSACTION_UNKNOWN: &str = "transaction.unknown";
 pub const SUBCODE_TRANSACTION_NO_ACTIVE: &str = "transaction.no_active_transaction";
 pub const SUBCODE_TRANSACTION_INVALID_STATE: &str = "transaction.invalid_state";
+pub const SUBCODE_TRANSACTION_CONFLICT: &str = "transaction.conflict";
 pub const SUBCODE_QUEUE_WRITE_TIMEOUT: &str = "queue.write_timeout";
 pub const SUBCODE_QUEUE_CANCELED: &str = "queue.canceled";
 pub const SUBCODE_QUEUE_FULL: &str = "queue.full";
@@ -976,6 +978,17 @@ impl DbError {
             .with_sqlstate("25000")
             .with_docs("errors/transaction-no-active-transaction");
         }
+        if lower.contains("transaction conflict") || lower.contains("wal advanced") {
+            return DbDiagnostic::new(
+                DbErrorCode::Transaction,
+                SUBCODE_TRANSACTION_CONFLICT,
+                message,
+                true,
+                false,
+            )
+            .with_sqlstate("40001")
+            .with_docs("errors/transaction-conflict");
+        }
         DbDiagnostic::new(
             DbErrorCode::Transaction,
             SUBCODE_TRANSACTION_INVALID_STATE,
@@ -1197,6 +1210,22 @@ impl DbError {
         Self::Transaction {
             message: message.into(),
         }
+    }
+
+    /// Constructs a retryable transaction snapshot conflict error (`SQLSTATE 40001`).
+    #[must_use]
+    pub fn transaction_conflict(message: impl Into<String>) -> Self {
+        Self::structured(
+            DbErrorCode::Transaction,
+            SUBCODE_TRANSACTION_CONFLICT,
+            message,
+            true,
+            false,
+            DbDiagnosticContext::default(),
+            Some("40001"),
+            Some("Retry the transaction or begin with BEGIN IMMEDIATE for read-modify-write work."),
+            Some("errors/transaction-conflict"),
+        )
     }
 
     #[must_use]

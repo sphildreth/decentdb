@@ -136,6 +136,30 @@ cancellations, executions, commits, failures, grouped batches, physical syncs,
 and estimated physical syncs saved. These counters are now also available via
 `SELECT * FROM sys.write_queue_metrics;` alongside Rust and C ABI snapshots.
 
+## Multi-process Python patterns
+
+Choose one of three supported patterns when running multiple OS processes:
+
+1. **Single writer process + multiple reader processes** (lowest contention,
+   simplest operations).
+2. **Serialized writers with `BEGIN IMMEDIATE` and retry helper**: open with
+   `process_coordination="required"` and `busy_timeout_ms=...`, then execute
+   read-modify-write work inside `conn.retrying_transaction(fn)` or
+   `with conn.immediate_transaction():`.
+3. **In-process write queue** for high-concurrency threads sharing one handle
+   (`write_queue_enabled=True`).
+
+| Error / Condition | Python Type | Retryable | Recommended Action |
+|---|---|---|---|
+| Writer / coordination lock wait exceeded timeout | `BusyError` | Yes | Roll back and retry with jittered backoff; increase `busy_timeout_ms` if needed |
+| WAL refresh deferred by active local readers | `BusyError` | Yes | Finish/drop open reader snapshots, then retry |
+| Read-then-write deferred transaction conflict (`SQLSTATE 40001`) | `TransactionConflictError` | Yes | Roll back and retry, or switch to `BEGIN IMMEDIATE` |
+| Unique / FK / CHECK / NOT NULL violation | `IntegrityError` | No | Surface to caller; do not retry |
+| Syntax / missing relation / read-only write | `ProgrammingError` | No | Fix SQL or open mode; do not retry |
+
+Failed `commit()` and `rollback()` calls leave the handle usable—applications
+do not need to close and reopen the connection after a contention error.
+
 ## Limitations
 
 - The write queue is in-process. Cross-process coordination serializes file

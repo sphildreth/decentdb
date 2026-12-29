@@ -449,7 +449,6 @@ impl EngineRuntime {
     ///
     /// This is used for per-table on-demand loading where only the tables
     /// referenced by the current SQL statement are materialized.
-    #[allow(dead_code)]
     pub(crate) fn load_deferred_tables_filtered(
         &mut self,
         pager: &PagerHandle,
@@ -459,6 +458,7 @@ impl EngineRuntime {
     ) -> Result<()> {
         self.load_deferred_tables_with_snapshot(pager, wal, page_size, Some(filter), None)
     }
+
     pub(crate) fn load_deferred_tables_filtered_at_snapshot(
         &mut self,
         pager: &PagerHandle,

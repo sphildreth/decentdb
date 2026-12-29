@@ -278,7 +278,7 @@ pub use crate::config::{
 };
 pub use crate::db::BulkLoadSession;
 pub use crate::db::{
-    Db, PreparedAggregateCacheMetrics, PreparedStatement, PreparedStatementBatch,
+    Db, PreparedAggregateCacheMetrics, PreparedStatement, PreparedStatementBatch, QueryCursor,
     SearchIndexWarmupReport, SqlTransaction, evict_shared_wal,
 };
 pub use crate::doctor::{

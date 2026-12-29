@@ -3,6 +3,7 @@ use super::*;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum TransactionControl {
     Begin,
+    BeginImmediate,
     Commit,
     Rollback,
     Savepoint(String),
@@ -983,14 +984,13 @@ pub(super) fn parse_transaction_control(sql: &str) -> Option<TransactionControl>
     let upper = normalized.to_ascii_uppercase();
 
     match upper.as_str() {
-        "BEGIN"
-        | "BEGIN TRANSACTION"
-        | "BEGIN DEFERRED"
-        | "BEGIN DEFERRED TRANSACTION"
-        | "BEGIN IMMEDIATE"
+        "BEGIN" | "BEGIN TRANSACTION" | "BEGIN DEFERRED" | "BEGIN DEFERRED TRANSACTION" => {
+            Some(TransactionControl::Begin)
+        }
+        "BEGIN IMMEDIATE"
         | "BEGIN IMMEDIATE TRANSACTION"
         | "BEGIN EXCLUSIVE"
-        | "BEGIN EXCLUSIVE TRANSACTION" => Some(TransactionControl::Begin),
+        | "BEGIN EXCLUSIVE TRANSACTION" => Some(TransactionControl::BeginImmediate),
         "COMMIT" | "END" | "END TRANSACTION" => Some(TransactionControl::Commit),
         "ROLLBACK" | "ROLLBACK TRANSACTION" => Some(TransactionControl::Rollback),
         _ => parse_savepoint_control(&normalized),

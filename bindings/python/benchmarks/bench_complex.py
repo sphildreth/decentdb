@@ -3835,8 +3835,8 @@ def parse_args():
     )
     parser.add_argument(
         "--db-prefix",
-        default="bench_complex",
-        help="Database file prefix (default: bench_complex)",
+        default=".tmp/bench_complex",
+        help="Database file prefix (default: .tmp/bench_complex)",
     )
     parser.add_argument(
         "--json-output",
@@ -4007,6 +4007,10 @@ def main():
     results = {}
     movie_results = {}
     showdown_results = {}
+
+    db_prefix_parent = os.path.dirname(os.path.abspath(args.db_prefix))
+    if db_prefix_parent:
+        os.makedirs(db_prefix_parent, exist_ok=True)
 
     if args.workload in ("complex", "both", "all"):
         print(
