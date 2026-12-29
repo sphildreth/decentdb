@@ -189,7 +189,7 @@ jobs:
           cp target/release/libdecentdb.so bindings/python/decentdb/_native/libdecentdb.so
 
       - name: Install Python binding (editable)
-        run: python -m pip install --no-build-isolation -e bindings/python
+        run: python -m pip install -e bindings/python
 
       - name: Run SQLite correctness and latency regression gate
         run: python scripts/ci_sqlite_regression_gate.py --rows 20000

@@ -82,9 +82,11 @@ jobs:
           fi
 
           TAG="${MODULE_DIR}/v${VERSION}"
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "module_path=${MODULE_PATH}" >> "$GITHUB_OUTPUT"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          {
+            echo "version=${VERSION}"
+            echo "module_path=${MODULE_PATH}"
+            echo "tag=${TAG}"
+          } >> "$GITHUB_OUTPUT"
           echo "Target Go module: ${MODULE_PATH}@v${VERSION} (tag: ${TAG})"
 
       - name: Check whether Go module tag already exists
