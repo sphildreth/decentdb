@@ -658,8 +658,8 @@ impl EngineRuntime {
         state: PersistedTableState,
         chunk_payloads: &[TablePageManifestChunk],
     ) -> Result<Option<PageId>> {
-        let needs_locator_cache =
-            self.should_cache_deferred_paged_row_locators(table_name) && state.row_count <= 4096;
+        let needs_locator_cache = self.should_cache_deferred_paged_row_locators(table_name)
+            && state.row_count <= super::DEFERRED_PAGED_ROW_LOCATOR_CACHE_MAX_ROWS;
         if needs_locator_cache {
             self.cache_deferred_paged_row_locators(table_name, state, chunk_payloads)?;
         } else {
@@ -685,8 +685,8 @@ impl EngineRuntime {
         chunk_payloads: &[TablePageManifestChunk],
         rows: &TablePageDirectory,
     ) -> Result<Option<PageId>> {
-        let needs_locator_cache =
-            self.should_cache_deferred_paged_row_locators(table_name) && state.row_count <= 4096;
+        let needs_locator_cache = self.should_cache_deferred_paged_row_locators(table_name)
+            && state.row_count <= super::DEFERRED_PAGED_ROW_LOCATOR_CACHE_MAX_ROWS;
         if needs_locator_cache {
             let cache = match super::build_deferred_paged_row_locator_cache_from_directory(
                 state,
@@ -719,8 +719,8 @@ impl EngineRuntime {
         previous_chunks: &[TablePageManifestChunk],
         previous_root: Option<PageId>,
     ) -> Result<Option<PageId>> {
-        let needs_locator_cache =
-            self.should_cache_deferred_paged_row_locators(table_name) && state.row_count <= 4096;
+        let needs_locator_cache = self.should_cache_deferred_paged_row_locators(table_name)
+            && state.row_count <= super::DEFERRED_PAGED_ROW_LOCATOR_CACHE_MAX_ROWS;
         if needs_locator_cache {
             self.cache_deferred_paged_row_locators(table_name, state, chunk_payloads)?;
         } else {

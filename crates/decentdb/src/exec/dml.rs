@@ -25,8 +25,8 @@ use super::row::{ColumnBinding, Dataset, QueryResult, QueryRow};
 use super::{
     EngineRuntime, PAGED_TABLE_RESIDENT_APPEND_ROW_THRESHOLD, PreparedTablePageAppend,
     RuntimeBtreeKey, RuntimeIndex, RuntimeRowIdSet, StoredRow, TablePageManifest, TableRowRef,
-    TableRowSource, compare_values, compute_index_key, compute_index_key_with_predicate,
-    compute_index_values, covering_payload_values_for_row, encode_composite_index_key_for_index,
+    TableRowSource, compare_values, compute_index_key_with_predicate, compute_index_values,
+    covering_payload_values_for_row, encode_composite_index_key_for_index,
     generated_columns_are_stored, infer_expr_name, plain_single_text_index_column_position,
     row_satisfies_index_predicate, row_satisfies_index_predicate_with_expr,
     spatial_index_value_for_row, table_row_dataset,
@@ -45,6 +45,21 @@ pub(crate) fn reset_prepared_unconditional_index_fast_path_count() {
 #[cfg(test)]
 pub(crate) fn prepared_unconditional_index_fast_path_count() -> u64 {
     PREPARED_UNCONDITIONAL_INDEX_FAST_PATH_COUNT.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+thread_local! {
+    static BUFFERED_PAGED_INSERT_ROW_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_buffered_paged_insert_row_count() {
+    BUFFERED_PAGED_INSERT_ROW_COUNT.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn buffered_paged_insert_row_count() -> u64 {
+    BUFFERED_PAGED_INSERT_ROW_COUNT.with(std::cell::Cell::get)
 }
 
 #[derive(Clone, Debug)]
@@ -2699,6 +2714,244 @@ impl EngineRuntime {
             self.tables.get(catalog_table_name),
             Some(TableRowSource::Paged(manifest)) if manifest.tombstoned_row_ids.is_empty()
         )
+    }
+
+    /// Returns whether a prepared positional insert is eligible for the
+    /// buffered paged batch path.
+    ///
+    /// The path keeps the common primary-key rowid plus secondary-index shape
+    /// on a paged table. It requires a single primary-key unique index, at
+    /// least one secondary index, and no constraints or features that need
+    /// per-row runtime evaluation.
+    pub(crate) fn can_use_buffered_prepared_insert_batch(
+        &self,
+        prepared: &PreparedSimpleInsert,
+    ) -> bool {
+        if prepared.use_generic_validation
+            || prepared.use_generic_index_updates
+            || !prepared.check_exprs.is_empty()
+            || !prepared.foreign_keys.is_empty()
+            || !prepared.generated_columns.is_empty()
+            || self.sync_capture_active()
+        {
+            return false;
+        }
+        let Some(_pk_col) = prepared.primary_auto_row_id_column_index else {
+            return false;
+        };
+        if prepared.unique_indexes.len() != 1 {
+            return false;
+        }
+        let pk_index = &prepared.unique_indexes[0];
+        if !prepared_index_is_primary_row_id_index(prepared, pk_index) {
+            return false;
+        }
+        if !prepared
+            .insert_indexes
+            .iter()
+            .any(|index| index.name == pk_index.name)
+        {
+            return false;
+        }
+        let mut has_secondary = false;
+        for index in &prepared.insert_indexes {
+            if index.has_covering_payload
+                || index.predicate_expr.is_some()
+                || self.has_native_index_root(&index.name)
+            {
+                return false;
+            }
+            if index.unique {
+                if index.name != pk_index.name {
+                    return false;
+                }
+            } else {
+                has_secondary = true;
+            }
+        }
+        if !has_secondary {
+            return false;
+        }
+        matches!(
+            self.index(&pk_index.name),
+            Some(RuntimeIndex::Btree {
+                keys: super::RuntimeBtreeKeys::UniqueInt64(_, deleted),
+                covering: None,
+            }) if deleted.is_empty()
+        )
+    }
+
+    /// Returns whether the prepared insert's target table is a paged row source
+    /// without tombstones and is ready for buffered paged appends.
+    pub(crate) fn buffered_prepared_insert_table_is_paged(
+        &self,
+        prepared: &PreparedSimpleInsert,
+    ) -> bool {
+        let Some(table_name) = prepared.catalog_table_name.as_deref() else {
+            return false;
+        };
+        matches!(
+            self.tables.get(table_name),
+            Some(TableRowSource::Paged(manifest)) if manifest.tombstoned_row_ids.is_empty()
+        )
+    }
+
+    /// Builds and validates one row for the buffered paged insert path without
+    /// mutating the table row source or runtime indexes.
+    pub(crate) fn build_prepared_simple_insert_buffered_candidate(
+        &self,
+        prepared: &PreparedSimpleInsert,
+        params: &mut [Value],
+        candidate: &mut Vec<Value>,
+        cached_next_row_id: &mut i64,
+    ) -> Result<()> {
+        candidate.clear();
+        if params.len() < prepared.columns.len() {
+            return Err(DbError::sql(format!(
+                "prepared insert expected {} parameters but received {}",
+                prepared.columns.len(),
+                params.len()
+            )));
+        }
+        if prepared.has_auto_increment {
+            for (param, column) in params.iter_mut().zip(&prepared.columns) {
+                let mut value = std::mem::replace(param, Value::Null);
+                if column.auto_increment {
+                    match value {
+                        Value::Null => {
+                            value = Value::Int64(*cached_next_row_id);
+                            *cached_next_row_id = cached_next_row_id
+                                .checked_add(1)
+                                .ok_or_else(|| DbError::constraint("row id overflow"))?;
+                        }
+                        Value::Int64(explicit) => {
+                            let next = explicit
+                                .checked_add(1)
+                                .ok_or_else(|| DbError::constraint("row id overflow"))?;
+                            if next > *cached_next_row_id {
+                                *cached_next_row_id = next;
+                            }
+                        }
+                        _ => {
+                            return Err(DbError::constraint(format!(
+                                "auto-increment column {}.{} requires INT64 values",
+                                prepared.table_name, column.name
+                            )));
+                        }
+                    }
+                }
+                candidate.push(cast_prepared_owned_value(value, column.column_type)?);
+            }
+        } else {
+            for (param, column) in params.iter_mut().zip(&prepared.columns) {
+                let value = std::mem::replace(param, Value::Null);
+                candidate.push(cast_prepared_owned_value(value, column.column_type)?);
+            }
+        }
+        apply_prepared_generated_columns(self, prepared, candidate, params)?;
+        validate_prepared_insert(self, prepared, candidate)?;
+        Ok(())
+    }
+
+    /// Appends an already validated sequential batch of rows to a paged table
+    /// and applies all prepared B-tree index entries for the batch.
+    pub(crate) fn execute_prepared_simple_insert_batch_buffered(
+        &mut self,
+        prepared: &PreparedSimpleInsert,
+        row_count: usize,
+        start_row_id: i64,
+        values: &[Value],
+        page_size: u32,
+    ) -> Result<u64> {
+        if row_count == 0 {
+            return Ok(0);
+        }
+        let Some(catalog_table_name) = prepared.catalog_table_name.as_deref() else {
+            return Err(DbError::internal(
+                "buffered prepared insert requires a persistent catalog table",
+            ));
+        };
+        let col_count = prepared.columns.len();
+        if values.len() != row_count.saturating_mul(col_count) {
+            return Err(DbError::internal(
+                "buffered prepared insert row buffer does not match its row count",
+            ));
+        }
+        if !self.can_use_buffered_prepared_insert_batch(prepared)
+            || !self.buffered_prepared_insert_table_is_paged(prepared)
+        {
+            return Err(DbError::internal(
+                "buffered prepared insert target is no longer eligible",
+            ));
+        }
+        let next_row_id = {
+            let Some(TableRowSource::Paged(manifest)) =
+                self.tables_mut().get_mut(catalog_table_name)
+            else {
+                return Err(DbError::internal(format!(
+                    "table row source for {} is not paged",
+                    prepared.table_name
+                )));
+            };
+            if !manifest.tombstoned_row_ids.is_empty() {
+                return Err(DbError::internal(
+                    "buffered prepared insert requires a tombstone-free paged table",
+                ));
+            }
+            Arc::make_mut(manifest).append_batch_encoded_rows(
+                row_count,
+                start_row_id,
+                page_size,
+                |row_index, encoded_values| {
+                    let start = row_index * col_count;
+                    let row = &values[start..start + col_count];
+                    Row::encode_values_into(row, encoded_values)
+                },
+            )?
+        };
+        {
+            let table = self
+                .catalog_table_exact_mut(catalog_table_name)
+                .ok_or_else(|| DbError::sql(format!("unknown table {}", prepared.table_name)))?;
+            table.next_row_id = table.next_row_id.max(next_row_id);
+        }
+        {
+            let indexes = Arc::make_mut(&mut self.indexes);
+            for index in &prepared.insert_indexes {
+                let Some(index_arc) = indexes.get_mut(&index.name) else {
+                    return Err(DbError::internal(format!(
+                        "runtime index {} is missing",
+                        index.name
+                    )));
+                };
+                let Some(RuntimeIndex::Btree { keys, .. }) = Some(Arc::make_mut(index_arc)) else {
+                    return Err(DbError::internal(format!(
+                        "runtime index {} is not a B-tree",
+                        index.name
+                    )));
+                };
+                let mut entries = Vec::with_capacity(row_count);
+                for row_index in 0..row_count {
+                    let start = row_index * col_count;
+                    let row = &values[start..start + col_count];
+                    let row_id = start_row_id
+                        .checked_add(i64::try_from(row_index).map_err(|_| {
+                            DbError::internal("buffered prepared insert row index overflow")
+                        })?)
+                        .ok_or_else(|| {
+                            DbError::internal("buffered prepared insert row id overflow")
+                        })?;
+                    entries.push((prepared_btree_index_key(index, row)?, row_id));
+                }
+                keys.insert_row_ids_batch(entries)?;
+            }
+        }
+        self.mark_catalog_table_rows_appended(catalog_table_name, row_count);
+        #[cfg(test)]
+        BUFFERED_PAGED_INSERT_ROW_COUNT.with(|count| {
+            count.set(count.get().saturating_add(row_count as u64));
+        });
+        Ok(u64::try_from(row_count).unwrap_or(u64::MAX))
     }
 
     pub(crate) fn execute_prepared_simple_insert_batch_append_only<F>(
@@ -8429,6 +8682,19 @@ fn apply_prepared_insert_index_updates(
     Ok(())
 }
 
+fn prepared_index_is_primary_row_id_index(
+    prepared: &PreparedSimpleInsert,
+    index: &PreparedBtreeIndex,
+) -> bool {
+    let Some(pk_col) = prepared.primary_auto_row_id_column_index else {
+        return false;
+    };
+    index.unique
+        && index.column_indexes.as_slice() == [pk_col]
+        && index.predicate_expr.is_none()
+        && !index.has_covering_payload
+}
+
 fn prepared_btree_index_key(index: &PreparedBtreeIndex, row: &[Value]) -> Result<RuntimeBtreeKey> {
     if index.int64_key {
         let [column_index] = index.column_indexes.as_slice() else {
@@ -11439,71 +11705,6 @@ fn apply_runtime_index_delete_for_rows_with_predicate(
     }
 }
 
-fn apply_runtime_index_insert_for_row(
-    runtime: &mut EngineRuntime,
-    table: &crate::catalog::TableSchema,
-    index: &crate::catalog::IndexSchema,
-    row: &StoredRow,
-) -> Result<bool> {
-    match index.kind {
-        IndexKind::Btree => {
-            let key = compute_index_key(runtime, index, table, &row.values)?;
-            let covering_values = covering_payload_values_for_row(index, table, &row.values);
-            let Some(RuntimeIndex::Btree { keys, covering }) = runtime.index_mut(&index.name)
-            else {
-                return Ok(false);
-            };
-            if let Some(key) = key {
-                keys.insert_row_id(key, row.row_id)?;
-                if let (Some(covering), Some(values)) = (covering.as_mut(), covering_values) {
-                    covering.insert_row_values(row.row_id, values);
-                }
-            } else if let Some(covering) = covering.as_mut() {
-                covering.remove_row_id(row.row_id);
-            }
-            Ok(true)
-        }
-        IndexKind::Trigram => {
-            let text = trigram_index_text_for_row(runtime, index, table, &row.values)?;
-            let Some(RuntimeIndex::Trigram { index: trigram }) = runtime.index_mut(&index.name)
-            else {
-                return Ok(false);
-            };
-            if let Some(text) = text {
-                let row_id = u64::try_from(row.row_id)
-                    .map_err(|_| DbError::internal(format!("row_id {} is invalid", row.row_id)))?;
-                trigram.queue_insert(row_id, &text);
-            }
-            Ok(true)
-        }
-        IndexKind::Spatial => {
-            let value = spatial_index_value_for_row(runtime, index, table, &row.values)?;
-            let Some(RuntimeIndex::Spatial { index: spatial }) = runtime.index_mut(&index.name)
-            else {
-                return Ok(false);
-            };
-            if let Some(value) = value {
-                spatial
-                    .insert(row.row_id, value)
-                    .map_err(|error| DbError::constraint(error.to_string()))?;
-            }
-            Ok(true)
-        }
-        IndexKind::FullText => {
-            let fields = full_text_fields_for_row(runtime, index, table, &row.values)?;
-            let Some(RuntimeIndex::FullText { index: fulltext }) = runtime.index_mut(&index.name)
-            else {
-                return Ok(false);
-            };
-            let row_id = u64::try_from(row.row_id)
-                .map_err(|_| DbError::internal(format!("row_id {} is invalid", row.row_id)))?;
-            let refs = fields.iter().map(Option::as_deref).collect::<Vec<_>>();
-            fulltext.insert_document(row_id, &refs);
-            Ok(true)
-        }
-    }
-}
-
 /// Apply per-row incremental index updates for a delete. Returns the names of
 /// indexes that could not be updated incrementally (and therefore need to be
 /// rebuilt on next access) as a deduplicated, catalog-stable-order list.
@@ -11556,77 +11757,6 @@ fn incremental_delete_indexes_with_predicate(
             predicate_expr,
             shared_predicate_expr,
         )? {
-            stale_indexes.push(index.name.clone());
-        }
-    }
-    Ok(stale_indexes)
-}
-
-/// Apply per-row incremental index updates for an insert. Returns the names of
-/// indexes that could not be updated incrementally.
-///
-/// See [`incremental_delete_indexes`] for the rationale.
-#[allow(dead_code)]
-fn incremental_insert_indexes(
-    runtime: &mut EngineRuntime,
-    table: &crate::catalog::TableSchema,
-    table_indexes: &[crate::catalog::IndexSchema],
-    rows: &[StoredRow],
-) -> Result<Vec<String>> {
-    let mut stale_indexes: Vec<String> = Vec::new();
-    for index in table_indexes {
-        if !index.fresh {
-            stale_indexes.push(index.name.clone());
-            continue;
-        }
-        let mut failed = false;
-        for row in rows {
-            if !apply_runtime_index_insert_for_row(runtime, table, index, row)? {
-                failed = true;
-                break;
-            }
-        }
-        if failed {
-            stale_indexes.push(index.name.clone());
-        }
-    }
-    Ok(stale_indexes)
-}
-
-/// Apply per-row incremental index updates for an update of the form
-/// `old_row -> new_row`. Returns the names of indexes that could not be
-/// updated incrementally.
-///
-/// See [`incremental_delete_indexes`] for the rationale.
-#[allow(dead_code)]
-fn incremental_update_indexes(
-    runtime: &mut EngineRuntime,
-    table: &crate::catalog::TableSchema,
-    table_indexes: &[crate::catalog::IndexSchema],
-    changes: &[(StoredRow, StoredRow)],
-) -> Result<Vec<String>> {
-    let mut stale_indexes: Vec<String> = Vec::new();
-    for index in table_indexes {
-        if !index.fresh {
-            stale_indexes.push(index.name.clone());
-            continue;
-        }
-        let mut failed = false;
-        for (old_row, new_row) in changes {
-            if !apply_runtime_index_update_for_row_change(
-                runtime,
-                table,
-                index,
-                old_row.row_id,
-                &old_row.values,
-                &new_row.values,
-                None,
-            )? {
-                failed = true;
-                break;
-            }
-        }
-        if failed {
             stale_indexes.push(index.name.clone());
         }
     }

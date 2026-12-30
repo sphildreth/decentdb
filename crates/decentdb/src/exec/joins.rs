@@ -1683,7 +1683,7 @@ impl EngineRuntime {
         store: &S,
         table_row_readers: &[DeferredViewTableRowReader<'_>],
         join_steps: &[DeferredViewJoinStep],
-        join_keys: &[&RuntimeBtreeKeys],
+        join_keys: &[DeferredViewJoinKeys<'_>],
         key_projection_indexes: &[Option<usize>],
         table_projections: &[DeferredViewTableProjection],
         root_row: StoredRow,
@@ -1702,7 +1702,7 @@ impl EngineRuntime {
             table_row_readers: &[DeferredViewTableRowReader<'_>],
             join_steps: &[DeferredViewJoinStep],
             table_projections: &[DeferredViewTableProjection],
-            join_keys: &[&RuntimeBtreeKeys],
+            join_keys: &[DeferredViewJoinKeys<'_>],
             key_projection_indexes: &[Option<usize>],
             step_index: usize,
             partial_rows: &mut Vec<StoredRow>,
@@ -1718,7 +1718,7 @@ impl EngineRuntime {
             }
 
             let step = &join_steps[step_index];
-            let keys = join_keys[step_index];
+            let keys = &join_keys[step_index];
             let Some(previous_row) = partial_rows.get(step.previous_table_index) else {
                 return Err(DbError::internal(
                     "deferred view limit join row is shorter than the planned schema",
@@ -1739,9 +1739,9 @@ impl EngineRuntime {
                     if matches!(key_value, Value::Null) {
                         return Ok(Some(false));
                     }
-                    keys.row_ids_for_value_set(key_value)?
+                    keys.row_ids_for_value(store, key_value)?
                 }
-                None => keys.row_ids_for_row_id(previous_row.row_id),
+                None => keys.row_ids_for_row_id(store, previous_row.row_id)?,
             };
 
             let mut visit_row_id = |row_id| -> Result<Option<bool>> {

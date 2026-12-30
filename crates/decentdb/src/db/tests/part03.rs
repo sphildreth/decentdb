@@ -1607,3 +1607,158 @@ fn single_row_insert_with_default_deferred_loading_completes() {
     );
 }
 
+
+#[test]
+fn persisted_table_row_count_survives_reopen_without_manifest_scan() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("persisted_row_count.ddb");
+    {
+        let db = Db::open_or_create(&path, DbConfig::default()).expect("open db");
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)")
+            .expect("create table");
+        let insert = db
+            .prepare("INSERT INTO t VALUES ($1, $2)")
+            .expect("prepare insert");
+        let mut txn = db.transaction().expect("begin");
+        let mut params = vec![Value::Null, Value::Null];
+        {
+            let mut batch = txn
+                .prepared_batch(&insert, params.len())
+                .expect("prepare batch");
+            for id in 1..=5_000_i64 {
+                params[0] = Value::Int64(id);
+                params[1] = Value::Text(format!("value-{id}"));
+                assert_eq!(batch.execute_mut(&mut params).expect("insert row"), 1);
+            }
+        }
+        txn.commit().expect("commit");
+        db.checkpoint_wal().expect("checkpoint");
+    }
+    let db = Db::open(&path, DbConfig::default()).expect("reopen");
+    let (persisted_row_count, stats_row_count, deferred) = {
+        let runtime = db
+            .inner
+            .engine
+            .read()
+            .expect("engine runtime lock");
+        (
+            runtime
+                .persisted_tables
+                .get("t")
+                .map(|state| state.row_count),
+            runtime.catalog.table_stats.get("t").map(|stats| stats.row_count),
+            runtime.deferred_tables.contains("t"),
+        )
+    };
+    assert_eq!(persisted_row_count, Some(5_000));
+    assert_eq!(stats_row_count, Some(5_000));
+    assert!(deferred, "the reopened table should start deferred");
+    assert_eq!(
+        scalar_i64(&db.execute("SELECT COUNT(*) FROM t").expect("count rows")),
+        5_000
+    );
+}
+
+#[test]
+fn deferred_row_id_projection_matches_generic_without_materializing_table() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fast_path = dir.path().join("deferred_lookup_fast.ddb");
+    let generic_path = dir.path().join("deferred_lookup_generic.ddb");
+    let row_count = 9_000_i64;
+
+    for (path, disable_fast_paths) in [(&fast_path, false), (&generic_path, true)] {
+        let db = Db::open_or_create(
+            path,
+            DbConfig {
+                disable_fast_paths,
+                ..DbConfig::default()
+            },
+        )
+        .expect("open seed db");
+        db.execute_batch(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL, grp INTEGER NOT NULL);
+             CREATE UNIQUE INDEX items_label_idx ON items(label);
+             CREATE INDEX items_grp_idx ON items(grp);",
+        )
+        .expect("create schema");
+        let insert = db
+            .prepare("INSERT INTO items VALUES ($1, $2, $3)")
+            .expect("prepare insert");
+        let mut txn = db.transaction().expect("begin");
+        let mut params = vec![Value::Null, Value::Null, Value::Null];
+        {
+            let mut batch = txn
+                .prepared_batch(&insert, params.len())
+                .expect("prepare batch");
+            for id in 1..=row_count {
+                params[0] = Value::Int64(id);
+                params[1] = Value::Text(format!("label-{id}"));
+                params[2] = Value::Int64(id % 11);
+                assert_eq!(batch.execute_mut(&mut params).expect("insert row"), 1);
+            }
+        }
+        txn.commit().expect("commit");
+        db.checkpoint_wal().expect("checkpoint");
+    }
+
+    let fast = Db::open(
+        &fast_path,
+        DbConfig {
+            disable_fast_paths: false,
+            ..DbConfig::default()
+        },
+    )
+    .expect("reopen fast");
+    let generic = Db::open(
+        &generic_path,
+        DbConfig {
+            disable_fast_paths: true,
+            ..DbConfig::default()
+        },
+    )
+    .expect("reopen generic");
+
+    let before = fast.inspect_storage_state_json().expect("storage before");
+    assert!(
+        before.contains("\"loaded_table_count\":0")
+            && before.contains("\"deferred_table_count\":1"),
+        "expected a deferred table with no locator cache, got {before}"
+    );
+
+    let lookup = "SELECT id, label FROM items WHERE id = $1";
+    let fast_result = fast
+        .execute_with_params(lookup, &[Value::Int64(4_500)])
+        .expect("fast deferred lookup");
+    let generic_result = generic
+        .execute_with_params(lookup, &[Value::Int64(4_500)])
+        .expect("generic deferred lookup");
+    let fast_rows: Vec<Vec<Value>> = fast_result
+        .rows()
+        .iter()
+        .map(|row| row.values().to_vec())
+        .collect();
+    let generic_rows: Vec<Vec<Value>> = generic_result
+        .rows()
+        .iter()
+        .map(|row| row.values().to_vec())
+        .collect();
+    assert_eq!(fast_rows, generic_rows);
+    assert_eq!(
+        fast_rows,
+        vec![vec![
+            Value::Int64(4_500),
+            Value::Text("label-4500".to_string())
+        ]]
+    );
+
+    assert_eq!(
+        scalar_i64(&fast.execute("SELECT COUNT(*) FROM items").expect("count rows")),
+        row_count
+    );
+    let after = fast.inspect_storage_state_json().expect("storage after");
+    assert!(
+        after.contains("\"loaded_table_count\":0")
+            && after.contains("\"deferred_table_count\":1"),
+        "point lookup and count must not materialize the deferred table, got {after}"
+    );
+}

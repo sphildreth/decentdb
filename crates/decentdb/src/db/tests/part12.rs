@@ -1389,8 +1389,8 @@ fn fresh_create_uses_known_empty_runtime_without_reader_admission() -> Result<()
     );
     assert_eq!(
         counts.coordination_writes.load(AtomicOrdering::Acquire),
-        2,
-        "fresh creation should initialize coordination without reader-slot writes"
+        1,
+        "fresh creation should initialize coordination in one header-and-slot write without reader-slot publication"
     );
 
     db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, value TEXT)")?;
@@ -1594,13 +1594,14 @@ fn observed_current_fast_read_falls_back_after_external_commit() -> Result<()> {
         &[Value::Int64(1)],
     )?;
     assert_eq!(artist.rows()[0].values()[1], Value::Text("Ada".to_string()));
-    assert!(
-        counts.coordination_writes.load(AtomicOrdering::Acquire) > 0,
-        "external coordination changes must fall back through reader registration"
+    assert_eq!(
+        counts.coordination_writes.load(AtomicOrdering::Acquire),
+        0,
+        "fenced reader fallback must not publish a process reader slot"
     );
     assert!(
         counts.coordination_locks.load(AtomicOrdering::Acquire) > 0,
-        "external coordination changes must take a process reader slot"
+        "external coordination changes must take the shared reader-admission fence"
     );
 
     db1.execute("INSERT INTO artists VALUES (2, 'Grace', 'UK', 1998)")?;
@@ -1616,13 +1617,14 @@ fn observed_current_fast_read_falls_back_after_external_commit() -> Result<()> {
         artist.rows()[0].values()[1],
         Value::Text("Grace".to_string())
     );
-    assert!(
-        counts.coordination_writes.load(AtomicOrdering::Acquire) > 0,
-        "external checkpoints must fall back through reader registration"
+    assert_eq!(
+        counts.coordination_writes.load(AtomicOrdering::Acquire),
+        0,
+        "fenced reader fallback after an external checkpoint must not publish a process reader slot"
     );
     assert!(
         counts.coordination_locks.load(AtomicOrdering::Acquire) > 0,
-        "external checkpoints must take a process reader slot"
+        "external checkpoints must take the shared reader-admission fence"
     );
     Ok(())
 }

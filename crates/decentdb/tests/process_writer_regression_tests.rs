@@ -365,3 +365,335 @@ fn reader_safe_refresh_preserves_spilled_versions_for_active_snapshot() {
         .clone();
     assert_eq!(fresh, Value::Text("v3".into()));
 }
+
+const IMM_READY: &str = "DDB_MP_IMM_READY";
+const IMM_GO: &str = "DDB_MP_IMM_GO";
+const IMM_RESULT: &str = "DDB_MP_IMM_RESULT";
+
+#[test]
+fn multiprocess_begin_immediate_worker_entry() {
+    let Ok(ready) = std::env::var(IMM_READY) else {
+        return;
+    };
+    let path = std::env::var(WORKER_DB).unwrap();
+    let go = std::env::var(IMM_GO).unwrap();
+    let result_path = std::env::var(IMM_RESULT).unwrap();
+    let db = Db::open_or_create(&path, multiprocess_config()).unwrap();
+
+    db.begin_immediate_transaction().unwrap();
+    let before = db
+        .execute("SELECT cents FROM ledger WHERE id = 1")
+        .unwrap()
+        .rows()[0]
+        .values()[0]
+        .clone();
+    let Value::Int64(before_cents) = before else {
+        panic!("expected Int64 cents, got {before:?}");
+    };
+    std::fs::write(&ready, b"ready").unwrap();
+    while !std::path::Path::new(&go).exists() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // Because BEGIN IMMEDIATE holds the writer lock from BEGIN, no other
+    // process could commit between our read and this write.
+    db.execute(&format!(
+        "UPDATE ledger SET cents = {} WHERE id = 1",
+        before_cents + 10
+    ))
+    .unwrap();
+    db.commit_transaction().unwrap();
+    std::fs::write(&result_path, "ok").unwrap();
+}
+
+#[test]
+fn begin_immediate_prevents_read_then_write_conflict() {
+    use std::process::Command;
+    use std::thread;
+    use std::time::Duration;
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("begin-immediate.ddb");
+    let setup = Db::open_or_create(&path, multiprocess_config()).unwrap();
+    setup
+        .execute("CREATE TABLE ledger(id INTEGER PRIMARY KEY, cents INTEGER NOT NULL)")
+        .unwrap();
+    setup
+        .execute("INSERT INTO ledger(id, cents) VALUES (1, 100)")
+        .unwrap();
+    drop(setup);
+
+    // Open the competing handle before the BEGIN IMMEDIATE worker acquires
+    // the cross-process writer lock (open also serializes recovery on it).
+    let short_cfg = DbConfig {
+        process_coordination: ProcessCoordinationMode::Required,
+        process_coordination_timeout_ms: 150,
+        ..DbConfig::default()
+    };
+    let contender = Db::open_or_create(&path, short_cfg).unwrap();
+
+    let ready = dir.path().join("ready");
+    let go = dir.path().join("go");
+    let result = dir.path().join("result");
+    let mut imm_child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "multiprocess_begin_immediate_worker_entry",
+            "--nocapture",
+        ])
+        .env(WORKER_DB, &path)
+        .env(IMM_READY, &ready)
+        .env(IMM_GO, &go)
+        .env(IMM_RESULT, &result)
+        .spawn()
+        .unwrap();
+    while !ready.exists() {
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let err = contender
+        .execute("UPDATE ledger SET cents = 999 WHERE id = 1")
+        .expect_err("competing writer must block and time out while BEGIN IMMEDIATE holds lock");
+    assert!(
+        err.diagnostic().retryable,
+        "timeout error must be marked retryable: {:?}",
+        err.diagnostic()
+    );
+    drop(contender);
+
+    // Let the BEGIN IMMEDIATE transaction finish and commit without conflict.
+    std::fs::write(&go, b"go").unwrap();
+    assert!(imm_child.wait().unwrap().success());
+    assert_eq!(std::fs::read_to_string(&result).unwrap(), "ok");
+
+    let db = Db::open_or_create(&path, multiprocess_config()).unwrap();
+    let cents = db
+        .execute("SELECT cents FROM ledger WHERE id = 1")
+        .unwrap()
+        .rows()[0]
+        .values()[0]
+        .clone();
+    assert_eq!(cents, Value::Int64(110));
+}
+
+#[test]
+fn structured_transaction_conflict_is_retryable() {
+    let err = decentdb::DbError::transaction_conflict(
+        "transaction conflict: WAL advanced after this transaction read its snapshot; retry",
+    );
+    let diag = err.diagnostic();
+    assert_eq!(diag.subcode, "transaction.conflict");
+    assert!(diag.retryable);
+    assert!(!diag.permanent);
+    assert_eq!(diag.sqlstate, Some("40001"));
+}
+
+const STRESS_DB: &str = "DDB_MP_STRESS_DB";
+const STRESS_WORKER: &str = "DDB_MP_STRESS_WORKER";
+const STRESS_OPS: &str = "DDB_MP_STRESS_OPS";
+
+fn xorshift64(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    x
+}
+
+#[test]
+fn multiprocess_stress_worker_entry() {
+    let Ok(path) = std::env::var(STRESS_DB) else {
+        return;
+    };
+    let worker: i64 = std::env::var(STRESS_WORKER).unwrap().parse().unwrap();
+    let ops: i64 = std::env::var(STRESS_OPS).unwrap().parse().unwrap();
+    let mut rng = 0xD1B5_4A32_D192_ED03_u64 ^ ((worker as u64).wrapping_add(1) * 0x9E37_79B9);
+    let db = Db::open_or_create(&path, multiprocess_config()).unwrap();
+    let mut seq = 0_i64;
+    for _ in 0..ops {
+        let roll = xorshift64(&mut rng) % 10;
+        let attempt_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        if roll < 3 {
+            // Read-only explicit transaction.
+            loop {
+                let res = db.begin_transaction().and_then(|()| {
+                    let count = db.execute("SELECT COUNT(*) FROM stress_ledger")?;
+                    let _ = count;
+                    db.commit_transaction()
+                });
+                match res {
+                    Ok(_) => break,
+                    Err(err) if err.diagnostic().retryable => {
+                        let _ = db.rollback_transaction();
+                        assert!(
+                            std::time::Instant::now() < attempt_deadline,
+                            "read txn timed out: {err}"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    Err(err) => {
+                        let _ = db.rollback_transaction();
+                        panic!("unexpected read txn error: {err}");
+                    }
+                }
+            }
+        } else if roll < 7 {
+            // BEGIN IMMEDIATE read-modify-write inserting one row per worker op.
+            seq += 1;
+            let row_id = worker * 10_000 + seq;
+            let cents = (seq % 7) + 1;
+            loop {
+                let res = db.begin_immediate_transaction().and_then(|()| {
+                    let _ = db.execute("SELECT COUNT(*) FROM stress_ledger")?;
+                    db.execute(&format!(
+                        "INSERT INTO stress_ledger(id, cents) VALUES ({row_id}, {cents})"
+                    ))?;
+                    db.commit_transaction()
+                });
+                match res {
+                    Ok(_) => break,
+                    Err(err) if err.diagnostic().retryable => {
+                        let _ = db.rollback_transaction();
+                        assert!(
+                            std::time::Instant::now() < attempt_deadline,
+                            "immediate txn timed out: {err}"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    Err(err) => {
+                        let _ = db.rollback_transaction();
+                        panic!("unexpected immediate txn error: {err}");
+                    }
+                }
+            }
+        } else if roll < 9 {
+            // Autocommit write.
+            seq += 1;
+            let row_id = worker * 10_000 + seq;
+            let cents = (seq % 7) + 1;
+            loop {
+                match db.execute(&format!(
+                    "INSERT INTO stress_ledger(id, cents) VALUES ({row_id}, {cents})"
+                )) {
+                    Ok(_) => break,
+                    Err(err) if err.diagnostic().retryable => {
+                        assert!(
+                            std::time::Instant::now() < attempt_deadline,
+                            "autocommit write timed out: {err}"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    Err(err) => panic!("unexpected autocommit error: {err}"),
+                }
+            }
+        } else {
+            // Periodic checkpoint (busy is acceptable while readers/writers are active).
+            let _ = db.checkpoint();
+        }
+    }
+    let out_path = format!("{path}.worker-{worker}.done");
+    let expected_sum: i64 = (1..=seq).map(|s| (s % 7) + 1).sum();
+    std::fs::write(out_path, format!("{seq},{expected_sum}")).unwrap();
+}
+
+#[test]
+fn randomized_multiprocess_stress_with_readers_writers_and_checkpoints() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("stress.ddb");
+    let setup = Db::open_or_create(&path, multiprocess_config()).unwrap();
+    setup
+        .execute("CREATE TABLE stress_ledger(id INTEGER PRIMARY KEY, cents INTEGER NOT NULL)")
+        .unwrap();
+    drop(setup);
+
+    let exe = std::env::current_exe().unwrap();
+    let worker_count = 4_i64;
+    let ops_per_worker = 30_i64;
+    let mut children = Vec::new();
+    for worker in 0..worker_count {
+        let mut command = std::process::Command::new(&exe);
+        command
+            .args(["--exact", "multiprocess_stress_worker_entry", "--nocapture"])
+            .env(STRESS_DB, &path)
+            .env(STRESS_WORKER, worker.to_string())
+            .env(STRESS_OPS, ops_per_worker.to_string());
+        children.push(command.spawn().unwrap());
+    }
+    let mut statuses = Vec::with_capacity(children.len());
+    for mut child in children {
+        statuses.push(child.wait().unwrap());
+    }
+    for (worker, status) in statuses.iter().enumerate() {
+        assert!(status.success(), "stress worker {worker} failed: {status}");
+    }
+
+    let mut total_rows = 0_i64;
+    let mut total_sum = 0_i64;
+    for worker in 0..worker_count {
+        let done_path = format!("{}.worker-{worker}.done", path.display());
+        let text = std::fs::read_to_string(done_path).unwrap();
+        let mut parts = text.trim().split(',');
+        total_rows += parts.next().unwrap().parse::<i64>().unwrap();
+        total_sum += parts.next().unwrap().parse::<i64>().unwrap();
+    }
+
+    let db = Db::open_or_create(&path, multiprocess_config()).unwrap();
+    let result = db
+        .execute("SELECT COUNT(*), SUM(cents) FROM stress_ledger")
+        .unwrap();
+    assert_eq!(result.rows()[0].values()[0], Value::Int64(total_rows));
+    assert_eq!(result.rows()[0].values()[1], Value::Int64(total_sum));
+    let check = db.execute("PRAGMA integrity_check").unwrap();
+    assert_eq!(
+        check.rows().first().and_then(|r| r.values().first()),
+        Some(&Value::Text("ok".into())),
+        "integrity_check failed: {check:?}"
+    );
+}
+
+#[test]
+fn cross_process_checkpoint_and_same_lsn_commit_does_not_serve_stale_runtime() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("coord-checkpoint-epoch.ddb");
+    let setup = Db::open_or_create(&path, multiprocess_config()).unwrap();
+    setup
+        .execute("CREATE TABLE items(id INTEGER PRIMARY KEY, val TEXT NOT NULL)")
+        .unwrap();
+    setup
+        .execute("INSERT INTO items VALUES (1, 'one')")
+        .unwrap();
+    drop(setup);
+
+    let reader = Db::open_or_create(&path, multiprocess_config()).unwrap();
+    let writer = Db::open_or_create(&path, multiprocess_config()).unwrap();
+
+    // Prime reader's runtime and checkpoint epoch.
+    assert_eq!(
+        reader.execute("SELECT COUNT(*) FROM items").unwrap().rows()[0].values()[0],
+        Value::Int64(1)
+    );
+
+    // Writer checkpoints and inserts identical-shape rows so post-checkpoint
+    // WAL offsets can collide with prior LSNs.
+    writer.checkpoint().unwrap();
+    writer
+        .execute("INSERT INTO items VALUES (2, 'two')")
+        .unwrap();
+    writer.checkpoint().unwrap();
+    writer
+        .execute("INSERT INTO items VALUES (3, 'tre')")
+        .unwrap();
+
+    // Reader must observe the new checkpoint epoch, refresh its runtime, and
+    // pass integrity_check without serving stale manifest pointers.
+    assert_eq!(
+        reader.execute("SELECT COUNT(*) FROM items").unwrap().rows()[0].values()[0],
+        Value::Int64(3)
+    );
+    let check = reader.execute("PRAGMA integrity_check").unwrap();
+    assert_eq!(
+        check.rows().first().and_then(|r| r.values().first()),
+        Some(&Value::Text("ok".into())),
+        "integrity_check failed: {check:?}"
+    );
+}

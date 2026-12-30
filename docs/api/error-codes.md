@@ -91,6 +91,7 @@ These are the first diagnostics expected for stable projection.
 | `ERR_CONSTRAINT` | `constraint.foreign_key` | `23503` | No | Yes | `errors/constraint-foreign-key` |
 | `ERR_TRANSACTION` | `transaction.no_active_transaction` | `25000` | No | Yes | `errors/transaction-no-active-transaction` |
 | `ERR_TRANSACTION` | `transaction.invalid_state` | `25000` | No | Yes | `errors/transaction-invalid-state` |
+| `ERR_TRANSACTION` | `transaction.conflict` | `40001` | Yes | No | `errors/transaction-conflict` |
 | `ERR_TIMEOUT` | `queue.write_timeout` | `HYT00` | Yes | Yes | `errors/queue-write-timeout` |
 | `ERR_CANCELED` | `queue.canceled` | `57014` | No | No | `errors/queue-canceled` |
 | `ERR_QUEUE_FULL` | `queue.full` | `HYT00` | Yes | Yes | `errors/queue-full` |

@@ -6297,18 +6297,33 @@ impl EngineRuntime {
                     params,
                 )
             } else {
-                let persistent_runtime = self.persistent_resolution_runtime();
-                persistent_runtime.try_execute_ordered_view_projection_limit_select(
-                    select,
-                    view_select,
-                    &view.name,
-                    &view.column_names,
-                    view_binding,
-                    &query.order_by,
-                    limit,
-                    offset,
-                    params,
-                )
+                let needs_persistent_resolution = self.has_temp_schema_state();
+                if needs_persistent_resolution {
+                    let persistent_runtime = self.persistent_resolution_runtime();
+                    persistent_runtime.try_execute_ordered_view_projection_limit_select(
+                        select,
+                        view_select,
+                        &view.name,
+                        &view.column_names,
+                        view_binding,
+                        &query.order_by,
+                        limit,
+                        offset,
+                        params,
+                    )
+                } else {
+                    self.try_execute_ordered_view_projection_limit_select(
+                        select,
+                        view_select,
+                        &view.name,
+                        &view.column_names,
+                        view_binding,
+                        &query.order_by,
+                        limit,
+                        offset,
+                        params,
+                    )
+                }
             };
         }
         if view_select.filter.is_some() {
@@ -6351,9 +6366,16 @@ impl EngineRuntime {
                 limit,
                 offset,
             )
-        } else {
+        } else if self.has_temp_schema_state() {
             let persistent_runtime = self.persistent_resolution_runtime();
             persistent_runtime.try_execute_indexed_join_limit_projection_select(
+                view_select,
+                &pushed_projection,
+                limit,
+                offset,
+            )
+        } else {
+            self.try_execute_indexed_join_limit_projection_select(
                 view_select,
                 &pushed_projection,
                 limit,
@@ -13020,16 +13042,8 @@ impl EngineRuntime {
         let linear_tail_can_move =
             deferred_view_linear_tail_projection_can_move(&projection_indexes);
 
-        let mut join_keys = Vec::with_capacity(join_steps.len());
         let mut key_projection_indexes = Vec::with_capacity(join_steps.len());
         for step in &join_steps {
-            let Some(RuntimeIndex::Btree { keys, .. }) = self.index(&step.current_index_name)
-            else {
-                join_keys.clear();
-                key_projection_indexes.clear();
-                break;
-            };
-            join_keys.push(keys);
             key_projection_indexes.push(join_key_projection_index(
                 step,
                 &table_projections[step.previous_table_index],
@@ -13053,17 +13067,54 @@ impl EngineRuntime {
                 .table(binding.name)
                 .and_then(|table| self.deferred_paged_row_locator_caches.get(&table.name))
                 .map(|cache| cache.as_ref());
-            if !deferred_rowid_lookup_available(state, schema, use_persistent_pk_index, cache) {
+            if !deferred_view_rowid_lookup_available(state, schema, use_persistent_pk_index, cache)
+            {
                 return Ok(None);
             }
+            let paged_manifest = self.get_cached_paged_manifest(binding.name, state);
+            let (paged_chunks, chunk_bounds) =
+                if paged_manifest.is_none() && state.pointer.is_table_paged_manifest() {
+                    let cached_chunks = cached_paged_chunk_states(state);
+                    let bounds = cached_paged_chunk_bounds(state);
+                    if resident_only {
+                        (cached_chunks, bounds)
+                    } else {
+                        let chunks = if let Some(chunks) = cached_chunks {
+                            chunks
+                        } else {
+                            Arc::new(
+                                read_cached_paged_table_manifest(store, state)?
+                                    .chunks
+                                    .clone(),
+                            )
+                        };
+                        (Some(chunks), bounds)
+                    }
+                } else {
+                    (None, None)
+                };
             table_readers.push(DeferredViewTableRowReader::Deferred {
                 state,
                 schema,
                 paged_locator_cache: cache,
+                paged_manifest,
+                paged_chunks,
+                chunk_bounds,
+                row_cache: std::rc::Rc::new(std::cell::RefCell::new(
+                    DeferredViewRowCache::default(),
+                )),
             });
         }
 
         if resident_only {
+            let mut join_keys = Vec::with_capacity(join_steps.len());
+            for step in &join_steps {
+                let Some(RuntimeIndex::Btree { keys, .. }) = self.index(&step.current_index_name)
+                else {
+                    return Ok(None);
+                };
+                join_keys.push(keys);
+            }
             return self.try_execute_observed_current_linear_three_table_view(
                 &table_readers,
                 &join_steps,
@@ -13077,6 +13128,9 @@ impl EngineRuntime {
             );
         }
 
+        let Some(join_keys) = self.deferred_view_join_keys_for_steps(&join_steps, store)? else {
+            return Ok(None);
+        };
         let mut chunk_payload_cache = HashMap::new();
         let Some(source_row) = table_readers[source_table_index].read_projected_with_chunk_cache(
             store,
@@ -14110,19 +14164,21 @@ impl EngineRuntime {
         )?;
         let linear_tail_can_move =
             deferred_view_linear_tail_projection_can_move(&projection_indexes);
-        let mut join_keys = Vec::with_capacity(join_steps.len());
+        let store = SnapshotPageStore {
+            pager,
+            wal,
+            snapshot_lsn,
+        };
         let mut key_projection_indexes = Vec::with_capacity(join_steps.len());
         for step in &join_steps {
-            let Some(RuntimeIndex::Btree { keys, .. }) = self.index(&step.current_index_name)
-            else {
-                return Ok(None);
-            };
-            join_keys.push(keys);
             key_projection_indexes.push(join_key_projection_index(
                 step,
                 &table_projections[step.previous_table_index],
             )?);
         }
+        let Some(join_keys) = self.deferred_view_join_keys_for_steps(&join_steps, &store)? else {
+            return Ok(None);
+        };
 
         let mut table_readers = Vec::with_capacity(table_bindings.len());
         for (binding, schema) in table_bindings.iter().zip(table_schemas.iter()) {
@@ -14138,21 +14194,38 @@ impl EngineRuntime {
                 .table(binding.name)
                 .and_then(|table| self.deferred_paged_row_locator_caches.get(&table.name))
                 .map(|cache| cache.as_ref());
-            if !deferred_rowid_lookup_available(state, schema, use_persistent_pk_index, cache) {
+            if !deferred_view_rowid_lookup_available(state, schema, use_persistent_pk_index, cache)
+            {
                 return Ok(None);
             }
+            let paged_manifest = self.get_cached_paged_manifest(binding.name, state);
+            let (paged_chunks, chunk_bounds) =
+                if paged_manifest.is_none() && state.pointer.is_table_paged_manifest() {
+                    let chunks = if let Some(chunks) = cached_paged_chunk_states(state) {
+                        chunks
+                    } else {
+                        Arc::new(
+                            read_cached_paged_table_manifest(&store, state)?
+                                .chunks
+                                .clone(),
+                        )
+                    };
+                    (Some(chunks), cached_paged_chunk_bounds(state))
+                } else {
+                    (None, None)
+                };
             table_readers.push(DeferredViewTableRowReader::Deferred {
                 state,
                 schema,
                 paged_locator_cache: cache,
+                paged_manifest,
+                paged_chunks,
+                chunk_bounds,
+                row_cache: std::rc::Rc::new(std::cell::RefCell::new(
+                    DeferredViewRowCache::default(),
+                )),
             });
         }
-
-        let store = SnapshotPageStore {
-            pager,
-            wal,
-            snapshot_lsn,
-        };
         let mut chunk_payload_cache = HashMap::new();
         let mut rows = Vec::with_capacity(limit);
         let mut join_partial_rows = Vec::with_capacity(join_steps.len() + 1);
@@ -14444,21 +14517,21 @@ impl EngineRuntime {
         )?;
         let linear_tail_can_move =
             deferred_view_linear_tail_projection_can_move(&projection_indexes);
-        let mut join_keys = Vec::with_capacity(join_steps.len());
+        let store = SnapshotPageStore {
+            pager,
+            wal,
+            snapshot_lsn,
+        };
         let mut key_projection_indexes = Vec::with_capacity(join_steps.len());
         for step in &join_steps {
-            let Some(RuntimeIndex::Btree { keys, .. }) = self.index(&step.current_index_name)
-            else {
-                join_keys.clear();
-                key_projection_indexes.clear();
-                break;
-            };
-            join_keys.push(keys);
             key_projection_indexes.push(join_key_projection_index(
                 step,
                 &table_projections[step.previous_table_index],
             )?);
         }
+        let Some(join_keys) = self.deferred_view_join_keys_for_steps(&join_steps, &store)? else {
+            return Ok(None);
+        };
 
         let mut table_readers = Vec::with_capacity(table_bindings.len());
         for (binding, schema) in table_bindings.iter().zip(table_schemas.iter()) {
@@ -14474,13 +14547,36 @@ impl EngineRuntime {
                 .table(binding.name)
                 .and_then(|table| self.deferred_paged_row_locator_caches.get(&table.name))
                 .map(|cache| cache.as_ref());
-            if !deferred_rowid_lookup_available(state, schema, use_persistent_pk_index, cache) {
+            if !deferred_view_rowid_lookup_available(state, schema, use_persistent_pk_index, cache)
+            {
                 return Ok(None);
             }
+            let paged_manifest = self.get_cached_paged_manifest(binding.name, state);
+            let (paged_chunks, chunk_bounds) =
+                if paged_manifest.is_none() && state.pointer.is_table_paged_manifest() {
+                    let chunks = if let Some(chunks) = cached_paged_chunk_states(state) {
+                        chunks
+                    } else {
+                        Arc::new(
+                            read_cached_paged_table_manifest(&store, state)?
+                                .chunks
+                                .clone(),
+                        )
+                    };
+                    (Some(chunks), cached_paged_chunk_bounds(state))
+                } else {
+                    (None, None)
+                };
             table_readers.push(DeferredViewTableRowReader::Deferred {
                 state,
                 schema,
                 paged_locator_cache: cache,
+                paged_manifest,
+                paged_chunks,
+                chunk_bounds,
+                row_cache: std::rc::Rc::new(std::cell::RefCell::new(
+                    DeferredViewRowCache::default(),
+                )),
             });
         }
 
@@ -14500,11 +14596,6 @@ impl EngineRuntime {
                 };
                 value
             }
-        };
-        let store = SnapshotPageStore {
-            pager,
-            wal,
-            snapshot_lsn,
         };
         let mut chunk_payload_cache = HashMap::new();
         let Some(source_row) = table_readers[source_table_index].read_projected_with_chunk_cache(
@@ -14589,9 +14680,67 @@ impl EngineRuntime {
                     .column_name
                     .as_deref()
                     .is_some_and(|indexed_column| identifiers_equal(indexed_column, column_name))
-                && matches!(self.index(&index.name), Some(RuntimeIndex::Btree { .. }))
+                && (matches!(self.index(&index.name), Some(RuntimeIndex::Btree { .. }))
+                    || self.catalog.native_index_roots.contains_key(&index.name)
+                    || self.catalog.index_roots.contains_key(&index.name))
         })
     }
+
+    /// Resolves each deferred-view join step to an already-resident runtime
+    /// index or to a persisted secondary B-tree root. This is the same
+    /// resolution used by ordinary indexed projections: a query must be able
+    /// to probe a persisted index without materializing its table.
+    fn deferred_view_join_keys_for_steps<'a, S: PageStore>(
+        &'a self,
+        join_steps: &[DeferredViewJoinStep],
+        store: &S,
+    ) -> Result<Option<Vec<DeferredViewJoinKeys<'a>>>> {
+        let mut keys = Vec::with_capacity(join_steps.len());
+        for step in join_steps {
+            if let Some(RuntimeIndex::Btree {
+                keys: runtime_keys, ..
+            }) = self.index(&step.current_index_name)
+            {
+                keys.push(DeferredViewJoinKeys::Runtime(runtime_keys));
+                continue;
+            }
+            let Some(index) = self.catalog.index(&step.current_index_name) else {
+                return Ok(None);
+            };
+            let native_root = self.catalog.native_index_roots.get(&index.name).copied();
+            let chunk_root = self.catalog.index_roots.get(&index.name).copied();
+            if native_root.is_none() && chunk_root.is_none() {
+                return Ok(None);
+            }
+            let mut chunk_metadata = None;
+            if native_root.is_none() {
+                let Some(state) = self.persisted_table_state(&index.table_name) else {
+                    return Ok(None);
+                };
+                let Some(root) = chunk_root else {
+                    return Ok(None);
+                };
+                chunk_metadata = persisted_indexes::load_matching_index_metadata(
+                    store,
+                    root,
+                    state.row_count as u64,
+                    state.checksum,
+                )?;
+                if chunk_metadata.is_none() {
+                    return Ok(None);
+                }
+            }
+            keys.push(DeferredViewJoinKeys::Persisted(
+                PersistedDeferredViewIndex {
+                    native_root,
+                    chunk_root,
+                    chunk_metadata,
+                },
+            ));
+        }
+        Ok(Some(keys))
+    }
+
     pub(crate) fn try_execute_simple_deferred_paged_query(
         &self,
         query: &Query,

@@ -2134,11 +2134,7 @@ impl EngineRuntime {
                             vals.push(val);
                         }
                     }
-                    vals.sort_by(|a, b| compare_values(a, b).unwrap_or(std::cmp::Ordering::Equal));
-                    vals.dedup_by(|a, b| {
-                        compare_values(a, b).unwrap_or(std::cmp::Ordering::Equal)
-                            == std::cmp::Ordering::Equal
-                    });
+                    sort_and_dedup_values_checked(&mut vals)?;
                     Ok(Value::Int64(vals.len() as i64))
                 } else {
                     let mut count = 0_i64;
@@ -2882,13 +2878,7 @@ impl EngineRuntime {
                                 vals.push(val);
                             }
                         }
-                        vals.sort_by(|a, b| {
-                            compare_values(a, b).unwrap_or(std::cmp::Ordering::Equal)
-                        });
-                        vals.dedup_by(|a, b| {
-                            compare_values(a, b).unwrap_or(std::cmp::Ordering::Equal)
-                                == std::cmp::Ordering::Equal
-                        });
+                        sort_and_dedup_values_checked(&mut vals)?;
                         Ok(Value::Int64(vals.len() as i64))
                     } else {
                         let mut count = 0_i64;

@@ -1,4 +1,5 @@
 import collections
+import contextlib
 import ctypes
 import datetime
 import decimal
@@ -7,7 +8,9 @@ from dataclasses import dataclass
 import ipaddress
 import json
 import os
+import random
 import re
+import time
 import uuid
 import warnings
 import weakref
@@ -91,6 +94,24 @@ class Error(Exception):
         self.retryable = diagnostic.get("retryable") if isinstance(diagnostic, Mapping) else None
         self.permanent = diagnostic.get("permanent") if isinstance(diagnostic, Mapping) else None
 
+    @property
+    def is_retryable(self):
+        if self.retryable is not None:
+            return bool(self.retryable)
+        if self.subcode in (
+            "transaction.conflict",
+            "busy.writer_lock",
+            "busy.reader_conflict",
+            "coordination.lock_timeout",
+        ):
+            return True
+        return self.native_code in (ERR_BUSY, ERR_LOCKED, ERR_TIMEOUT, ERR_QUEUE_FULL)
+
+
+def is_retryable_error(exc):
+    """Return True if ``exc`` is a retryable DecentDB contention or conflict error."""
+    return isinstance(exc, Error) and bool(exc.is_retryable)
+
 
 class Warning(Exception):
     pass
@@ -110,6 +131,14 @@ class InternalError(DatabaseError):
 
 class OperationalError(DatabaseError):
     pass
+
+
+class BusyError(OperationalError):
+    """Raised when a writer lock, coordination lock, or WAL refresh is temporarily busy."""
+
+
+class TransactionConflictError(OperationalError):
+    """Raised when a read-then-write transaction conflicts with a concurrent commit."""
 
 
 class ProgrammingError(DatabaseError):
@@ -321,8 +350,22 @@ def _raise_error(code, *, sql=None, params=None):
         message = "No active transaction: " + message
     _ = (sql, params)
 
+    subcode = diagnostic.get("subcode") if isinstance(diagnostic, Mapping) else None
     if native_code == ERR_CONSTRAINT:
         raise IntegrityError(message, diagnostic=diagnostic, native_code=native_code)
+    if subcode == "transaction.conflict" or (
+        native_code == ERR_TRANSACTION
+        and "transaction conflict" in message.lower()
+    ):
+        raise TransactionConflictError(
+            message, diagnostic=diagnostic, native_code=native_code
+        )
+    if native_code in (ERR_BUSY, ERR_LOCKED, ERR_QUEUE_FULL) or (
+        native_code == ERR_TIMEOUT and subcode == "coordination.lock_timeout"
+    ) or (
+        isinstance(subcode, str) and subcode.startswith("busy.")
+    ):
+        raise BusyError(message, diagnostic=diagnostic, native_code=native_code)
     if native_code in (
         ERR_TRANSACTION,
         ERR_IO,
@@ -551,6 +594,10 @@ _BEGIN_CONTROL_SQL = frozenset(
         "BEGIN TRANSACTION",
         "BEGIN DEFERRED",
         "BEGIN DEFERRED TRANSACTION",
+    }
+)
+_BEGIN_IMMEDIATE_CONTROL_SQL = frozenset(
+    {
         "BEGIN IMMEDIATE",
         "BEGIN IMMEDIATE TRANSACTION",
         "BEGIN EXCLUSIVE",
@@ -569,6 +616,8 @@ def _transaction_control_kind(sql):
     normalized = _normalize_control_sql(sql)
     if normalized in _BEGIN_CONTROL_SQL:
         return "begin"
+    if normalized in _BEGIN_IMMEDIATE_CONTROL_SQL:
+        return "begin_immediate"
     if normalized in _COMMIT_CONTROL_SQL:
         return "commit"
     if normalized in _ROLLBACK_CONTROL_SQL:
@@ -2019,14 +2068,23 @@ class Cursor:
             if code != ERR_OK:
                 _raise_error(code, sql=sql, params=params)
             self._connection._in_explicit_txn = True
+        elif control_kind == "begin_immediate":
+            result = ctypes.c_void_p()
+            code = self._lib.ddb_db_execute(
+                self._connection._db, sql.encode("utf-8"), None, 0, ctypes.byref(result)
+            )
+            if code != ERR_OK:
+                _raise_error(code, sql=sql, params=params)
+            self._lib.ddb_result_free(ctypes.byref(result))
+            self._connection._in_explicit_txn = True
         elif control_kind == "commit":
             lsn = ctypes.c_uint64()
             code = self._lib.ddb_db_commit_transaction(
                 self._connection._db, ctypes.byref(lsn)
             )
+            self._connection._in_explicit_txn = False
             if code != ERR_OK:
                 _raise_error(code, sql=sql, params=params)
-            self._connection._in_explicit_txn = False
         elif control_kind == "rollback":
             code = self._lib.ddb_db_rollback_transaction(self._connection._db)
             if code != ERR_OK:
@@ -5701,18 +5759,82 @@ class Connection:
             return
         lsn = ctypes.c_uint64()
         code = self._lib.ddb_db_commit_transaction(self._db, ctypes.byref(lsn))
+        self._in_explicit_txn = False
         if code != ERR_OK:
             _raise_error(code, sql="COMMIT", params=None)
-        self._in_explicit_txn = False
 
     def rollback(self):
         self._ensure_open()
         if not self._in_explicit_txn:
             return
         code = self._lib.ddb_db_rollback_transaction(self._db)
+        self._in_explicit_txn = False
         if code != ERR_OK:
             _raise_error(code, sql="ROLLBACK", params=None)
-        self._in_explicit_txn = False
+
+    @contextlib.contextmanager
+    def immediate_transaction(self):
+        """Context manager executing ``BEGIN IMMEDIATE`` with commit/rollback."""
+        self.execute("BEGIN IMMEDIATE")
+        try:
+            yield self
+        except BaseException:
+            try:
+                self.rollback()
+            except Exception:
+                pass
+            raise
+        self.commit()
+
+    def retrying_transaction(
+        self,
+        fn,
+        *,
+        max_attempts=20,
+        timeout=30.0,
+        initial_backoff=0.005,
+        max_backoff=0.2,
+        immediate=True,
+    ):
+        """Run ``fn(conn)`` inside a transaction, retrying on retryable errors.
+
+        Rolls back and retries with jittered exponential backoff on
+        :class:`BusyError`, :class:`TransactionConflictError`, and any
+        :class:`Error` with ``is_retryable == True``. Non-retryable errors
+        (constraint violations, SQL errors, corruption) are rolled back and
+        re-raised immediately.
+        """
+        if max_attempts < 1:
+            raise ValueError("max_attempts must be >= 1")
+        deadline = None if timeout is None else time.monotonic() + float(timeout)
+        begin_sql = "BEGIN IMMEDIATE" if immediate else "BEGIN"
+        backoff = max(0.0, float(initial_backoff))
+        cap = max(backoff, float(max_backoff))
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                self.execute(begin_sql)
+                result = fn(self)
+                self.commit()
+                return result
+            except Exception as exc:
+                try:
+                    self.rollback()
+                except Exception:
+                    pass
+                if not is_retryable_error(exc):
+                    raise
+                if attempt >= max_attempts or (
+                    deadline is not None and time.monotonic() >= deadline
+                ):
+                    raise
+                sleep_s = random.uniform(0.0, backoff) if backoff > 0.0 else 0.0
+                if deadline is not None:
+                    sleep_s = min(sleep_s, max(0.0, deadline - time.monotonic()))
+                if sleep_s > 0.0:
+                    time.sleep(sleep_s)
+                backoff = min(cap, max(backoff * 2.0, 0.001))
 
     def cursor(self):
         self._ensure_open()
@@ -6019,6 +6141,27 @@ class Connection:
         self.close()
 
 
+def run_in_transaction(
+    conn,
+    fn,
+    *,
+    max_attempts=20,
+    timeout=30.0,
+    initial_backoff=0.005,
+    max_backoff=0.2,
+    immediate=True,
+):
+    """Convenience wrapper around :meth:`Connection.retrying_transaction`."""
+    return conn.retrying_transaction(
+        fn,
+        max_attempts=max_attempts,
+        timeout=timeout,
+        initial_backoff=initial_backoff,
+        max_backoff=max_backoff,
+        immediate=immediate,
+    )
+
+
 def connect(dsn, **kwargs):
     stmt_cache_size = kwargs.pop("stmt_cache_size", 128)
     mode = kwargs.pop("mode", "open_or_create")
@@ -6033,6 +6176,9 @@ def connect(dsn, **kwargs):
         options = f"{options};read_only={flag}" if options else f"read_only={flag}"
     process_coordination = kwargs.pop("process_coordination", None)
     process_coordination_timeout_ms = kwargs.pop("process_coordination_timeout_ms", None)
+    busy_timeout_ms = kwargs.pop("busy_timeout_ms", None)
+    if busy_timeout_ms is not None and process_coordination_timeout_ms is None:
+        process_coordination_timeout_ms = busy_timeout_ms
     write_queue_enabled = kwargs.pop("write_queue_enabled", None)
     write_queue_capacity = kwargs.pop("write_queue_capacity", None)
     write_queue_default_timeout_ms = kwargs.pop("write_queue_default_timeout_ms", None)

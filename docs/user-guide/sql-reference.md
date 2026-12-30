@@ -824,9 +824,9 @@ Current limits:
 ### Transactions
 
 ```sql
-BEGIN;
-BEGIN IMMEDIATE;   -- Synonym for BEGIN (single-writer engine)
-BEGIN EXCLUSIVE;   -- Synonym for BEGIN (single-writer engine)
+BEGIN;             -- Deferred: acquires cross-process writer lock on first write
+BEGIN IMMEDIATE;   -- Acquires cross-process writer lock immediately at BEGIN
+BEGIN EXCLUSIVE;   -- Alias for BEGIN IMMEDIATE
 COMMIT;
 ROLLBACK;
 

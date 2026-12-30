@@ -118,6 +118,28 @@ CLI tests:
 cargo test -p decentdb-cli
 ```
 
+Cross-process coordination regression & stress tests (also run on Linux, macOS,
+and Windows in the `process-coordination-matrix` CI job):
+
+```bash
+cargo test --locked -p decentdb --test process_writer_regression_tests -- --test-threads=1
+```
+
+Streaming `QueryCursor` integration tests:
+
+```bash
+cargo test --locked -p decentdb --test streaming_cursor_tests -- --test-threads=1
+```
+
+CI SQLite correctness & latency regression gate (verifies qualified `GROUP BY`,
+`DISTINCT`, `LEFT JOIN` aggregate, `RANK()`, 3-process `BEGIN IMMEDIATE` /
+`retrying_transaction` ledger conservation, and latency guardrails against
+`sqlite3`):
+
+```bash
+python scripts/ci_sqlite_regression_gate.py --rows 20000
+```
+
 ## Crash/storage harness
 
 The storage harness lives under `tests/harness/`.

@@ -168,10 +168,55 @@ db.commit_transaction()?;
 ```
 
 Available helpers:
-- `Db::begin_transaction()`
+- `Db::begin_transaction()` (deferred; acquires cross-process writer lock on first write)
+- `Db::begin_immediate_transaction()` (acquires cross-process writer lock before taking the snapshot, preventing read-then-write conflicts)
 - `Db::commit_transaction()`
 - `Db::rollback_transaction()`
 - `Db::in_transaction()`
+
+For read-then-write snapshot conflicts against concurrent writer processes,
+DecentDB returns `DbError::transaction_conflict(...)` (`subcode =
+"transaction.conflict"`, `retryable = true`, `SQLSTATE 40001`).
+
+## Streaming cursors (`QueryCursor`)
+
+Use `Db::execute_cursor` or `PreparedStatement::execute_cursor` to iterate over
+query results with bounded memory instead of materializing the full
+`QueryResult`:
+
+```rust
+use decentdb::{Db, DbConfig, Value};
+
+let db = Db::open(":memory:", DbConfig::default())?;
+db.execute("CREATE TABLE items (id INT64 PRIMARY KEY, name TEXT)")?;
+db.execute("INSERT INTO items VALUES (1, 'a'), (2, 'b'), (3, 'c')")?;
+
+let mut cursor = db.execute_cursor("SELECT id, name FROM items", &[])?;
+assert_eq!(cursor.columns(), &["id", "name"]);
+
+while let Some(row) = cursor.next_row()? {
+    let _id = &row.values()[0];
+}
+# Ok::<(), decentdb::DbError>(())
+```
+
+- `QueryCursor::columns(&self) -> &[String]` returns output column names.
+- `QueryCursor::next_row(&mut self) -> Result<Option<QueryRow>>` advances one row.
+- `QueryCursor::fetch_chunk(&mut self, max_rows: usize) -> Result<Vec<QueryRow>>`
+  fetches bounded batches.
+- `QueryCursor::is_streaming(&self) -> bool` reports whether rows are streamed
+  lazily.
+- `QueryCursor::affected_rows(&self) -> u64` returns affected row counts for
+  non-streaming/DML results.
+- `QueryCursor` also implements `Iterator<Item = Result<QueryRow>>`.
+
+Plain single-table scans (with optional column projections, literal `LIMIT`, and
+`OFFSET`) stream lazily under a WAL snapshot reader—one chunk at a time for
+paged tables, or directly from resident slices without allocating a full result
+vector. Complex queries (joins, `GROUP BY`, `ORDER BY`, CTEs, views, RLS/masking,
+or chunks with overlays) transparently fall back to a materialized cursor.
+Dropping a cursor early immediately releases its snapshot reader so checkpoints
+can proceed.
 
 ## Branching and time travel
 

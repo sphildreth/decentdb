@@ -130,7 +130,7 @@ DecentDB's current baseline includes:
 - Not implemented: `PRINTF()` (returns `unsupported scalar function printf`)
 - SQLite-style PRAGMAs for safe configuration probes and schema introspection, including `foreign_keys`, `journal_mode`, `synchronous`, `wal_checkpoint`, `user_version`, `application_id`, `table_xinfo`, `table_list`, `index_list`, `index_info`, `index_xinfo`, and `foreign_key_list`
 - Operators: `+`, `-`, `*`, `/`, `%` (modulo), `||` (string concatenation)
-- Transaction control: `BEGIN`, `BEGIN IMMEDIATE`/`BEGIN EXCLUSIVE` (treated as `BEGIN`), `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE SAVEPOINT`, `ROLLBACK TO SAVEPOINT`
+- Transaction control: `BEGIN`, `BEGIN IMMEDIATE`/`BEGIN EXCLUSIVE` (acquires cross-process writer lock at `BEGIN`), `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE SAVEPOINT`, `ROLLBACK TO SAVEPOINT`
 - Parameters: positional `$1, $2, ...` (Postgres-style)
 - `EXPLAIN` / `EXPLAIN ANALYZE` plan output
 

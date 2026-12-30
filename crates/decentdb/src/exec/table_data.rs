@@ -59,7 +59,7 @@ impl TableData {
             .saturating_sub(self.tombstoned_row_ids.len())
     }
 
-    fn is_row_tombstoned(&self, row_id: i64) -> bool {
+    pub(crate) fn is_row_tombstoned(&self, row_id: i64) -> bool {
         self.tombstoned_row_ids.contains(&row_id)
     }
 

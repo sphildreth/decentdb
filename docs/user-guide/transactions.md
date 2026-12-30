@@ -10,12 +10,19 @@ those modes do not change transaction atomicity or isolation.
 ### Starting a Transaction
 
 ```sql
-BEGIN;
-BEGIN IMMEDIATE;   -- Accepted as synonym for BEGIN
-BEGIN EXCLUSIVE;   -- Accepted as synonym for BEGIN
+BEGIN;             -- Deferred: acquires cross-process writer lock on first write
+BEGIN IMMEDIATE;   -- Acquires cross-process writer lock immediately at BEGIN
+BEGIN EXCLUSIVE;   -- Alias for BEGIN IMMEDIATE
 ```
 
-DecentDB is a single-writer engine, so `BEGIN`, `BEGIN IMMEDIATE`, and `BEGIN EXCLUSIVE` all behave identically.
+- `BEGIN` (and `BEGIN DEFERRED`) opens a snapshot immediately and acquires the
+  cross-process writer lock lazily on the first write statement. If another
+  process commits after a read and the deferred transaction later writes, it
+  fails with a retryable conflict error (`transaction.conflict`,
+  `SQLSTATE 40001`).
+- `BEGIN IMMEDIATE` (and `BEGIN EXCLUSIVE`) acquires the cross-process writer
+  lock at `BEGIN` before taking the snapshot, preventing read-then-write
+  snapshot conflicts for read-modify-write workflows.
 
 ### Committing a Transaction
 

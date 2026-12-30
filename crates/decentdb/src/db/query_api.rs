@@ -3,6 +3,7 @@ use super::*;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum TransactionControl {
     Begin,
+    BeginImmediate,
     Commit,
     Rollback,
     Savepoint(String),
@@ -310,6 +311,86 @@ fn is_reserved_simple_insert_keyword(ident: &str) -> bool {
             | "WINDOW"
             | "WITH"
     )
+}
+
+/// Parses a plain projection over one table/view with a literal `LIMIT` and
+/// optional `OFFSET`, for example `SELECT a, b FROM v LIMIT 1000`. This is a
+/// general-purpose dispatch accelerator that avoids the full SQL parser for
+/// the common short read shape; anything more complex returns `None`.
+pub(super) fn parse_simple_limit_projection_select_sql(
+    sql: &str,
+) -> Option<crate::sql::ast::Statement> {
+    let trimmed = simple_single_statement_fast_path_sql(sql)?;
+    if !trimmed.is_ascii() || trimmed.len() <= 7 || !trimmed[..7].eq_ignore_ascii_case("select ") {
+        return None;
+    }
+    let after_select = &trimmed[7..];
+    let from_index = find_ascii_case_insensitive(after_select, " from ")?;
+    let projection_sql = after_select[..from_index].trim();
+    if projection_sql.is_empty()
+        || projection_sql == "*"
+        || contains_ascii_case_insensitive(projection_sql, "distinct ")
+    {
+        return None;
+    }
+    let mut projection = Vec::new();
+    for raw_item in projection_sql.split(',') {
+        let col_ident = raw_item.trim();
+        if !is_simple_sql_identifier(col_ident) || is_reserved_simple_insert_keyword(col_ident) {
+            return None;
+        }
+        projection.push(crate::sql::ast::SelectItem::Expr {
+            expr: crate::sql::ast::Expr::Column {
+                table: None,
+                column: col_ident.to_string(),
+            },
+            alias: None,
+        });
+    }
+    let after_from = after_select[from_index + 6..].trim();
+    let limit_marker = " limit ";
+    let limit_index = find_ascii_case_insensitive(after_from, limit_marker)?;
+    let table_ident = after_from[..limit_index].trim();
+    if !is_simple_sql_identifier(table_ident) || is_reserved_simple_insert_keyword(table_ident) {
+        return None;
+    }
+    let limit_tail = after_from[limit_index + limit_marker.len()..].trim();
+    let mut tail_parts = limit_tail.split_ascii_whitespace();
+    let limit_token = tail_parts.next()?;
+    if !limit_token.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let limit = limit_token.parse::<i64>().ok()?;
+    let offset = match tail_parts.next() {
+        None => None,
+        Some(keyword) if keyword.eq_ignore_ascii_case("offset") => {
+            let offset_token = tail_parts.next()?;
+            if !offset_token.bytes().all(|b| b.is_ascii_digit()) || tail_parts.next().is_some() {
+                return None;
+            }
+            Some(offset_token.parse::<i64>().ok()?)
+        }
+        Some(_) => return None,
+    };
+    Some(crate::sql::ast::Statement::Query(crate::sql::ast::Query {
+        recursive: false,
+        ctes: Vec::new(),
+        body: crate::sql::ast::QueryBody::Select(crate::sql::ast::Select {
+            projection,
+            from: vec![crate::sql::ast::FromItem::Table {
+                name: table_ident.to_string(),
+                alias: None,
+            }],
+            filter: None,
+            group_by: Vec::new(),
+            having: None,
+            distinct: false,
+            distinct_on: Vec::new(),
+        }),
+        order_by: Vec::new(),
+        limit: Some(crate::sql::ast::Expr::Literal(Value::Int64(limit))),
+        offset: offset.map(|value| crate::sql::ast::Expr::Literal(Value::Int64(value))),
+    }))
 }
 
 pub(super) fn parse_simple_positional_insert_sql(sql: &str) -> Option<crate::sql::ast::Statement> {
@@ -983,14 +1064,13 @@ pub(super) fn parse_transaction_control(sql: &str) -> Option<TransactionControl>
     let upper = normalized.to_ascii_uppercase();
 
     match upper.as_str() {
-        "BEGIN"
-        | "BEGIN TRANSACTION"
-        | "BEGIN DEFERRED"
-        | "BEGIN DEFERRED TRANSACTION"
-        | "BEGIN IMMEDIATE"
+        "BEGIN" | "BEGIN TRANSACTION" | "BEGIN DEFERRED" | "BEGIN DEFERRED TRANSACTION" => {
+            Some(TransactionControl::Begin)
+        }
+        "BEGIN IMMEDIATE"
         | "BEGIN IMMEDIATE TRANSACTION"
         | "BEGIN EXCLUSIVE"
-        | "BEGIN EXCLUSIVE TRANSACTION" => Some(TransactionControl::Begin),
+        | "BEGIN EXCLUSIVE TRANSACTION" => Some(TransactionControl::BeginImmediate),
         "COMMIT" | "END" | "END TRANSACTION" => Some(TransactionControl::Commit),
         "ROLLBACK" | "ROLLBACK TRANSACTION" => Some(TransactionControl::Rollback),
         _ => parse_savepoint_control(&normalized),

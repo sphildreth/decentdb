@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	decentdb "github.com/sphildreth/decentdb/bindings/go/decentdb-go"
+	decentdb "github.com/sphildreth/decentdb/bindings/go/decentdb-go/v3"
 	"github.com/uptrace/bun"
 	"github.com/uptrace/bun/dialect/feature"
 )

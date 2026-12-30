@@ -7,8 +7,73 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.3.0] - 2026-12-29
+
+This minor release adds engine `BEGIN IMMEDIATE` and structured retryable
+transaction conflict diagnostics, Python retry helpers (`retrying_transaction`,
+`immediate_transaction`, `BusyError`, `TransactionConflictError`), an
+engine-level streaming `QueryCursor`, major multi-scale query/seeding/RSS
+performance improvements, a CI SQLite regression gate, automated Go module
+publishing, and multiple cross-process coordination reliability fixes.
+
+**ABI:** C ABI version remains 7; existing C ABI signatures and semantics are
+unchanged.
+
+**File format:** database format remains 16; no migration parser is required.
+Backup format remains 1.
+
+**Bindings:** Python, .NET, Java/JDBC, DBeaver, Dart/Flutter, Node, Go, web, and
+the C ABI are versioned 3.3.0 in lockstep.
+
+### Added
+
+- **Automated Go module publishing (`go-publish.yml`)**: GitHub Releases now
+  verify Go Semantic Import Versioning parity, run `go vet` and `go test` on
+  `bindings/go/decentdb-go`, push the unified `bindings/go/decentdb-go/vX.Y.Z`
+  submodule tag, and warm `proxy.golang.org` for `go get` and `pkg.go.dev`.
+- **Linux/macOS C header and `pkg-config` packaging**: Linux and macOS release
+  archives now stage `include/decentdb.h` and `lib/pkgconfig/decentdb.pc`
+  alongside `libdecentdb.so` / `libdecentdb.dylib`.
+- **Engine `BEGIN IMMEDIATE` & structured transaction conflict diagnostics
+  (`DDB-136`, `DDB-142`)**: Added `TransactionControl::BeginImmediate`,
+  `Db::begin_immediate_transaction`, `SUBCODE_TRANSACTION_CONFLICT`
+  (`transaction.conflict`, `retryable: true`, `SQLSTATE 40001`), and
+  `DbError::transaction_conflict`. Cross-process coordination now has a
+  randomized multi-process stress test, `publish_commit` failpoint coverage,
+  and a Linux/macOS/Windows CI matrix.
+- **Python retryable errors & transaction helpers (`DDB-142`)**: Added
+  `BusyError`, `TransactionConflictError`, `Error.is_retryable`,
+  `is_retryable_error`, `Connection.immediate_transaction`,
+  `Connection.retrying_transaction`, `run_in_transaction`, and the
+  `busy_timeout_ms` alias. `BEGIN IMMEDIATE` / `BEGIN EXCLUSIVE` now route to
+  the native engine instead of being downgraded to deferred `BEGIN`, and failed
+  `commit()`/`rollback()` calls leave the connection usable.
+- **Streaming `QueryCursor` (`DDB-84`)**: Added `QueryCursor`,
+  `Db::execute_cursor`, and `PreparedStatement::execute_cursor` with lazy
+  chunk-at-a-time streaming for paged and resident single-table scans,
+  bounded `fetch_chunk(n)`, snapshot isolation, and immediate reader release on
+  early drop.
+- **CI SQLite correctness & latency regression gate (`DDB-143`)**: Added
+  `scripts/ci_sqlite_regression_gate.py` (wired into `.github/workflows/ci.yml`)
+  and `docs/about/sqlite-comparison.md` to guard qualified `GROUP BY`, JOIN,
+  window, `DISTINCT`, multi-process ledger conservation, and point-hit /
+  point-miss / range / grouped / bulk latency against `sqlite3`.
+
+### Changed
+
+- **Deferred grouped join counts avoid parent-table materialization**: Indexed grouped counts now stream parent rows from persisted paged tables, and bounded top-N grouped counts use the parent key for tie-breaking, delegate display-column decoding to the finalist rows, and reuse cached parent manifests when available. Large join-group queries no longer load the whole parent table before returning the top rows.
+- **Deferred view reads no longer materialize base tables**: Three-table view lookups and limits now probe persisted native secondary B-trees and cached paged chunks directly, including an observed-current memory-only path for warm data. Short `SELECT ... FROM <view> LIMIT n` reads use a narrow pre-parsed fast path, and deferred base tables stay deferred after the query.
+- **Buffered paged inserts and exact persisted row counts**: Prepared `INSERT` batches now stage validated rows, append page-backed rows in bulk, and update runtime B-tree indexes in batch; non-sequential or duplicate primary-key batches fall back to per-row execution. Seeded paged tables persist exact row counts in the existing optional `table_stats` section, letting `COUNT(*)` and observed-current row-id projections stay O(1) after reopen. Zero-row tables no longer emit empty `table_stats` entries, keeping schema-only commits compact.
+- **Fenced observed-current reads and checkpoint-current runtimes**: Deferred row-id/count reads now hold the process reader-admission gate only for the read itself, without publishing a reader slot, and prepared simple row-id point lookups keep large deferred tables on the persisted-index path instead of loading row sources (small tables retain the bounded resident path). Explicit checkpoints mark the runtime current even when a background auto-checkpoint already drained the WAL. Simple count/limit/row-id reads use narrow pre-parsed dispatch, and resident-parent grouped top-N counts use the parent rowid as the tie key when the group starts with the primary key.
+- **Adaptive deferred-storage caches and tiny-database heap release**: Small databases release their hot written-manifest cache after large commits and avoid retaining chunk-prefix caches in the steady-state working set; larger databases retain a bounded manifest read cache. Explicit checkpoints warm compact row-locator caches for small dimension tables, and freed heap is released for tiny databases (up to 2 MiB) or checkpoints with at least 4 MiB of copyback, preserving movie/showdown checkpoint latency. Fresh WAL creation skips the redundant on-disk header refresh.
+- **Go module path aligned to unified `/v3` versioning**:
+  `bindings/go/decentdb-go` (plus its benchmarks, Bun example, and Go API docs)
+  now uses `module github.com/sphildreth/decentdb/bindings/go/decentdb-go/v3`
+  so Go module tags track DecentDB's unified `v3.x.y` releases.
+
 ### Fixed
 
+- Explicit checkpoints that follow an auto-checkpointed/truncated WAL now mark the runtime current, keeping subsequent observed-current `COUNT(*)` and point reads on the fast path while preserving reader-admission safety.
 - Grouped `SELECT` queries now apply `ORDER BY` expressions that match
   projection items, including ordinals resolved to aggregate expressions, on
   the generic executor path. Previously `ORDER BY SUM(...)` or `ORDER BY 2`
@@ -18,6 +83,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   post-warm-up sample medians, fast-path-specific generic-executor assertions
   adapt to `DDB_DISABLE_FAST_PATHS=1`, and the streaming bulk-load RSS and
   timing gates are skipped under sanitizer/profiling instrumentation.
+- Replaced all 12 silent `compare_values(...).unwrap_or(Ordering::Equal)` calls
+  in `exec/expressions.rs` and `exec/runtime_eval.rs` with panic-safe checked
+  sort/dedup helpers (`sort_values_checked`, `sort_and_dedup_values_checked`)
+  so incomparable types return typed SQL errors instead of silently collapsing
+  distinct values (`DDB-17`).
+- Removed unused `#[allow(dead_code)]` helpers from `exec/dml.rs` and
+  `exec/mod.rs` and removed the stale `#[allow(dead_code)]` attribute on
+  `load_deferred_tables_filtered` in `exec/deferred.rs`.
+- Defaulted `bench_complex.py --db-prefix` to `.tmp/bench_complex` and removed
+  stray `bench_complex_*_decentdb.ddb.coord` sidecar files from the repo root.
+- Cross-process checkpoint refresh (`wal::refresh_from_coordination`) now
+  increments `checkpoint_epoch` and deferred transaction upgrades check
+  `checkpoint_epoch` alongside `base_lsn`, preventing stale runtime snapshots
+  and `paged table manifest checksum mismatch` errors across post-checkpoint
+  LSN ABA collisions.
+- `ProcessCoordinator::initialize_or_rebuild` now validates the coordination
+  sidecar header unconditionally under the initialization lock before writing,
+  preventing concurrent openers on a brand-new sidecar from overwriting an
+  already-initialized header or active reader slots.
 
 ## [3.2.0] - 2026-12-18
 

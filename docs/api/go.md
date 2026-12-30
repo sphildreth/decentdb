@@ -50,7 +50,7 @@ display string.
 ## Use the Go driver from an application
 
 ```bash
-go get github.com/sphildreth/decentdb/bindings/go/decentdb-go
+go get github.com/sphildreth/decentdb/bindings/go/decentdb-go/v3
 ```
 
 ## Minimal `database/sql` usage
@@ -58,7 +58,7 @@ go get github.com/sphildreth/decentdb/bindings/go/decentdb-go
 ```go
 import (
     "database/sql"
-    _ "github.com/sphildreth/decentdb/bindings/go/decentdb-go"
+    _ "github.com/sphildreth/decentdb/bindings/go/decentdb-go/v3"
 )
 
 db, err := sql.Open("decentdb", "file:/tmp/app.ddb")
@@ -170,7 +170,7 @@ ver := decentdb.EngineVersion()    // e.g. "3.1.0"
 The `DB` type provides DecentDB-specific operations beyond `database/sql`:
 
 ```go
-import "github.com/sphildreth/decentdb/bindings/go/decentdb-go"
+import "github.com/sphildreth/decentdb/bindings/go/decentdb-go/v3"
 
 db, err := decentdb.OpenDirect("/tmp/app.ddb")
 if err != nil { log.Fatal(err) }
@@ -207,8 +207,8 @@ import (
     "fmt"
     "log"
 
-    _ "github.com/sphildreth/decentdb/bindings/go/decentdb-go"
-    decentdb "github.com/sphildreth/decentdb/bindings/go/decentdb-go"
+    _ "github.com/sphildreth/decentdb/bindings/go/decentdb-go/v3"
+    decentdb "github.com/sphildreth/decentdb/bindings/go/decentdb-go/v3"
 )
 
 func main() {

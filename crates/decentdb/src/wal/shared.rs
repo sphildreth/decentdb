@@ -116,6 +116,7 @@ pub(crate) fn acquire_fresh(
         pager,
         process_coordinator,
         file,
+        true,
     )?;
     registry
         .lock()
@@ -147,9 +148,11 @@ fn build_handle(
         pager,
         process_coordinator,
         file,
+        false,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_handle_from_file(
     vfs: &VfsHandle,
     canonical_path: Option<PathBuf>,
@@ -158,6 +161,7 @@ fn build_handle_from_file(
     pager: &PagerHandle,
     process_coordinator: Option<ProcessCoordinator>,
     file: Arc<dyn crate::vfs::VfsFile>,
+    fresh: bool,
 ) -> Result<WalHandle> {
     // Hold the cross-process writer lock across header reconciliation, WAL
     // recovery, and recovered-WAL publication so a concurrent opener cannot
@@ -167,7 +171,11 @@ fn build_handle_from_file(
         .as_ref()
         .map(|coordinator| coordinator.lock_writer())
         .transpose()?;
-    if _open_writer_guard.is_some() {
+    // A freshly-created WAL belongs to a database file whose header was just
+    // written by this process; no external writer can have advanced it yet.
+    // Existing WALs still reconcile the on-disk header with the cross-process
+    // writer lock held, which is what keeps recovery coherent across openers.
+    if !fresh && _open_writer_guard.is_some() {
         let on_disk_header = pager.header_from_disk()?;
         pager.refresh_from_disk(on_disk_header)?;
     }

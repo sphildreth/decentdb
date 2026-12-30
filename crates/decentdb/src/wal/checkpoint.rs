@@ -21,6 +21,12 @@ use super::{CheckpointWalReadAhead, WalHandle};
 /// buffer) for full and huge checkpoints.
 pub(super) const COPYBACK_BATCH_BYTES: usize = 512 * 1024;
 
+/// Tiny databases reclaim a large fraction of their working set at a
+/// checkpoint. Allow the small-checkpoint heap trim only when the main file is
+/// at most this size; larger databases keep the original 4 MiB copyback gate so
+/// explicit checkpoints do not pay `malloc_trim` latency for a small reclaim.
+const SMALL_DATABASE_TRIM_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
 #[cfg(test)]
 std::thread_local! {
     static FORCE_IO_WORKER_SPAWN_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -295,13 +301,19 @@ pub(crate) fn checkpoint(
     }
 
     // Return freed heap arenas to the OS on platforms where it helps.
-    // No-op on non-Linux/non-glibc targets. ADR 0138. Gate small checkpoints
-    // (< 4 MiB copyback) so frequent auto-checkpoints do not pay malloc_trim
-    // overhead for negligible freed memory. Run on a helper thread so its brief
-    // CPU spike overlaps the final WAL durability sync.
+    // No-op on non-Linux/non-glibc targets. ADR 0138. Keep the original 4 MiB
+    // copyback gate for normal workloads so frequent checkpoints do not pay
+    // malloc_trim overhead for negligible reclaimed memory. Tiny databases
+    // (<= 2 MiB main file) are the exception: their WAL-index/copyback arenas
+    // are a meaningful fraction of the working set, and a pipelined I/O worker
+    // has already paid thread-launch and scratch-buffer costs. Run on a helper
+    // thread so its brief CPU spike overlaps the final WAL durability sync.
+    let database_bytes = u64::from(pager.cached_page_count())
+        .saturating_mul(u64::try_from(page_size).unwrap_or(u64::MAX));
     let trim_enabled = cfg!(all(target_os = "linux", target_env = "gnu"))
         && wal.inner.auto_checkpoint.release_freed_after_checkpoint
-        && copyback_bytes >= 4 * 1024 * 1024;
+        && (copyback_bytes >= 4 * 1024 * 1024
+            || (io_worker.is_some() && database_bytes <= SMALL_DATABASE_TRIM_MAX_BYTES));
     let trim_handle = if trim_enabled {
         match std::thread::Builder::new()
             .name("decentdb-checkpoint-trim".into())

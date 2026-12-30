@@ -367,3 +367,57 @@ SQLAlchemy.
 `decentdb.connect(path, read_only=True)` opens a read-only handle. Queries and
 metadata reads work; write SQL fails with a `ProgrammingError` containing
 `database is read-only`.
+
+## Multi-process writers and retryable errors
+
+When multiple OS processes open the same database with
+`process_coordination="required"`, DecentDB serializes writers via the `.coord`
+sidecar file and raises structured, retryable errors on contention or snapshot
+conflicts:
+
+- `decentdb.BusyError` (subclass of `OperationalError`): writer lock wait timed
+  out (`busy_timeout_ms` / `process_coordination_timeout_ms`), or a WAL refresh
+  was deferred by active local readers.
+- `decentdb.TransactionConflictError` (subclass of `OperationalError`): a
+  deferred read-then-write transaction observed that another process committed
+  after its snapshot was read (`subcode="transaction.conflict"`,
+  `sqlstate="40001"`).
+- `err.is_retryable` property and `decentdb.is_retryable_error(exc)` helper
+  reliably distinguish transient contention errors from permanent failures such
+  as `IntegrityError` or `ProgrammingError`.
+
+`busy_timeout_ms` is accepted on `decentdb.connect(...)` as an alias for
+`process_coordination_timeout_ms`.
+
+### `BEGIN IMMEDIATE` and retry helpers
+
+`BEGIN IMMEDIATE` (and `BEGIN EXCLUSIVE`) acquires the cross-process writer
+lock at `BEGIN` before taking the snapshot, eliminating read-then-write
+snapshot conflicts:
+
+```python
+import decentdb
+
+conn = decentdb.connect(
+    "app.ddb",
+    process_coordination="required",
+    busy_timeout_ms=5_000,
+)
+
+# Single-shot immediate transaction context manager
+with conn.immediate_transaction():
+    balance = conn.execute("SELECT cents FROM ledger WHERE id = 1").fetchone()[0]
+    conn.execute("UPDATE ledger SET cents = ? WHERE id = 1", (balance + 10,))
+
+# Automatic rollback + jittered exponential backoff on retryable errors
+def transfer(c):
+    c.execute("INSERT INTO ledger(id, cents) VALUES (?, ?)", (100, 25))
+
+conn.retrying_transaction(transfer, max_attempts=20, timeout=30.0)
+# Module-level equivalent:
+decentdb.run_in_transaction(conn, transfer, max_attempts=20, timeout=30.0)
+```
+
+Failed `commit()` and `rollback()` calls leave the connection usable without
+closing or reopening. Non-retryable errors (`IntegrityError`, SQL errors,
+corruption) are rolled back and re-raised immediately by `retrying_transaction`.

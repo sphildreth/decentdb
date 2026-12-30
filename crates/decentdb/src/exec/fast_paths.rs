@@ -153,6 +153,185 @@ fn parse_left_join_aggregate_having<'a>(
     Some((aggregate_index, op, value_expr))
 }
 
+/// Per-parent state for the indexed join grouped-count fast paths. Parent rows
+/// may come from a resident row source or be streamed from a deferred paged
+/// table; the counting and top-N rules are identical in both cases.
+struct IndexedJoinGroupedCountState<'a, 'b> {
+    runtime: &'b EngineRuntime,
+    plan: &'a IndexedJoinGroupedCountPlan<'a>,
+    parent_join_index: usize,
+    keys: &'b RuntimeBtreeKeys,
+    child_source: Option<VisibleTableRowSource<'b>>,
+    scalar_count_top_n_limit: Option<usize>,
+    scalar_top_n_rowid_group_key: bool,
+    scalar_count_top_n_rows: Vec<(i64, Vec<u8>, QueryRow)>,
+    rows: Vec<QueryRow>,
+}
+
+impl<'a, 'b> IndexedJoinGroupedCountState<'a, 'b> {
+    fn new(
+        runtime: &'b EngineRuntime,
+        plan: &'a IndexedJoinGroupedCountPlan<'a>,
+        keys: &'b RuntimeBtreeKeys,
+        child_source: Option<VisibleTableRowSource<'b>>,
+        parent_join_index: usize,
+    ) -> Self {
+        let scalar_top_n_rowid_group_key = plan.scalar_count_top_n_limit().is_some()
+            && plan.group_column_count > 0
+            && plan.parent_projection_indexes.first().copied() == Some(parent_join_index)
+            && runtime
+                .catalog
+                .table(plan.parent_table_name)
+                .and_then(rowid_alias_column_index)
+                == Some(parent_join_index);
+        Self {
+            runtime,
+            plan,
+            parent_join_index,
+            keys,
+            child_source,
+            scalar_count_top_n_limit: plan.scalar_count_top_n_limit(),
+            scalar_top_n_rowid_group_key,
+            scalar_count_top_n_rows: Vec::new(),
+            rows: Vec::new(),
+        }
+    }
+
+    fn process_parent_row(&mut self, parent_values: &[Value]) -> Result<()> {
+        let plan = self.plan;
+        let Some(join_value) = parent_values.get(self.parent_join_index) else {
+            return Err(DbError::internal("parent join row is shorter than schema"));
+        };
+        if matches!(join_value, Value::Null) {
+            return Ok(());
+        }
+        let child_row_ids = self.keys.row_ids_for_value_set(join_value)?;
+        let child_count = if let Some(child_source) = self.child_source {
+            visible_row_id_set_count(child_source, child_row_ids)?
+        } else {
+            child_row_ids.len()
+        };
+        if child_count == 0 {
+            return Ok(());
+        }
+        let child_count = i64::try_from(child_count).map_err(|_| {
+            DbError::sql(format!(
+                "join count for table {} exceeds INT64 limits",
+                plan.parent_table_name
+            ))
+        })?;
+
+        let group_key = if self.scalar_count_top_n_limit.is_some() {
+            if self.scalar_top_n_rowid_group_key {
+                row_identity(std::slice::from_ref(join_value))?
+            } else {
+                let group_values = plan.parent_projection_indexes[..plan.group_column_count]
+                    .iter()
+                    .map(|index| parent_values[*index].clone())
+                    .collect::<Vec<_>>();
+                row_identity(&group_values)?
+            }
+        } else {
+            Vec::new()
+        };
+
+        let scalar_count_top_n_slot = if let Some(limit) = self.scalar_count_top_n_limit {
+            if limit == 0 {
+                return Ok(());
+            }
+            if self.scalar_count_top_n_rows.len() < limit {
+                Some(self.scalar_count_top_n_rows.len())
+            } else {
+                let mut worst_index = 0;
+                for index in 1..self.scalar_count_top_n_rows.len() {
+                    let candidate = &self.scalar_count_top_n_rows[index];
+                    let worst = &self.scalar_count_top_n_rows[worst_index];
+                    if candidate.0 < worst.0 || (candidate.0 == worst.0 && candidate.1 > worst.1) {
+                        worst_index = index;
+                    }
+                }
+                let worst = &self.scalar_count_top_n_rows[worst_index];
+                if child_count < worst.0
+                    || (child_count == worst.0 && group_key.as_slice() >= worst.1.as_slice())
+                {
+                    return Ok(());
+                }
+                Some(worst_index)
+            }
+        } else {
+            None
+        };
+
+        let mut output = Vec::with_capacity(plan.parent_projection_indexes.len() + 1);
+        for index in &plan.parent_projection_indexes {
+            output.push(parent_values[*index].clone());
+        }
+        output.push(Value::Int64(child_count));
+        let row = QueryRow::new(output);
+        if let Some(slot) = scalar_count_top_n_slot {
+            if slot == self.scalar_count_top_n_rows.len() {
+                self.scalar_count_top_n_rows
+                    .push((child_count, group_key, row));
+            } else {
+                self.scalar_count_top_n_rows[slot] = (child_count, group_key, row);
+            }
+        } else if let Some((order_by, limit)) = plan
+            .order_by
+            .as_deref()
+            .zip(plan.limit)
+            .filter(|_| plan.offset == 0)
+        {
+            push_bounded_projection_ordered_query_row(
+                Some(self.runtime),
+                &mut self.rows,
+                row,
+                order_by,
+                limit,
+            )?;
+        } else {
+            self.rows.push(row);
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<QueryResult> {
+        let IndexedJoinGroupedCountState {
+            runtime,
+            plan,
+            scalar_count_top_n_limit,
+            mut scalar_count_top_n_rows,
+            mut rows,
+            ..
+        } = self;
+        if scalar_count_top_n_limit.is_some() {
+            scalar_count_top_n_rows
+                .sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+            let rows = scalar_count_top_n_rows
+                .into_iter()
+                .map(|(_, _, row)| row)
+                .collect();
+            return Ok(QueryResult::with_rows(plan.column_names.clone(), rows));
+        }
+        if let Some((order_by, _)) = plan
+            .order_by
+            .as_deref()
+            .zip(plan.limit)
+            .filter(|_| plan.offset == 0)
+        {
+            sort_query_rows_by_projection_order(Some(runtime), &mut rows, order_by)?;
+            return Ok(QueryResult::with_rows(plan.column_names.clone(), rows));
+        }
+        apply_simple_projection_postprocessing_with_order(
+            Some(runtime),
+            rows,
+            plan.column_names.clone(),
+            plan.order_by.as_deref(),
+            plan.limit,
+            plan.offset,
+        )
+    }
+}
+
 impl EngineRuntime {
     pub(crate) fn try_execute_left_join_status_aggregate_query(
         &self,
@@ -1458,128 +1637,195 @@ impl EngineRuntime {
                     plan.parent_table_name, plan.parent_join_column
                 ))
             })?;
-
-        let bounded_order = plan
-            .order_by
-            .as_deref()
-            .zip(plan.limit)
-            .filter(|(_, _)| plan.offset == 0);
-        let scalar_count_top_n_limit = plan.scalar_count_top_n_limit();
-        let mut scalar_count_top_n_rows: Vec<(i64, Vec<u8>, QueryRow)> = Vec::new();
-        let mut rows = Vec::new();
+        let mut state =
+            IndexedJoinGroupedCountState::new(self, &plan, keys, child_source, parent_join_index);
         for parent_row in parent_source.rows() {
             let parent_row = parent_row?;
-            let parent_values = parent_row.values();
-            let Some(join_value) = parent_values.get(parent_join_index) else {
-                return Err(DbError::internal("parent join row is shorter than schema"));
-            };
-            if matches!(join_value, Value::Null) {
-                continue;
-            }
-            let child_row_ids = keys.row_ids_for_value_set(join_value)?;
-            let child_count = if let Some(child_source) = child_source {
-                visible_row_id_set_count(child_source, child_row_ids)?
-            } else {
-                child_row_ids.len()
-            };
-            if child_count == 0 {
-                continue;
-            }
-            let child_count = i64::try_from(child_count).map_err(|_| {
-                DbError::sql(format!(
-                    "join count for table {} exceeds INT64 limits",
-                    plan.parent_table_name
+            state.process_parent_row(parent_row.values())?;
+        }
+        Ok(Some(state.finish()?))
+    }
+
+    /// Runs the same indexed grouped-count plan while streaming parent rows
+    /// from a deferred paged table, so a large parent table is never loaded
+    /// into memory just to count child rows through its index.
+    pub(crate) fn try_execute_indexed_join_grouped_count_query_with_store<S: PageStore>(
+        &self,
+        query: &Query,
+        params: &[Value],
+        store: &S,
+    ) -> Result<Option<QueryResult>> {
+        let Some(plan) = self.analyze_indexed_join_grouped_count_query(query, params)? else {
+            return Ok(None);
+        };
+        let Some(RuntimeIndex::Btree { keys, .. }) = self.index(&plan.child_index_name) else {
+            return Ok(None);
+        };
+        let child_source = self
+            .catalog
+            .index(&plan.child_index_name)
+            .and_then(|index| self.visible_table_row_source(&index.table_name));
+        let parent_table = self.table_schema(plan.parent_table_name).ok_or_else(|| {
+            DbError::internal(format!(
+                "table {} not found for indexed grouped join count",
+                plan.parent_table_name
+            ))
+        })?;
+        let parent_join_index = parent_table
+            .columns
+            .iter()
+            .position(|column| identifiers_equal(&column.name, plan.parent_join_column))
+            .ok_or_else(|| {
+                DbError::internal(format!(
+                    "join column {}.{} not found",
+                    plan.parent_table_name, plan.parent_join_column
                 ))
             })?;
+        if let Some(parent_source) = self.visible_table_row_source(plan.parent_table_name) {
+            let mut builder = IndexedJoinGroupedCountState::new(
+                self,
+                &plan,
+                keys,
+                child_source,
+                parent_join_index,
+            );
+            for parent_row in parent_source.rows() {
+                let parent_row = parent_row?;
+                builder.process_parent_row(parent_row.values())?;
+            }
+            return Ok(Some(builder.finish()?));
+        }
+        let Some(state) = self.persisted_table_state(plan.parent_table_name) else {
+            return Ok(None);
+        };
 
-            let group_key = if scalar_count_top_n_limit.is_some() {
-                let group_values = plan.parent_projection_indexes[..plan.group_column_count]
-                    .iter()
-                    .map(|index| parent_values[*index].clone())
-                    .collect::<Vec<_>>();
-                row_identity(&group_values)?
-            } else {
-                Vec::new()
-            };
-
-            let scalar_count_top_n_slot = if let Some(limit) = scalar_count_top_n_limit {
-                if limit == 0 {
-                    continue;
-                }
-                if scalar_count_top_n_rows.len() < limit {
-                    Some(scalar_count_top_n_rows.len())
+        // Bounded top-N grouped counts can avoid decoding every parent row and
+        // materializing every parent projection. When the grouped columns start
+        // with the parent rowid (the common `GROUP BY parent.id, parent.name`
+        // shape), the rowid is both the join key and the deterministic tie-break
+        // key. Count candidates first and fetch only the winning parent rows.
+        if let Some(limit) = plan.scalar_count_top_n_limit()
+            && let Some(rowid_index) = rowid_alias_column_index(parent_table)
+            && parent_join_index == rowid_index
+            && plan.parent_projection_indexes.first().copied() == Some(rowid_index)
+        {
+            if limit == 0 {
+                return Ok(Some(QueryResult::with_rows(
+                    plan.column_names.clone(),
+                    Vec::new(),
+                )));
+            }
+            let cached_parent_manifest =
+                self.get_cached_paged_manifest(plan.parent_table_name, state);
+            let mut best: Vec<(i64, Vec<u8>, i64)> = Vec::with_capacity(limit.min(64));
+            let mut process_parent_row_id = |row_id: i64| -> Result<()> {
+                let child_row_ids = keys.row_ids_for_value_set(&Value::Int64(row_id))?;
+                let child_count = if let Some(child_source) = child_source {
+                    visible_row_id_set_count(child_source, child_row_ids)?
                 } else {
-                    let mut worst_index = 0;
-                    for index in 1..scalar_count_top_n_rows.len() {
-                        let candidate = &scalar_count_top_n_rows[index];
-                        let worst = &scalar_count_top_n_rows[worst_index];
-                        if candidate.0 < worst.0
-                            || (candidate.0 == worst.0 && candidate.1 > worst.1)
-                        {
-                            worst_index = index;
-                        }
+                    child_row_ids.len()
+                };
+                if child_count == 0 {
+                    return Ok(());
+                }
+                let child_count = i64::try_from(child_count).map_err(|_| {
+                    DbError::sql(format!(
+                        "join count for table {} exceeds INT64 limits",
+                        plan.parent_table_name
+                    ))
+                })?;
+                if best.len() < limit {
+                    let sort_key = row_identity(&[Value::Int64(row_id)])?;
+                    best.push((child_count, sort_key, row_id));
+                    return Ok(());
+                }
+                let mut worst_index = 0;
+                for index in 1..best.len() {
+                    let candidate = &best[index];
+                    let worst = &best[worst_index];
+                    if candidate.0 < worst.0 || (candidate.0 == worst.0 && candidate.1 > worst.1) {
+                        worst_index = index;
                     }
-                    let worst = &scalar_count_top_n_rows[worst_index];
-                    if child_count < worst.0
-                        || (child_count == worst.0 && group_key.as_slice() >= worst.1.as_slice())
-                    {
+                }
+                let worst = &best[worst_index];
+                if child_count < worst.0 {
+                    return Ok(());
+                }
+                let sort_key = row_identity(&[Value::Int64(row_id)])?;
+                if child_count == worst.0 && sort_key.as_slice() >= worst.1.as_slice() {
+                    return Ok(());
+                }
+                best[worst_index] = (child_count, sort_key, row_id);
+                Ok(())
+            };
+            if let Some(manifest) = cached_parent_manifest.as_ref() {
+                for entry in manifest.rows.iter() {
+                    let entry = entry?;
+                    process_parent_row_id(entry.row_id)?;
+                }
+            } else {
+                visit_persisted_table_projected_values_until(store, state, &[], |row_id, _| {
+                    process_parent_row_id(row_id)?;
+                    Ok(false)
+                })?;
+            }
+            best.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+            let parent_projection_indexes = (0..parent_table.columns.len()).collect::<Vec<_>>();
+            let mut rows = Vec::with_capacity(best.len());
+            for (count, _sort_key, row_id) in best {
+                let parent_values = if let Some(manifest) = cached_parent_manifest.as_ref() {
+                    match manifest.projected_values_by_id(row_id, &parent_projection_indexes)? {
+                        Some(values) => values,
+                        None => continue,
+                    }
+                } else {
+                    let Some(parent_row) = read_deferred_stored_row_by_id(
+                        store,
+                        state,
+                        parent_table,
+                        row_id,
+                        false,
+                        None,
+                    )?
+                    else {
                         continue;
-                    }
-                    Some(worst_index)
+                    };
+                    parent_row.values
+                };
+                let mut output = Vec::with_capacity(plan.parent_projection_indexes.len() + 1);
+                for index in &plan.parent_projection_indexes {
+                    let Some(value) = parent_values.get(*index) else {
+                        return Err(DbError::internal(
+                            "parent row is shorter than planned schema",
+                        ));
+                    };
+                    output.push(value.clone());
                 }
-            } else {
-                None
-            };
-
-            let mut output = Vec::with_capacity(plan.parent_projection_indexes.len() + 1);
-            for index in &plan.parent_projection_indexes {
-                output.push(parent_values[*index].clone());
+                output.push(Value::Int64(count));
+                rows.push(QueryRow::new(output));
             }
-            output.push(Value::Int64(child_count));
-            let row = QueryRow::new(output);
-            if let Some(slot) = scalar_count_top_n_slot {
-                if slot == scalar_count_top_n_rows.len() {
-                    scalar_count_top_n_rows.push((child_count, group_key, row));
-                } else {
-                    scalar_count_top_n_rows[slot] = (child_count, group_key, row);
-                }
-            } else if let Some((order_by, limit)) = bounded_order {
-                push_bounded_projection_ordered_query_row(
-                    Some(self),
-                    &mut rows,
-                    row,
-                    order_by,
-                    limit,
-                )?;
-            } else {
-                rows.push(row);
-            }
+            return Ok(Some(QueryResult::with_rows(
+                plan.column_names.clone(),
+                rows,
+            )));
         }
 
-        if scalar_count_top_n_limit.is_some() {
-            scalar_count_top_n_rows
-                .sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
-            let rows = scalar_count_top_n_rows
-                .into_iter()
-                .map(|(_, _, row)| row)
-                .collect();
-            return Ok(Some(QueryResult::with_rows(plan.column_names, rows)));
-        }
-
-        if let Some((order_by, _)) = bounded_order {
-            sort_query_rows_by_projection_order(Some(self), &mut rows, order_by)?;
-            return Ok(Some(QueryResult::with_rows(plan.column_names, rows)));
-        }
-
-        Ok(Some(apply_simple_projection_postprocessing_with_order(
-            Some(self),
-            rows,
-            plan.column_names,
-            plan.order_by.as_deref(),
-            plan.limit,
-            plan.offset,
-        )?))
+        let mut builder =
+            IndexedJoinGroupedCountState::new(self, &plan, keys, child_source, parent_join_index);
+        let projection_indexes = (0..parent_table.columns.len()).collect::<Vec<_>>();
+        visit_persisted_table_projected_values_until(
+            store,
+            state,
+            &projection_indexes,
+            |_row_id, parent_values| {
+                builder.process_parent_row(parent_values)?;
+                Ok(false)
+            },
+        )?;
+        Ok(Some(builder.finish()?))
     }
+
+    #[allow(dead_code)]
     pub(crate) fn indexed_join_grouped_count_parent_table_name<'a>(
         &'a self,
         query: &'a Query,

@@ -1643,3 +1643,74 @@ fn prepared_paged_insert_directory_reservation_failure_is_atomic_and_retryable()
     );
 }
 
+
+#[test]
+fn paged_prepared_batch_with_secondary_indexes_uses_buffered_append() {
+    reset_buffered_paged_insert_row_count();
+    let db = Db::open_or_create(":memory:", DbConfig::default()).expect("open db");
+    db.execute_batch(
+        "CREATE TABLE items (
+             id INTEGER PRIMARY KEY,
+             group_id INTEGER NOT NULL,
+             label TEXT NOT NULL
+         );
+         CREATE INDEX items_group_idx ON items(group_id);
+         CREATE INDEX items_label_idx ON items(label);",
+    )
+    .expect("create indexed table");
+    let insert = db
+        .prepare("INSERT INTO items VALUES ($1, $2, $3)")
+        .expect("prepare insert");
+    let row_count = PAGED_TABLE_RESIDENT_APPEND_ROW_THRESHOLD + 4_096 + 100;
+    let mut expected_group_3 = 0_i64;
+    for id in 1..=row_count as i64 {
+        if id % 7 == 3 {
+            expected_group_3 += 1;
+        }
+    }
+    let mut txn = db.transaction().expect("begin transaction");
+    let mut params = vec![Value::Null, Value::Null, Value::Null];
+    {
+        let mut batch = txn
+            .prepared_batch(&insert, params.len())
+            .expect("prepare batch");
+        for id in 1..=row_count as i64 {
+            params[0] = Value::Int64(id);
+            params[1] = Value::Int64(id % 7);
+            params[2] = Value::Text(format!("label-{id}"));
+            assert_eq!(batch.execute_mut(&mut params).expect("insert row"), 1);
+        }
+    }
+    // A transaction statement after the batch drops must flush the remaining
+    // buffered rows before observing the table.
+    let count = txn
+        .prepare("SELECT COUNT(*) FROM items")
+        .expect("prepare count");
+    assert_eq!(
+        scalar_i64(&txn.execute_prepared(&count, &[]).expect("count rows")),
+        row_count as i64
+    );
+    assert_eq!(
+        buffered_paged_insert_row_count(),
+        4_096 + 100,
+        "expected one automatic threshold flush and one statement-boundary flush"
+    );
+    txn.commit().expect("commit transaction");
+
+    assert_eq!(
+        scalar_i64(
+            &db.execute("SELECT COUNT(*) FROM items WHERE group_id = 3")
+                .expect("query integer index")
+        ),
+        expected_group_3
+    );
+    assert_eq!(
+        scalar_i64(
+            &db.execute(&format!(
+                "SELECT id FROM items WHERE label = 'label-{row_count}'"
+            ))
+            .expect("query text index")
+        ),
+        row_count as i64
+    );
+}

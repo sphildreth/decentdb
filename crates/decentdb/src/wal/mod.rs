@@ -629,6 +629,32 @@ impl WalHandle {
         }
     }
 
+    /// Opens a local reader while holding the shared cross-process reader
+    /// admission gate for the lifetime of the returned guard.
+    ///
+    /// Unlike `begin_reader_with_pager`, this does not publish a reader slot.
+    /// Holding the admission gate already prevents a checkpoint from starting
+    /// its retention scan, so a short point lookup can read at its snapshot
+    /// without the slot-lock and slot-publication round trips. The gate is
+    /// returned to the caller and must outlive the local reader guard. Writers
+    /// may still commit concurrently; the registered local reader keeps WAL
+    /// history pinned for the snapshot even though no checkpoint can run.
+    pub(crate) fn begin_fenced_reader_with_pager(
+        &self,
+        pager: &PagerHandle,
+    ) -> Result<(
+        ReaderGuard,
+        Option<crate::wal::coordination::ProcessAdmissionGateGuard>,
+    )> {
+        let Some(coordinator) = self.inner.process_coordinator.as_ref() else {
+            return Ok((self.begin_reader()?, None));
+        };
+        let admission = coordinator.lock_reader_admission()?;
+        self.refresh_from_coordination(pager)?;
+        let guard = self.begin_reader_with_process_guard(None)?;
+        Ok((guard, Some(admission)))
+    }
+
     fn begin_reader_with_process_slot(&self) -> Result<ReaderGuard> {
         let process_guard = if let Some(coordinator) = &self.inner.process_coordinator {
             let reader_id = self.inner.reader_registry.next_reader_id();
@@ -827,6 +853,9 @@ impl WalHandle {
             self.inner
                 .observed_coord_wal_generation
                 .store(snapshot.wal_generation, Ordering::Release);
+            if snapshot.checkpoint_generation != observed_checkpoint {
+                self.inner.checkpoint_epoch.fetch_add(1, Ordering::AcqRel);
+            }
             self.inner
                 .observed_coord_checkpoint_generation
                 .store(snapshot.checkpoint_generation, Ordering::Release);

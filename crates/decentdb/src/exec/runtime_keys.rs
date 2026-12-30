@@ -1658,6 +1658,154 @@ impl RuntimeBtreeKeys {
         Ok(())
     }
 
+    /// Inserts a batch of prepared keys for one runtime index.
+    ///
+    /// Bulk insert paths already own the index exclusively. Detaching each
+    /// copy-on-write posting map once per batch avoids repeating the Arc
+    /// uniqueness check and variant dispatch for every inserted row.
+    pub(super) fn insert_row_ids_batch(
+        &mut self,
+        entries: Vec<(RuntimeBtreeKey, i64)>,
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let may_fast_path = match self {
+            Self::UniqueEncoded(_, deleted)
+            | Self::NonUniqueEncoded(_, deleted)
+            | Self::UniqueInt64(_, deleted)
+            | Self::NonUniqueInt64(_, deleted)
+            | Self::UniqueUuid(_, deleted)
+            | Self::NonUniqueUuid(_, deleted) => deleted.is_empty(),
+        };
+        if !may_fast_path {
+            for (key, row_id) in entries {
+                self.insert_row_id(key, row_id)?;
+            }
+            return Ok(());
+        }
+        match self {
+            Self::UniqueEncoded(keys, _) => {
+                if !entries
+                    .iter()
+                    .all(|(key, _)| matches!(key, RuntimeBtreeKey::Encoded(_)))
+                {
+                    return Err(DbError::internal(
+                        "unique encoded runtime BTREE index received a mismatched key type",
+                    ));
+                }
+                let keys = Arc::make_mut(keys);
+                for (key, row_id) in entries {
+                    let RuntimeBtreeKey::Encoded(key) = key else {
+                        unreachable!("entry key type was checked above");
+                    };
+                    if keys.get(&key).is_some() {
+                        return Err(DbError::internal(
+                            "unique runtime BTREE index received a duplicate key insert",
+                        ));
+                    }
+                    keys.insert(key, row_id);
+                }
+            }
+            Self::NonUniqueEncoded(keys, _) => {
+                if !entries
+                    .iter()
+                    .all(|(key, _)| matches!(key, RuntimeBtreeKey::Encoded(_)))
+                {
+                    return Err(DbError::internal(
+                        "non-unique encoded runtime BTREE index received a mismatched key type",
+                    ));
+                }
+                let keys = Arc::make_mut(keys);
+                for (key, row_id) in entries {
+                    let RuntimeBtreeKey::Encoded(key) = key else {
+                        unreachable!("entry key type was checked above");
+                    };
+                    keys.insert_row_id(key, row_id);
+                }
+            }
+            Self::UniqueInt64(keys, _) => {
+                if !entries
+                    .iter()
+                    .all(|(key, _)| matches!(key, RuntimeBtreeKey::Int64(_)))
+                {
+                    return Err(DbError::internal(
+                        "unique INT64 runtime BTREE index received a mismatched key type",
+                    ));
+                }
+                let keys = Arc::make_mut(keys);
+                for (key, row_id) in entries {
+                    let RuntimeBtreeKey::Int64(key) = key else {
+                        unreachable!("entry key type was checked above");
+                    };
+                    if keys.get(&key).is_some() {
+                        return Err(DbError::internal(
+                            "unique runtime BTREE index received a duplicate key insert",
+                        ));
+                    }
+                    keys.insert(key, row_id);
+                }
+            }
+            Self::NonUniqueInt64(keys, _) => {
+                if !entries
+                    .iter()
+                    .all(|(key, _)| matches!(key, RuntimeBtreeKey::Int64(_)))
+                {
+                    return Err(DbError::internal(
+                        "non-unique INT64 runtime BTREE index received a mismatched key type",
+                    ));
+                }
+                let keys = Arc::make_mut(keys);
+                for (key, row_id) in entries {
+                    let RuntimeBtreeKey::Int64(key) = key else {
+                        unreachable!("entry key type was checked above");
+                    };
+                    keys.insert_row_id(key, row_id);
+                }
+            }
+            Self::UniqueUuid(keys, _) => {
+                if !entries
+                    .iter()
+                    .all(|(key, _)| matches!(key, RuntimeBtreeKey::Uuid(_)))
+                {
+                    return Err(DbError::internal(
+                        "unique UUID runtime BTREE index received a mismatched key type",
+                    ));
+                }
+                let keys = Arc::make_mut(keys);
+                for (key, row_id) in entries {
+                    let RuntimeBtreeKey::Uuid(key) = key else {
+                        unreachable!("entry key type was checked above");
+                    };
+                    if keys.get(&key).is_some() {
+                        return Err(DbError::internal(
+                            "unique runtime BTREE index received a duplicate key insert",
+                        ));
+                    }
+                    keys.insert(key, row_id);
+                }
+            }
+            Self::NonUniqueUuid(keys, _) => {
+                if !entries
+                    .iter()
+                    .all(|(key, _)| matches!(key, RuntimeBtreeKey::Uuid(_)))
+                {
+                    return Err(DbError::internal(
+                        "non-unique UUID runtime BTREE index received a mismatched key type",
+                    ));
+                }
+                let keys = Arc::make_mut(keys);
+                for (key, row_id) in entries {
+                    let RuntimeBtreeKey::Uuid(key) = key else {
+                        unreachable!("entry key type was checked above");
+                    };
+                    Self::push_non_unique_row_id(keys.entry(key).or_default(), row_id);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn move_row_id(
         &mut self,
         old_key: &RuntimeBtreeKey,
