@@ -2855,7 +2855,7 @@ impl Db {
                 .wal
                 .commit_pages(&self.inner.pager, pages, max_page_count)?;
         let checkpoint_epoch_after = self.inner.wal.checkpoint_epoch();
-        if checkpoint_epoch_after != checkpoint_epoch_before {
+        if checkpoint_epoch_after == checkpoint_epoch_before.saturating_add(1) {
             self.inner
                 .last_explicit_checkpoint_epoch
                 .store(checkpoint_epoch_after, Ordering::Release);
@@ -2900,7 +2900,7 @@ impl Db {
             expected_checkpoint_epoch,
         )?;
         let checkpoint_epoch_after = self.inner.wal.checkpoint_epoch();
-        if checkpoint_epoch_after != checkpoint_epoch_before {
+        if checkpoint_epoch_after == checkpoint_epoch_before.saturating_add(1) {
             self.inner
                 .last_explicit_checkpoint_epoch
                 .store(checkpoint_epoch_after, Ordering::Release);
@@ -3043,15 +3043,27 @@ impl Db {
     pub fn checkpoint_wal_with_outcome(&self) -> Result<crate::wal::checkpoint::CheckpointOutcome> {
         self.ensure_writable()?;
         let checkpoint_epoch_before = self.inner.wal.checkpoint_epoch();
+        let last_seen_checkpoint_epoch = self
+            .inner
+            .last_seen_checkpoint_epoch
+            .load(Ordering::Acquire);
+        let last_runtime_lsn = self.inner.last_runtime_lsn.load(Ordering::Acquire);
         let outcome = self
             .inner
             .wal
             .checkpoint_with_outcome(&self.inner.pager, self.inner.config.checkpoint_timeout_sec)?;
         let checkpoint_epoch_after = self.inner.wal.checkpoint_epoch();
-        if checkpoint_epoch_after != checkpoint_epoch_before {
+        if !outcome.skipped
+            && outcome.checkpoint_lsn > 0
+            && checkpoint_epoch_after == checkpoint_epoch_before.saturating_add(1)
+            && checkpoint_epoch_before == last_seen_checkpoint_epoch
+            && outcome.checkpoint_lsn == last_runtime_lsn
+        {
             self.inner
                 .last_explicit_checkpoint_epoch
                 .store(checkpoint_epoch_after, Ordering::Release);
+        }
+        if checkpoint_epoch_after != checkpoint_epoch_before {
             // The synchronous checkpoint refreshed the pager header before
             // returning, so the next observed read can trust the cached header
             // instead of re-reading it from disk merely because the epoch
@@ -3096,12 +3108,22 @@ impl Db {
     ) -> Result<()> {
         let latest_lsn = self.inner.wal.latest_snapshot();
         let last_runtime_lsn = self.inner.last_runtime_lsn.load(Ordering::Acquire);
+        let last_seen_checkpoint_epoch = self
+            .inner
+            .last_seen_checkpoint_epoch
+            .load(Ordering::Acquire);
+        let last_explicit_checkpoint_epoch = self
+            .inner
+            .last_explicit_checkpoint_epoch
+            .load(Ordering::Acquire);
         let writer_last_commit_lsn = self.inner.writer_last_commit_lsn.load(Ordering::Acquire);
         let header = self.inner.pager.header_snapshot()?;
         if last_runtime_lsn > 0
             && writer_last_commit_lsn > 0
             && last_runtime_lsn >= writer_last_commit_lsn
             && latest_lsn == 0
+            && checkpoint_epoch == last_seen_checkpoint_epoch.saturating_add(1)
+            && last_explicit_checkpoint_epoch == checkpoint_epoch
             && header.last_checkpoint_lsn == last_runtime_lsn
             && header.last_checkpoint_lsn >= writer_last_commit_lsn
         {
@@ -4182,6 +4204,12 @@ impl Db {
         let Some(prepared) = prepared else {
             return Ok(None);
         };
+        let _process_scope = self.begin_autocommit_process_write_scope()?;
+        let _writer = self
+            .inner
+            .sql_write_lock
+            .lock()
+            .map_err(|_| DbError::internal("SQL writer lock poisoned"))?;
         self.execute_autocommit_simple_delete_in_place(&prepared, &[])
             .map(Some)
     }
@@ -7495,6 +7523,11 @@ impl Db {
             return Ok(result);
         }
 
+        let _process_scope = if temp_only {
+            None
+        } else {
+            self.begin_autocommit_process_write_scope()?
+        };
         let lw_start = if self.inner.tracing.config.lock_wait.enabled {
             Some(std::time::Instant::now())
         } else {
@@ -9096,6 +9129,7 @@ impl Db {
             && writer_last_commit_lsn > 0
             && last_runtime_lsn >= writer_last_commit_lsn
             && snapshot_lsn == 0
+            && latest_checkpoint_epoch == last_seen_checkpoint_epoch.saturating_add(1)
             && last_explicit_checkpoint_epoch == latest_checkpoint_epoch
             && checkpoint_lsn_after_refresh.is_some_and(|checkpoint_lsn| {
                 checkpoint_lsn == last_runtime_lsn && checkpoint_lsn >= writer_last_commit_lsn
@@ -9221,6 +9255,7 @@ impl Db {
             && writer_last_commit_lsn > 0
             && last_runtime_lsn >= writer_last_commit_lsn
             && snapshot_lsn == 0
+            && latest_checkpoint_epoch == last_seen_checkpoint_epoch.saturating_add(1)
             && last_explicit_checkpoint_epoch == latest_checkpoint_epoch
             && header.last_checkpoint_lsn == last_runtime_lsn
             && header.last_checkpoint_lsn >= writer_last_commit_lsn
@@ -9279,6 +9314,7 @@ impl Db {
             && writer_last_commit_lsn > 0
             && last_runtime_lsn >= writer_last_commit_lsn
             && latest_lsn == 0
+            && latest_checkpoint_epoch == last_seen_checkpoint_epoch.saturating_add(1)
             && last_explicit_checkpoint_epoch == latest_checkpoint_epoch
             && checkpoint_lsn_after_refresh.is_some_and(|checkpoint_lsn| {
                 checkpoint_lsn == last_runtime_lsn && checkpoint_lsn >= writer_last_commit_lsn

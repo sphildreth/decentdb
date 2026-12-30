@@ -247,7 +247,8 @@ pub(crate) fn commit_pages_if_latest(
         .map_err(|_| DbError::internal("wal write lock poisoned"))?;
 
     let latest = wal.latest_snapshot();
-    if latest != expected_latest_lsn {
+    let current_epoch = wal.inner.checkpoint_epoch.load(Ordering::Acquire);
+    if latest != expected_latest_lsn || current_epoch != expected_checkpoint_epoch {
         // Distinguish a benign checkpoint (which is the only operation that
         // can move `wal_end_lsn` while we hold no foreign-writer lock — see
         // ADR 0058 background checkpoint worker) from a real concurrent
@@ -256,9 +257,9 @@ pub(crate) fn commit_pages_if_latest(
         // advanced and no foreign commit occurred, the checkpoint preserved
         // every durable page, so our staged pages are safe to append at the
         // current WAL end.
-        let current_epoch = wal.inner.checkpoint_epoch.load(Ordering::Acquire);
         if current_epoch == expected_checkpoint_epoch
             || wal.process_coordination_snapshot()?.is_some()
+            || expected_latest_lsn == 0
         {
             return Err(DbError::transaction(format!(
                 "transaction conflict: WAL advanced from {expected_latest_lsn} to {latest}"

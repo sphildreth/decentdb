@@ -697,3 +697,72 @@ fn cross_process_checkpoint_and_same_lsn_commit_does_not_serve_stale_runtime() {
         "integrity_check failed: {check:?}"
     );
 }
+
+#[test]
+fn cross_process_checkpoint_and_same_lsn_commit_followed_by_local_checkpoint_does_not_preserve_stale_runtime()
+ {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("coord-local-checkpoint-aba.ddb");
+    let setup = Db::open_or_create(&path, multiprocess_config()).unwrap();
+    setup
+        .execute("CREATE TABLE items(id INTEGER PRIMARY KEY, val TEXT NOT NULL)")
+        .unwrap();
+    setup
+        .execute("INSERT INTO items VALUES (1, 'one')")
+        .unwrap();
+    setup.checkpoint().unwrap();
+    drop(setup);
+
+    let handle_a = Db::open_or_create(&path, multiprocess_config()).unwrap();
+    let handle_b = Db::open_or_create(&path, multiprocess_config()).unwrap();
+
+    // Handle A commits a single row so its last_runtime_lsn and
+    // writer_last_commit_lsn sit at LSN K.
+    handle_a
+        .execute("INSERT INTO items VALUES (2, 'two')")
+        .unwrap();
+
+    // Handle B commits more rows, checkpoints (resetting WAL to 0), then
+    // commits a single identical-shape row to collide with LSN K.
+    handle_b
+        .execute("INSERT INTO items VALUES (3, 'tre')")
+        .unwrap();
+    handle_b
+        .execute("INSERT INTO items VALUES (4, 'for')")
+        .unwrap();
+    handle_b.checkpoint().unwrap();
+    handle_b
+        .execute("INSERT INTO items VALUES (5, 'fiv')")
+        .unwrap();
+
+    // Handle A checkpoints directly, folding Handle B's LSN K into the main
+    // database file. It must NOT mark its stale pre-checkpoint runtime current
+    // merely because header.last_checkpoint_lsn == last_runtime_lsn.
+    handle_a.checkpoint().unwrap();
+
+    assert_eq!(
+        handle_a
+            .execute("SELECT COUNT(*) FROM items")
+            .unwrap()
+            .rows()[0]
+            .values()[0],
+        Value::Int64(5)
+    );
+    handle_a
+        .execute("INSERT INTO items VALUES (6, 'six')")
+        .unwrap();
+    assert_eq!(
+        handle_a
+            .execute("SELECT COUNT(*) FROM items")
+            .unwrap()
+            .rows()[0]
+            .values()[0],
+        Value::Int64(6)
+    );
+    let check = handle_a.execute("PRAGMA integrity_check").unwrap();
+    assert_eq!(
+        check.rows().first().and_then(|r| r.values().first()),
+        Some(&Value::Text("ok".into())),
+        "integrity_check failed: {check:?}"
+    );
+}
