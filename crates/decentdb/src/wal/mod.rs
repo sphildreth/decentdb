@@ -854,7 +854,13 @@ impl WalHandle {
                 .observed_coord_wal_generation
                 .store(snapshot.wal_generation, Ordering::Release);
             if snapshot.checkpoint_generation != observed_checkpoint {
-                self.inner.checkpoint_epoch.fetch_add(1, Ordering::AcqRel);
+                let delta = snapshot
+                    .checkpoint_generation
+                    .saturating_sub(observed_checkpoint)
+                    .max(1);
+                self.inner
+                    .checkpoint_epoch
+                    .fetch_add(delta, Ordering::AcqRel);
             }
             self.inner
                 .observed_coord_checkpoint_generation
